@@ -1,0 +1,351 @@
+import { Badge as UIBadge } from './components/ui/badge.jsx'
+import { Card } from './components/ui/card.jsx'
+import { Button } from './components/ui/button.jsx'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { BarChart3, BookOpen, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Pencil, Plus, Search, Users, WandSparkles, X } from 'lucide-react'
+import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
+import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
+import Timeline from './Timeline.jsx'
+import VideoReview from './VideoReview.jsx'
+import { ReviewBadge } from './ReviewWorkflow.jsx'
+import { CoverWorkspace, TopicLibrary } from './Creation.jsx'
+import Analytics from './Analytics.jsx'
+import './theme.css'
+import './style.css'
+
+const pages = [
+  ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
+  ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
+  ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
+  ['review', '审片资料', Clapperboard, '集中管理项目文档、视频阶段资料和审片链接。'],
+  ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
+  ['cover', '封面生成', WandSparkles, '用脚本生成短视频封面、小红书标题和正文。'],
+  ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
+]
+const statusStyle = { '已排期':'secondary', '已完成':'default', '进行中':'secondary' }
+const statusTone = { '暂定':'warning', '已停滞':'warning', '已取消':'cancelled' }
+const emptyFilters = { owner:'', type:'', status:'', query:'' }
+const currentRoute = () => {
+  const route = location.hash.slice(1)
+  return pages.some(page => page[0] === route.split('/')[0]) ? route : 'overview'
+}
+
+function Badge({ value }) {
+  return <UIBadge variant={statusStyle[value] || 'outline'} className={'status-badge ' + (statusTone[value] || '')}><i/>{value}</UIBadge>
+}
+
+function Avatar({ member }) {
+  return <span className="owner"><span aria-hidden className="avatar">{member?.name?.slice(-2) || '—'}</span>{member?.name || '待分配'}</span>
+}
+
+function Stat({ icon: Icon, title, number, detail }) {
+  return <Card className="stat panel"><div className="stat-label"><span className="stat-icon"><Icon size={17}/></span>{title}</div><strong>{number}</strong><small>{detail}</small></Card>
+}
+
+function TypeChart({ projects, onFilter, selection }) {
+  const counts = categories.map(category => projects.filter(project => project.category === category).length)
+  let offset = 0
+  return <Card className="panel chart-panel">
+    <div className="panel-head"><div><h2>项目类型分布</h2><p>按归属月份统计</p></div><span className="panel-icon"><LayoutGrid size={17}/></span></div>
+    <div className="type-chart">
+      <div className="chart-ring" aria-label={projects.length + ' 个项目'}>
+        <svg viewBox="0 0 140 140" aria-hidden>
+          <circle cx="70" cy="70" r="54" stroke="var(--muted)" fill="none" strokeWidth="14"/>
+          {counts.map((count,index) => {
+            if (!count) return null
+            const percent = count/projects.length*100
+            const before = offset
+            offset += percent
+            return <circle key={index} cx="70" cy="70" r="54" pathLength="100" stroke={colors[index]} fill="none" strokeWidth="14" transform="rotate(-90 70 70)" strokeDashoffset={-before} strokeDasharray={(percent === 100 ? 100 : percent-0.9) + ' 100'}/>
+          })}
+        </svg>
+        <div><strong>{projects.length}</strong><small>项目总数</small></div>
+      </div>
+      <div className="type-legend">{categories.map((category,index) => <button key={category} className={selection === category ? 'highlight' : ''} onClick={() => onFilter(selection === category ? '' : category)}><i style={{background:colors[index]}}/><span>{category}</span><strong>{counts[index]}</strong></button>)}</div>
+    </div>
+  </Card>
+}
+
+function OwnerChart({ projects, members, onFilter, selection }) {
+  const owners = [...members, { id:'', name:'待分配' }].map(member => ({ ...member, count:projects.filter(project => project.ownerId === member.id).length })).filter(member => member.count).sort((a,b) => b.count-a.count)
+  return <Card className="panel chart-panel">
+    <div className="panel-head"><div><h2>负责人分布</h2><p>按项目负责人统计</p></div><span className="panel-icon"><Users size={17}/></span></div>
+    {owners.length ? <div className="owner-chart">{owners.map((member) => <button key={member.id} className={'owner-row'+(selection === (member.id || 'unassigned') ? ' highlight' : '')} onClick={() => { const id = member.id || 'unassigned'; onFilter(selection === id ? '' : id) }}>
+      <Avatar member={member}/><span className="bar-track"><i style={{width:member.count/owners[0].count*100+'%'}}/></span><strong>{member.count}</strong>
+    </button>)}</div> : <div className="empty">当前暂无项目</div>}
+  </Card>
+}
+
+function Empty({ children }) {
+  return <div className="empty"><FolderKanban size={25}/><p>{children}</p></div>
+}
+
+function ProjectTable({ projects, owner, edit }) {
+  return <Card className="panel">
+    <div className="panel-head"><div><h2>项目信息 <span className="count-tag">{projects.length}</span></h2><p>点击字段可修改，也可点「编辑」修改整条项目信息。</p></div></div>
+    {projects.length ? <div className="table-scroll"><table className="project-table">
+      <thead><tr>{['项目名称','类型','负责人','排期','分发平台','状态','文档','备注'].map(item => <th key={item}>{item}</th>)}</tr></thead>
+      <tbody>{projects.map(project => {
+        const cell = (field, children, title = '') => <button type="button" className="project-cell" aria-label={'编辑「' + project.name + '」的' + projectFieldLabels[field]} title={title || '编辑' + projectFieldLabels[field]} onClick={() => edit(project,field)}>{children}</button>
+        return <tr key={project.id}>
+          <td><div className="project-name-cell">
+            <button className="project-link" onClick={() => edit(project,'name')}>{project.name}</button>
+            <Button type="button" variant="outline" size="xs" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'}><Pencil size={12}/>编辑</Button>
+          </div></td>
+          <td>{cell('category',<Badge value={project.category}/>)}</td>
+          <td>{cell('ownerId',<Avatar member={owner(project.ownerId)}/>)}</td>
+          <td className="numeric">{cell('date',dateRange(project.start,project.end,project.startPeriod,project.endPeriod),[project.start,project.end].filter(Boolean).join(' 至 '))}</td>
+          <td>{cell('platforms',<span className="platforms">{project.platforms.length ? project.platforms.map(platform => <span key={platform}>{platform}</span>) : '添加'}</span>)}</td>
+          <td>{cell('status',<Badge value={project.status}/>)}</td>
+          <td>{project.link ? <div className="project-document-cell"><ExternalLink href={project.link}>打开</ExternalLink>{cell('link',<Pencil size={13}/>)}</div> : cell('link','添加')}</td>
+          <td className="note">{cell('note',<span className="project-note-value">{project.note || '添加'}</span>,project.note)}</td>
+        </tr>
+      })}</tbody>
+    </table></div> : <Empty>当前筛选下没有项目</Empty>}
+  </Card>
+}
+
+function Tasks({ projects, data, owner, edit, startNew }) {
+  const [mode, setMode] = useState('table')
+  const [status, setStatus] = useState('')
+  const projectById = new Map(projects.map(project => [project.id, project]))
+  const pairs = data.stages.filter(stage => projectById.has(stage.projectId)).map(stage => [stage,projectById.get(stage.projectId)])
+  pairs.sort(([a,pa],[b,pb]) => projects.indexOf(pa)-projects.indexOf(pb) || kinds.indexOf(a.kind)-kinds.indexOf(b.kind))
+  const visible = pairs.filter(([stage]) => !status || stage.status === status)
+  return <Card className="panel task-panel">
+    <div className="panel-head"><div><h2>项目阶段 <span className="count-tag">{visible.length}</span></h2><p>{pairs.filter(([stage]) => stage.status === '已完成').length} 个阶段已完成</p></div>
+      <div className="panel-actions">
+        <div className="select-box"><ListFilter size={15}/><select aria-label="阶段状态" value={status} onChange={event => setStatus(event.target.value)}><option value="">所有阶段状态</option>{options(stageStates)}</select><ChevronDown size={14}/></div>
+        <div className="tabs"><button className={mode==='table'?'active':''} aria-label="表格" onClick={() => setMode('table')}><List size={17}/></button><button className={mode==='board'?'active':''} aria-label="看板" onClick={() => setMode('board')}><LayoutGrid size={17}/></button></div>
+      </div>
+    </div>
+    {!visible.length ? <Empty>当前筛选下没有阶段</Empty> : mode === 'table' ? <div className="table-scroll"><table>
+      <thead><tr>{['项目','阶段','状态','执行人','排期','资料'].map(item => <th key={item}>{item}</th>)}</tr></thead>
+      <tbody>{visible.map(([stage,project],index) => <tr key={stage.id}>
+        <td>{index === 0 || visible[index-1][1].id !== project.id ? <div className="task-project">{project.name}<Button variant="ghost" size="icon-sm" className="icon-button small" aria-label={'为 ' + project.name + ' 添加阶段'} title="添加阶段" onClick={() => startNew(project)}><Plus size={14}/></Button></div> : null}</td>
+        <td><button className="project-link" title={stage.name} onClick={() => edit(project,stage)}>{stage.kind}<ChevronRight size={14}/></button></td>
+        <td><Badge value={stage.status}/></td>
+        <td><Avatar member={owner(stage.ownerId || project.ownerId)}/></td>
+        <td className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</td>
+        <td>{stage.link && <ExternalLink href={stage.link}>阶段资料</ExternalLink>}
+          {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片</a>
+            : reviewKinds.includes(stage.kind) ? <button className="text-button" onClick={()=>edit(project,stage)}>上传视频</button> : !stage.link && '—'}</td>
+      </tr>)}</tbody>
+    </table></div> : <div className="board">
+      {stageStates.filter(label => !status || label === status).map(label => <div className="board-column" key={label}>
+        <div className="board-heading"><Badge value={label}/><span>{visible.filter(([stage]) => stage.status === label).length}</span></div>
+        {visible.filter(([stage]) => stage.status === label).map(([stage,project]) => <button key={stage.id} className="board-card" onClick={() => edit(project,stage)}><strong>{stage.kind}</strong><small>{project.name}</small><span>{shortDate(stageEnd(stage,project))}　{owner(stage.ownerId || project.ownerId)?.name || '待分配'}</span></button>)}
+      </div>)}
+    </div>}
+  </Card>
+}
+
+function Review({ projects, stages, owner, editProject, editStage }) {
+  return <Card className="panel">
+    <div className="panel-head"><div><h2>项目资料与视频审片 <span className="count-tag">{projects.length}</span></h2><p>初稿和修改稿分别上传，批注跟随视频版本。</p></div><span className="panel-icon"><Clapperboard size={17}/></span></div>
+    {projects.length ? <div className="review-grid">{projects.map(project => <article className="review-card" key={project.id}>
+      <div className="review-head"><div><h3>{project.name}</h3><Avatar member={owner(project.ownerId)}/></div>{project.link ? <ExternalLink href={project.link}>项目文档</ExternalLink> : <button className="text-button" onClick={() => editProject(project)}>添加项目文档 <Plus size={14}/></button>}</div>
+      {stages.filter(stage => stage.projectId === project.id && (reviewKinds.includes(stage.kind) || stage.videos?.length)).map(stage => <div className="review-row" key={stage.id}>
+        <Clapperboard size={16}/><span>{stage.kind}</span>
+        <ExternalLink href={stage.link}>阶段资料</ExternalLink>
+        {stage.reviewUrl && <ExternalLink href={stage.reviewUrl}>外部审片</ExternalLink>}
+        {stage.videos?.length > 0 && <>
+          <ReviewBadge review={stage.videos.at(-1).review}/>
+          <a className="text-button" href={videoReviewLink(stage.id,stage.videos.at(-1).id)}>打开审片 · {stage.videos.length} 版</a>
+        </>}
+        <button className="text-button" onClick={()=>editStage(project,stage)}>{stage.videos?.length ? '上传新版本' : '上传视频'} <Plus size={14}/></button>
+      </div>)}
+    </article>)}</div> : <Empty>当前筛选下没有项目</Empty>}
+  </Card>
+}
+
+function SignIn({ refresh }) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  async function signIn(event) {
+    event.preventDefault()
+    const password = new FormData(event.currentTarget).get('password')
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch('/api/workbench', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ action:'session.signIn', password }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || '暂时无法登录')
+      await refresh()
+    } catch (failure) {
+      setError(failure.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <main className="sign-in">
+    <Card className="sign-in-card">
+      <span className="brand-mark"><Layers3 size={21}/></span>
+      <div><h1>向量森林</h1><p>使用团队访问口令打开项目工作台。</p></div>
+      <form onSubmit={signIn} className="sign-in-form">
+        <label>访问口令<input type="password" name="password" autoComplete="current-password" required autoFocus/></label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <Button disabled={busy}>{busy ? '正在登录…' : '打开工作台'}</Button>
+      </form>
+    </Card>
+  </main>
+}
+
+function App() {
+  const [data, setData] = useState(null)
+  const [problem, setProblem] = useState('')
+  const [signInNeeded, setSignInNeeded] = useState(false)
+  const [route, setRoute] = useState(currentRoute)
+  const [page, reviewStageId, reviewVideoId] = route.split('/')
+  const [month, setMonth] = useState(null)
+  const [filters, setFilters] = useState(emptyFilters)
+  const [editor, setEditor] = useState(null)
+  const [toast, setToast] = useState(null)
+  const writing = useRef(false)
+  const toastTimer = useRef()
+  const search = useRef()
+  const monthOnce = useRef(null)
+
+  function updateData(next) {
+    setData(current => current && current.revision > next.revision ? current : next)
+  }
+
+  async function refresh() {
+    const response = await fetch('/api/workbench')
+    if (response.status === 401) {
+      setData(null)
+      setSignInNeeded(true)
+      return
+    }
+    if (!response.ok) throw new Error('暂时无法读取工作台')
+    const next = await response.json()
+    updateData(next)
+    setSignInNeeded(false)
+    if (!monthOnce.current) {
+      const current = todayDate().slice(0,7)
+      const months = [...new Set(next.projects.map(project => project.month))].sort()
+      monthOnce.current = months.includes(current) ? current : months.at(-1) || current
+      setMonth(monthOnce.current)
+    }
+    setProblem('')
+  }
+
+  useEffect(() => {
+    refresh().catch(error => setProblem(error.message))
+    const changePage = () => { setRoute(currentRoute()); setEditor(null) }
+    const focusSearch = event => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && search.current) {
+        event.preventDefault()
+        search.current.focus()
+      }
+    }
+    addEventListener('hashchange',changePage)
+    addEventListener('keydown',focusSearch)
+    return () => { removeEventListener('hashchange',changePage); removeEventListener('keydown',focusSearch); clearTimeout(toastTimer.current) }
+  },[])
+
+  function notify(message, danger = false) {
+    clearTimeout(toastTimer.current)
+    setToast({message,danger})
+    toastTimer.current = setTimeout(() => setToast(null),4500)
+  }
+
+  async function save(action, id, input) {
+    if (writing.current) throw new Error('上一项修改正在保存，请稍后重试')
+    writing.current = true
+    try {
+      const response = await fetch('/api/workbench', {
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:data.revision }),
+      })
+      const next = await response.json()
+      if (response.status === 409 || response.status === 401) await refresh()
+      if (!response.ok) throw new Error(next.error || '暂时无法保存')
+      updateData(next)
+      if (action === 'project.save' && !id && month && month !== input.month) setMonth(input.month)
+      notify(action === 'project.save' ? '项目已保存' : '阶段已保存')
+    } finally {
+      writing.current = false
+    }
+  }
+
+  const months = useMemo(() => [...new Set([month,...(data?.projects || []).map(project => project.month)].filter(Boolean))].sort().reverse(), [data,month])
+  const projectsForMonth = useMemo(() => (data?.projects || []).filter(project => !month || project.month === month),[data,month])
+  const filtered = useMemo(() => projectsForMonth.filter(project =>
+    (!filters.type || project.category === filters.type) && (!filters.status || project.status === filters.status) &&
+    (!filters.owner || project.ownerId === (filters.owner === 'unassigned' ? '' : filters.owner)) &&
+    (!filters.query.trim() || [project.name,project.note,...project.platforms].join(' ').toLowerCase().includes(filters.query.trim().toLowerCase()))
+  ).sort((first,second) => (first.end || '9999').localeCompare(second.end || '9999')), [projectsForMonth, filters])
+  const owner = id => {
+    const index = data?.members.findIndex(member => member.id === id)
+    return index >= 0 ? data.members[index] : null
+  }
+  const filter = (key,value) => setFilters(current => ({...current,[key]:value}))
+  const editProject = (record, field) => setEditor({ type:'project', record, field, month:month || todayDate().slice(0,7) })
+  const editStage = (project, record, date, period) => setEditor({ type:'stage', project, record, date, period })
+  const activePage = pages.find(item => item[0] === page)
+  const planned = filtered.filter(project => project.status === '已排期').length
+  const needsPlan = filtered.filter(project => ['未排期','暂定'].includes(project.status)).length
+  const finished = filtered.filter(project => project.status === '已完成').length
+  const filteredBy = Object.values(filters).some(Boolean)
+
+  if (signInNeeded) return <SignIn refresh={refresh}/>
+  if (page === 'review' && reviewStageId && data) {
+    const stage=data.stages.find(item=>item.id===reviewStageId)
+    const video=stage?.videos?.find(item=>item.id===reviewVideoId)
+    const project=stage && data.projects.find(item=>item.id===stage.projectId)
+    if (stage && video && project) return <VideoReview key={video.id} stage={stage} project={project} video={video}
+      reworkOwner={owner(video.review?.rework?.ownerId)?.name} refreshAuth={refresh} onReviewUpdated={updateData}/>
+    return <div className="sign-in"><Card className="sign-in-card"><h1>找不到这版视频</h1><Button asChild><a href="#review">返回审片资料</a></Button></Card></div>
+  }
+
+  return <div className="workspace">
+    <aside className="sidebar">
+      <a className="brand" href="#overview"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
+      <nav aria-label="工作台">
+        {pages.map(([key,label,Icon]) => <a key={key} href={'#'+key} aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}><Icon size={18}/><span>{label}</span>{page === key && <i/>}</a>)}
+      </nav>
+      <div className="sidebar-foot"><div className="sidebar-dot"/><span>{location.hostname.endsWith('.vercel.app') ? '团队工作区' : '本地工作区'}</span></div>
+    </aside>
+    <div className="main">
+      <div className="topbar"><div className="breadcrumbs"><span>项目工作台</span><ChevronRight size={14}/><strong>{activePage[1]}</strong></div><Button onClick={() => editProject()} disabled={!data}><Plus size={17}/> 新建项目</Button></div>
+      <main className="content">
+        <header className="page-heading"><h1>{activePage[1]}</h1><p>{activePage[3]}</p></header>
+        {data ? (page==='topics' ? <TopicLibrary/> : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}/> : page==='analytics' ? <Analytics/> : <>
+          <div className="toolbar">
+            <div className="select-box month-select"><CalendarDays size={17}/><select aria-label="月度筛选" value={month || ''} onChange={event => setMonth(event.target.value)}><option value="">全部月度</option>{months.map(item => <option key={item} value={item}>{monthLabel(item)}</option>)}</select><ChevronDown size={15}/></div>
+            <div className="filter-divider"/>
+            <label className="select-box"><Users size={15}/><select aria-label="负责人筛选" value={filters.owner} onChange={event => filter('owner',event.target.value)}><OwnerOptions members={data.members} empty="全部负责人"/><option value="unassigned">待分配</option></select><ChevronDown size={14}/></label>
+            <label className="select-box hide-icon-mobile"><LayoutGrid size={15}/><select aria-label="类型筛选" value={filters.type} onChange={event => filter('type',event.target.value)}><option value="">全部类型</option>{options(categories)}</select><ChevronDown size={14}/></label>
+            <label className="select-box hide-icon-mobile"><ListFilter size={15}/><select aria-label="项目状态筛选" value={filters.status} onChange={event => filter('status',event.target.value)}><option value="">全部状态</option>{options(projectStates)}</select><ChevronDown size={14}/></label>
+            {filteredBy && <Button variant="ghost" size="icon-sm" className="icon-button clear-button" aria-label="清空筛选" onClick={() => setFilters(emptyFilters)}><X size={17}/></Button>}
+            <label className="search"><Search size={17}/><input ref={search} aria-label="搜索项目" placeholder="搜索项目…" value={filters.query} onChange={event => filter('query',event.target.value)}/><kbd>⌘ K</kbd></label>
+          </div>
+          {page === 'overview' && <>
+            <div className="stats">
+              <Stat title="项目总数" icon={FolderKanban} number={filtered.length} detail={month ? monthLabel(month) : '全部月度'}/>
+              <Stat title="已排期" icon={CalendarDays} number={planned} detail="排期已确认"/>
+              <Stat title="待确认排期" icon={ListFilter} number={needsPlan} detail="未排期及暂定"/>
+              <Stat title="已完成" icon={CircleCheck} number={finished} detail="项目已完成"/>
+            </div>
+            <div className="charts">
+              <TypeChart projects={filtered} selection={filters.type} onFilter={value => filter('type',value)}/>
+              <OwnerChart projects={filtered} members={data.members} selection={filters.owner} onFilter={value => filter('owner',value)}/>
+            </div>
+            <ProjectTable projects={filtered} owner={owner} edit={editProject}/>
+          </>}
+          {page === 'timeline' && <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>}
+          {page === 'tasks' && <Tasks data={data} projects={filtered} owner={owner} edit={editStage} startNew={editStage}/>}
+          {page === 'review' && <Review projects={filtered} stages={data.stages} owner={owner} editProject={editProject} editStage={editStage}/>}
+        </>) : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
+      </main>
+    </div>
+    {editor && <Editor editor={editor} data={data} close={() => setEditor(null)} save={save} onUploaded={setData}/>}
+    {toast && <div className={'toast'+(toast.danger ? ' alert':'')} role="status">{toast.danger ? <X size={17}/> : <Check size={17}/>} {toast.message}</div>}
+  </div>
+}
+
+createRoot(document.querySelector('#root')).render(<App/>)
