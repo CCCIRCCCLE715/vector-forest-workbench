@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, Copy, Download, ImagePlus, Image as ImageIcon, LoaderCircle, WandSparkles, X } from 'lucide-react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowUpRight, Copy, Download, FileText, ImagePlus, Image as ImageIcon, LoaderCircle, RefreshCw, UserRound, WandSparkles, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import CoverLayout from './CoverLayout.jsx'
@@ -8,6 +8,9 @@ import './creation.css'
 const topicUrl = import.meta.env.VITE_WORKBENCH_TOPICS_URL?.trim()
 const coverKey='workbench-cover-projects-v1'
 const generalKey='general'
+const coverFaceUrl='/api/workbench?coverFace=1'
+const sourceLimit=10000
+const sourceLabels={ project:'项目脚本', document:'飞书正文', manual:'手写文案' }
 const initialDraft={ script:'', focus:'', direction:'', faceMode:'default' }
 const directions=[
   ['', '由系统匹配'],
@@ -46,32 +49,72 @@ function readFile(file) {
   })
 }
 
-export function CoverWorkspace({ projects, refreshAuth }) {
-  const [mode,setMode]=useState('layout')
+function feishuLink(text) {
+  try {
+    const url=new URL(text.trim())
+    return url.protocol==='https:' && !url.username && !url.password && !url.port &&
+      (url.hostname.endsWith('.feishu.cn') || url.hostname.endsWith('.larksuite.com')) && /^\/(docx|wiki)\/[A-Za-z0-9]+\/?$/.test(url.pathname)
+  } catch { return false }
+}
+
+export function CoverWorkspace({ projects, refreshAuth, workspaceProjectId, onProjectChange, workflow, onSaveOutput }) {
+  const [mode,setMode]=useState('ai')
+  const [standaloneProject,setStandaloneProject]=useState('')
+  const documentCache=useRef(new Map())
+  const projectId=(workspaceProjectId ?? standaloneProject) || generalKey
+  const project=projects.find(item=>item.id===projectId)
+  function switchProject(id) {
+    const next=id===generalKey ? '' : id
+    if (onProjectChange) onProjectChange(next)
+    else setStandaloneProject(next)
+  }
   return <div className="cover-modes">
     <div className="tabs cover-mode-tabs">
       <button className={mode==='ai'?'active':''} aria-pressed={mode==='ai'} onClick={()=>setMode('ai')}>AI 生成</button>
       <button className={mode==='layout'?'active':''} aria-pressed={mode==='layout'} onClick={()=>setMode('layout')}>上传图片排版</button>
     </div>
-    <div hidden={mode!=='ai'}><AICoverWorkspace projects={projects} refreshAuth={refreshAuth}/></div>
+    <div hidden={mode!=='ai'}><AICoverWorkspace key={projectId} projectId={projectId} projects={projects} project={project}
+      workflow={workflow} refreshAuth={refreshAuth} switchProject={switchProject} documentCache={documentCache.current} onSaveOutput={onSaveOutput}/></div>
     <div hidden={mode!=='layout'}><CoverLayout/></div>
   </div>
 }
 
-function AICoverWorkspace({ projects, refreshAuth }) {
-  const [projectId,setProjectId]=useState(generalKey)
-  const [draft,setDraft]=useState(()=>({ ...initialDraft,...loadDrafts()[generalKey]?.draft }))
-  const [results,setResults]=useState(()=>loadDrafts()[generalKey]?.results || [])
+function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth, switchProject, documentCache, onSaveOutput }) {
+  const [draft,setDraft]=useState(()=>({ ...initialDraft,...loadDrafts()[projectId]?.draft }))
+  const [results,setResults]=useState(()=>loadDrafts()[projectId]?.results || [])
   const [selected,setSelected]=useState('')
   const [face,setFace]=useState(null)
   const [facePreview,setFacePreview]=useState('')
+  const [faceStatus,setFaceStatus]=useState('loading')
+  const [faceAttempt,setFaceAttempt]=useState(0)
   const [busy,setBusy]=useState(false)
+  const [saving,setSaving]=useState(false)
   const [problem,setProblem]=useState('')
   const [feedback,setFeedback]=useState('')
-  const [view,setView]=useState('image')
+  const [view,setView]=useState(()=>results[0]?.imageUrl ? 'image' : results.length ? 'copy' : 'image')
+  const [sourceChoice,setSourceChoice]=useState('')
+  const [documentLink,setDocumentLink]=useState(null)
+  const [documentData,setDocumentData]=useState(null)
+  const [documentStatus,setDocumentStatus]=useState('')
+  const [documentError,setDocumentError]=useState('')
   const input=useRef(null)
+  const lastRead=useRef(null)
+  const authRefresh=useRef(refreshAuth)
+  authRefresh.current=refreshAuth
   const result=results.find(item=>item.id===selected) || results[0]
-  const project=projects.find(item=>item.id===projectId)
+  const projectUrl=project?.link || ''
+  const shownLink=documentLink ?? (feishuLink(projectUrl) ? projectUrl : '')
+  const projectScript=project ? workflow?.steps?.script?.text || '' : ''
+  const documentText=documentData?.text || ''
+  const sourceTexts={ project:projectScript, document:documentText, manual:draft.script }
+  const available=Object.keys(sourceTexts).filter(key=>key==='manual'||sourceTexts[key].trim())
+  const source=available.includes(sourceChoice) ? sourceChoice : available[0]
+  const sourceText=sourceTexts[source].slice(0,sourceLimit)
+
+  function retryFace() {
+    setFaceStatus('loading')
+    setFaceAttempt(value=>value+1)
+  }
 
   useEffect(()=>{
     if (!face) { setFacePreview(''); return }
@@ -80,22 +123,56 @@ function AICoverWorkspace({ projects, refreshAuth }) {
     return ()=>URL.revokeObjectURL(url)
   },[face])
 
+  const syncDocument=useCallback(async (rawLink, useCache, useSource)=>{
+    const url=rawLink.trim()
+    if (!feishuLink(url)) {
+      setDocumentError('请填写飞书文档或知识库文档链接')
+      return
+    }
+    lastRead.current?.abort()
+    const cacheKey=projectId+'\n'+url.split(/[?#]/,1)[0]
+    const existing=useCache && documentCache.get(cacheKey)
+    setDocumentError('')
+    if (existing) {
+      setDocumentData(existing)
+      setDocumentStatus('ready')
+      if (useSource) setSourceChoice('document')
+      return
+    }
+    const controller=new AbortController()
+    lastRead.current=controller
+    setDocumentStatus('loading')
+    try {
+      const response=await fetch('/api/workbench',{
+        method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
+        body:JSON.stringify({ action:'content.read',input:{ projectId:projectId===generalKey ? '' : projectId,url } }),
+      })
+      const data=await response.json().catch(()=>({}))
+      if (controller.signal.aborted) return
+      if (response.status===401) await authRefresh.current?.()
+      if (controller.signal.aborted) return
+      if (!response.ok) throw new Error(data.error || '飞书正文暂时无法读取')
+      if (typeof data.text!=='string' || !data.text.trim()) throw new Error('这份飞书文档没有可用于生成的正文')
+      documentCache.set(cacheKey,data)
+      setDocumentData(data)
+      setDocumentStatus('ready')
+      if (useSource) setSourceChoice('document')
+    } catch (error) {
+      if (controller.signal.aborted) return
+      setDocumentStatus('failed')
+      setDocumentError(error.message || '同步失败，请检查飞书文档权限后再试')
+    }
+  },[documentCache,projectId])
+
+  useEffect(()=>{
+    if (feishuLink(projectUrl)) syncDocument(projectUrl,true,false)
+    return ()=>lastRead.current?.abort()
+  },[projectUrl,syncDocument])
+
   function updateDraft(key,value) {
     const next={ ...draft,[key]:value }
     setDraft(next)
     saveDraft(projectId,{draft:next,results})
-  }
-
-  function switchProject(id) {
-    const saved=loadDrafts()[id]
-    setProjectId(id)
-    setDraft({ ...initialDraft,...saved?.draft })
-    setResults(saved?.results || [])
-    setSelected('')
-    setView('image')
-    setFace(null)
-    setProblem('')
-    setFeedback('')
   }
 
   async function generate(event) {
@@ -103,16 +180,17 @@ function AICoverWorkspace({ projects, refreshAuth }) {
     if (busy) return
     setProblem('')
     setFeedback('')
-    if (draft.script.trim().length < 20) { setProblem('请至少输入 20 字脚本或文案'); return }
+    if (sourceText.trim().length < 20) { setProblem('请至少输入 20 字脚本或文案'); return }
     if (draft.faceMode==='custom' && !face) { setProblem('请先上传本次使用的人脸参考图'); return }
     setBusy(true)
     try {
-      const body={ ...draft, ...(draft.faceMode==='custom' ? { face:await readFile(face) } : {}) }
+      const body={ script:sourceText,focus:draft.focus,direction:draft.direction,faceMode:draft.faceMode,
+        ...(draft.faceMode==='custom' ? { face:await readFile(face) } : {}) }
       const response=await fetch('/api/workbench?cover=1',{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
       })
       const item=await response.json().catch(()=>({}))
-      if (response.status===401) await refreshAuth()
+      if (response.status===401) await refreshAuth?.()
       if (!response.ok) throw new Error(item.error||'生成暂时失败，请稍后重试')
       const updated=[item,...results].slice(0,6)
       saveDraft(projectId,{ draft,results:updated })
@@ -121,6 +199,21 @@ function AICoverWorkspace({ projects, refreshAuth }) {
       setView(item.imageUrl?'image':'copy')
     } catch (error) { setProblem(error.message) }
     finally { setBusy(false) }
+  }
+
+  async function saveOutput() {
+    if (!project || !result || !onSaveOutput || saving) return
+    setSaving(true)
+    setFeedback('')
+    try {
+      await onSaveOutput(project.id,{
+        ...(result.imageUrl ? { coverImageUrl:result.imageUrl } : {}),
+        ...(result.coverTitle ? { coverTitle:result.coverTitle } : {}),
+        post:result.post || '',titles:result.titles || [],
+      })
+      setFeedback('已保存到「'+project.name+'」')
+    } catch (error) { setFeedback(error.message || '无法保存，请稍后重试') }
+    finally { setSaving(false) }
   }
 
   async function copy(text) {
@@ -141,21 +234,64 @@ function AICoverWorkspace({ projects, refreshAuth }) {
 
   return <div className="cover-workspace">
     <Card className="panel cover-panel">
-      <div className="panel-head"><div><h2>封面素材</h2></div></div>
+      <div className="panel-head"><div><h2>封面与文案</h2></div></div>
       <form className="cover-form" onSubmit={generate}>
-        <label>关联项目<select value={projectId} onChange={event=>switchProject(event.target.value)} disabled={busy}>
+        <label>关联项目<select value={projectId} onChange={event=>switchProject(event.target.value)} disabled={busy||saving}>
           <option value={generalKey}>暂不关联</option>{projects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-        <label>脚本或文案<textarea value={draft.script} maxLength={10000} rows={8} placeholder="粘贴视频脚本、选题梗概或发布文案…" onChange={event=>updateDraft('script',event.target.value)} disabled={busy} required/></label>
+        <div className="cover-document">
+          <label htmlFor="cover-document-link">飞书文档</label>
+          <div className="cover-document-row">
+            <input id="cover-document-link" inputMode="url" value={shownLink} maxLength={3000} placeholder="粘贴脚本或项目文档的飞书链接"
+              onChange={event=>{setDocumentLink(event.target.value);setDocumentError('')}} disabled={busy}
+              onKeyDown={event=>{
+                if (event.key!=='Enter' || event.nativeEvent.isComposing) return
+                event.preventDefault()
+                if (shownLink.trim() && documentStatus!=='loading') syncDocument(shownLink,false,true)
+              }}/>
+            <Button type="button" size="sm" variant="outline" disabled={busy||documentStatus==='loading'||!shownLink.trim()}
+              onClick={()=>syncDocument(shownLink,false,true)}>
+              {documentStatus==='loading'?<LoaderCircle size={14} className="cover-spinning"/>:<RefreshCw size={14}/>}
+              {documentStatus==='loading'?'同步中…':documentData?'重新同步':'同步正文'}
+            </Button>
+          </div>
+          {documentData && <div className="cover-document-source" role="status">
+            <FileText size={14}/><span>{documentData.title || '已读取飞书正文'}</span>
+            {feishuLink(documentData.sourceUrl || '') && <a href={documentData.sourceUrl} target="_blank" rel="noreferrer">查看原文<ArrowUpRight size={13}/></a>}
+          </div>}
+          {documentError && <p className="form-error" role="alert">{documentError}</p>}
+        </div>
+        <div className="cover-source">
+          <label htmlFor="cover-source-content">用于生成的{source==='manual'?'脚本或文案':sourceLabels[source]}</label>
+          <div className="tabs cover-source-tabs" aria-label="用于生成的内容来源">
+            {Object.entries(sourceLabels).map(([key,label])=><button key={key} type="button" className={source===key?'active':''}
+              aria-pressed={source===key} disabled={busy||!available.includes(key)}
+              onClick={()=>setSourceChoice(key)}>{label}</button>)}
+          </div>
+          <textarea id="cover-source-content" value={sourceText} maxLength={sourceLimit} rows={7} readOnly={source!=='manual'}
+            placeholder="粘贴视频脚本、选题梗概或发布文案…" onChange={event=>updateDraft('script',event.target.value)} disabled={busy}/>
+          {(source==='project'&&projectScript.length>sourceLimit || source==='document'&&(documentText.length>sourceLimit || documentData?.truncated)) &&
+            <small>长文仅使用开头 {sourceLimit.toLocaleString('zh-CN')} 字。也可以把相关段落贴到手写文案里。</small>}
+        </div>
         <label>封面重点 <small>可选</small><input value={draft.focus} maxLength={240} onChange={event=>updateDraft('focus',event.target.value)} placeholder="希望观众第一眼看到什么？" disabled={busy}/></label>
         <label>构图方向<select value={draft.direction} onChange={event=>updateDraft('direction',event.target.value)} disabled={busy}>
           {directions.map(([value,label])=><option key={label} value={value}>{label}</option>)}
         </select></label>
         <fieldset className="cover-face">
           <legend>人物参考</legend>
-          {[[ 'default','团队默认人脸' ],['custom','上传参考图'],['none','不用人脸参考']].map(([value,label])=><label key={value}>
-            <input name="face-mode" type="radio" value={value} checked={draft.faceMode===value} onChange={()=>updateDraft('faceMode',value)} disabled={busy}/>{label}
-          </label>)}
+          <div className="cover-face-options">
+            {[[ 'default','当前形象' ],['custom','上传参考照'],['none','不使用人物']].map(([value,label])=><label key={value}>
+              <input name="face-mode" type="radio" value={value} checked={draft.faceMode===value} onChange={()=>updateDraft('faceMode',value)} disabled={busy}/>{label}
+            </label>)}
+          </div>
+          {draft.faceMode==='default' && <div className="cover-reference cover-reference-card">
+            <div className="cover-reference-photo">
+              {faceStatus!=='ready' && <UserRound size={25} aria-hidden="true"/>}
+              {faceStatus!=='failed' && <img src={faceAttempt ? coverFaceUrl+'&retry='+faceAttempt : coverFaceUrl} alt="当前形象的真实参考照" onLoad={()=>setFaceStatus('ready')} onError={()=>setFaceStatus('failed')}/>}
+            </div>
+            <div><strong>团队当前形象</strong><small>{faceStatus==='failed'?'参考照暂不可用，可上传同一个人的照片。':faceStatus==='loading'?'正在读取参考照…':'这张照片会作为生成时的人物参考。'}</small></div>
+            {faceStatus==='failed' && <Button type="button" size="sm" variant="outline" onClick={retryFace}>重试</Button>}
+          </div>}
           {draft.faceMode==='custom' && <div className="cover-reference">
             <input ref={input} type="file" accept="image/jpeg,image/png,image/webp" tabIndex={-1} className="sr-only" aria-label="人脸参考图文件" onChange={event=>{changeFile(event.target.files[0]||null);event.target.value=''}}/>
             {facePreview && <img src={facePreview} alt="本次人脸参考"/>}
@@ -166,7 +302,7 @@ function AICoverWorkspace({ projects, refreshAuth }) {
         </fieldset>
         {problem && <p className="form-error" role="alert">{problem}</p>}
         <div className="cover-submit">
-          <Button type="submit" disabled={busy || draft.script.trim().length<20}>
+          <Button type="submit" disabled={busy || sourceText.trim().length<20 || draft.faceMode==='custom'&&!face || draft.faceMode==='default'&&faceStatus==='failed'}>
             {busy?<LoaderCircle className="cover-spinning" size={16}/>:<WandSparkles size={16}/>}
             {busy?'生成中…':results.length?'再生成一版':'生成封面与文案'}
           </Button>
@@ -178,7 +314,7 @@ function AICoverWorkspace({ projects, refreshAuth }) {
       <div className="panel-head"><div><h2>生成结果</h2>{result?.style && <p>{result.style}</p>}</div>
         {result && <div className="tabs"><button type="button" className={view==='image'?'active':''} aria-pressed={view==='image'} onClick={()=>setView('image')}>封面</button><button type="button" className={view==='copy'?'active':''} aria-pressed={view==='copy'} onClick={()=>setView('copy')}>文案</button></div>}
       </div>
-      {results.length>1 && <div className="cover-versions">{results.map((item,index)=><Button key={item.id} size="sm" variant={result.id===item.id?'secondary':'ghost'} onClick={()=>{setSelected(item.id);setFeedback('')}}>第 {results.length-index} 个结果</Button>)}</div>}
+      {results.length>1 && <div className="cover-versions">{results.map((item,index)=><Button key={item.id} size="sm" disabled={saving} variant={result.id===item.id?'secondary':'ghost'} onClick={()=>{setSelected(item.id);setFeedback('');setView(item.imageUrl?'image':'copy')}}>第 {results.length-index} 个结果</Button>)}</div>}
       {!result ? <div className="cover-empty"><ImageIcon size={29}/><p>生成后的封面和文案会显示在这里。</p></div> : <div className="cover-result">
         {result.warning && <p className="cover-warning" role="status">{result.warning}</p>}
         {view==='image' ? result.imageUrl ? <>
@@ -188,12 +324,17 @@ function AICoverWorkspace({ projects, refreshAuth }) {
             <a href={result.imageUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 打开原图</a>}
           </Button>
         </> : <div className="cover-empty"><ImageIcon size={24}/><p>本次没有返回封面图。</p></div> : <>
-          {result.titles.length>0 && <section className="cover-copy"><h3>标题候选</h3>
+          {result.titles?.length>0 && <section className="cover-copy"><h3>标题候选</h3>
             {result.titles.map((title,index)=><div key={index}><p>{title}</p><Button size="xs" variant="ghost" onClick={()=>copy(title)} aria-label={'复制标题 '+(index+1)}><Copy size={13}/>复制</Button></div>)}
           </section>}
           {result.post && <section className="cover-copy"><div><h3>发布正文</h3><Button size="xs" variant="ghost" onClick={()=>copy(result.post)}><Copy size={13}/>复制</Button></div><p className="cover-post">{result.post}</p></section>}
-          {feedback && <p role="status">{feedback}</p>}
         </>}
+        {project && onSaveOutput && <div className="cover-save">
+          <Button type="button" size="sm" variant="outline" onClick={saveOutput} disabled={busy||saving}>
+            {saving?'正在保存…':result.imageUrl?'采用并存到项目':'把文案存到项目'}
+          </Button>
+        </div>}
+        {feedback && <p role="status">{feedback}</p>}
       </div>}
     </Card>
   </div>

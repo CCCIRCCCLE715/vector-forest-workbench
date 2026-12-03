@@ -67,6 +67,7 @@ export async function commitVideo(data, input) {
   if (uploaded.size !== file.size || (cloud && uploaded.contentType !== file.type)) fail('视频信息不匹配，请重新上传')
   stage.videos = [...(stage.videos || []), {
     id: input.videoId, name: file.name, extension: file.extension, size: file.size, createdAt: new Date().toISOString(),
+    sopVersion: 'team-sop-v1',
   }]
   return true
 }

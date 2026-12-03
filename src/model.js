@@ -1,8 +1,10 @@
+import { roughKind, fineKinds } from './studio-model.js'
+
 export const categories = ['AIGC 类', '设计类', 'Coding 类', '办公类', '其他']
 export const projectStates = ['未排期', '暂定', '已排期', '已完成', '已取消']
 export const stageStates = ['未开始', '进行中', '已完成', '已停滞']
 export const platforms = ['抖音', '小红书', 'B 站', '视频号', '全平台', '其他']
-export const kinds = ['选题', '大纲审核', '脚本审核', '视频初稿', '视频修改', '发布／发稿']
+export const kinds = ['选题', '大纲审核', '脚本审核', roughKind, ...fineKinds, '发布／发稿']
 export const release = kinds.at(-1)
 export const colors = categories.map((_, index) => 'var(--chart-' + (index + 1) + ')')
 export const stageColors = [...colors, 'var(--primary)']
@@ -40,7 +42,7 @@ export const stagePeriod = (stage, project, atStart) => {
   return stage.end ? stage.endPeriod : stage.startPeriod
 }
 
-export const reviewKinds = ['视频初稿','视频修改']
+export const reviewKinds = [roughKind, ...fineKinds]
 export const videoTypes = { mp4:'video/mp4', mov:'video/quicktime', webm:'video/webm' }
 export const videoLimit = 1024 ** 3
 export const videoReviewLink = (stageId, videoId) => '#review/' + stageId + '/' + videoId

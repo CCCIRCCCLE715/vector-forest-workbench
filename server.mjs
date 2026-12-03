@@ -3,12 +3,15 @@ import { readFile } from 'node:fs/promises'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { generateCover, sendCoverImage } from './cover.mjs'
+import { generateCover, sendCoverFace, sendCoverImage } from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { acceptLocalVideo, beginVideo, commitVideo, readComments, sendVideo, updateComments } from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
+import { assistProjectStep, readProjectDocument } from './content-sources.mjs'
+import { findStudioProject, saveStudioCover, saveStudioStep, studioSources } from './studio.mjs'
 import { categories, projectStates, stageStates, kinds, release, halfNumber } from './src/model.js'
+import { linkedStepKey } from './src/studio-model.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 let writes = Promise.resolve()
@@ -113,7 +116,11 @@ function normalizeProject(input, data) {
 
 function changeData(data, { action, id, input, revision }) {
   if (revision !== data.revision) fail('数据已更新，已刷新，请确认后再保存', 409)
-  if (action === 'project.save') {
+  if (action === 'workflow.step') {
+    saveStudioStep(data, findStudioProject(data, id), input, checkedLink)
+  } else if (action === 'workflow.cover') {
+    saveStudioCover(findStudioProject(data, id), input)
+  } else if (action === 'project.save') {
     const project = normalizeProject(input, data)
     const existing = data.projects.find(record => record.id === id)
     if (id && !existing) fail('项目已找不到', 404)
@@ -133,6 +140,7 @@ function changeData(data, { action, id, input, revision }) {
     const project = data.projects.find(record => record.id === projectId)
     if (!project) fail('请先选择一个项目')
     const kind = existing?.kind === release ? release : string(input.kind, 45)
+    if (existing?.videos?.length && kind !== existing.kind) fail('已有审片视频的节点不能更换类型')
     const name = string(input.name || kind)
     if (!kind || !name || !stageStates.includes(input.status)) fail('请填写阶段名称和状态')
     const dates = dateFields(input)
@@ -146,7 +154,11 @@ function changeData(data, { action, id, input, revision }) {
       dates.start = ''
       dates.end = ''
     }
-    const stage = { projectId, kind, name, ...dates, status: input.status, ownerId: ownerId(data, input.ownerId), link: checkedLink(input.link), reviewUrl: checkedLink(input.reviewUrl) }
+    const managed = project.workflow?.steps?.[linkedStepKey(kind)]
+    const statusManaged = managed || existing?.videos?.some(video => video.review)
+    const stage = { projectId, kind, name, ...dates, status: statusManaged && existing ? existing.status : input.status,
+      ownerId: ownerId(data, input.ownerId), link: checkedLink(input.link), reviewUrl: checkedLink(input.reviewUrl) }
+    if (managed) managed.ownerId = stage.ownerId
     if (existing) Object.assign(existing, stage)
     else data.stages.push({ id: randomUUID(), ...stage })
   } else fail('找不到该操作', 404)
@@ -165,8 +177,9 @@ export async function api(request, response) {
     if (url.pathname !== '/api/workbench') return json(response, 404, { error: '找不到该地址' })
     const query = url.searchParams
     if (cloud && !process.env.WORKBENCH_PASSWORD) fail('工作台尚未完成配置', 503)
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('coverImage')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('coverImage') || query.has('coverFace')))) {
       authorize(request)
+      if (query.has('coverFace')) return await sendCoverFace(response, request.method)
       if (query.has('coverImage')) return await sendCoverImage(response,query.get('coverImage'),request.method)
       if (query.has('analytics')) {
         const { data: snapshot } = await readJson(storagePrefix + 'analytics-snapshot.json', () => null)
@@ -186,7 +199,7 @@ export async function api(request, response) {
       authorize(request)
       return json(response,200,await generateCover(await bodyJson(request,3*1024*1024)))
     }
-    const body = await bodyJson(request)
+    const body = await bodyJson(request, 256 * 1024)
     if (cloud && body?.action === 'session.signIn') {
       if (!equal(body.password, process.env.WORKBENCH_PASSWORD)) fail('访问口令有误',401)
       const expires = Math.floor(Date.now()/1000) + sessionSeconds
@@ -202,6 +215,13 @@ export async function api(request, response) {
     }
     authorize(request)
     if (!body || typeof body.input !== 'object' || !body.input) fail('缺少需保存的数据')
+    if (body.action === 'content.read' || body.action === 'content.assist') {
+      const { input } = body
+      const project = input.projectId || body.action === 'content.assist' ? findStudioProject((await loadData()).data, input.projectId) : null
+      if (body.action === 'content.read') return json(response, 200, await readProjectDocument(input.url || project?.link))
+      return json(response, 200, await assistProjectStep({ key: input.key, projectName: project.name,
+        sources: studioSources(project, input.key, input.text), instruction: input.instruction }))
+    }
     if (body.action === 'video.begin') return json(response,200,await beginVideo((await loadData()).data,body.input))
     if (body.action === 'comments.update') return json(response,200,await updateComments((await loadData()).data,body.input))
     const operation = writes.then(async () => {

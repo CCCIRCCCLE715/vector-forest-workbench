@@ -3,6 +3,7 @@ import React, { useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, Check, X } from 'lucide-react'
 import { VideoUpload } from './VideoReview.jsx'
+import { linkedStepKey } from './studio-model.js'
 import { categories, kinds, platforms, projectStates, release, stageStates, reviewKinds } from './model.js'
 
 export const options = values => values.map(value => <option key={value} value={value}>{value}</option>)
@@ -41,6 +42,7 @@ export function Editor({ editor, data, close, save, onUploaded }) {
   const [busy, setBusy] = useState(false)
   const [uploading,setUploading] = useState(false)
   const videoStage = !editingProject && editor.record && data.stages.find(stage=>stage.id===editor.record.id)
+  const managedStatus = !editingProject && (project.workflow?.steps?.[linkedStepKey(form.kind)] || videoStage?.videos?.some(video => video.review))
   const set = (key, value) => setForm(current => ({ ...current, [key]: value }))
   const input = (key, props) => <input {...props} name={key} value={form[key]} onChange={event => set(key, event.target.value)}/>
   const select = (key, children) => <select value={form[key]} onChange={event => set(key, event.target.value)}>{children}</select>
@@ -118,7 +120,7 @@ export function Editor({ editor, data, close, save, onUploaded }) {
               </select>
             </label>}
             {!isRelease && !availableKinds.includes(form.kind) && <label>自定义类型{input('kind', {required:true})}</label>}
-            <label>阶段状态{select('status', options(stageStates))}</label>
+            <label>阶段状态{managedStatus ? <input value={form.status} readOnly title="由项目协作或视频审核更新"/> : select('status', options(stageStates))}</label>
             <label>执行人{select('ownerId', <OwnerOptions members={data.members} empty="沿用项目负责人"/>)}</label>
             {isRelease ? dateField('end','发布日期', { min:effectiveStart || undefined }) : <>
               {dateField('start','开始日期')}

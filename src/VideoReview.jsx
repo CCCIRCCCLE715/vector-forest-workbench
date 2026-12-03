@@ -265,7 +265,7 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
 
   return <main className="footage-review">
     <header className="footage-header">
-      <Button variant="outline" size="sm" asChild><a href="#review"><ArrowLeft size={15}/>审片资料</a></Button>
+      <Button variant="outline" size="sm" asChild><a href={'#studio/' + project.id + '/' + (stage.kind === '口播粗剪' ? 'aroll' : 'fine')}><ArrowLeft size={15}/>项目协作</a></Button>
       <div className="footage-title"><p>{project.name} / {stage.kind} / 第 {version} 版</p><h1>{video.name}</h1></div>
       {(stage.videos?.length || 0)>1 && <label className="footage-version">版本<select value={video.id} onChange={event=>{location.hash=videoReviewLink(stage.id,event.target.value)}}>
         {stage.videos.map((item,index)=><option key={item.id} value={item.id}>第 {index+1} 版</option>)}
@@ -276,7 +276,7 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
       }}><Copy size={15}/>复制审片链接</Button>
     </header>
     {notice && <p className="footage-notice" role="status">{notice}</p>}
-    <ReviewWorkflow video={video} latest={stage.videos?.at(-1)?.id === video.id} reworkOwner={reworkOwner}
+    <ReviewWorkflow video={video} kind={stage.kind} latest={stage.videos?.at(-1)?.id === video.id} reworkOwner={reworkOwner}
       initialSubmitter={author} onAction={updateReview} onRefresh={refreshAuth}/>
     <div className="footage-layout">
       <section className="footage-left">

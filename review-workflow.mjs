@@ -1,8 +1,15 @@
 import { fail } from './storage.mjs'
 import { lookupVideo } from './review.mjs'
+import { fineKinds, reviewChecks, roughKind, workflowStatus } from './src/studio-model.js'
 
 const pending = () => ({ state: 'pending' })
 const dueTimestamp = (date, period) => Date.parse(date + (period === 'am' ? 'T12:00:00+08:00' : 'T18:00:00+08:00'))
+
+function verifiedChecks(keys, expected, message) {
+  const ids = expected.map(([key]) => key)
+  if (!Array.isArray(keys) || !ids.every(key => keys.includes(key))) fail(message, 422)
+  return ids
+}
 
 function reworkDeadline(input, stage, project, validDate, now) {
   const date = validDate(input.dueDate)
@@ -33,10 +40,21 @@ export function updateReview(data, action, input, validDate, now = new Date()) {
     if (current) fail('此版本已经审核，请上传新版本后重新提审', 409)
     if (stage.videos.at(-1)?.id !== video.id) fail('请提交此节点中最新上传的视频', 409)
     const submitter = typeof input.submitter === 'string' ? input.submitter.trim().slice(0, 50) : ''
+    let selfChecks
+    if (video.sopVersion) {
+      const isRough = stage.kind === roughKind
+      const projectStages = data.stages.filter(item => item.projectId === project.id)
+      const inheritedFineCut = projectStages.some(item => fineKinds.includes(item.kind) &&
+        item.videos?.some(previous => !previous.sopVersion && previous.review?.status === 'approved'))
+      if (!isRough && !inheritedFineCut && workflowStatus(project, projectStages, 'aroll') !== 'done') fail('口播粗剪通过后才能提交精剪审核', 422)
+      selfChecks = verifiedChecks(input.selfChecks, isRough ? reviewChecks.rough : reviewChecks.fine, '请完成本版视频的剪辑自检与交付检查')
+    }
     video.review = {
       status: 'submitted', submittedAt: now.toISOString(), submitter,
       notifications: { submitted: pending() },
+      ...(selfChecks ? { selfChecks } : {}),
     }
+    stage.status = '进行中'
     const eligibleStages = data.stages.filter(item => item.projectId === project.id &&
       (item.id === stage.id || (stage.kind === '视频修改' && item.kind === '视频初稿')))
     const earlierVideos = eligibleStages.flatMap(item => item.videos || [])
@@ -55,6 +73,11 @@ export function updateReview(data, action, input, validDate, now = new Date()) {
   if (current?.status !== 'submitted') fail('只能审核待审核的视频版本', 409)
   const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
   if (reason.length > 500) fail('审核意见不能超过 500 字')
+  if (video.sopVersion) {
+    current.reviewerChecks = verifiedChecks(input.reviewerChecks,
+      stage.kind === roughKind ? reviewChecks.roughDecision : reviewChecks.fineDecision,
+      '请完成本版视频的负责人审核检查')
+  }
   if (decision === 'changes_requested') {
     if (!reason) fail('请填写退回原因')
     const owner = [stage.ownerId, project.ownerId].map(id => data.members.find(member => member.id === id)).find(Boolean)
@@ -63,6 +86,7 @@ export function updateReview(data, action, input, validDate, now = new Date()) {
     current.notifications.task = pending()
   }
   Object.assign(current, { status: decision, decidedAt: now.toISOString(), reason })
+  if (stage.videos.at(-1)?.id === video.id) stage.status = decision === 'approved' ? '已完成' : '进行中'
   current.notifications.decision = pending()
   return { changed: true }
 }

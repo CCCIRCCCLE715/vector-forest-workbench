@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { periodName, todayDate } from './model.js'
+import { reviewChecks, roughKind } from './studio-model.js'
 import './review-workflow.css'
 
 const labels = {
@@ -28,7 +29,7 @@ export function ReviewBadge({ review }) {
   return <strong className="video-review-badge" data-status={review?.status}>{labels[review?.status] || '未提审'}</strong>
 }
 
-export default function ReviewWorkflow({ video, latest, reworkOwner, initialSubmitter, onAction, onRefresh }) {
+export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initialSubmitter, onAction, onRefresh }) {
   const [form, setForm] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -37,6 +38,10 @@ export default function ReviewWorkflow({ video, latest, reworkOwner, initialSubm
   const canSubmit = !review && latest
   const canDecide = review?.status === 'submitted'
   const hasSync = notifications.some(([key]) => ['pending', 'failed', 'unconfigured'].includes(review?.notifications?.[key]?.state))
+  const rough = kind === roughKind
+  const checks = video.sopVersion && (form === 'submit'
+    ? reviewChecks[rough ? 'rough' : 'fine']
+    : reviewChecks[rough ? 'roughDecision' : 'fineDecision'])
 
   function open(next) {
     setError('')
@@ -60,10 +65,10 @@ export default function ReviewWorkflow({ video, latest, reworkOwner, initialSubm
     event.preventDefault()
     const values = new FormData(event.currentTarget)
     if (form === 'submit') {
-      run(() => onAction('review.submit', { submitter: values.get('submitter') }))
+      run(() => onAction('review.submit', { submitter: values.get('submitter'), selfChecks: values.getAll('sopCheck') }))
       return
     }
-    const input = { decision: form, reviewCode: values.get('reviewCode') }
+    const input = { decision: form, reviewCode: values.get('reviewCode'), reviewerChecks: values.getAll('sopCheck') }
     if (form === 'changes_requested') {
       input.reason = values.get('reason').trim()
       if (!input.reason) {
@@ -102,6 +107,10 @@ export default function ReviewWorkflow({ video, latest, reworkOwner, initialSubm
       {reworkOwner && <span>负责人 {reworkOwner}</span>}
       {rework.dueDate && <span>截止 {rework.dueDate} {periodName(rework.duePeriod)}</span>}
     </p>}
+    {(review?.selfChecks?.length > 0 || review?.reviewerChecks?.length > 0) && <p className="review-workflow-detail">
+      {review.selfChecks?.length > 0 && <span>剪辑自检与交付已确认</span>}
+      {review.reviewerChecks?.length > 0 && <span>{rough ? '粗剪审核已核对' : '负责人两遍审核已核对'}</span>}
+    </p>}
     {review?.notifications && <ul className="review-workflow-delivery" aria-label="飞书同步状态" aria-live="polite">
       {notifications.map(([key, label]) => {
         const state = review.notifications[key]?.state
@@ -122,6 +131,10 @@ export default function ReviewWorkflow({ video, latest, reworkOwner, initialSubm
           <small id="review-deadline-hint">日期留空时，沿用节点或项目尚未到期的排期。</small>
         </>}
       </>}
+      {checks && <fieldset className="review-sop-checks">
+        <legend>{form === 'submit' ? '提审前自检与交付' : '负责人检查'}</legend>
+        {checks.map(([key, label]) => <label key={key}><input type="checkbox" name="sopCheck" value={key} required/>{label}</label>)}
+      </fieldset>}
       <div className="review-workflow-actions">
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => open(null)}>取消</Button>
         <Button size="sm" disabled={busy}>{busy ? '正在处理…' : form === 'submit' ? '确认提审' : form === 'approved' ? '确认通过' : '确认退回'}</Button>

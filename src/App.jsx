@@ -11,16 +11,18 @@ import VideoReview from './VideoReview.jsx'
 import { ReviewBadge } from './ReviewWorkflow.jsx'
 import { CoverWorkspace, TopicLibrary } from './Creation.jsx'
 import Analytics from './Analytics.jsx'
+import ProjectStudio from './ProjectStudio.jsx'
 import './theme.css'
 import './style.css'
 
 const pages = [
+  ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
   ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
   ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
   ['review', '审片资料', Clapperboard, '集中管理项目文档、视频阶段资料和审片链接。'],
   ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
-  ['cover', '封面生成', WandSparkles, '用脚本生成短视频封面、小红书标题和正文。'],
+  ['cover', '封面与文案', WandSparkles, '使用项目脚本、飞书文档或自备内容制作封面和文案。'],
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
 ]
 const statusStyle = { '已排期':'secondary', '已完成':'default', '进行中':'secondary' }
@@ -28,7 +30,7 @@ const statusTone = { '暂定':'warning', '已停滞':'warning', '已取消':'can
 const emptyFilters = { owner:'', type:'', status:'', query:'' }
 const currentRoute = () => {
   const route = location.hash.slice(1)
-  return pages.some(page => page[0] === route.split('/')[0]) ? route : 'overview'
+  return pages.some(page => page[0] === route.split('/')[0]) ? route : 'studio'
 }
 
 function Badge({ value }) {
@@ -90,7 +92,7 @@ function ProjectTable({ projects, owner, edit }) {
         const cell = (field, children, title = '') => <button type="button" className="project-cell" aria-label={'编辑「' + project.name + '」的' + projectFieldLabels[field]} title={title || '编辑' + projectFieldLabels[field]} onClick={() => edit(project,field)}>{children}</button>
         return <tr key={project.id}>
           <td><div className="project-name-cell">
-            <button className="project-link" onClick={() => edit(project,'name')}>{project.name}</button>
+            <a className="project-link" href={'#studio/' + project.id}>{project.name}</a>
             <Button type="button" variant="outline" size="xs" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'}><Pencil size={12}/>编辑</Button>
           </div></td>
           <td>{cell('category',<Badge value={project.category}/>)}</td>
@@ -201,6 +203,7 @@ function App() {
   const [signInNeeded, setSignInNeeded] = useState(false)
   const [route, setRoute] = useState(currentRoute)
   const [page, reviewStageId, reviewVideoId] = route.split('/')
+  const [studioProjectId, setStudioProjectId] = useState('')
   const [month, setMonth] = useState(null)
   const [filters, setFilters] = useState(emptyFilters)
   const [editor, setEditor] = useState(null)
@@ -266,10 +269,19 @@ function App() {
       if (!response.ok) throw new Error(next.error || '暂时无法保存')
       updateData(next)
       if (action === 'project.save' && !id && month && month !== input.month) setMonth(input.month)
-      notify(action === 'project.save' ? '项目已保存' : '阶段已保存')
+      if (action === 'project.save' && !id && page === 'studio') location.hash = '#studio/' + next.projects.at(-1).id
+      notify({ 'project.save': '项目已保存', 'stage.save': '阶段已保存', 'workflow.cover': '已保存到项目' }[action] || (input.confirm ? '节点已确认交付' : '草稿已保存'))
     } finally {
       writing.current = false
     }
+  }
+
+  async function request(action, input) {
+    const response = await fetch('/api/workbench', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, input }) })
+    const result = await response.json()
+    if (response.status === 401) await refresh()
+    if (!response.ok) throw new Error(result.error || '操作失败，请稍后重试')
+    return result
   }
 
   const months = useMemo(() => [...new Set([month,...(data?.projects || []).map(project => project.month)].filter(Boolean))].sort().reverse(), [data,month])
@@ -286,11 +298,19 @@ function App() {
   const filter = (key,value) => setFilters(current => ({...current,[key]:value}))
   const editProject = (record, field) => setEditor({ type:'project', record, field, month:month || todayDate().slice(0,7) })
   const editStage = (project, record, date, period) => setEditor({ type:'stage', project, record, date, period })
+  const editStudioStage = (project, record, kind) => setEditor({ type:'stage', project, record, kind })
   const activePage = pages.find(item => item[0] === page)
   const planned = filtered.filter(project => project.status === '已排期').length
   const needsPlan = filtered.filter(project => ['未排期','暂定'].includes(project.status)).length
   const finished = filtered.filter(project => project.status === '已完成').length
   const filteredBy = Object.values(filters).some(Boolean)
+  const selectedStudio = data?.projects.find(project => project.id === (reviewStageId || studioProjectId)) || projectsForMonth[0] || data?.projects[0]
+  const selectedCoverId = reviewStageId === '~' ? '' : reviewStageId || studioProjectId
+  const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover']], ['复盘', ['analytics']]]
+  function selectProject(id, tab) {
+    setStudioProjectId(id)
+    location.hash = '#' + tab + (id ? '/' + id : tab === 'cover' ? '/~' : '')
+  }
 
   if (signInNeeded) return <SignIn refresh={refresh}/>
   if (page === 'review' && reviewStageId && data) {
@@ -304,9 +324,14 @@ function App() {
 
   return <div className="workspace">
     <aside className="sidebar">
-      <a className="brand" href="#overview"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
+      <a className="brand" href="#studio"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
       <nav aria-label="工作台">
-        {pages.map(([key,label,Icon]) => <a key={key} href={'#'+key} aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}><Icon size={18}/><span>{label}</span>{page === key && <i/>}</a>)}
+        {sections.map(([section, keys]) => <React.Fragment key={section}>
+          <span className="studio-nav-group">{section}</span>
+          {pages.filter(([key]) => keys.includes(key)).map(([key,label,Icon]) => <a key={key}
+            href={'#' + key + (key === 'cover' && page === 'studio' && selectedStudio ? '/' + selectedStudio.id : key === 'studio' && page === 'cover' && selectedCoverId ? '/' + selectedCoverId : '')}
+            aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}><Icon size={18}/><span>{label}</span>{page === key && <i/>}</a>)}
+        </React.Fragment>)}
       </nav>
       <div className="sidebar-foot"><div className="sidebar-dot"/><span>{location.hostname.endsWith('.vercel.app') ? '团队工作区' : '本地工作区'}</span></div>
     </aside>
@@ -314,7 +339,13 @@ function App() {
       <div className="topbar"><div className="breadcrumbs"><span>项目工作台</span><ChevronRight size={14}/><strong>{activePage[1]}</strong></div><Button onClick={() => editProject()} disabled={!data}><Plus size={17}/> 新建项目</Button></div>
       <main className="content">
         <header className="page-heading"><h1>{activePage[1]}</h1><p>{activePage[3]}</p></header>
-        {data ? (page==='topics' ? <TopicLibrary/> : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}/> : page==='analytics' ? <Analytics/> : <>
+        {data ? (page==='studio' ? <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
+          stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={key => { location.hash = '#studio/' + selectedStudio.id + '/' + key }}
+          editProject={editProject} editStage={editStudioStage} request={request} save={save} newProject={() => editProject()}/>
+        : page==='topics' ? <TopicLibrary/> : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}
+          workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
+          onProjectChange={id => selectProject(id, 'cover')} onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
+        : page==='analytics' ? <Analytics/> : <>
           <div className="toolbar">
             <div className="select-box month-select"><CalendarDays size={17}/><select aria-label="月度筛选" value={month || ''} onChange={event => setMonth(event.target.value)}><option value="">全部月度</option>{months.map(item => <option key={item} value={item}>{monthLabel(item)}</option>)}</select><ChevronDown size={15}/></div>
             <div className="filter-divider"/>
