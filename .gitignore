@@ -7,3 +7,6 @@ data/
 .env.*
 !.env.example
 .vercel/
+macos-app/*.app/
+macos-app/*.dmg
+macos-app/release/

@@ -5,7 +5,6 @@ import { Card } from './components/ui/card.jsx'
 import CoverLayout from './CoverLayout.jsx'
 import './creation.css'
 
-const topicUrl = import.meta.env.VITE_WORKBENCH_TOPICS_URL?.trim()
 const coverKey='workbench-cover-projects-v1'
 const generalKey='general'
 const coverFaceUrl='/api/workbench?coverFace=1'
@@ -27,17 +26,6 @@ function loadDrafts() {
 function saveDraft(key,value) {
   try { localStorage.setItem(coverKey,JSON.stringify({ ...loadDrafts(),[key]:value })) }
   catch {}
-}
-
-export function TopicLibrary() {
-  if (!topicUrl?.startsWith('https://')) return <Card className="panel empty"><p>配置团队选题库地址后即可在这里打开。</p></Card>
-  return <Card className="panel topic-library">
-    <div className="panel-head">
-      <div><h2>团队选题库</h2><p>使用选题中台的团队账号登录。</p></div>
-      <Button variant="outline" size="sm" asChild><a href={topicUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 在新窗口打开</a></Button>
-    </div>
-    <iframe title="团队选题中台" src={topicUrl} referrerPolicy="strict-origin-when-cross-origin" allow="clipboard-write; fullscreen"/>
-  </Card>
 }
 
 function readFile(file) {

@@ -1,26 +1,29 @@
+import './theme.css'
+import './style.css'
 import { Badge as UIBadge } from './components/ui/badge.jsx'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BarChart3, BookOpen, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Pencil, Plus, Search, Users, WandSparkles, X } from 'lucide-react'
+import { BarChart3, Bell, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Pencil, Plus, Search, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
 import VideoReview from './VideoReview.jsx'
-import { ReviewBadge } from './ReviewWorkflow.jsx'
-import { CoverWorkspace, TopicLibrary } from './Creation.jsx'
+import { CoverWorkspace } from './Creation.jsx'
+import TopicLibrary from './TopicLibrary.jsx'
+import ReviewWorkspace from './ReviewWorkspace.jsx'
+import { AccountControl, AccountProvider, useAccount } from './Account.jsx'
 import Analytics from './Analytics.jsx'
 import ProjectStudio from './ProjectStudio.jsx'
-import './theme.css'
-import './style.css'
+import AgentDock from './AgentDock.jsx'
 
 const pages = [
   ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
   ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
   ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
-  ['review', '审片资料', Clapperboard, '集中管理项目文档、视频阶段资料和审片链接。'],
+  ['review', '审片中台', Clapperboard, '上传作品，和团队一起完成审片。'],
   ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
   ['cover', '封面与文案', WandSparkles, '使用项目脚本、飞书文档或自备内容制作封面和文案。'],
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
@@ -38,7 +41,9 @@ function Badge({ value }) {
 }
 
 function Avatar({ member }) {
-  return <span className="owner"><span aria-hidden className="avatar">{member?.name?.slice(-2) || '—'}</span>{member?.name || '待分配'}</span>
+  const name = member?.name || ''
+  if (!name) return <span className="owner"><span aria-hidden className="avatar">—</span>待分配</span>
+  return <span className="owner" title={name}><span className="avatar">{name.slice(-2)}</span>{name.length > 2 && name}</span>
 }
 
 function Stat({ icon: Icon, title, number, detail }) {
@@ -143,64 +148,10 @@ function Tasks({ projects, data, owner, edit, startNew }) {
   </Card>
 }
 
-function Review({ projects, stages, owner, editProject, editStage }) {
-  return <Card className="panel">
-    <div className="panel-head"><div><h2>项目资料与视频审片 <span className="count-tag">{projects.length}</span></h2><p>初稿和修改稿分别上传，批注跟随视频版本。</p></div><span className="panel-icon"><Clapperboard size={17}/></span></div>
-    {projects.length ? <div className="review-grid">{projects.map(project => <article className="review-card" key={project.id}>
-      <div className="review-head"><div><h3>{project.name}</h3><Avatar member={owner(project.ownerId)}/></div>{project.link ? <ExternalLink href={project.link}>项目文档</ExternalLink> : <button className="text-button" onClick={() => editProject(project)}>添加项目文档 <Plus size={14}/></button>}</div>
-      {stages.filter(stage => stage.projectId === project.id && (reviewKinds.includes(stage.kind) || stage.videos?.length)).map(stage => <div className="review-row" key={stage.id}>
-        <Clapperboard size={16}/><span>{stage.kind}</span>
-        <ExternalLink href={stage.link}>阶段资料</ExternalLink>
-        {stage.reviewUrl && <ExternalLink href={stage.reviewUrl}>外部审片</ExternalLink>}
-        {stage.videos?.length > 0 && <>
-          <ReviewBadge review={stage.videos.at(-1).review}/>
-          <a className="text-button" href={videoReviewLink(stage.id,stage.videos.at(-1).id)}>打开审片 · {stage.videos.length} 版</a>
-        </>}
-        <button className="text-button" onClick={()=>editStage(project,stage)}>{stage.videos?.length ? '上传新版本' : '上传视频'} <Plus size={14}/></button>
-      </div>)}
-    </article>)}</div> : <Empty>当前筛选下没有项目</Empty>}
-  </Card>
-}
-
-function SignIn({ refresh }) {
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  async function signIn(event) {
-    event.preventDefault()
-    const password = new FormData(event.currentTarget).get('password')
-    setBusy(true)
-    setError('')
-    try {
-      const response = await fetch('/api/workbench', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ action:'session.signIn', password }),
-      })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.error || '暂时无法登录')
-      await refresh()
-    } catch (failure) {
-      setError(failure.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return <main className="sign-in">
-    <Card className="sign-in-card">
-      <span className="brand-mark"><Layers3 size={21}/></span>
-      <div><h1>向量森林</h1><p>使用团队访问口令打开项目工作台。</p></div>
-      <form onSubmit={signIn} className="sign-in-form">
-        <label>访问口令<input type="password" name="password" autoComplete="current-password" required autoFocus/></label>
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <Button disabled={busy}>{busy ? '正在登录…' : '打开工作台'}</Button>
-      </form>
-    </Card>
-  </main>
-}
-
 function App() {
+  const { user, setUser, openAccount } = useAccount()
   const [data, setData] = useState(null)
   const [problem, setProblem] = useState('')
-  const [signInNeeded, setSignInNeeded] = useState(false)
   const [route, setRoute] = useState(currentRoute)
   const [page, reviewStageId, reviewVideoId] = route.split('/')
   const [studioProjectId, setStudioProjectId] = useState('')
@@ -208,7 +159,16 @@ function App() {
   const [filters, setFilters] = useState(emptyFilters)
   const [editor, setEditor] = useState(null)
   const [toast, setToast] = useState(null)
+  const [agentOpen, setAgentOpen] = useState(false)
+  const [agentWidth, setAgentWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('workbench-agent-width'))
+    return Number.isFinite(saved) && saved >= 300 && saved <= 760 ? saved : 370
+  })
+  const [reviewContext, setReviewContext] = useState(null)
+  const [reviewTarget, setReviewTarget] = useState(null)
+  const [reviewAlert, setReviewAlert] = useState(null)
   const writing = useRef(false)
+  const seenReviews = useRef(null)
   const toastTimer = useRef()
   const search = useRef()
   const monthOnce = useRef(null)
@@ -221,13 +181,13 @@ function App() {
     const response = await fetch('/api/workbench')
     if (response.status === 401) {
       setData(null)
-      setSignInNeeded(true)
+      setUser(null)
       return
     }
     if (!response.ok) throw new Error('暂时无法读取工作台')
     const next = await response.json()
+    setUser(next.currentAccount)
     updateData(next)
-    setSignInNeeded(false)
     if (!monthOnce.current) {
       const current = todayDate().slice(0,7)
       const months = [...new Set(next.projects.map(project => project.month))].sort()
@@ -238,18 +198,85 @@ function App() {
   }
 
   useEffect(() => {
-    refresh().catch(error => setProblem(error.message))
     const changePage = () => { setRoute(currentRoute()); setEditor(null) }
     const focusSearch = event => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && search.current) {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setAgentOpen(value => !value)
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'k' && search.current) {
         event.preventDefault()
         search.current.focus()
       }
     }
     addEventListener('hashchange',changePage)
     addEventListener('keydown',focusSearch)
-    return () => { removeEventListener('hashchange',changePage); removeEventListener('keydown',focusSearch); clearTimeout(toastTimer.current) }
+    const focus = () => refresh().catch(error => setProblem(error.message))
+    addEventListener('focus',focus)
+    return () => { removeEventListener('hashchange',changePage); removeEventListener('keydown',focusSearch); removeEventListener('focus',focus); clearTimeout(toastTimer.current) }
   },[])
+
+  useEffect(() => {
+    setData(null)
+    setEditor(null)
+    seenReviews.current = null
+    setReviewAlert(null)
+    refresh().catch(error => setProblem(error.message))
+  },[user?.id])
+
+  useEffect(() => {
+    if (!user?.id) return
+    const timer = setInterval(() => { refresh().catch(() => {}) }, 8000)
+    return () => clearInterval(timer)
+  }, [user?.id])
+
+  useEffect(() => {
+    if (!data || !user) return
+    const submitted = data.stages.flatMap(stage => {
+      const project = data.projects.find(p => p.id === stage.projectId)
+      if (!project) return []
+      return (stage.videos || [])
+        .filter(v => v.review?.status === 'submitted')
+        .map(v => ({
+          key: `${v.id}:${v.review.submittedAt || ''}`,
+          projectId: project.id,
+          projectName: project.name,
+          stageId: stage.id,
+          stageKind: stage.kind,
+          videoId: v.id,
+          videoName: v.name,
+          submitter: v.review.submitter || '',
+          submittedById: v.review.submittedBy?.id || '',
+        }))
+    })
+    if (seenReviews.current === null) {
+      seenReviews.current = new Set(submitted.map(item => item.key))
+      return
+    }
+    const fresh = submitted.find(item => !seenReviews.current.has(item.key))
+    for (const item of submitted) seenReviews.current.add(item.key)
+    if (fresh && fresh.submittedById !== user.id && fresh.submitter !== user.name) {
+      setReviewAlert(fresh)
+      const title = '有一条视频待审'
+      const body = `${fresh.submitter ? fresh.submitter + ' 提交了 ' : ''}「${fresh.projectName} · ${fresh.stageKind}」`
+      try {
+        window.webkit?.messageHandlers?.notify?.postMessage({ title, body })
+      } catch {}
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        new Notification(title, { body })
+      } else if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        Notification.requestPermission().then(perm => {
+          if (perm === 'granted') new Notification(title, { body })
+        }).catch(() => {})
+      }
+    }
+  }, [data?.revision, user?.id])
+
+  useEffect(() => {
+    if (!user) return
+    request('activity.visit', { route }).catch(error => notify(error.message, true))
+  },[route, user?.id])
 
   function notify(message, danger = false) {
     clearTimeout(toastTimer.current)
@@ -271,6 +298,7 @@ function App() {
       if (action === 'project.save' && !id && month && month !== input.month) setMonth(input.month)
       if (action === 'project.save' && !id && page === 'studio') location.hash = '#studio/' + next.projects.at(-1).id
       notify({ 'project.save': '项目已保存', 'stage.save': '阶段已保存', 'workflow.cover': '已保存到项目' }[action] || (input.confirm ? '节点已确认交付' : '草稿已保存'))
+      return next
     } finally {
       writing.current = false
     }
@@ -312,17 +340,44 @@ function App() {
     location.hash = '#' + tab + (id ? '/' + id : tab === 'cover' ? '/~' : '')
   }
 
-  if (signInNeeded) return <SignIn refresh={refresh}/>
-  if (page === 'review' && reviewStageId && data) {
+  if (page === 'review' && reviewStageId && data && user) {
     const stage=data.stages.find(item=>item.id===reviewStageId)
     const video=stage?.videos?.find(item=>item.id===reviewVideoId)
     const project=stage && data.projects.find(item=>item.id===stage.projectId)
-    if (stage && video && project) return <VideoReview key={video.id} stage={stage} project={project} video={video}
-      reworkOwner={owner(video.review?.rework?.ownerId)?.name} refreshAuth={refresh} onReviewUpdated={updateData}/>
-    return <div className="sign-in"><Card className="sign-in-card"><h1>找不到这版视频</h1><Button asChild><a href="#review">返回审片资料</a></Button></Card></div>
+    if (stage && video && project) return <><VideoReview key={video.id} stage={stage} project={project} video={video}
+      reworkOwner={owner(video.review?.rework?.ownerId)?.name} refreshAuth={refresh} onReviewUpdated={updateData}/><AccountControl floating/></>
+    return <div className="sign-in"><Card className="sign-in-card"><h1>找不到这版视频</h1><Button asChild><a href="#review">返回审片中台</a></Button></Card></div>
   }
 
-  return <div className="workspace">
+  const agentContext = {
+    page,
+    pageTitle: activePage[1],
+    projectId: page === 'review' ? (reviewContext?.projectId || '') : (selectedStudio?.id || ''),
+    projectName: page === 'review' ? (reviewContext?.projectName || '') : (selectedStudio?.name || ''),
+    ...(page === 'review' && reviewContext ? {
+      stageId: reviewContext.stageId,
+      stageKind: reviewContext.stageKind,
+      videoId: reviewContext.videoId,
+      videoName: reviewContext.videoName,
+    } : {}),
+    summary: [
+      activePage[1],
+      page === 'studio' && selectedStudio?.name ? `项目「${selectedStudio.name}」` : '',
+      page === 'review' && reviewContext?.projectName ? `项目「${reviewContext.projectName}」` : '',
+      page === 'review' && reviewContext?.videoName ? `视频「${reviewContext.videoName}」` : '',
+      month && !['studio', 'review', 'topics', 'cover', 'analytics'].includes(page) ? `月份 ${month}` : '',
+    ].filter(Boolean).join(' · '),
+  }
+
+  function changeAgentWidth(nextWidth) {
+    const max = Math.max(360, Math.min(760, Math.floor(window.innerWidth * 0.5)))
+    const clamped = Math.max(300, Math.min(max, Math.round(nextWidth)))
+    setAgentWidth(clamped)
+    localStorage.setItem('workbench-agent-width', String(clamped))
+  }
+
+  return <div className={'workspace' + (agentOpen && user ? ' has-agent-dock' : '')}
+    style={agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
     <aside className="sidebar">
       <a className="brand" href="#studio"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
       <nav aria-label="工作台">
@@ -333,16 +388,25 @@ function App() {
             aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}><Icon size={18}/><span>{label}</span>{page === key && <i/>}</a>)}
         </React.Fragment>)}
       </nav>
-      <div className="sidebar-foot"><div className="sidebar-dot"/><span>{location.hostname.endsWith('.vercel.app') ? '团队工作区' : '本地工作区'}</span></div>
+      <AccountControl/>
     </aside>
     <div className="main">
-      <div className="topbar"><div className="breadcrumbs"><span>项目工作台</span><ChevronRight size={14}/><strong>{activePage[1]}</strong></div><Button onClick={() => editProject()} disabled={!data}><Plus size={17}/> 新建项目</Button></div>
+      <div className="topbar">
+        <div className="breadcrumbs"><span>项目工作台</span><ChevronRight size={14}/><strong>{activePage[1]}</strong></div>
+        <div className="topbar-actions">
+          {user && <Button variant={agentOpen ? 'default' : 'outline'} onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/> 云端 Agent</Button>}
+          <Button onClick={() => editProject()} disabled={!data || !user}><Plus size={17}/> 新建项目</Button>
+        </div>
+      </div>
       <main className="content">
         <header className="page-heading"><h1>{activePage[1]}</h1><p>{activePage[3]}</p></header>
-        {data ? (page==='studio' ? <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
+        {user === null ? <Card className="panel account-welcome"><h2>登录后开始协作</h2><p>你的选题、修改意见和操作记录会自动保留姓名与账号。</p><Button onClick={openAccount}>登录账号</Button></Card>
+        : data ? (page==='studio' ? <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
           stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={key => { location.hash = '#studio/' + selectedStudio.id + '/' + key }}
           editProject={editProject} editStage={editStudioStage} request={request} save={save} newProject={() => editProject()}/>
-        : page==='topics' ? <TopicLibrary/> : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}
+        : page==='topics' ? <TopicLibrary members={data.members} refreshAuth={refresh}/>
+        : page==='review' ? <ReviewWorkspace projects={data.projects} stages={data.stages} members={data.members} refreshAuth={refresh} onUpdated={updateData} save={save} request={request} newProject={() => editProject()} editStage={editStage} onContextChange={setReviewContext} initialTarget={reviewTarget} onTargetConsumed={() => setReviewTarget(null)}/>
+        : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}
           workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
           onProjectChange={id => selectProject(id, 'cover')} onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
         : page==='analytics' ? <Analytics/> : <>
@@ -370,13 +434,25 @@ function App() {
           </>}
           {page === 'timeline' && <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>}
           {page === 'tasks' && <Tasks data={data} projects={filtered} owner={owner} edit={editStage} startNew={editStage}/>}
-          {page === 'review' && <Review projects={filtered} stages={data.stages} owner={owner} editProject={editProject} editStage={editStage}/>}
         </>) : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
       </main>
     </div>
     {editor && <Editor editor={editor} data={data} close={() => setEditor(null)} save={save} onUploaded={setData}/>}
+    {user && <AgentDock open={agentOpen} width={agentWidth} onResize={changeAgentWidth} onClose={() => setAgentOpen(false)} context={agentContext} request={request} onDataChanged={refresh}/>}
+    {reviewAlert && <div className="review-alert-popup" role="alertdialog" aria-label="新视频待审提醒">
+      <div className="review-alert-head"><Bell size={16}/><strong>有一条视频待审</strong><button type="button" className="icon-button" aria-label="关闭提醒" onClick={() => setReviewAlert(null)}><X size={15}/></button></div>
+      <p>{reviewAlert.submitter ? `${reviewAlert.submitter} 提交了 ` : ''}「{reviewAlert.projectName} · {reviewAlert.stageKind}」</p>
+      <div className="review-alert-actions">
+        <Button size="sm" variant="ghost" onClick={() => setReviewAlert(null)}>稍后</Button>
+        <Button size="sm" onClick={() => {
+          setReviewTarget({ projectId: reviewAlert.projectId, stageId: reviewAlert.stageId, videoId: reviewAlert.videoId })
+          setReviewAlert(null)
+          location.hash = '#review'
+        }}>立即去审片</Button>
+      </div>
+    </div>}
     {toast && <div className={'toast'+(toast.danger ? ' alert':'')} role="status">{toast.danger ? <X size={17}/> : <Check size={17}/>} {toast.message}</div>}
   </div>
 }
 
-createRoot(document.querySelector('#root')).render(<App/>)
+createRoot(document.querySelector('#root')).render(<AccountProvider><App/></AccountProvider>)
