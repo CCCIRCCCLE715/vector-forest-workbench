@@ -8,7 +8,7 @@ import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { acceptLocalVideo, beginVideo, commitVideo, deleteVideo, prepareLocalPlayback, readComments, sendVideo, updateComments } from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
-import { assistProjectStep, readProjectDocument } from './content-sources.mjs'
+import { assistProjectStep, generateVideoPackaging, readProjectDocument } from './content-sources.mjs'
 import { findStudioProject, saveStudioCover, saveStudioStep, studioSources } from './studio.mjs'
 import { categories, projectStates, stageStates, kinds, release, halfNumber } from './src/model.js'
 import { linkedStepKey } from './src/studio-model.js'
@@ -296,8 +296,11 @@ export async function api(request, response) {
     if (body.action === 'topics.favorite') return await success(await toggleTopicFavorite(body.input, actor))
     if (body.action === 'topics.comment') return await success(await addTopicComment(body.input, actor))
     if (body.action === 'topics.delete') return await success(await setTopicDeleted(body.input, actor))
-    if (body.action === 'content.read' || body.action === 'content.assist') {
+    if (body.action === 'content.read' || body.action === 'content.assist' || body.action === 'content.package') {
       const { input } = body
+      if (body.action === 'content.package') {
+        return await success(await generateVideoPackaging({ script: input.script, actorId: actor.id }))
+      }
       const project = input.projectId || body.action === 'content.assist' ? findStudioProject((await loadData()).data, input.projectId) : null
       if (body.action === 'content.read') return await success(await readProjectDocument(input.url || project?.link))
       return await success(await assistProjectStep({ key: input.key, projectName: project.name,

@@ -8,13 +8,20 @@ import './creation.css'
 const coverKey='workbench-cover-projects-v1'
 const generalKey='general'
 const sourceLimit=10000
-const sourceLabels={ project:'项目脚本', document:'飞书正文', manual:'手写文案' }
+const sourceTabs=[
+  ['title', '视频标题'],
+  ['copy', '视频文案'],
+  ['script', '飞书脚本'],
+]
 const presetFaces=[
   { id:'portrait', label:'真人半身', src:'/cover-faces/portrait.jpg', contain:false },
   { id:'cutout', label:'真人头像', src:'/cover-faces/cutout.png', contain:true },
   { id:'cartoon', label:'3D 卡通', src:'/cover-faces/cartoon.jpg', contain:true },
 ]
-const initialDraft={ script:'', focus:'', direction:'', faceMode:'default', facePreset:'portrait' }
+const initialDraft={
+  script:'', focus:'', direction:'', faceMode:'default', facePreset:'portrait',
+  titles:[], selectedTitleIndex:0, copies:[], selectedCopyIndex:0,
+}
 const directions=[
   ['', '由系统匹配'],
   ['前景道具更强，放大一个与脚本卖点直接相关的视觉结果。','突出主体'],
@@ -82,7 +89,9 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const [problem,setProblem]=useState('')
   const [feedback,setFeedback]=useState('')
   const [view,setView]=useState(()=>results[0]?.imageUrl ? 'image' : results.length ? 'copy' : 'image')
-  const [sourceChoice,setSourceChoice]=useState('')
+  const [contentTab,setContentTab]=useState('script')
+  const [packaging,setPackaging]=useState(false)
+  const [packageError,setPackageError]=useState('')
   const [documentLink,setDocumentLink]=useState(null)
   const [documentData,setDocumentData]=useState(null)
   const [documentStatus,setDocumentStatus]=useState('')
@@ -95,11 +104,12 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const projectUrl=project?.link || ''
   const shownLink=documentLink ?? (feishuLink(projectUrl) ? projectUrl : '')
   const projectScript=project ? workflow?.steps?.script?.text || '' : ''
-  const documentText=documentData?.text || ''
-  const sourceTexts={ project:projectScript, document:documentText, manual:draft.script }
-  const available=Object.keys(sourceTexts).filter(key=>key==='manual'||sourceTexts[key].trim())
-  const source=available.includes(sourceChoice) ? sourceChoice : available[0]
-  const sourceText=sourceTexts[source].slice(0,sourceLimit)
+  const scriptText=(documentData?.text || draft.script || projectScript || '').slice(0,sourceLimit)
+  const titles=Array.isArray(draft.titles) ? draft.titles : []
+  const copies=Array.isArray(draft.copies) ? draft.copies : []
+  const activeTitleIndex=Math.min(Math.max(0, draft.selectedTitleIndex || 0), Math.max(0, titles.length - 1))
+  const activeCopyIndex=Math.min(Math.max(0, draft.selectedCopyIndex || 0), Math.max(0, copies.length - 1))
+  const sourceText=scriptText || copies[activeCopyIndex]?.text || titles[activeTitleIndex]?.text || ''
 
   useEffect(()=>{
     if (!face) { setFacePreview(''); return }
@@ -108,7 +118,45 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     return ()=>URL.revokeObjectURL(url)
   },[face])
 
-  const syncDocument=useCallback(async (rawLink, useCache, useSource)=>{
+  function patchDraft(partial) {
+    setDraft(prev => {
+      const next = { ...prev, ...partial }
+      saveDraft(projectId, { draft: next, results })
+      return next
+    })
+  }
+
+  const analyzeScript=useCallback(async (rawScript)=>{
+    const clean=(rawScript || '').trim()
+    if (clean.length < 10) {
+      setPackageError('脚本内容不足 10 字，请先同步飞书脚本或输入内容')
+      return
+    }
+    setPackaging(true)
+    setPackageError('')
+    try {
+      const response=await fetch('/api/workbench',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ action:'content.package', input:{ script:clean } }),
+      })
+      const data=await response.json().catch(()=>({}))
+      if (response.status===401) await authRefresh.current?.()
+      if (!response.ok) throw new Error(data.error || 'AI 分析脚本失败，请重试')
+      patchDraft({
+        titles: data.titles || [],
+        selectedTitleIndex: 0,
+        copies: data.copies || [],
+        selectedCopyIndex: 0,
+      })
+      setContentTab('title')
+    } catch (error) {
+      setPackageError(error.message || 'AI 分析脚本失败，请重试')
+    } finally {
+      setPackaging(false)
+    }
+  },[projectId, results])
+
+  const syncDocument=useCallback(async (rawLink, useCache, autoAnalyze)=>{
     const url=rawLink.trim()
     if (!feishuLink(url)) {
       setDocumentError('请填写飞书文档或知识库文档链接')
@@ -121,7 +169,8 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     if (existing) {
       setDocumentData(existing)
       setDocumentStatus('ready')
-      if (useSource) setSourceChoice('document')
+      patchDraft({ script: existing.text })
+      if (autoAnalyze) await analyzeScript(existing.text)
       return
     }
     const controller=new AbortController()
@@ -141,13 +190,14 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
       documentCache.set(cacheKey,data)
       setDocumentData(data)
       setDocumentStatus('ready')
-      if (useSource) setSourceChoice('document')
+      patchDraft({ script: data.text })
+      if (autoAnalyze) await analyzeScript(data.text)
     } catch (error) {
       if (controller.signal.aborted) return
       setDocumentStatus('failed')
       setDocumentError(error.message || '同步失败，请检查飞书文档权限后再试')
     }
-  },[documentCache,projectId])
+  },[documentCache,projectId,analyzeScript])
 
   useEffect(()=>{
     if (feishuLink(projectUrl)) syncDocument(projectUrl,true,false)
@@ -248,16 +298,78 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
           {documentError && <p className="form-error" role="alert">{documentError}</p>}
         </div>
         <div className="cover-source">
-          <label htmlFor="cover-source-content">用于生成的{source==='manual'?'脚本或文案':sourceLabels[source]}</label>
-          <div className="tabs cover-source-tabs" aria-label="用于生成的内容来源">
-            {Object.entries(sourceLabels).map(([key,label])=><button key={key} type="button" className={source===key?'active':''}
-              aria-pressed={source===key} disabled={busy||!available.includes(key)}
-              onClick={()=>setSourceChoice(key)}>{label}</button>)}
+          <div className="cover-source-head">
+            <div className="tabs cover-source-tabs" aria-label="内容区切换">
+              {sourceTabs.map(([key,label])=><button key={key} type="button" className={contentTab===key?'active':''}
+                aria-pressed={contentTab===key} disabled={busy}
+                onClick={()=>setContentTab(key)}>
+                {label}
+                {key==='title' && titles.length>0 && <em>{titles.length}</em>}
+                {key==='copy' && copies.length>0 && <em>{copies.length}</em>}
+              </button>)}
+            </div>
+            <Button type="button" size="xs" variant="outline" disabled={busy||packaging||scriptText.trim().length<10}
+              onClick={()=>analyzeScript(scriptText)}>
+              {packaging ? <LoaderCircle size={13} className="cover-spinning"/> : <WandSparkles size={13}/>}
+              {packaging ? 'AI 分析中…' : titles.length ? '重新生成' : 'AI 生成标题与文案'}
+            </Button>
           </div>
-          <textarea id="cover-source-content" value={sourceText} maxLength={sourceLimit} rows={7} readOnly={source!=='manual'}
-            placeholder="粘贴视频脚本、选题梗概或发布文案…" onChange={event=>updateDraft('script',event.target.value)} disabled={busy}/>
-          {(source==='project'&&projectScript.length>sourceLimit || source==='document'&&(documentText.length>sourceLimit || documentData?.truncated)) &&
-            <small>长文仅使用开头 {sourceLimit.toLocaleString('zh-CN')} 字。也可以把相关段落贴到手写文案里。</small>}
+
+          {packaging && <p className="cover-packaging-status" role="status"><LoaderCircle size={14} className="cover-spinning"/>AI 正在读取飞书脚本，生成 6 个视频标题和 2 个视频文案…</p>}
+          {packageError && <p className="form-error" role="alert">{packageError}</p>}
+
+          {contentTab==='title' && (titles.length > 0 ? <div className="cover-title-grid">
+            {titles.map((item, idx) => {
+              const active = idx === activeTitleIndex
+              return <div key={idx} className={'cover-title-option' + (active ? ' is-active' : '')} onClick={() => patchDraft({ selectedTitleIndex: idx })}>
+                <div className="cover-title-option-head">
+                  <span className="cover-angle-tag">{idx + 1}. {item.angle || `版本 ${idx + 1}`}</span>
+                  <div className="cover-title-option-actions" onClick={e => e.stopPropagation()}>
+                    <button type="button" onClick={() => copy(item.text)} title="复制标题"><Copy size={12}/>复制</button>
+                  </div>
+                </div>
+                <input value={item.text} maxLength={120} aria-label={'视频标题版本 ' + (idx + 1)}
+                  onChange={e => {
+                    const next = titles.map((t, i) => i === idx ? { ...t, text: e.target.value } : t)
+                    patchDraft({ titles: next })
+                  }}/>
+              </div>
+            })}
+          </div> : <div className="cover-tab-empty">
+            <p>粘贴飞书链接并点「同步正文」，AI 会自动生成 6 个版本的视频标题供选择。</p>
+            {scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
+          </div>)}
+
+          {contentTab==='copy' && (copies.length > 0 ? <div className="cover-copy-versions">
+            <div className="cover-copy-switcher">
+              {copies.map((item, idx) => (
+                <button key={idx} type="button" aria-pressed={idx === activeCopyIndex} onClick={() => patchDraft({ selectedCopyIndex: idx })}>
+                  版本 {idx + 1} · {item.label || (idx === 0 ? '干货拆解版' : '轻口播分享版')}
+                </button>
+              ))}
+              <Button type="button" size="xs" variant="ghost" onClick={() => copy(copies[activeCopyIndex]?.text || '')}><Copy size={12}/>复制当前文案</Button>
+            </div>
+            <textarea rows={8} maxLength={4000} aria-label="视频文案"
+              value={copies[activeCopyIndex]?.text || ''}
+              onChange={e => {
+                const next = copies.map((c, i) => i === activeCopyIndex ? { ...c, text: e.target.value } : c)
+                patchDraft({ copies: next })
+              }}/>
+          </div> : <div className="cover-tab-empty">
+            <p>同步飞书脚本后，AI 会自动生成 2 个版本的视频文案（干货拆解版 / 轻口播分享版）。</p>
+            {scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
+          </div>)}
+
+          {contentTab==='script' && <>
+            <textarea id="cover-source-content" value={scriptText} maxLength={sourceLimit} rows={7}
+              placeholder="点击上方「同步正文」自动读取飞书脚本，也可直接粘贴脚本正文…"
+              onChange={event => {
+                setDocumentData(null)
+                updateDraft('script', event.target.value)
+              }} disabled={busy}/>
+            {(documentData?.truncated || scriptText.length >= sourceLimit) &&
+              <small>长文仅使用开头 {sourceLimit.toLocaleString('zh-CN')} 字。</small>}
+          </>}
         </div>
         <label>封面重点 <small>可选</small><input value={draft.focus} maxLength={240} onChange={event=>updateDraft('focus',event.target.value)} placeholder="希望观众第一眼看到什么？" disabled={busy}/></label>
         <label>构图方向<select value={draft.direction} onChange={event=>updateDraft('direction',event.target.value)} disabled={busy}>

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { generateText } from 'ai'
-import { cloud, fail } from './storage.mjs'
+import { cloud, fail, readJson } from './storage.mjs'
 
 const runFile = promisify(execFile)
 const documentLimit = 20000
@@ -156,7 +156,51 @@ async function completeWithProvider({ key, base, model, system, prompt, maxOutpu
   return textValue(result?.choices?.[0]?.message?.content, 18000)
 }
 
-export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 2300 }) {
+async function resolveGeminiFallback(actorId) {
+  let apiKey = process.env.GEMINI_API_KEY?.trim() || ''
+  let model = process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite'
+  let baseUrl = 'https://generativelanguage.googleapis.com/v1beta'
+  try {
+    const loaded = await readJson('agents.json', () => ({ users: {} }))
+    const users = loaded.data?.users || {}
+    const orderedBuckets = actorId && users[actorId]
+      ? [users[actorId], ...Object.entries(users).filter(([id]) => id !== actorId).map(([, b]) => b)]
+      : Object.values(users)
+    for (const bucket of orderedBuckets) {
+      const hit = (bucket.items || []).find(item => item.provider === 'gemini' && item.apiKey)
+      if (hit) {
+        apiKey = hit.apiKey
+        if (hit.model) model = hit.model
+        if (hit.baseUrl) baseUrl = hit.baseUrl
+        break
+      }
+    }
+  } catch {}
+  return apiKey ? { apiKey, model, baseUrl } : null
+}
+
+async function completeWithGemini({ apiKey, model, baseUrl, system, prompt, maxOutputTokens }) {
+  const url = `${baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+  let response
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { maxOutputTokens },
+      }),
+      signal: AbortSignal.timeout(60000),
+    })
+  } catch { modelFailure() }
+  const payload = await response.json().catch(() => null)
+  if (!response.ok) fail(payload?.error?.message || `Gemini 接口返回 ${response.status}`, 502)
+  const parts = payload?.candidates?.[0]?.content?.parts || []
+  return textValue(parts.map(p => p.text).filter(Boolean).join('\n'), 18000)
+}
+
+export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 2300, actorId = '' }) {
   const base = process.env.WORKBENCH_AI_BASE_URL?.trim()
   const key = process.env.WORKBENCH_AI_API_KEY?.trim()
   const model = process.env.WORKBENCH_AI_TEXT_MODEL?.trim()
@@ -165,19 +209,64 @@ export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 
     if (!base || !key || !model) fail('自有 AI 接口配置不完整，请联系管理员设置地址、密钥和文字模型', 503)
     text = await completeWithProvider({ key, base, model, system, prompt, maxOutputTokens })
   } else {
-    if (!cloud && !process.env.AI_GATEWAY_API_KEY && !process.env.VERCEL_OIDC_TOKEN) {
-      fail('AI 尚未配置，可以先手动起草，或由管理员连接 AI 接口', 503)
+    const gemini = await resolveGeminiFallback(actorId)
+    if (gemini) {
+      text = await completeWithGemini({ ...gemini, system, prompt, maxOutputTokens })
+    } else {
+      if (!cloud && !process.env.AI_GATEWAY_API_KEY && !process.env.VERCEL_OIDC_TOKEN) {
+        fail('AI 尚未配置，请先在右上角「云端 Agent」中填写 Gemini API Key', 503)
+      }
+      try {
+        const result = await generateText({
+          model: process.env.WORKBENCH_AI_GATEWAY_MODEL?.trim() || 'openai/gpt-5-mini',
+          maxOutputTokens, maxRetries: 0, system, prompt, abortSignal: AbortSignal.timeout(60000),
+        })
+        text = textValue(result.text, 18000)
+      } catch (error) { modelFailure(error.statusCode, true) }
     }
-    try {
-      const result = await generateText({
-        model: process.env.WORKBENCH_AI_GATEWAY_MODEL?.trim() || 'openai/gpt-5-mini',
-        maxOutputTokens, maxRetries: 0, system, prompt, abortSignal: AbortSignal.timeout(60000),
-      })
-      text = textValue(result.text, 18000)
-    } catch (error) { modelFailure(error.statusCode, true) }
   }
   if (!text) fail('AI 这次没有返回正文，请调整要求后重试', 502)
   return text
+}
+
+export async function generateVideoPackaging({ script, actorId = '' }) {
+  const cleanScript = textValue(script, 14000)
+  if (cleanScript.length < 10) fail('脚本内容太短，请先同步飞书脚本或输入至少 10 字内容')
+  const system = [
+    '你是“设计师黄白”的视频标题与小红书文案助手。风格专业、高效、克制、重工具和具体结果，绝不写浮夸营销套话，也不编造脚本里没出现过的事实或数据。',
+    '请严格只返回一个 JSON 对象，不要附加 markdown 代码块或额外解释，字段如下：',
+    '- titles：长度为 6 的数组，每一项为 {"angle":"角度名","text":"标题内容"}，严格对应以下 6 个不同角度，每条 16-26 个汉字、1-2 句短句、最多点缀 1 个精准 emoji：',
+    '  1) 极速看懂型（时间承诺如 30s看懂/40秒搞定/1分钟看懂 + 具体成果）',
+    '  2) 拆解步数型（Howto / 3步看懂 / 3招拆解 + 核心玩法）',
+    '  3) 对比盘点型（【A vs B】或【核心卖点】+ 数字盘点/对比）',
+    '  4) 轻悬念反差型（克制反差如 对不起！/ 别被同事发现🤫 / 一个让我惊讶的...）',
+    '  5) 结果冲击型（0基础手搓 / 大师级XX / 一键实现XX自由）',
+    '  6) 第一人称实测型（实测X天 / 我把自己的... / 用完XX后我...）',
+    '- copies：长度为 2 的数组，每一项为 {"label":"版本名","text":"小红书发布文案"}，每版 150-240 字，末尾带 3-5 个精准话题标签（#标签）：',
+    '  1) 干货拆解版：一句话亮出主题和核心价值 → 用 1️⃣ 2️⃣ 3️⃣ 列出 2-4 个要点 → 轻量收尾引导收藏',
+    '  2) 轻口播分享版：第一人称真实体验切入 → 克制幽默分享最惊艳的 1-2 个亮点 → 评论区互动/领取资料引导',
+  ].join('\n')
+  const raw = await completeWorkbenchText({
+    system,
+    prompt: '以下是本期视频脚本，请提炼并生成 6 个视频标题版本和 2 个小红书视频文案版本：\n\n' + cleanScript,
+    maxOutputTokens: 2600,
+    actorId,
+  })
+  const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] || '{}')
+  const titles = (Array.isArray(parsed.titles) ? parsed.titles : [])
+    .map((item, idx) => typeof item === 'string'
+      ? { angle: `版本 ${idx + 1}`, text: textValue(item, 120) }
+      : { angle: textValue(item?.angle, 30) || `版本 ${idx + 1}`, text: textValue(item?.text, 120) })
+    .filter(item => item.text)
+    .slice(0, 6)
+  const copies = (Array.isArray(parsed.copies) ? parsed.copies : [])
+    .map((item, idx) => typeof item === 'string'
+      ? { label: idx === 0 ? '干货拆解版' : '轻口播分享版', text: textValue(item, 3000) }
+      : { label: textValue(item?.label, 30) || (idx === 0 ? '干货拆解版' : '轻口播分享版'), text: textValue(item?.text, 3000) })
+    .filter(item => item.text)
+    .slice(0, 2)
+  if (!titles.length || !copies.length) fail('AI 未能按格式返回标题和文案，请重试', 502)
+  return { titles, copies }
 }
 
 const writingTasks = {
