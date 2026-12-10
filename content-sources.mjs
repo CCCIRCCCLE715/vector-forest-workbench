@@ -14,10 +14,13 @@ const textValue = (value, limit) => typeof value === 'string' ? value.trim().sli
 function documentLink(value) {
   let url
   try { url = new URL(textValue(value, 3000)) } catch { fail('请填写有效的飞书文档链接') }
-  const host = process.env.FEISHU_DOC_HOST?.trim().toLowerCase() || ''
-  if (!host) fail('请先为工作台配置团队飞书域名', 503)
+  const configuredHost = process.env.FEISHU_DOC_HOST?.trim().toLowerCase() || ''
+  const hostname = url.hostname.toLowerCase()
+  const isFeishuHost = configuredHost
+    ? hostname === configuredHost
+    : (hostname.endsWith('.feishu.cn') || hostname.endsWith('.larksuite.com'))
   const path = url.pathname.match(/^\/(docx|wiki)\/([A-Za-z0-9]{8,128})\/?$/)
-  if (url.protocol !== 'https:' || url.hostname !== host || url.username || url.password || url.port || !path) {
+  if (url.protocol !== 'https:' || !isFeishuHost || url.username || url.password || url.port || !path) {
     fail('请填写团队的飞书云文档或知识库文档链接')
   }
   return { type: path[1], token: path[2], sourceUrl: `${url.origin}/${path[1]}/${path[2]}` }
@@ -87,6 +90,32 @@ async function readSharedDocument(link, appId, appSecret) {
   return { title: metadata.data?.document?.title || titleFromWiki, text: body.data?.content }
 }
 
+async function readPublicDocument(link) {
+  try {
+    const res = await fetch(link.sourceUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+      },
+      signal: AbortSignal.timeout(10000),
+    })
+    if (!res.ok) return null
+    const html = await res.text()
+    const title = html.match(/<title>([^<]+)<\/title>/i)?.[1]?.replace(/\s*[-–|]\s*飞书云文档.*$/, '').trim() || ''
+    const desc = html.match(/<meta[^>]+name="description"[^>]+content="([^"]+)"/i)?.[1]?.trim() || ''
+    // Extract embedded plain text blocks if publicly exposed in SSR payload
+    const blocks = [...html.matchAll(/"text"\s*:\s*"([^"\\]{4,2000})"/g)]
+      .map(m => m[1].replace(/\\n/g, '\n').trim())
+      .filter(t => t && !/^(https?:|function|window\.|var |const )/.test(t))
+    const unique = [...new Set(blocks)]
+    const body = unique.length >= 3 ? unique.join('\n') : desc
+    if (body && body.length >= 20 && !/登录|扫码|请先登录/.test(body)) {
+      return { title: title || '飞书文档', text: body }
+    }
+  } catch {}
+  return null
+}
+
 async function readLocalDocument(link) {
   let payload
   try {
@@ -95,7 +124,11 @@ async function readLocalDocument(link) {
     })
     payload = JSON.parse(stdout)
   } catch (error) {
-    if (error.code === 'ENOENT') fail('本机尚未安装飞书命令行，可配置飞书应用后再读取', 503)
+    if (error.code === 'ENOENT') {
+      const pub = await readPublicDocument(link)
+      if (pub) return pub
+      fail('本机尚未配置飞书应用（FEISHU_APP_ID / FEISHU_APP_SECRET）或 lark-cli。私有文档请先复制正文粘贴到下方「飞书脚本」，再点「AI 生成标题与文案」', 503)
+    }
     if (permissionFailure(error.stdout || error.stderr)) fail('当前飞书账号没有文档读取权限或登录已失效', 403)
     if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') fail('文档内容较长，可复制需要的章节到工作台', 413)
     fail('本机飞书暂时无法读取此文档，请核对登录和链接', 502)
