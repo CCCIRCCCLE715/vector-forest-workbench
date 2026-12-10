@@ -19,14 +19,14 @@ const presetFaces=[
   { id:'cartoon', label:'3D 卡通', src:'/cover-faces/cartoon.jpg', contain:true },
 ]
 const initialDraft={
-  script:'', focus:'', direction:'', faceMode:'default', facePreset:'portrait',
+  script:'', focus:'', highlight:'', creativeIdea:'', directions:[], faceMode:'default', facePreset:'portrait',
   titles:[], selectedTitleIndex:0, copies:[], selectedCopyIndex:0,
 }
-const directions=[
-  ['', '由系统匹配'],
-  ['前景道具更强，放大一个与脚本卖点直接相关的视觉结果。','突出主体'],
-  ['让改进前和改进后的差异一眼可见，构图两侧平衡。','对比结果'],
-  ['把核心卖点带入一个相关的真实场景或主题世界。','强调场景'],
+const directionOptions=[
+  { id:'subject', label:'突出主体', prompt:'突出主体：放大前景核心主体与关键结果道具，画面焦点一眼锁定。' },
+  { id:'perspective', label:'强透视效果', prompt:'强透视效果：使用广角、近大远小纵深或仰拍/俯拍机位，强化空间冲击力。' },
+  { id:'funny', label:'搞笑抽象', prompt:'搞笑抽象：加入反差幽默、夸张表情或脑洞视觉隐喻，制造一眼发笑的记忆点。' },
+  { id:'composition', label:'强调构图', prompt:'强调构图：突出画面几何秩序、视觉引导线、前后层次或左右对比张力。' },
 ]
 
 function loadDrafts() {
@@ -219,7 +219,19 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     if (draft.faceMode==='custom' && !face) { setProblem('请先上传本次使用的人脸参考图'); return }
     setBusy(true)
     try {
-      const body={ script:sourceText,focus:draft.focus,direction:draft.direction,faceMode:draft.faceMode,
+      const selectedDirs = Array.isArray(draft.directions) ? draft.directions : []
+      const directionPrompt = directionOptions.filter(opt => selectedDirs.includes(opt.id)).map(opt => opt.prompt).join(' ')
+      const body={
+        script:sourceText,
+        focus:draft.focus,
+        creative:{
+          firstSight:draft.focus || '',
+          highlight:draft.highlight || '',
+          idea:draft.creativeIdea || '',
+        },
+        directions:selectedDirs,
+        direction:directionPrompt,
+        faceMode:draft.faceMode,
         ...(draft.faceMode==='default' ? { facePreset:draft.facePreset || 'portrait' } : {}),
         ...(draft.faceMode==='custom' ? { face:await readFile(face) } : {}) }
       const response=await fetch('/api/workbench?cover=1',{
@@ -371,10 +383,36 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
               <small>长文仅使用开头 {sourceLimit.toLocaleString('zh-CN')} 字。</small>}
           </>}
         </div>
-        <label>封面重点 <small>可选</small><input value={draft.focus} maxLength={240} onChange={event=>updateDraft('focus',event.target.value)} placeholder="希望观众第一眼看到什么？" disabled={busy}/></label>
-        <label>构图方向<select value={draft.direction} onChange={event=>updateDraft('direction',event.target.value)} disabled={busy}>
-          {directions.map(([value,label])=><option key={label} value={value}>{label}</option>)}
-        </select></label>
+        <fieldset className="cover-creative">
+          <legend>封面创意 <small>可选，填得越具体出图越准</small></legend>
+          <label>希望观众第一眼看到什么？
+            <input value={draft.focus || ''} maxLength={240} onChange={event=>updateDraft('focus',event.target.value)} placeholder="例如：手机里的 3D 角色跳出屏幕 / 前后对比的惊艳结果" disabled={busy}/>
+          </label>
+          <label>这个视频最有意思的点在哪里？
+            <input value={draft.highlight || ''} maxLength={240} onChange={event=>updateDraft('highlight',event.target.value)} placeholder="例如：3 分钟手搓出来的黑客松作品直接惊呆评委" disabled={busy}/>
+          </label>
+          <label>这个封面的创意点在哪里？
+            <input value={draft.creativeIdea || ''} maxLength={240} onChange={event=>updateDraft('creativeIdea',event.target.value)} placeholder="例如：人物拿着放大镜/魔法道具，把枯燥流程变成戏谑视觉隐喻" disabled={busy}/>
+          </label>
+        </fieldset>
+        <fieldset className="cover-directions">
+          <legend>构图方向 <small>可多选，不选则由系统自动匹配</small></legend>
+          <div className="cover-direction-grid" role="group" aria-label="构图方向（可多选）">
+            {directionOptions.map(opt => {
+              const list = Array.isArray(draft.directions) ? draft.directions : []
+              const active = list.includes(opt.id)
+              return <button key={opt.id} type="button" className={'cover-direction-chip' + (active ? ' is-active' : '')}
+                aria-pressed={active} disabled={busy}
+                onClick={() => {
+                  const next = active ? list.filter(id => id !== opt.id) : [...list, opt.id]
+                  updateDraft('directions', next)
+                }}>
+                {active && <Check size={13}/>}
+                <span>{opt.label}</span>
+              </button>
+            })}
+          </div>
+        </fieldset>
         <fieldset className="cover-face">
           <legend>人物参考</legend>
           <div className="cover-face-presets" role="radiogroup" aria-label="内置人物参考图">

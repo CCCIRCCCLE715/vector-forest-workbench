@@ -33,6 +33,14 @@
 .cover-copy-switcher > [data-slot=button] { margin-left:auto; }
 .cover-source small { color:var(--muted-foreground); font-size:11px; }
 .cover-source textarea[readonly] { background:var(--muted); }
+.cover-creative, .cover-directions { display:grid; gap:10px; min-width:0; }
+.cover-creative legend, .cover-directions legend { font-size:13px; font-weight:610; margin-bottom:2px; }
+.cover-creative legend small, .cover-directions legend small { font-size:11px; color:var(--muted-foreground); font-weight:400; margin-left:6px; }
+.cover-creative label { display:grid; gap:5px; font-size:12px; font-weight:520; color:var(--foreground); }
+.cover-direction-grid { display:flex; flex-wrap:wrap; gap:8px; }
+.cover-direction-chip { display:inline-flex; align-items:center; gap:5px; padding:7px 13px; border-radius:8px; border:1px solid var(--border); background:var(--background); color:var(--foreground); font-size:12.5px; font-weight:500; transition:border-color .15s, background .15s; }
+.cover-direction-chip:hover:not(:disabled) { background:var(--sidebar); border-color:var(--ring); }
+.cover-direction-chip.is-active { background:var(--primary); border-color:var(--primary); color:var(--primary-foreground); font-weight:580; }
 .cover-face { display:grid; gap:10px; min-width:0; }
 .cover-face legend { font-size:13px; font-weight:610; margin-bottom:2px; }
 .cover-face-presets { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; }
