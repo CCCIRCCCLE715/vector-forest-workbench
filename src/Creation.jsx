@@ -20,7 +20,7 @@ const presetFaces=[
 ]
 const initialDraft={
   script:'', focus:'', highlight:'', creativeIdea:'', directions:[], faceMode:'default', facePreset:'portrait',
-  titles:[], selectedTitleIndex:0, copies:[], selectedCopyIndex:0,
+  titles:[], selectedTitleIndex:-1, copies:[], selectedCopyIndex:-1,
 }
 const directionOptions=[
   { id:'subject', label:'突出主体', prompt:'突出主体：放大前景核心主体与关键结果道具，画面焦点一眼锁定。' },
@@ -107,9 +107,11 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const scriptText=(documentData?.text || draft.script || projectScript || '').slice(0,sourceLimit)
   const titles=Array.isArray(draft.titles) ? draft.titles : []
   const copies=Array.isArray(draft.copies) ? draft.copies : []
-  const activeTitleIndex=Math.min(Math.max(0, draft.selectedTitleIndex || 0), Math.max(0, titles.length - 1))
-  const activeCopyIndex=Math.min(Math.max(0, draft.selectedCopyIndex || 0), Math.max(0, copies.length - 1))
-  const sourceText=scriptText || copies[activeCopyIndex]?.text || titles[activeTitleIndex]?.text || ''
+  const activeTitleIndex=Number.isInteger(draft.selectedTitleIndex) && draft.selectedTitleIndex>=0 && draft.selectedTitleIndex<titles.length ? draft.selectedTitleIndex : -1
+  const activeCopyIndex=Number.isInteger(draft.selectedCopyIndex) && draft.selectedCopyIndex>=0 && draft.selectedCopyIndex<copies.length ? draft.selectedCopyIndex : -1
+  const confirmedTitle=activeTitleIndex>=0 ? titles[activeTitleIndex]?.text || '' : ''
+  const confirmedCopy=activeCopyIndex>=0 ? copies[activeCopyIndex]?.text || '' : ''
+  const sourceText=scriptText || confirmedCopy || confirmedTitle || copies[0]?.text || titles[0]?.text || ''
 
   useEffect(()=>{
     if (!face) { setFacePreview(''); return }
@@ -144,9 +146,9 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
       if (!response.ok) throw new Error(data.error || 'AI 分析脚本失败，请重试')
       patchDraft({
         titles: data.titles || [],
-        selectedTitleIndex: 0,
+        selectedTitleIndex: -1,
         copies: data.copies || [],
-        selectedCopyIndex: 0,
+        selectedCopyIndex: -1,
       })
       setContentTab('title')
     } catch (error) {
@@ -332,43 +334,56 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
 
           {contentTab==='title' && (titles.length > 0 ? <div className="cover-title-grid">
             {titles.map((item, idx) => {
-              const active = idx === activeTitleIndex
-              return <div key={idx} className={'cover-title-option' + (active ? ' is-active' : '')} onClick={() => patchDraft({ selectedTitleIndex: idx })}>
-                <div className="cover-title-option-head">
-                  <span className="cover-angle-tag">{idx + 1}. {item.angle || `版本 ${idx + 1}`}</span>
-                  <div className="cover-title-option-actions" onClick={e => e.stopPropagation()}>
-                    <button type="button" onClick={() => copy(item.text)} title="复制标题"><Copy size={12}/>复制</button>
-                  </div>
-                </div>
-                <input value={item.text} maxLength={120} aria-label={'视频标题版本 ' + (idx + 1)}
+              const confirmed = idx === activeTitleIndex
+              const dimmed = activeTitleIndex >= 0 && !confirmed
+              return <div key={idx} className={'cover-title-option' + (confirmed ? ' is-confirmed' : '') + (dimmed ? ' is-dimmed' : '')}>
+                <input value={item.text} maxLength={120} aria-label={'视频标题 ' + (idx + 1)}
                   onChange={e => {
                     const next = titles.map((t, i) => i === idx ? { ...t, text: e.target.value } : t)
                     patchDraft({ titles: next })
                   }}/>
+                <div className="cover-option-actions">
+                  <button type="button" className="cover-option-copy" onClick={() => copy(item.text)} title="复制标题" aria-label="复制标题"><Copy size={13}/></button>
+                  <button type="button" className={'cover-option-check' + (confirmed ? ' is-checked' : '')}
+                    aria-pressed={confirmed}
+                    title={confirmed ? '已确认此标题（点击取消）' : '确认使用此标题'}
+                    aria-label={confirmed ? '已确认此标题' : '确认使用此标题'}
+                    onClick={() => patchDraft({ selectedTitleIndex: confirmed ? -1 : idx })}>
+                    <Check size={14}/>
+                  </button>
+                </div>
               </div>
             })}
           </div> : <div className="cover-tab-empty">
-            <p>粘贴飞书链接并点「同步正文」，AI 会自动生成 6 个版本的视频标题供选择。</p>
+            <p>粘贴飞书链接并点「同步正文」，AI 会自动生成 6 个视频标题供选择。</p>
             {scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
           </div>)}
 
-          {contentTab==='copy' && (copies.length > 0 ? <div className="cover-copy-versions">
-            <div className="cover-copy-switcher">
-              {copies.map((item, idx) => (
-                <button key={idx} type="button" aria-pressed={idx === activeCopyIndex} onClick={() => patchDraft({ selectedCopyIndex: idx })}>
-                  版本 {idx + 1} · {item.label || (idx === 0 ? '干货拆解版' : '轻口播分享版')}
-                </button>
-              ))}
-              <Button type="button" size="xs" variant="ghost" onClick={() => copy(copies[activeCopyIndex]?.text || '')}><Copy size={12}/>复制当前文案</Button>
-            </div>
-            <textarea rows={8} maxLength={4000} aria-label="视频文案"
-              value={copies[activeCopyIndex]?.text || ''}
-              onChange={e => {
-                const next = copies.map((c, i) => i === activeCopyIndex ? { ...c, text: e.target.value } : c)
-                patchDraft({ copies: next })
-              }}/>
+          {contentTab==='copy' && (copies.length > 0 ? <div className="cover-copy-list">
+            {copies.map((item, idx) => {
+              const confirmed = idx === activeCopyIndex
+              const dimmed = activeCopyIndex >= 0 && !confirmed
+              return <div key={idx} className={'cover-copy-option' + (confirmed ? ' is-confirmed' : '') + (dimmed ? ' is-dimmed' : '')}>
+                <textarea rows={6} maxLength={4000} aria-label={'视频文案 ' + (idx + 1)}
+                  value={item.text || ''}
+                  onChange={e => {
+                    const next = copies.map((c, i) => i === idx ? { ...c, text: e.target.value } : c)
+                    patchDraft({ copies: next })
+                  }}/>
+                <div className="cover-option-actions cover-option-actions-col">
+                  <button type="button" className={'cover-option-check' + (confirmed ? ' is-checked' : '')}
+                    aria-pressed={confirmed}
+                    title={confirmed ? '已确认此文案（点击取消）' : '确认使用此文案'}
+                    aria-label={confirmed ? '已确认此文案' : '确认使用此文案'}
+                    onClick={() => patchDraft({ selectedCopyIndex: confirmed ? -1 : idx })}>
+                    <Check size={14}/>
+                  </button>
+                  <button type="button" className="cover-option-copy" onClick={() => copy(item.text || '')} title="复制文案" aria-label="复制文案"><Copy size={13}/></button>
+                </div>
+              </div>
+            })}
           </div> : <div className="cover-tab-empty">
-            <p>同步飞书脚本后，AI 会自动生成 2 个版本的视频文案（干货拆解版 / 轻口播分享版）。</p>
+            <p>同步飞书脚本后，AI 会自动生成 2 个视频文案供选择。</p>
             {scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
           </div>)}
 

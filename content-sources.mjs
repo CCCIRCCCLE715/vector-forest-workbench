@@ -266,34 +266,41 @@ export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 
   return text
 }
 
+function stripEmoji(text) {
+  return String(text || '')
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
 export async function generateVideoPackaging({ script, actorId = '' }) {
   const cleanScript = textValue(script, 14000)
   if (cleanScript.length < 10) fail('脚本内容太短，请先同步飞书脚本或输入至少 10 字内容')
   const system = [
     '你是“设计师黄白”的视频标题与小红书文案助手。风格专业、高效、克制、重工具和具体结果，绝不写浮夸营销套话，也不编造脚本里没出现过的事实或数据。',
     '请严格只返回一个 JSON 对象，不要附加 markdown 代码块或额外解释，字段如下：',
-    '- titles：长度为 6 的数组，每一项为 {"angle":"角度名","text":"标题内容"}，严格对应以下 6 个不同角度，每条 16-26 个汉字、1-2 句短句、最多点缀 1 个精准 emoji：',
+    '- titles：长度为 6 的数组，每一项为 {"angle":"角度名","text":"标题内容"}，严格对应以下 6 个不同角度，每条 16-26 个汉字、1-2 句短句，必须为纯文字，严禁包含任何 emoji 表情、图标或特殊图形符号：',
     '  1) 极速看懂型（时间承诺如 30s看懂/40秒搞定/1分钟看懂 + 具体成果）',
     '  2) 拆解步数型（Howto / 3步看懂 / 3招拆解 + 核心玩法）',
     '  3) 对比盘点型（【A vs B】或【核心卖点】+ 数字盘点/对比）',
-    '  4) 轻悬念反差型（克制反差如 对不起！/ 别被同事发现🤫 / 一个让我惊讶的...）',
+    '  4) 轻悬念反差型（克制反差如 对不起！/ 别被同事发现 / 一个让我惊讶的...）',
     '  5) 结果冲击型（0基础手搓 / 大师级XX / 一键实现XX自由）',
     '  6) 第一人称实测型（实测X天 / 我把自己的... / 用完XX后我...）',
     '- copies：长度为 2 的数组，每一项为 {"label":"版本名","text":"小红书发布文案"}，每版 150-240 字，末尾带 3-5 个精准话题标签（#标签）：',
-    '  1) 干货拆解版：一句话亮出主题和核心价值 → 用 1️⃣ 2️⃣ 3️⃣ 列出 2-4 个要点 → 轻量收尾引导收藏',
+    '  1) 干货拆解版：一句话亮出主题和核心价值 → 分点列出 2-4 个要点 → 轻量收尾引导收藏',
     '  2) 轻口播分享版：第一人称真实体验切入 → 克制幽默分享最惊艳的 1-2 个亮点 → 评论区互动/领取资料引导',
   ].join('\n')
   const raw = await completeWorkbenchText({
     system,
-    prompt: '以下是本期视频脚本，请提炼并生成 6 个视频标题版本和 2 个小红书视频文案版本：\n\n' + cleanScript,
+    prompt: '以下是本期视频脚本，请提炼并生成 6 个纯文字视频标题（不要任何 emoji）和 2 个小红书视频文案版本：\n\n' + cleanScript,
     maxOutputTokens: 2600,
     actorId,
   })
   const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] || '{}')
   const titles = (Array.isArray(parsed.titles) ? parsed.titles : [])
     .map((item, idx) => typeof item === 'string'
-      ? { angle: `版本 ${idx + 1}`, text: textValue(item, 120) }
-      : { angle: textValue(item?.angle, 30) || `版本 ${idx + 1}`, text: textValue(item?.text, 120) })
+      ? { angle: `版本 ${idx + 1}`, text: stripEmoji(textValue(item, 120)) }
+      : { angle: textValue(item?.angle, 30) || `版本 ${idx + 1}`, text: stripEmoji(textValue(item?.text, 120)) })
     .filter(item => item.text)
     .slice(0, 6)
   const copies = (Array.isArray(parsed.copies) ? parsed.copies : [])
