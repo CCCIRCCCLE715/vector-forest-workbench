@@ -1,13 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { get, put } from '@vercel/blob'
 import { generateImage } from 'ai'
 import { cloud, directory, fail, storagePrefix } from './storage.mjs'
 import { completeWorkbenchText } from './content-sources.mjs'
+
+const rootDir = fileURLToPath(new URL('.', import.meta.url))
+const presetFaces = {
+  portrait: { file: 'portrait.jpg', type: 'image/jpeg' },
+  cutout: { file: 'cutout.png', type: 'image/png' },
+  cartoon: { file: 'cartoon.jpg', type: 'image/jpeg' },
+}
 
 const limit = 2 * 1024 * 1024
 const mime = { png:'image/png', jpeg:'image/jpeg', webp:'image/webp' }
@@ -50,7 +58,20 @@ const styles = {
   launch: ['科技产品发布风','发布会级产品摄影，清晰屏幕和设备，冷白石墨为主，少量电光青或暖橙。'],
 }
 
-async function defaultFace() {
+async function loadPresetFace(key = 'portrait') {
+  const entry = presetFaces[key] || presetFaces.portrait
+  for (const dir of ['dist/cover-faces', 'public/cover-faces']) {
+    try {
+      const bytes = await readFile(join(rootDir, dir, entry.file))
+      if (bytes.length) return { bytes, type: entry.type }
+    } catch {}
+  }
+  return null
+}
+
+async function defaultFace(presetKey = 'portrait') {
+  const bundled = await loadPresetFace(presetKey)
+  if (bundled) return bundled
   try {
     const url = new URL(process.env.WORKBENCH_COVER_FACE_URL || '')
     if (url.protocol !== 'https:' || url.username || url.password) throw new Error('参考图地址无效')
@@ -61,7 +82,7 @@ async function defaultFace() {
     const bytes = await response.arrayBuffer()
     if (!bytes.byteLength || bytes.byteLength>sizeLimit) throw new Error('参考图大小无效')
     return { bytes: Buffer.from(bytes), type }
-  } catch { fail('团队默认人脸暂时无法读取，可上传本次使用的参考图',502) }
+  } catch { fail('内置人物参考图暂时无法读取，可上传本次使用的参考图',502) }
 }
 
 async function readFace(input) {
@@ -71,12 +92,12 @@ async function readFace(input) {
     if (!face) fail('请上传 2 MB 以内的 JPG、PNG 或 WebP 人脸参考图')
     return { bytes: face.bytes, type: mime[face.extension] }
   }
-  if (input.faceMode !== 'default') fail('请选择人脸参考方式')
-  return defaultFace()
+  if (!['default', 'preset'].includes(input.faceMode)) fail('请选择人脸参考方式')
+  return defaultFace(input.facePreset || 'portrait')
 }
 
-export async function sendCoverFace(response, method) {
-  const { bytes, type } = await defaultFace()
+export async function sendCoverFace(response, method, presetKey = 'portrait') {
+  const { bytes, type } = await defaultFace(presetKey)
   response.writeHead(200, { 'Content-Type': type, 'Content-Length': bytes.length,
     'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' })
   response.end(method === 'HEAD' ? undefined : bytes)

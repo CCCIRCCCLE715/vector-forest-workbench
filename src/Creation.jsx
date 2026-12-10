@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, Copy, Download, FileText, ImagePlus, Image as ImageIcon, LoaderCircle, RefreshCw, UserRound, WandSparkles, X } from 'lucide-react'
+import { ArrowUpRight, Check, Copy, Download, FileText, ImagePlus, Image as ImageIcon, LoaderCircle, RefreshCw, WandSparkles, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import CoverLayout from './CoverLayout.jsx'
@@ -7,10 +7,14 @@ import './creation.css'
 
 const coverKey='workbench-cover-projects-v1'
 const generalKey='general'
-const coverFaceUrl='/api/workbench?coverFace=1'
 const sourceLimit=10000
 const sourceLabels={ project:'项目脚本', document:'飞书正文', manual:'手写文案' }
-const initialDraft={ script:'', focus:'', direction:'', faceMode:'default' }
+const presetFaces=[
+  { id:'portrait', label:'真人半身', src:'/cover-faces/portrait.jpg', contain:false },
+  { id:'cutout', label:'真人头像', src:'/cover-faces/cutout.png', contain:true },
+  { id:'cartoon', label:'3D 卡通', src:'/cover-faces/cartoon.jpg', contain:true },
+]
+const initialDraft={ script:'', focus:'', direction:'', faceMode:'default', facePreset:'portrait' }
 const directions=[
   ['', '由系统匹配'],
   ['前景道具更强，放大一个与脚本卖点直接相关的视觉结果。','突出主体'],
@@ -73,8 +77,6 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const [selected,setSelected]=useState('')
   const [face,setFace]=useState(null)
   const [facePreview,setFacePreview]=useState('')
-  const [faceStatus,setFaceStatus]=useState('loading')
-  const [faceAttempt,setFaceAttempt]=useState(0)
   const [busy,setBusy]=useState(false)
   const [saving,setSaving]=useState(false)
   const [problem,setProblem]=useState('')
@@ -98,11 +100,6 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const available=Object.keys(sourceTexts).filter(key=>key==='manual'||sourceTexts[key].trim())
   const source=available.includes(sourceChoice) ? sourceChoice : available[0]
   const sourceText=sourceTexts[source].slice(0,sourceLimit)
-
-  function retryFace() {
-    setFaceStatus('loading')
-    setFaceAttempt(value=>value+1)
-  }
 
   useEffect(()=>{
     if (!face) { setFacePreview(''); return }
@@ -173,6 +170,7 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     setBusy(true)
     try {
       const body={ script:sourceText,focus:draft.focus,direction:draft.direction,faceMode:draft.faceMode,
+        ...(draft.faceMode==='default' ? { facePreset:draft.facePreset || 'portrait' } : {}),
         ...(draft.faceMode==='custom' ? { face:await readFile(face) } : {}) }
       const response=await fetch('/api/workbench?cover=1',{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
@@ -267,30 +265,51 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
         </select></label>
         <fieldset className="cover-face">
           <legend>人物参考</legend>
-          <div className="cover-face-options">
-            {[[ 'default','当前形象' ],['custom','上传参考照'],['none','不使用人物']].map(([value,label])=><label key={value}>
-              <input name="face-mode" type="radio" value={value} checked={draft.faceMode===value} onChange={()=>updateDraft('faceMode',value)} disabled={busy}/>{label}
-            </label>)}
+          <div className="cover-face-presets" role="radiogroup" aria-label="内置人物参考图">
+            {presetFaces.map(preset => {
+              const active = draft.faceMode === 'default' && (draft.facePreset || 'portrait') === preset.id
+              return <button key={preset.id} type="button" className={'cover-preset-card' + (active ? ' is-active' : '')}
+                aria-pressed={active} disabled={busy}
+                onClick={() => {
+                  const next = { ...draft, faceMode: 'default', facePreset: preset.id }
+                  setDraft(next)
+                  saveDraft(projectId, { draft: next, results })
+                }}>
+                <span className={'cover-preset-thumb' + (preset.contain ? ' is-contain' : '')}>
+                  <img src={preset.src} alt={preset.label}/>
+                  {active && <span className="cover-preset-check"><Check size={12}/></span>}
+                </span>
+                <strong>{preset.label}</strong>
+              </button>
+            })}
           </div>
-          {draft.faceMode==='default' && <div className="cover-reference cover-reference-card">
-            <div className="cover-reference-photo">
-              {faceStatus!=='ready' && <UserRound size={25} aria-hidden="true"/>}
-              {faceStatus!=='failed' && <img src={faceAttempt ? coverFaceUrl+'&retry='+faceAttempt : coverFaceUrl} alt="当前形象的真实参考照" onLoad={()=>setFaceStatus('ready')} onError={()=>setFaceStatus('failed')}/>}
-            </div>
-            <div><strong>团队当前形象</strong><small>{faceStatus==='failed'?'参考照暂不可用，可上传同一个人的照片。':faceStatus==='loading'?'正在读取参考照…':'这张照片会作为生成时的人物参考。'}</small></div>
-            {faceStatus==='failed' && <Button type="button" size="sm" variant="outline" onClick={retryFace}>重试</Button>}
-          </div>}
-          {draft.faceMode==='custom' && <div className="cover-reference">
-            <input ref={input} type="file" accept="image/jpeg,image/png,image/webp" tabIndex={-1} className="sr-only" aria-label="人脸参考图文件" onChange={event=>{changeFile(event.target.files[0]||null);event.target.value=''}}/>
-            {facePreview && <img src={facePreview} alt="本次人脸参考"/>}
-            <Button type="button" size="sm" variant="outline" onClick={()=>input.current?.click()} disabled={busy}><ImagePlus size={15}/>{face?'换一张图':'选择参考图'}</Button>
-            {face && <Button type="button" variant="ghost" size="icon-sm" aria-label="清除参考图" onClick={()=>changeFile(null)} disabled={busy}><X size={15}/></Button>}
-            {!face && <small>JPG、PNG 或 WebP，2 MB 以内</small>}
+          <div className="cover-face-extra">
+            <input ref={input} type="file" accept="image/jpeg,image/png,image/webp" tabIndex={-1} className="sr-only" aria-label="人脸参考图文件" onChange={event => {
+              const file = event.target.files[0] || null
+              event.target.value = ''
+              if (file) {
+                changeFile(file)
+                updateDraft('faceMode', 'custom')
+              }
+            }}/>
+            <Button type="button" size="sm" variant={draft.faceMode === 'custom' ? 'default' : 'outline'} disabled={busy}
+              onClick={() => input.current?.click()}>
+              <ImagePlus size={14}/>{draft.faceMode === 'custom' && face ? '更换上传图' : '上传'}
+            </Button>
+            <Button type="button" size="sm" variant={draft.faceMode === 'none' ? 'default' : 'outline'} disabled={busy}
+              onClick={() => updateDraft('faceMode', 'none')}>
+              不使用参考
+            </Button>
+          </div>
+          {draft.faceMode === 'custom' && facePreview && <div className="cover-reference cover-reference-card">
+            <div className="cover-reference-photo"><img src={facePreview} alt="本次上传的人脸参考"/></div>
+            <div><strong>已上传参考图</strong><small>{face?.name || '将作为本次生成的人物参考'}</small></div>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="清除参考图" onClick={() => { changeFile(null); updateDraft('faceMode', 'default') }} disabled={busy}><X size={15}/></Button>
           </div>}
         </fieldset>
         {problem && <p className="form-error" role="alert">{problem}</p>}
         <div className="cover-submit">
-          <Button type="submit" disabled={busy || sourceText.trim().length<20 || draft.faceMode==='custom'&&!face || draft.faceMode==='default'&&faceStatus==='failed'}>
+          <Button type="submit" disabled={busy || sourceText.trim().length<20 || (draft.faceMode==='custom' && !face)}>
             {busy?<LoaderCircle className="cover-spinning" size={16}/>:<WandSparkles size={16}/>}
             {busy?'生成中…':results.length?'再生成一版':'生成封面与文案'}
           </Button>
