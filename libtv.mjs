@@ -89,7 +89,7 @@ export async function renderCoverWithLibtv(prompt, face) {
   try {
     const projectUuid = await ensureCoverCanvas()
     const tag = randomUUID().slice(0, 8)
-    const model = process.env.LIBTV_IMAGE_MODEL?.trim() || 'LibNano Pro'
+    const model = process.env.LIBTV_IMAGE_MODEL?.trim() || 'Lib Image 2.6 Pro'
     let faceNodeName = ''
 
     if (face?.bytes?.length) {
@@ -112,7 +112,8 @@ export async function renderCoverWithLibtv(prompt, face) {
       '--prompt', finalPrompt,
       '--set', `model=${model}`,
       '--set', 'ratio=3:4',
-      '--set', 'quality=2K',
+      '--set', 'quality=high',
+      '--set', 'resolution=2K',
       ...(faceNodeName ? ['--left', faceNodeName] : []),
       '--run',
     ]
