@@ -288,6 +288,7 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
         <div className="cover-panel-title">
           <h2>封面与文案</h2>
           <span className="cover-skill-badge">内置 · 黄白封面 Skill</span>
+          <span className="cover-skill-badge">生图 · LibTV CLI</span>
         </div>
       </div>
       <form className="cover-form" onSubmit={generate}>
@@ -488,7 +489,7 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
       </form>
     </Card>
     <Card className="panel cover-panel">
-      <div className="panel-head"><div><h2>生成结果</h2>{result?.style && <p>{result.style}</p>}</div>
+      <div className="panel-head"><div><h2>生成结果</h2>{(result?.style || result?.engine) && <p>{[result.style, result.engine].filter(Boolean).join(' · ')}</p>}</div>
         {result && <div className="tabs"><button type="button" className={view==='image'?'active':''} aria-pressed={view==='image'} onClick={()=>setView('image')}>封面</button><button type="button" className={view==='copy'?'active':''} aria-pressed={view==='copy'} onClick={()=>setView('copy')}>文案</button></div>}
       </div>
       {results.length>1 && <div className="cover-versions">{results.map((item,index)=><Button key={item.id} size="sm" disabled={saving} variant={result.id===item.id?'secondary':'ghost'} onClick={()=>{setSelected(item.id);setFeedback('');setView(item.imageUrl?'image':'copy')}}>第 {results.length-index} 个结果</Button>)}</div>}
@@ -496,10 +497,15 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
         {result.warning && <p className="cover-warning" role="status">{result.warning}</p>}
         {view==='image' ? result.imageUrl ? <>
           <div className="cover-preview"><img src={result.imageUrl} alt="生成的封面" referrerPolicy="no-referrer"/></div>
-          <Button asChild size="sm" variant="outline">{result.imageUrl.startsWith('/')?
-            <a href={result.imageUrl} download={(project?.name||'短视频')+'-封面.'+result.imageUrl.split('.').at(-1)}><Download size={15}/> 下载原图</a>:
-            <a href={result.imageUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 打开原图</a>}
-          </Button>
+          <div style={{ display:'flex', gap:'8px', flexWrap:'wrap' }}>
+            <Button asChild size="sm" variant="outline">{result.imageUrl.startsWith('/')?
+              <a href={result.imageUrl} download={(project?.name||'短视频')+'-封面.'+result.imageUrl.split('.').at(-1)}><Download size={15}/> 下载原图</a>:
+              <a href={result.imageUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 打开原图</a>}
+            </Button>
+            {result.canvasUrl && <Button asChild size="sm" variant="outline">
+              <a href={result.canvasUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 在 LibTV 画布中打开</a>
+            </Button>}
+          </div>
         </> : <div className="cover-empty"><ImageIcon size={24}/><p>本次没有返回封面图。</p></div> : <>
           {result.titles?.length>0 && <section className="cover-copy"><h3>标题候选</h3>
             {result.titles.map((title,index)=><div key={index}><p>{title}</p><Button size="xs" variant="ghost" onClick={()=>copy(title)} aria-label={'复制标题 '+(index+1)}><Copy size={13}/>复制</Button></div>)}

@@ -9,6 +9,7 @@ import { get, put } from '@vercel/blob'
 import { generateImage } from 'ai'
 import { cloud, directory, fail, storagePrefix } from './storage.mjs'
 import { completeWorkbenchText, resolveGeminiFallback } from './content-sources.mjs'
+import { renderCoverWithLibtv } from './libtv.mjs'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const bundledSkillDir = join(rootDir, 'skills', 'huangbai-cover')
@@ -281,18 +282,35 @@ async function renderCover(prompt, face, actorId = '') {
     if (!response.ok) fail('生图服务暂未返回图片', 502)
     const result = await response.json()
     const base64 = result.data?.[0]?.b64_json
-    return base64 ? 'data:image/png;base64,' + base64 : ''
+    return { imageDataUrl: base64 ? 'data:image/png;base64,' + base64 : '', canvasUrl: '', engine: model }
+  }
+
+  let libtvNotice = ''
+  if (!cloud) {
+    try {
+      const libtv = await renderCoverWithLibtv(prompt, face)
+      if (libtv.imageDataUrl) return libtv
+      if (libtv.reason) libtvNotice = libtv.reason
+    } catch (error) {
+      console.error('LibTV cover image failed', error.message)
+      libtvNotice = error.message || 'LibTV CLI 生图失败'
+    }
   }
 
   const geminiImage = await renderCoverWithGemini(prompt, face, actorId)
-  if (geminiImage) return geminiImage
+  if (geminiImage) return { imageDataUrl: geminiImage, canvasUrl: '', engine: 'Gemini Image' }
 
   const result = await generateImage({
     model: 'openai/gpt-image-2', prompt: face ? { text: prompt, images: [face.bytes] } : prompt,
     size: '1152x1536', n: 1, maxRetries: 0, providerOptions: { openai: { quality: 'low' } },
     abortSignal: AbortSignal.timeout(190000),
   })
-  return result.image ? 'data:' + result.image.mediaType + ';base64,' + result.image.base64 : ''
+  return {
+    imageDataUrl: result.image ? 'data:' + result.image.mediaType + ';base64,' + result.image.base64 : '',
+    canvasUrl: '',
+    engine: 'AI Gateway',
+    notice: libtvNotice,
+  }
 }
 
 export async function generateCover(input, actorId = '') {
@@ -310,7 +328,7 @@ export async function generateCover(input, actorId = '') {
   catch (error) {
     if (error.status) throw error
     console.error('Cover copy provider', error.name, error.statusCode, error.type)
-    if (error.statusCode === 403 && /credit card/i.test(error.message)) fail('AI 生图需要先配置 Gemini API Key 或生图服务。可以先使用上传图片排版。', 503)
+    if (error.statusCode === 403 && /credit card/i.test(error.message)) fail('AI 生图需要先登录 LibTV CLI 或配置 Gemini API Key。可以先使用上传图片排版。', 503)
     if (error.statusCode === 402) fail('生图账户额度不足，请联系工作台管理员', 503)
     if (error.statusCode === 403) fail('当前生图服务权限不足，请检查 API 配置', 503)
     fail('暂时无法生成封面简报，请稍后重试', 502)
@@ -319,21 +337,30 @@ export async function generateCover(input, actorId = '') {
   const style = styleMeta[0]
   const prompt = await buildSkillCoverPrompt(brief, styleMeta, face, creative, direction)
   let imageUrl = ''
+  let canvasUrl = ''
+  let engine = ''
+  let notice = ''
   try {
-    imageUrl = await publishImage(await renderCover(prompt, face, actorId))
+    const rendered = await renderCover(prompt, face, actorId)
+    imageUrl = await publishImage(rendered.imageDataUrl)
+    canvasUrl = rendered.canvasUrl || ''
+    engine = rendered.engine || ''
+    notice = rendered.notice || ''
   } catch (error) {
     console.error('Cover image provider', error.name, error.statusCode, error.type, error.message)
   }
   return {
     id: randomUUID(),
     imageUrl,
+    canvasUrl,
+    engine,
     coverTitle: brief.coverTitle,
     subtitle: brief.subtitle,
     titles: brief.titles,
     post: brief.post,
     style,
     skill: '黄白封面 Skill',
-    warning: imageUrl ? '' : '封面图片暂未生成，文案已保留。',
+    warning: imageUrl ? '' : (notice ? `封面图片暂未生成（${notice}），文案已保留。` : '封面图片暂未生成，文案已保留。'),
   }
 }
 
