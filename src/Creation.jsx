@@ -284,7 +284,12 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
 
   return <div className="cover-workspace">
     <Card className="panel cover-panel">
-      <div className="panel-head"><div><h2>封面与文案</h2></div></div>
+      <div className="panel-head">
+        <div className="cover-panel-title">
+          <h2>封面与文案</h2>
+          <span className="cover-skill-badge">内置 · 黄白封面 Skill</span>
+        </div>
+      </div>
       <form className="cover-form" onSubmit={generate}>
         <label>关联项目<select value={projectId} onChange={event=>switchProject(event.target.value)} disabled={busy||saving}>
           <option value={generalKey}>暂不关联</option>{projects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}

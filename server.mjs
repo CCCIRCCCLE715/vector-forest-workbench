@@ -227,7 +227,7 @@ export async function api(request, response) {
     if (query.has('cover')) {
       actor = await currentAccount(request)
       activityAction = 'cover.generate'
-      return await success(await generateCover(await bodyJson(request,3*1024*1024)))
+      return await success(await generateCover(await bodyJson(request,3*1024*1024), actor.id))
     }
     const body = await bodyJson(request, 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {

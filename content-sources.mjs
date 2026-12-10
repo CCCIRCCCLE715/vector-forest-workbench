@@ -193,7 +193,7 @@ async function completeWithProvider({ key, base, model, system, prompt, maxOutpu
   return textValue(result?.choices?.[0]?.message?.content, 18000)
 }
 
-async function resolveGeminiFallback(actorId) {
+export async function resolveGeminiFallback(actorId) {
   let apiKey = process.env.GEMINI_API_KEY?.trim() || ''
   let model = process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite'
   let baseUrl = 'https://generativelanguage.googleapis.com/v1beta'

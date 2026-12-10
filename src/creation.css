@@ -1,5 +1,7 @@
 .topic-library iframe { display:block; width:100%; min-height:580px; height:calc(100dvh - 211px); border:0; border-top:1px solid var(--border); border-radius:0 0 var(--radius) var(--radius); }
 .cover-workspace { display:grid; grid-template-columns:minmax(300px,0.85fr) minmax(0,1.15fr); gap:14px; align-items:start; }
+.cover-panel-title { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.cover-skill-badge { font-size:11px; font-weight:560; padding:2px 8px; border-radius:999px; background:var(--muted); color:var(--muted-foreground); border:1px solid var(--border); }
 .cover-form,.cover-result { padding:0 18px 18px; display:grid; gap:13px; }
 .cover-form > label,.cover-document > label,.cover-source > label { display:grid; gap:5px; font-size:13px; font-weight:610; }
 .cover-form > label small { font-size:11px; color:var(--muted-foreground); font-weight:400; }

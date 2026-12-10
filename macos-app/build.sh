@@ -67,8 +67,11 @@ if [ "$STANDALONE" = "--standalone" ]; then
   BIN_RES="$APP_BUNDLE/Contents/Resources/bin"
   mkdir -p "$APP_RES/src" "$BIN_RES"
 
-  # Frontend dist + backend ESM modules
+  # Frontend dist + backend ESM modules + built-in skills
   cp -R "$PROJECT_DIR/dist" "$APP_RES/dist"
+  if [ -d "$PROJECT_DIR/skills" ]; then
+    cp -R "$PROJECT_DIR/skills" "$APP_RES/skills"
+  fi
   cp "$PROJECT_DIR/package.json" "$APP_RES/package.json"
   cp "$PROJECT_DIR/"*.mjs "$APP_RES/"
   cp "$PROJECT_DIR/src/model.js" "$PROJECT_DIR/src/studio-model.js" "$PROJECT_DIR/src/topic-week.js" "$APP_RES/src/"
