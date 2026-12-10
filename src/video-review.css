@@ -151,7 +151,12 @@
 .footage-inline-edit { display:grid; gap:8px; padding:10px 0; }
 .footage-inline-edit textarea { width:100%; min-height:66px; resize:vertical; padding:8px 10px; border:1px solid var(--footage-accent); border-radius:7px; background:var(--background); color:var(--footage-ink); font-size:13px; line-height:1.6; }
 .footage-inline-edit-actions { display:flex; justify-content:flex-end; gap:6px; }
+.footage-comment.is-resolved { opacity:0.6; }
 .footage-comment.is-resolved p { color:var(--muted-foreground); }
+.footage-resolved-section { margin-top:6px; padding-top:10px; border-top:1px dashed var(--border); }
+.footage-resolved-heading { display:flex; align-items:center; justify-content:space-between; padding:6px 10px; margin-bottom:2px; border-radius:7px; background:var(--muted); color:var(--muted-foreground); font-size:11.5px; font-weight:580; }
+.footage-resolved-heading > span { display:inline-flex; align-items:center; gap:5px; }
+.footage-resolved-heading small { font-size:11px; font-weight:450; font-variant-numeric:tabular-nums; }
 .footage-comment footer { justify-content:start; font-size:10px; gap:10px; }
 .review-comment-status { display:flex; align-items:center; gap:2px; padding:3px; margin-left:auto; border-radius:6px; background:var(--muted); }
 .review-comment-status button { display:flex; align-items:center; justify-content:center; gap:3px; min-height:26px; padding:0 7px; border-radius:4px; color:var(--muted-foreground); font-size:10px; }

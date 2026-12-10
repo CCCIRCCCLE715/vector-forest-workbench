@@ -365,9 +365,32 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
   },[])
 
   const items=[...(comments?.items||[])].sort((a,b)=>a.time-b.time || a.createdAt.localeCompare(b.createdAt))
-  const complete=items.filter(item=>item.resolved).length
-  const shown=items.filter(item=>filter==='all' || (filter==='resolved')===item.resolved)
+  const openItems=items.filter(item=>!item.resolved)
+  const resolvedItems=items.filter(item=>item.resolved)
+  const complete=resolvedItems.length
+  const shown=filter==='all' ? items : filter==='open' ? openItems : resolvedItems
   const version=(stage.videos||[]).findIndex(item=>item.id===video.id)+1
+
+  const renderComment = item => <article className={'footage-comment'+(item.resolved?' is-resolved':'')} key={item.id}>
+    <div><span className="topic-avatar" title={item.author}>{item.author.slice(-2)}</span>{item.author.length > 2 && <strong>{item.author}</strong>}<div className="footage-comment-time"><button className="review-seek" aria-label={'跳转到 '+timecode(item.time)} onClick={()=>seek(item.time)}>跳转</button><span className="footage-time">{timecode(item.time)}</span></div></div>
+    {editing?.id === item.id ? <div className="footage-inline-edit">
+      <textarea ref={editBox} value={editText} maxLength={4000} rows={2} aria-label="编辑修改意见"
+        onChange={event=>setEditText(event.target.value)}
+        onKeyDown={event=>{
+          if (isPlainEnter(event)) { event.preventDefault(); saveEdit() }
+          else if (event.key === 'Escape') { event.preventDefault(); setEditing(null); setEditText('') }
+        }}/>
+      <div className="footage-inline-edit-actions">
+        <Button size="sm" type="button" variant="ghost" disabled={busy} onClick={()=>{setEditing(null);setEditText('')}}>取消</Button>
+        <Button size="sm" type="button" disabled={busy||!editText.trim()||!comments} onClick={saveEdit}><Check size={14}/>{busy?'正在保存…':'保存'}</Button>
+      </div>
+    </div> : <p>{item.text}</p>}
+    <footer>
+      <button disabled={busy} onClick={()=>edit(item)}>编辑</button>
+      <button disabled={busy} onClick={()=>{ if(confirm('删除这条批注？')) { if (editing?.id === item.id) { setEditing(null); setEditText('') } update({ operation:'delete',id:item.id }) } }}>删除</button>
+      <div className="review-comment-status" role="group" aria-label="修改状态"><button disabled={busy} aria-pressed={!item.resolved} onClick={()=>{if(item.resolved) update({ operation:'status',id:item.id,resolved:false })}}>待修改</button><button disabled={busy} aria-pressed={item.resolved} onClick={()=>{if(!item.resolved) update({ operation:'status',id:item.id,resolved:true })}}><Check size={12}/>已修改</button></div>
+    </footer>
+  </article>
 
   function download() {
     const csv=cell=>'"'+String(cell).replaceAll('"','""').replace(/^[=+@-]/,"'$&")+'"'
@@ -440,26 +463,13 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
         <div className="footage-comment-list" aria-live="polite">
           {!comments ? <div className="footage-empty">{problem?'暂时无法读取批注':'正在读取批注…'}{problem&&<Button size="sm" variant="outline" onClick={()=>refreshComments()}>重试</Button>}</div>
             : shown.length===0 ? <div className="footage-empty"><MessageSquare size={25}/><strong>{items.length?'此状态暂无批注':'停在这里，说说怎么改'}</strong>{!items.length&&<span>播放到需要修改的位置，在下方写下意见。</span>}</div>
-            : shown.map(item=><article className={'footage-comment'+(item.resolved?' is-resolved':'')} key={item.id}>
-              <div><span className="topic-avatar" title={item.author}>{item.author.slice(-2)}</span>{item.author.length > 2 && <strong>{item.author}</strong>}<div className="footage-comment-time"><button className="review-seek" aria-label={'跳转到 '+timecode(item.time)} onClick={()=>seek(item.time)}>跳转</button><span className="footage-time">{timecode(item.time)}</span></div></div>
-              {editing?.id === item.id ? <div className="footage-inline-edit">
-                <textarea ref={editBox} value={editText} maxLength={4000} rows={2} aria-label="编辑修改意见"
-                  onChange={event=>setEditText(event.target.value)}
-                  onKeyDown={event=>{
-                    if (isPlainEnter(event)) { event.preventDefault(); saveEdit() }
-                    else if (event.key === 'Escape') { event.preventDefault(); setEditing(null); setEditText('') }
-                  }}/>
-                <div className="footage-inline-edit-actions">
-                  <Button size="sm" type="button" variant="ghost" disabled={busy} onClick={()=>{setEditing(null);setEditText('')}}>取消</Button>
-                  <Button size="sm" type="button" disabled={busy||!editText.trim()||!comments} onClick={saveEdit}><Check size={14}/>{busy?'正在保存…':'保存'}</Button>
-                </div>
-              </div> : <p>{item.text}</p>}
-              <footer>
-                <button disabled={busy} onClick={()=>edit(item)}>编辑</button>
-                <button disabled={busy} onClick={()=>{ if(confirm('删除这条批注？')) { if (editing?.id === item.id) { setEditing(null); setEditText('') } update({ operation:'delete',id:item.id }) } }}>删除</button>
-                <div className="review-comment-status" role="group" aria-label="修改状态"><button disabled={busy} aria-pressed={!item.resolved} onClick={()=>{if(item.resolved) update({ operation:'status',id:item.id,resolved:false })}}>待修改</button><button disabled={busy} aria-pressed={item.resolved} onClick={()=>{if(!item.resolved) update({ operation:'status',id:item.id,resolved:true })}}><Check size={12}/>已修改</button></div>
-              </footer>
-            </article>)}
+            : filter==='all' ? <>
+              {openItems.map(renderComment)}
+              {resolvedItems.length > 0 && <section className="footage-resolved-section" aria-label="已修改">
+                <div className="footage-resolved-heading"><span><Check size={12}/>已修改</span><small>{resolvedItems.length} 条</small></div>
+                {resolvedItems.map(renderComment)}
+              </section>}
+            </> : shown.map(renderComment)}
         </div>
         <form className="footage-composer" onSubmit={event=>{event.preventDefault();add()}}>
           <div className="footage-composer-head"><strong>写修改意见</strong>
