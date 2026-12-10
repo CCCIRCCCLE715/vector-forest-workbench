@@ -4,7 +4,7 @@ import { Button } from './components/ui/button.jsx'
 import './agent.css'
 
 const providerMeta = {
-  gemini: { label: 'Gemini 云端 API', defaultModel: 'gemini-3.5-flash-lite', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: '填写 Google AI Studio / Gemini API Key' },
+  gemini: { label: 'Gemini 云端 API', defaultModel: 'gemini-3.6-flash', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: '填写 Google AI Studio / Gemini API Key' },
   openai: { label: 'OpenAI / Codex 兼容', defaultModel: 'gpt-4.1', defaultUrl: 'https://api.openai.com/v1', keyHint: '填写 OpenAI 或兼容接口 API Key' },
   'cloud-agent': { label: '云端 Agent / 云端电脑', defaultModel: '', defaultUrl: 'https://your-cloud-agent.example.com/run', keyHint: '可选：Bearer 鉴权 Token' },
 }

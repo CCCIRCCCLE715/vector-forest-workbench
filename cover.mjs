@@ -228,7 +228,7 @@ async function renderCoverWithGemini(prompt, face, actorId) {
   const gemini = await resolveGeminiFallback(actorId)
   if (!gemini) return ''
   const preferred = process.env.WORKBENCH_GEMINI_IMAGE_MODEL?.trim()
-  const candidates = [...new Set([preferred, 'gemini-3.1-flash-image', 'gemini-2.5-flash-image'].filter(Boolean))]
+  const candidates = [...new Set([preferred, 'gemini-3-pro-image', 'gemini-3.1-flash-image', 'gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'].filter(Boolean))]
   const parts = [
     ...(face ? [{ inlineData: { mimeType: face.type, data: face.bytes.toString('base64') } }] : []),
     { text: prompt },

@@ -195,7 +195,7 @@ async function completeWithProvider({ key, base, model, system, prompt, maxOutpu
 
 export async function resolveGeminiFallback(actorId) {
   let apiKey = process.env.GEMINI_API_KEY?.trim() || ''
-  let model = process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite'
+  let model = process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.6-flash'
   let baseUrl = 'https://generativelanguage.googleapis.com/v1beta'
   try {
     const loaded = await readJson('agents.json', () => ({ users: {} }))

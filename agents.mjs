@@ -22,7 +22,7 @@ function defaultAgentFor() {
     id: 'gemini-default',
     name: 'Gemini（默认）',
     provider: 'gemini',
-    model: process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
+    model: process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.6-flash',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     apiKey: '',
     systemPrompt: '你是向量森林视频团队的云端 Personal Agent。回答简洁务实，需要查数据或改排期、写审片意见、收选题时直接调用中台工具。',

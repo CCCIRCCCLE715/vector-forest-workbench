@@ -92,7 +92,7 @@ if [ "$STANDALONE" = "--standalone" ]; then
     const agentsPath = process.argv[1];
     const outPath = process.argv[2];
     let key = process.env.GEMINI_API_KEY || "";
-    let model = process.env.WORKBENCH_GEMINI_MODEL || "gemini-3.5-flash-lite";
+    let model = process.env.WORKBENCH_GEMINI_MODEL || "gemini-3.6-flash";
     if (!key && fs.existsSync(agentsPath)) {
       const data = JSON.parse(fs.readFileSync(agentsPath, "utf8"));
       for (const u of Object.values(data.users || {})) {
