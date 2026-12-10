@@ -410,12 +410,6 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
       {(stage.videos?.length || 0)>1 && <label className="footage-version">版本<select aria-label="审片版本" value={video.id} onChange={event=>{if (onVersionChange) onVersionChange(event.target.value); else location.hash=videoReviewLink(stage.id,event.target.value)}}>
         {stage.videos.map((item,index)=><option key={item.id} value={item.id}>第 {index+1} 版</option>)}
       </select></label>}
-      <Button variant="outline" size="sm" onClick={async()=>{
-        const link=new URL(location.href)
-        link.hash=videoReviewLink(stage.id,video.id)
-        try { await navigator.clipboard.writeText(link.href); setNotice('审片链接已复制') }
-        catch { setNotice('审片链接：'+link.href) }
-      }}><Copy size={15}/>复制审片链接</Button>
     </header>
     {notice && <p className="footage-notice" role="status">{notice}</p>}
     <div className="footage-layout">

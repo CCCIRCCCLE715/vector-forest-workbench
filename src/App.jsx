@@ -23,7 +23,7 @@ const pages = [
   ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
   ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
-  ['review', '审片中台', Clapperboard, '上传作品，和团队一起完成审片。'],
+  ['review', '审片中台', Clapperboard, ''],
   ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
   ['cover', '封面与文案', WandSparkles, '使用项目脚本、飞书文档或自备内容制作封面和文案。'],
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
@@ -398,8 +398,8 @@ function App() {
           <Button onClick={() => editProject()} disabled={!data || !user}><Plus size={17}/> 新建项目</Button>
         </div>
       </div>
-      <main className="content">
-        <header className="page-heading"><h1>{activePage[1]}</h1><p>{activePage[3]}</p></header>
+      <main className={'content' + (page === 'review' ? ' is-review-page' : '')}>
+        <header className="page-heading"><h1>{activePage[1]}</h1>{activePage[3] && <p>{activePage[3]}</p>}</header>
         {user === null ? <Card className="panel account-welcome"><h2>登录后开始协作</h2><p>你的选题、修改意见和操作记录会自动保留姓名与账号。</p><Button onClick={openAccount}>登录账号</Button></Card>
         : data ? (page==='studio' ? <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
           stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={key => { location.hash = '#studio/' + selectedStudio.id + '/' + key }}
