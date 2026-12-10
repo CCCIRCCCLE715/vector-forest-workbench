@@ -119,8 +119,12 @@ async function readPublicDocument(link) {
 async function readLocalDocument(link) {
   let payload
   try {
+    const env = {
+      ...process.env,
+      PATH: [process.env.HOME ? `${process.env.HOME}/.local/bin` : '', '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH || ''].filter(Boolean).join(':'),
+    }
     const { stdout } = await runFile('lark-cli', ['docs', '+fetch', '--doc', link.sourceUrl, '--as', 'user', '--doc-format', 'markdown'], {
-      encoding: 'utf8', timeout: 12000, maxBuffer: 2 * 1024 * 1024, windowsHide: true,
+      encoding: 'utf8', timeout: 15000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, env,
     })
     payload = JSON.parse(stdout)
   } catch (error) {
