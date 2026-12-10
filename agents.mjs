@@ -622,8 +622,16 @@ export async function testAgentConnection(actor, id) {
       headers: { Authorization: 'Bearer ' + apiKey },
       signal: AbortSignal.timeout(12000),
     })
-    if (!response.ok) fail(`接口返回 ${response.status}，请核对地址与 Key`, 502)
-    return { ok: true, detail: `接口连通正常（${agent.model}）` }
+    const payload = await response.json().catch(() => ({}))
+    if (!response.ok) fail(payload.error?.message || `接口返回 ${response.status}，请核对地址与 Key`, 502)
+    if (Array.isArray(payload.data) && payload.data.length > 0) {
+      const ids = payload.data.map(m => m.id).filter(Boolean)
+      if (!ids.includes(agent.model)) {
+        const suggestions = ids.filter(id => /^(gpt-6|gpt-5|gpt-4\.1|gpt-4o)/.test(id)).slice(0, 4).join(' / ')
+        fail(`Key 连通正常，但模型「${agent.model}」不存在${suggestions ? `，可用例如：${suggestions}` : ''}`, 400)
+      }
+    }
+    return { ok: true, detail: `接口与模型均可用（${agent.model}）` }
   }
   const response = await fetch(agent.baseUrl, {
     method: 'HEAD',
