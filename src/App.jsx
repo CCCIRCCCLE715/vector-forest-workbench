@@ -5,7 +5,7 @@ import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BarChart3, Bell, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Pencil, Plus, Search, Users, WandSparkles, X } from 'lucide-react'
+import { BarChart3, Bell, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Pencil, Plus, Receipt, Search, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
@@ -17,6 +17,7 @@ import { AccountControl, AccountProvider, useAccount } from './Account.jsx'
 import Analytics from './Analytics.jsx'
 import ProjectStudio from './ProjectStudio.jsx'
 import AgentDock from './AgentDock.jsx'
+import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
 
 const pages = [
   ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
@@ -27,6 +28,8 @@ const pages = [
   ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
   ['cover', '封面与文案', WandSparkles, '使用项目脚本、飞书文档或自备内容制作封面和文案。'],
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
+  ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
+  ['attendance', '请假加班', Clock, ''],
 ]
 const statusStyle = { '已排期':'secondary', '已完成':'default', '进行中':'secondary' }
 const statusTone = { '暂定':'warning', '已停滞':'warning', '已取消':'cancelled' }
@@ -334,7 +337,7 @@ function App() {
   const filteredBy = Object.values(filters).some(Boolean)
   const selectedStudio = data?.projects.find(project => project.id === (reviewStageId || studioProjectId)) || projectsForMonth[0] || data?.projects[0]
   const selectedCoverId = reviewStageId === '~' ? '' : reviewStageId || studioProjectId
-  const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover']], ['复盘', ['analytics']]]
+  const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
   function selectProject(id, tab) {
     setStudioProjectId(id)
     location.hash = '#' + tab + (id ? '/' + id : tab === 'cover' ? '/~' : '')
@@ -365,7 +368,7 @@ function App() {
       page === 'studio' && selectedStudio?.name ? `项目「${selectedStudio.name}」` : '',
       page === 'review' && reviewContext?.projectName ? `项目「${reviewContext.projectName}」` : '',
       page === 'review' && reviewContext?.videoName ? `视频「${reviewContext.videoName}」` : '',
-      month && !['studio', 'review', 'topics', 'cover', 'analytics'].includes(page) ? `月份 ${month}` : '',
+      month && !['studio', 'review', 'topics', 'cover', 'analytics', 'expenses', 'attendance'].includes(page) ? `月份 ${month}` : '',
     ].filter(Boolean).join(' · '),
   }
 
@@ -409,7 +412,9 @@ function App() {
         : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}
           workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
           onProjectChange={id => selectProject(id, 'cover')} onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
-        : page==='analytics' ? <Analytics/> : <>
+        : page==='analytics' ? <Analytics/>
+        : page==='expenses' ? <ExpensesWorkspace members={data.members} refreshAuth={refresh}/>
+        : page==='attendance' ? <AttendanceWorkspace members={data.members} refreshAuth={refresh}/> : <>
           <div className="toolbar">
             <div className="select-box month-select"><CalendarDays size={17}/><select aria-label="月度筛选" value={month || ''} onChange={event => setMonth(event.target.value)}><option value="">全部月度</option>{months.map(item => <option key={item} value={item}>{monthLabel(item)}</option>)}</select><ChevronDown size={15}/></div>
             <div className="filter-divider"/>

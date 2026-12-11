@@ -23,6 +23,10 @@ import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
 import { currentAccount, signInAccount, signOutAccount } from './accounts.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
+  addAttendance, addExpense, deleteAttendance, deleteExpense,
+  readTeamOps, sendOpsFile, updateAttendanceStatus, updateExpenseStatus,
+} from './team-ops.mjs'
+import {
   chatWithAgent, clearAgentRuns, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
   testAgentConnection, workbenchToolSpecs,
@@ -193,7 +197,7 @@ export async function api(request, response) {
       await recordActivity(actor, activityAction, activityTarget)
       return json(response, status, value)
     }
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile')))) {
       if (query.has('account')) return json(response, 200, { user: await currentAccount(request, false) })
       if (query.has('agent_tools')) {
         const scoped = resolveScopedToken(request)
@@ -203,6 +207,8 @@ export async function api(request, response) {
       actor = await currentAccount(request)
       if (query.has('agents')) return json(response, 200, await getAgentState(actor))
       if (query.has('activity')) return json(response, 200, await readActivity(query, actor))
+      if (query.has('ops')) return json(response, 200, await readTeamOps())
+      if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) return json(response, 200, await readTopics())
       if (query.has('topicMedia')) {
         const topics = await readTopics()
@@ -245,6 +251,11 @@ export async function api(request, response) {
       actor = await currentAccount(request)
       activityAction = 'cover.generate'
       return await success(await generateCover(await bodyJson(request,3*1024*1024), actor.id, actor))
+    }
+    if (query.has('opsExpense')) {
+      actor = await currentAccount(request)
+      activityAction = 'ops.expense.add'
+      return await success(await addExpense(await bodyJson(request, 15 * 1024 * 1024), actor))
     }
     const body = await bodyJson(request, 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {
@@ -308,6 +319,11 @@ export async function api(request, response) {
       activityTarget = visitTarget(body.input.route)
       return await success({ ok: true })
     }
+    if (body.action === 'ops.expense.status') return await success(await updateExpenseStatus(body.input, actor))
+    if (body.action === 'ops.expense.delete') return await success(await deleteExpense(body.input))
+    if (body.action === 'ops.attendance.add') return await success(await addAttendance(body.input, actor))
+    if (body.action === 'ops.attendance.status') return await success(await updateAttendanceStatus(body.input, actor))
+    if (body.action === 'ops.attendance.delete') return await success(await deleteAttendance(body.input))
     if (body.action === 'topics.add') return await success(await addTopic(body.input, actor))
     if (body.action === 'topics.enrich') return await success(await enrichTopic(body.input))
     if (body.action === 'topics.update') return await success(await updateTopic(body.input, actor))
