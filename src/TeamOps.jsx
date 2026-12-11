@@ -178,34 +178,16 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
     <Card className="panel ops-form-panel">
       <div className="panel-head">
         <div><h2>提交报销</h2><p>支持有发票和无发票两种报销方式</p></div>
+        <Button type="button" size="xs" variant="outline" onClick={() => copyText('all', `企业名称：${COMPANY_NAME}\n纳税人识别号：${TAX_ID}`)}>
+          {copiedKey === 'all' ? <Check size={13}/> : <Copy size={13}/>}
+          {copiedKey === 'all' ? '已复制发票抬头' : '一键复制发票抬头'}
+        </Button>
       </div>
       <form className="ops-form" onSubmit={submitExpense}>
         <div className="tabs ops-mode-tabs" role="tablist" aria-label="报销类型">
           <button type="button" className={mode === 'invoice' ? 'active' : ''} aria-pressed={mode === 'invoice'} onClick={() => { setMode('invoice'); setFile(null); setError('') }}>有发票</button>
           <button type="button" className={mode === 'no-invoice' ? 'active' : ''} aria-pressed={mode === 'no-invoice'} onClick={() => { setMode('no-invoice'); setFile(null); setError('') }}>没发票</button>
         </div>
-
-        {mode === 'no-invoice' && <div className="ops-invoice-box">
-          <div className="ops-invoice-head">
-            <strong>开票抬头信息</strong>
-            <Button type="button" size="xs" variant="outline" onClick={() => copyText('all', `企业名称：${COMPANY_NAME}\n纳税人识别号：${TAX_ID}`)}>
-              {copiedKey === 'all' ? <Check size={12}/> : <Copy size={12}/>}
-              {copiedKey === 'all' ? '已复制全部' : '一键复制全部'}
-            </Button>
-          </div>
-          <div className="ops-invoice-row">
-            <div><span>企业名称</span><strong>{COMPANY_NAME}</strong></div>
-            <button type="button" className="ops-copy-btn" onClick={() => copyText('name', COMPANY_NAME)}>
-              {copiedKey === 'name' ? <Check size={13}/> : <Copy size={13}/>}{copiedKey === 'name' ? '已复制' : '复制'}
-            </button>
-          </div>
-          <div className="ops-invoice-row">
-            <div><span>纳税人识别号</span><strong className="numeric">{TAX_ID}</strong></div>
-            <button type="button" className="ops-copy-btn" onClick={() => copyText('tax', TAX_ID)}>
-              {copiedKey === 'tax' ? <Check size={13}/> : <Copy size={13}/>}{copiedKey === 'tax' ? '已复制' : '复制'}
-            </button>
-          </div>
-        </div>}
 
         <div className="ops-upload-field">
           <span className="ops-label">{mode === 'invoice' ? '上传发票（PDF 或图片）*' : '上传交易截图 *'}</span>
