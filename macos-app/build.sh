@@ -38,8 +38,6 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <true/>
   <key>NSAppTransportSecurity</key>
   <dict>
-    <key>NSAllowsLocalNetworking</key>
-    <true/>
     <key>NSAllowsArbitraryLoads</key>
     <true/>
   </dict>
