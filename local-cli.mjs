@@ -97,13 +97,13 @@ export async function runAntigravityCli({ system = '', prompt, model = '', timeo
   const bin = resolveBin('agy')
   const fullPrompt = system ? `${system}\n\n---\n\n${prompt}` : prompt
   const args = [
-    '-p', '请严格按以上内容直接回复。',
+    '-p', fullPrompt,
     '--output-format', 'text',
     '--mode', 'plan',
     '--disable-slash-commands',
     ...(model && model !== 'default' ? ['--model', model] : []),
   ]
-  const { stdout } = await spawnWithStdin(bin, args, fullPrompt, { timeout })
+  const { stdout } = await spawnWithStdin(bin, args, '', { timeout })
   const text = stdout.trim()
   if (!text) throw new Error('Antigravity CLI 未返回正文')
   return text

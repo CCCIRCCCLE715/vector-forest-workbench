@@ -601,8 +601,28 @@ async function runCloudAgent({ agent, message, history, context, actor, origin }
   }
 }
 
-async function runLocalCliAgent({ agent, message, history, context, actor }) {
-  const system = buildSystemInstruction(agent, context, actor)
+async function buildWorkbenchSnapshot(loadData) {
+  try {
+    const [{ data }, topics] = await Promise.all([loadData(), readTopics()])
+    const memberName = id => data.members.find(m => m.id === id)?.name || '待分配'
+    const projects = (data.projects || []).slice(0, 20).map(p => ({
+      name: p.name, month: p.month, category: p.category, status: p.status, owner: memberName(p.ownerId),
+      stages: (data.stages || []).filter(s => s.projectId === p.id).map(s => `${s.kind}:${s.status}(视频${s.videos?.length || 0}版)`),
+    }))
+    const recentTopics = (topics.items || []).filter(t => !t.deletedAt).slice(0, 20).map(t => ({
+      title: t.title, kind: t.kind === 'topic' ? '选题' : '参考视频', platform: t.platform,
+      author: t.author, likes: t.likes, url: t.url,
+      reasons: (t.recommendations || []).map(r => `${r.author}:${r.reason}`).slice(0, 2),
+    }))
+    return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n选题中台（共 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
+  } catch {
+    return ''
+  }
+}
+
+async function runLocalCliAgent({ agent, message, history, context, actor, loadData }) {
+  const snapshot = await buildWorkbenchSnapshot(loadData)
+  const system = buildSystemInstruction(agent, context, actor) + snapshot
   const transcript = history.slice(-6).flatMap(item => [
     `用户：${item.prompt}`,
     ...(item.reply ? [`助手：${item.reply}`] : []),
@@ -679,7 +699,7 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   const toolRunner = (name, args) => executeWorkbenchTool(name, args, { actor, loadData, mutateData })
   let outcome
   if (['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(agent.provider)) {
-    outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor })
+    outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor, loadData })
   } else if (agent.provider === 'gemini') {
     outcome = await runGeminiAgent({ agent, message, history, context: input.context, actor, toolRunner })
   } else if (agent.provider === 'openai') {
