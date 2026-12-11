@@ -40,6 +40,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <dict>
     <key>NSAllowsLocalNetworking</key>
     <true/>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
   </dict>
   <key>WorkbenchProjectDir</key>
   <string>${PROJECT_DIR}</string>
