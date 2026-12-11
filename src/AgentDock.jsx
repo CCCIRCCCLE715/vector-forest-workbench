@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Bot, Check, Cloud, KeyRound, Plug, Plus, RefreshCw, Send, Settings2, Sparkles, Trash2, Wrench, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import { callNativeCli, hasNativeCliBridge } from './local-cli-bridge.js'
 import './agent.css'
 
 const providerMeta = {
@@ -77,7 +78,34 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
     setProblem('')
     if (typeof presetText !== 'string') setInput('')
     try {
-      const run = await request('agent.chat', { agentId: currentAgent.id, message, context })
+      const isLocalCli = providerMeta[currentAgent.provider]?.localCli
+      let run
+      if (isLocalCli && hasNativeCliBridge()) {
+        const [wb, tp] = await Promise.all([
+          fetch('/api/workbench').then(r => r.ok ? r.json() : null).catch(() => null),
+          fetch('/api/workbench?topics=1').then(r => r.ok ? r.json() : null).catch(() => null),
+        ])
+        const projects = (wb?.projects || []).slice(0, 20).map(p => ({ name: p.name, month: p.month, status: p.status, category: p.category }))
+        const topics = (tp?.items || []).filter(t => !t.deletedAt).slice(0, 20).map(t => ({ title: t.title, kind: t.kind === 'topic' ? '选题' : '参考视频', platform: t.platform, author: t.author, likes: t.likes }))
+        const system = [
+          currentAgent.systemPrompt || '你是向量森林视频团队的 Personal Agent，回答简洁务实。',
+          context?.summary ? `当前页面上下文：${context.summary}` : '',
+          `当前工作台实时数据：项目(${projects.length})=${JSON.stringify(projects)}；选题中台(${topics.length})=${JSON.stringify(topics)}`,
+        ].filter(Boolean).join('\n')
+        const recent = runs.slice(-6).flatMap(item => [`用户：${item.prompt}`, ...(item.reply ? [`助手：${item.reply}`] : [])])
+        const prompt = [...recent, `用户：${message}`].join('\n\n')
+        const res = await callNativeCli({ op: 'chat', provider: currentAgent.provider, system, prompt, model: currentAgent.model || 'default' })
+        run = await request('agent.recordRun', {
+          agentId: currentAgent.id,
+          agentName: currentAgent.name,
+          provider: currentAgent.provider,
+          prompt: message,
+          reply: res.reply,
+          contextSummary: context?.summary || '',
+        })
+      } else {
+        run = await request('agent.chat', { agentId: currentAgent.id, message, context })
+      }
       setState(prev => prev ? { ...prev, runs: [...(prev.runs || []), run] } : prev)
       if (run.dataChanged) await onDataChanged?.()
     } catch (error) {
@@ -123,8 +151,14 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
     setProblem('')
     setTestNotice('')
     try {
-      const result = await request('agent.test', { id })
-      setTestNotice(result.detail || '连接正常')
+      const target = agents.find(item => item.id === id)
+      if (target && providerMeta[target.provider]?.localCli && hasNativeCliBridge()) {
+        const res = await callNativeCli({ op: 'check', provider: target.provider })
+        setTestNotice(res.detail || '本机 CLI 已就绪')
+      } else {
+        const result = await request('agent.test', { id })
+        setTestNotice(result.detail || '连接正常')
+      }
     } catch (error) {
       setProblem(error.message)
     } finally {

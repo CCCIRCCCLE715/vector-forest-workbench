@@ -728,3 +728,30 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   await saveRun
   return record
 }
+
+export async function recordLocalAgentRun(actor, input) {
+  const prompt = clean(input?.prompt, 4000)
+  const reply = clean(input?.reply, 12000)
+  if (!prompt || !reply) fail('缺少对话内容')
+  const record = {
+    id: randomUUID(),
+    agentId: clean(input.agentId, 72) || 'local-cli',
+    agentName: clean(input.agentName, 60) || '本机 CLI',
+    provider: clean(input.provider, 30) || 'codex-cli',
+    prompt,
+    contextSummary: clean(input.contextSummary, 200),
+    reply,
+    toolCalls: [],
+    dataChanged: false,
+    createdAt: new Date().toISOString(),
+  }
+  const saveRun = queue.then(async () => {
+    const { data, etag, items } = await readUserRuns(actor.id, true)
+    items.push(record)
+    data.users[actor.id] = items.slice(-60)
+    await writeJson(runsPath, data, etag)
+  })
+  queue = saveRun.catch(() => {})
+  await saveRun
+  return record
+}

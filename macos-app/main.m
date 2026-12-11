@@ -257,6 +257,7 @@
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     [config.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
     [config.userContentController addScriptMessageHandler:self name:@"notify"];
+    [config.userContentController addScriptMessageHandler:self name:@"localCli"];
     self.webView = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds configuration:config];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.UIDelegate = self;
@@ -321,7 +322,158 @@
     return nil;
 }
 
+- (NSMutableDictionary<NSString *, NSString *> *)localCliEnvironment {
+    NSMutableDictionary<NSString *, NSString *> *env = [NSProcessInfo.processInfo.environment mutableCopy];
+    NSString *home = NSHomeDirectory();
+    NSString *existingPath = env[@"PATH"] ?: @"/usr/bin:/bin";
+    env[@"PATH"] = [NSString stringWithFormat:@"%@/.local/bin:%@/.libtv:/opt/homebrew/bin:/usr/local/bin:%@", home, home, existingPath];
+    env[@"HOME"] = home;
+    if (!env[@"HTTPS_PROXY"] && !env[@"https_proxy"]) {
+        NSTask *sc = [[NSTask alloc] init];
+        sc.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/scutil"];
+        sc.arguments = @[@"--proxy"];
+        NSPipe *outPipe = [NSPipe pipe];
+        sc.standardOutput = outPipe;
+        if ([sc launchAndReturnError:nil]) {
+            [sc waitUntilExit];
+            NSData *outData = [[outPipe fileHandleForReading] readDataToEndOfFile];
+            NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] ?: @"";
+            if ([outStr containsString:@"HTTPSEnable : 1"]) {
+                NSRegularExpression *hostRe = [NSRegularExpression regularExpressionWithPattern:@"HTTPSProxy\\s*:\\s*(\\S+)" options:0 error:nil];
+                NSRegularExpression *portRe = [NSRegularExpression regularExpressionWithPattern:@"HTTPSPort\\s*:\\s*(\\d+)" options:0 error:nil];
+                NSTextCheckingResult *hm = [hostRe firstMatchInString:outStr options:0 range:NSMakeRange(0, outStr.length)];
+                NSTextCheckingResult *pm = [portRe firstMatchInString:outStr options:0 range:NSMakeRange(0, outStr.length)];
+                if (hm && pm) {
+                    NSString *proxy = [NSString stringWithFormat:@"http://%@:%@", [outStr substringWithRange:[hm rangeAtIndex:1]], [outStr substringWithRange:[pm rangeAtIndex:1]]];
+                    env[@"HTTPS_PROXY"] = proxy;
+                    env[@"HTTP_PROXY"] = proxy;
+                }
+            }
+        }
+    }
+    return env;
+}
+
+- (void)resolveLocalCliId:(NSString *)reqId payload:(NSDictionary *)payload {
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSString *b64 = [jsonData base64EncodedStringWithOptions:0] ?: @"";
+    NSString *js = [NSString stringWithFormat:@"window.__workbenchLocalCliResolve && window.__workbenchLocalCliResolve('%@', '%@');", reqId, b64];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.webView evaluateJavaScript:js completionHandler:nil];
+    });
+}
+
+- (void)handleLocalCliMessage:(NSDictionary *)req {
+    NSString *reqId = [req[@"id"] isKindOfClass:[NSString class]] ? req[@"id"] : @"";
+    NSString *op = [req[@"op"] isKindOfClass:[NSString class]] ? req[@"op"] : @"chat";
+    NSString *provider = [req[@"provider"] isKindOfClass:[NSString class]] ? req[@"provider"] : @"codex-cli";
+    NSString *systemText = [req[@"system"] isKindOfClass:[NSString class]] ? req[@"system"] : @"";
+    NSString *promptText = [req[@"prompt"] isKindOfClass:[NSString class]] ? req[@"prompt"] : @"";
+    NSString *model = [req[@"model"] isKindOfClass:[NSString class]] ? req[@"model"] : @"";
+    if (!reqId.length) return;
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *home = NSHomeDirectory();
+        BOOL isAgy = [provider isEqualToString:@"antigravity-cli"] || [provider isEqualToString:@"gemini-cli"];
+        NSString *binPath = [home stringByAppendingPathComponent:(isAgy ? @".local/bin/agy" : @".local/bin/codex")];
+        if (![fm isExecutableFileAtPath:binPath]) {
+            [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"本机未安装 %@，请先在终端安装", isAgy ? @"Antigravity CLI (agy)" : @"Codex CLI (codex)"] }];
+            return;
+        }
+        NSMutableDictionary<NSString *, NSString *> *env = [self localCliEnvironment];
+        if ([op isEqualToString:@"check"]) {
+            NSTask *t = [[NSTask alloc] init];
+            t.executableURL = [NSURL fileURLWithPath:binPath];
+            t.arguments = @[@"--version"];
+            t.environment = env;
+            NSPipe *outPipe = [NSPipe pipe];
+            t.standardOutput = outPipe;
+            t.standardError = [NSPipe pipe];
+            NSError *err = nil;
+            if (![t launchAndReturnError:&err]) {
+                [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": err.localizedDescription ?: @"无法启动本机 CLI" }];
+                return;
+            }
+            [t waitUntilExit];
+            NSData *d = [[outPipe fileHandleForReading] readDataToEndOfFile];
+            NSString *ver = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"ok";
+            [self resolveLocalCliId:reqId payload:@{ @"ok": @YES, @"detail": [NSString stringWithFormat:@"本机 %@ CLI 已就绪（%@）", isAgy ? @"Antigravity" : @"Codex", ver] }];
+            return;
+        }
+
+        NSString *fullPrompt = systemText.length ? [NSString stringWithFormat:@"%@\n\n---\n\n%@", systemText, promptText] : promptText;
+        NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"wb-cli-%@", [[NSUUID UUID] UUIDString]]];
+        [fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *outFile = [tmpDir stringByAppendingPathComponent:@"reply.txt"];
+
+        NSTask *t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:binPath];
+        t.currentDirectoryURL = [NSURL fileURLWithPath:tmpDir];
+        t.environment = env;
+        NSMutableArray<NSString *> *args = [NSMutableArray array];
+        NSPipe *inPipe = [NSPipe pipe];
+        NSPipe *outPipe = [NSPipe pipe];
+        NSPipe *errPipe = [NSPipe pipe];
+        t.standardInput = inPipe;
+        t.standardOutput = outPipe;
+        t.standardError = errPipe;
+
+        if (isAgy) {
+            [args addObjectsFromArray:@[@"-p", fullPrompt, @"--output-format", @"text", @"--mode", @"plan", @"--disable-slash-commands"]];
+            if (model.length && ![model isEqualToString:@"default"]) {
+                [args addObjectsFromArray:@[@"--model", model]];
+            }
+        } else {
+            [args addObjectsFromArray:@[@"exec", @"--skip-git-repo-check", @"--ephemeral", @"-s", @"read-only", @"-c", @"approval_policy=\"never\""]];
+            if (model.length && ![model isEqualToString:@"default"]) {
+                [args addObjectsFromArray:@[@"-m", model]];
+            }
+            [args addObjectsFromArray:@[@"-o", outFile, @"-"]];
+        }
+        t.arguments = args;
+
+        NSError *launchErr = nil;
+        if (![t launchAndReturnError:&launchErr]) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": launchErr.localizedDescription ?: @"启动本机 CLI 失败" }];
+            return;
+        }
+        if (!isAgy) {
+            NSData *inData = [fullPrompt dataUsingEncoding:NSUTF8StringEncoding];
+            if (inData) [[inPipe fileHandleForWriting] writeData:inData];
+        }
+        [[inPipe fileHandleForWriting] closeFile];
+        NSData *stdoutData = [[outPipe fileHandleForReading] readDataToEndOfFile];
+        NSData *stderrData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+        [t waitUntilExit];
+
+        NSString *reply = @"";
+        if (!isAgy && [fm fileExistsAtPath:outFile]) {
+            reply = [[NSString stringWithContentsOfFile:outFile encoding:NSUTF8StringEncoding error:nil] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        } else {
+            reply = [[[NSString alloc] initWithData:stdoutData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        }
+        NSString *errText = [[[NSString alloc] initWithData:stderrData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        [fm removeItemAtPath:tmpDir error:nil];
+
+        if (t.terminationStatus == 0 && reply.length) {
+            [self resolveLocalCliId:reqId payload:@{ @"ok": @YES, @"reply": reply }];
+        } else {
+            NSString *msg = errText.length ? errText : (reply.length ? reply : @"本机 CLI 未返回有效内容，请检查代理或登录态");
+            if (msg.length > 300) msg = [msg substringFromIndex:msg.length - 300];
+            [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": msg }];
+        }
+    });
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([message.name isEqualToString:@"localCli"]) {
+        if ([message.body isKindOfClass:[NSDictionary class]]) {
+            [self handleLocalCliMessage:(NSDictionary *)message.body];
+        }
+        return;
+    }
     if (![message.name isEqualToString:@"notify"]) return;
     [NSApp requestUserAttention:NSInformationalRequest];
     NSDictionary *payload = [message.body isKindOfClass:[NSDictionary class]] ? message.body : @{};

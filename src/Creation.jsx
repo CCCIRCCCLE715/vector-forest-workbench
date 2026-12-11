@@ -3,6 +3,7 @@ import { ArrowUpRight, Check, Copy, Download, FileText, ImagePlus, Image as Imag
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import CoverLayout from './CoverLayout.jsx'
+import { callNativeCli, hasNativeCliBridge } from './local-cli-bridge.js'
 import './creation.css'
 
 const coverKey='workbench-cover-projects-v1'
@@ -139,13 +140,33 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     setPackaging(true)
     setPackageError('')
     try {
-      const response=await fetch('/api/workbench',{
-        method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({ action:'content.package', input:{ script:clean } }),
-      })
-      const data=await response.json().catch(()=>({}))
-      if (response.status===401) await authRefresh.current?.()
-      if (!response.ok) throw new Error(data.error || 'AI 分析脚本失败，请重试')
+      let data = null
+      if (hasNativeCliBridge()) {
+        const stripEmoji = s => String(s || '').replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '').replace(/\s{2,}/g, ' ').trim()
+        const sys = [
+          '你是“设计师黄白”的视频标题与小红书文案助手。只返回一个 JSON 对象，不要 markdown 代码块或额外解释：',
+          '- titles：长度 6 的数组，每项 {"text":"16-26字纯文字标题，严禁任何emoji或图形符号"}，覆盖：极速看懂型、拆解步数型、对比盘点型、轻悬念反差型、结果冲击型、第一人称实测型。',
+          '- copies：长度 2 的数组，每项 {"label":"干货拆解版/轻口播分享版","text":"150-240字小红书发布文案，末尾带3-5个#标签"}。',
+        ].join('\n')
+        for (const provider of ['codex-cli', 'antigravity-cli']) {
+          try {
+            const res = await callNativeCli({ op: 'chat', provider, system: sys, prompt: clean.slice(0, 12000), model: 'default' })
+            const parsed = JSON.parse((res.reply || '').match(/\{[\s\S]*\}/)?.[0] || '{}')
+            const titles = (Array.isArray(parsed.titles) ? parsed.titles : []).map(t => ({ text: stripEmoji(typeof t === 'string' ? t : t?.text) })).filter(t => t.text).slice(0, 6)
+            const copies = (Array.isArray(parsed.copies) ? parsed.copies : []).map((c, i) => ({ label: (typeof c === 'object' && c?.label) || (i === 0 ? '干货拆解版' : '轻口播分享版'), text: String(typeof c === 'string' ? c : c?.text || '').trim() })).filter(c => c.text).slice(0, 2)
+            if (titles.length && copies.length) { data = { titles, copies }; break }
+          } catch {}
+        }
+      }
+      if (!data) {
+        const response=await fetch('/api/workbench',{
+          method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({ action:'content.package', input:{ script:clean } }),
+        })
+        data=await response.json().catch(()=>({}))
+        if (response.status===401) await authRefresh.current?.()
+        if (!response.ok) throw new Error(data.error || 'AI 分析脚本失败，请重试')
+      }
       patchDraft({
         titles: data.titles || [],
         selectedTitleIndex: -1,

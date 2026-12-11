@@ -24,7 +24,7 @@ import { currentAccount, signInAccount, signOutAccount } from './accounts.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
   chatWithAgent, clearAgentRuns, deleteAgentConfig, executeWorkbenchTool,
-  getAgentState, resolveScopedToken, saveAgentConfig, setDefaultAgent,
+  getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
   testAgentConnection, workbenchToolSpecs,
 } from './agents.mjs'
 
@@ -299,6 +299,7 @@ export async function api(request, response) {
       const origin = process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
       return await success(await chatWithAgent({ actor, input: body.input, origin, loadData, mutateData }))
     }
+    if (body.action === 'agent.recordRun') return await success(await recordLocalAgentRun(actor, body.input))
     if (body.action === 'account.signOut') {
       await signOutAccount(request, response)
       return await success({ ok: true })
