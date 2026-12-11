@@ -380,7 +380,7 @@ async function fetchGithubSkillPackage(rawUrl) {
     try {
       res = await fetch(`https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`, {
         headers: { 'User-Agent': 'VectorForest-Workbench/1.0' },
-        signal: AbortSignal.timeout(45000),
+        signal: AbortSignal.timeout(180000),
       })
     } catch {
       fail('连接 GitHub 下载仓库失败，请稍后重试', 502)
