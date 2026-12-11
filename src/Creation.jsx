@@ -354,7 +354,17 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
 
   async function copy(text) {
     try {
-      await navigator.clipboard.writeText(text)
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0'
+        document.body.appendChild(ta)
+        ta.select()
+        if (!document.execCommand('copy')) throw new Error('copy failed')
+        document.body.removeChild(ta)
+      }
       setFeedback('已复制')
     } catch { setFeedback('无法访问剪贴板，可选择文字后复制') }
   }

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Clock, Copy, ExternalLink, FileText, ImagePlus, Receipt, Trash2, Upload, X } from 'lucide-react'
+import { Check, Clock, Copy, Download, FileText, ImagePlus, Receipt, Trash2, Upload, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { todayDate } from './model.js'
@@ -101,7 +101,17 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
 
   async function copyText(key, text) {
     try {
-      await navigator.clipboard.writeText(text)
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0'
+        document.body.appendChild(ta)
+        ta.select()
+        if (!document.execCommand('copy')) throw new Error('copy failed')
+        document.body.removeChild(ta)
+      }
       setCopiedKey(key)
       setTimeout(() => setCopiedKey(k => k === key ? '' : k), 1600)
     } catch {
@@ -274,11 +284,12 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
               <p>{entry.purpose}</p>
             </div>
             <div className="ops-item-foot">
-              {entry.attachment?.url && (entry.attachment.mime === 'application/pdf' ? (
-                <a className="ops-attach-link" href={entry.attachment.url} target="_blank" rel="noreferrer"><FileText size={13}/>查看发票 PDF<ExternalLink size={12}/></a>
-              ) : (
-                <button type="button" className="ops-attach-link" onClick={() => setPreviewModal(entry.attachment)}><ImagePlus size={13}/>查看{entry.mode === 'invoice' ? '发票图片' : '交易截图'}</button>
-              ))}
+              {entry.attachment?.url && (
+                <button type="button" className="ops-attach-link" onClick={() => setPreviewModal(entry.attachment)}>
+                  {entry.attachment.mime === 'application/pdf' ? <FileText size={13}/> : <ImagePlus size={13}/>}
+                  查看{entry.attachment.mime === 'application/pdf' ? '发票 PDF' : entry.mode === 'invoice' ? '发票图片' : '交易截图'}
+                </button>
+              )}
               <div className="ops-item-actions">
                 <button type="button" onClick={() => changeStatus(entry.id, entry.status === '已报销' ? '待报销' : '已报销')}>
                   <Check size={13}/>{entry.status === '已报销' ? '改为待报销' : '标记已报销'}
@@ -295,9 +306,14 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       <div className="ops-modal-box" onClick={e => e.stopPropagation()}>
         <div className="ops-modal-head">
           <strong>{previewModal.name}</strong>
-          <Button type="button" size="icon-sm" variant="ghost" onClick={() => setPreviewModal(null)}><X size={16}/></Button>
+          <div style={{ display:'flex', alignItems:'center', gap:'6px' }}>
+            <Button asChild size="xs" variant="outline"><a href={previewModal.url} download={previewModal.name}><Download size={13}/>下载</a></Button>
+            <Button type="button" size="icon-sm" variant="ghost" onClick={() => setPreviewModal(null)}><X size={16}/></Button>
+          </div>
         </div>
-        <img src={previewModal.url} alt={previewModal.name}/>
+        {previewModal.mime === 'application/pdf'
+          ? <iframe className="ops-pdf-frame" src={previewModal.url} title={previewModal.name}/>
+          : <img src={previewModal.url} alt={previewModal.name}/>}
       </div>
     </div>}
   </div>
