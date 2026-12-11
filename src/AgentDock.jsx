@@ -4,14 +4,16 @@ import { Button } from './components/ui/button.jsx'
 import './agent.css'
 
 const providerMeta = {
+  'codex-cli': { label: '本机 Codex CLI（ChatGPT 会员）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机 Codex 会员登录，无需 API Key', localCli: true },
+  'gemini-cli': { label: '本机 Gemini CLI（Google 账号）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机 Gemini CLI 登录，无需 API Key', localCli: true },
   gemini: { label: 'Gemini 云端 API', defaultModel: 'gemini-3.6-flash', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: '填写 Google AI Studio / Gemini API Key' },
-  openai: { label: 'OpenAI / Codex 兼容', defaultModel: 'gpt-4.1', defaultUrl: 'https://api.openai.com/v1', keyHint: '填写 OpenAI 或兼容接口 API Key' },
+  openai: { label: 'OpenAI / Codex 兼容 API', defaultModel: 'gpt-6.2-sol', defaultUrl: 'https://api.openai.com/v1', keyHint: '填写 OpenAI 或兼容接口 API Key' },
   'cloud-agent': { label: '云端 Agent / 云端电脑', defaultModel: '', defaultUrl: 'https://your-cloud-agent.example.com/run', keyHint: '可选：Bearer 鉴权 Token' },
 }
 
-const emptyForm = (provider = 'gemini') => ({
+const emptyForm = (provider = 'codex-cli') => ({
   id: '',
-  name: provider === 'gemini' ? 'Gemini 云端助手' : provider === 'openai' ? 'Codex / OpenAI' : '我的云端电脑 Agent',
+  name: provider === 'codex-cli' ? 'Codex CLI（ChatGPT 会员）' : provider === 'gemini-cli' ? 'Gemini CLI（Google 账号）' : provider === 'gemini' ? 'Gemini 云端助手' : provider === 'openai' ? 'Codex / OpenAI' : '我的云端电脑 Agent',
   provider,
   model: providerMeta[provider].defaultModel,
   baseUrl: providerMeta[provider].defaultUrl,
@@ -66,7 +68,7 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
   const currentAgent = agents.find(item => item.id === selectedId) || agents[0]
   const runs = state?.runs || []
   const tools = state?.tools || []
-  const ready = currentAgent && (currentAgent.provider === 'cloud-agent' ? Boolean(currentAgent.baseUrl) : (currentAgent.hasKey || currentAgent.hasEnvKey))
+  const ready = currentAgent && (providerMeta[currentAgent.provider]?.localCli ? true : currentAgent.provider === 'cloud-agent' ? Boolean(currentAgent.baseUrl) : (currentAgent.hasKey || currentAgent.hasEnvKey))
 
   async function send(presetText) {
     const message = (typeof presetText === 'string' ? presetText : input).trim()
@@ -253,7 +255,7 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
           <h3>已接入的云端 Agent</h3>
           <p>支持接入 Gemini、OpenAI/Codex 或自定义云端电脑 Agent。</p>
         </div>
-        {!editing && <Button size="sm" onClick={() => { setEditing(emptyForm('gemini')); setTestNotice('') }}><Plus size={14}/>新增</Button>}
+        {!editing && <Button size="sm" onClick={() => { setEditing(emptyForm('codex-cli')); setTestNotice('') }}><Plus size={14}/>新增</Button>}
       </div>
 
       {problem && <p className="agent-error" role="alert">{problem}</p>}
@@ -276,16 +278,16 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
         <label>显示名称
           <input value={editing.name} onChange={event => setEditing(prev => ({ ...prev, name: event.target.value }))} placeholder="例如：Gemini 2.5 Pro / 云端 Codex" required/>
         </label>
-        {editing.provider !== 'cloud-agent' && <label>模型名称
+        {editing.provider !== 'cloud-agent' && <label>{providerMeta[editing.provider]?.localCli ? '指定模型（填 default 自动用本机默认）' : '模型名称'}
           <input value={editing.model} onChange={event => setEditing(prev => ({ ...prev, model: event.target.value }))} placeholder={providerMeta[editing.provider].defaultModel} required/>
         </label>}
-        <label>{editing.provider === 'cloud-agent' ? '云端 Agent 端点 URL' : 'API 接口地址'}
+        {!providerMeta[editing.provider]?.localCli && <label>{editing.provider === 'cloud-agent' ? '云端 Agent 端点 URL' : 'API 接口地址'}
           <input value={editing.baseUrl} onChange={event => setEditing(prev => ({ ...prev, baseUrl: event.target.value }))} placeholder={providerMeta[editing.provider].defaultUrl}/>
-        </label>
-        <label>{editing.provider === 'cloud-agent' ? '访问 Token（可选）' : 'API Key'}
+        </label>}
+        {!providerMeta[editing.provider]?.localCli && <label>{editing.provider === 'cloud-agent' ? '访问 Token（可选）' : 'API Key'}
           <input type="password" value={editing.apiKey} onChange={event => setEditing(prev => ({ ...prev, apiKey: event.target.value }))}
             placeholder={editing.hasKey ? `已保存（${editing.maskedKey}），留空则保持不变` : providerMeta[editing.provider].keyHint}/>
-        </label>
+        </label>}
         <label>个人偏好 / 系统指令（可选）
           <textarea rows={3} value={editing.systemPrompt} onChange={event => setEditing(prev => ({ ...prev, systemPrompt: event.target.value }))} placeholder="例如：回复尽量精炼，排期按工作日安排"/>
         </label>
@@ -297,7 +299,7 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
         <div className="agent-cards">
           {agents.map(agent => {
             const isDefault = agent.id === state?.defaultId
-            const hasCred = agent.provider === 'cloud-agent' ? Boolean(agent.baseUrl) : (agent.hasKey || agent.hasEnvKey)
+            const hasCred = providerMeta[agent.provider]?.localCli ? true : agent.provider === 'cloud-agent' ? Boolean(agent.baseUrl) : (agent.hasKey || agent.hasEnvKey)
             return <div className={'agent-card' + (isDefault ? ' is-default' : '')} key={agent.id}>
               <div className="agent-card-top">
                 <span className="agent-card-icon">{agent.provider === 'cloud-agent' ? <Cloud size={15}/> : <Plug size={15}/>}</span>

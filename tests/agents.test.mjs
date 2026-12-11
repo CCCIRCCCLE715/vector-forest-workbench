@@ -40,7 +40,7 @@ test('外接 Agent 配置、密钥脱敏与中台 Tool 执行', async () => {
 
   const initial = await call('/api/workbench?agents=1')
   assert.equal(initial.status, 200)
-  assert.equal(initial.json.agents[0].provider, 'gemini')
+  assert.equal(initial.json.agents[0].provider, 'codex-cli')
   assert.ok(initial.json.tools.some(t => t.name === 'create_project'))
 
   const saved = await call('/api/workbench', {
@@ -57,9 +57,10 @@ test('外接 Agent 配置、密钥脱敏与中台 Tool 执行', async () => {
     },
   })
   assert.equal(saved.status, 200)
-  assert.equal(saved.json.agents[0].hasKey, true)
-  assert.equal(saved.json.agents[0].maskedKey, 'test••••3456')
-  assert.equal('apiKey' in saved.json.agents[0], false)
+  const geminiAgent = saved.json.agents.find(a => a.provider === 'gemini')
+  assert.equal(geminiAgent.hasKey, true)
+  assert.equal(geminiAgent.maskedKey, 'test••••3456')
+  assert.equal('apiKey' in geminiAgent, false)
 
   const toolCreate = await call('/api/workbench', {
     method: 'POST',

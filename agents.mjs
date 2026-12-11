@@ -4,6 +4,7 @@ import { categories, projectStates, reviewKinds, stageStates, todayDate } from '
 import { readTopics, addTopic } from './topics.mjs'
 import { readComments, updateComments } from './review.mjs'
 import { readProjectDocument } from './content-sources.mjs'
+import { checkLocalCli, runCodexCli, runGeminiCli } from './local-cli.mjs'
 
 const agentsPath = 'agents.json'
 const runsPath = 'agent-runs.json'
@@ -19,13 +20,13 @@ const maskSecret = value => {
 
 function defaultAgentFor() {
   return {
-    id: 'gemini-default',
-    name: 'Gemini（默认）',
-    provider: 'gemini',
-    model: process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.6-flash',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    id: 'codex-cli-default',
+    name: 'Codex CLI（ChatGPT 会员）',
+    provider: 'codex-cli',
+    model: 'default',
+    baseUrl: '',
     apiKey: '',
-    systemPrompt: '你是向量森林视频团队的云端 Personal Agent。回答简洁务实，需要查数据或改排期、写审片意见、收选题时直接调用中台工具。',
+    systemPrompt: '你是向量森林视频团队的 Personal Agent。回答简洁务实，专注视频策划、脚本、审片与封面文案。',
     enabled: true,
     createdAt: new Date().toISOString(),
   }
@@ -185,10 +186,11 @@ export async function saveAgentConfig(actor, input) {
   const run = queue.then(async () => {
     const { data, etag, bucket } = await readUserAgents(actor.id, true)
     const provider = clean(input.provider, 30)
-    if (!['gemini', 'openai', 'cloud-agent'].includes(provider)) fail('请选择有效的 Agent 类型')
+    if (!['codex-cli', 'gemini-cli', 'gemini', 'openai', 'cloud-agent'].includes(provider)) fail('请选择有效的 Agent 类型')
     const name = clean(input.name, 60)
     if (!name) fail('请填写 Agent 名称')
-    const baseUrl = clean(input.baseUrl, 400)
+    const isLocalCli = provider === 'codex-cli' || provider === 'gemini-cli'
+    const baseUrl = isLocalCli ? '' : clean(input.baseUrl, 400)
     if (baseUrl) {
       try {
         const parsed = new URL(baseUrl)
@@ -199,8 +201,8 @@ export async function saveAgentConfig(actor, input) {
     } else if (provider === 'cloud-agent') {
       fail('云端 Agent 接入需要填写端点地址（URL）')
     }
-    const model = clean(input.model, 120)
-    if (provider !== 'cloud-agent' && !model) fail('请填写模型名称')
+    const model = clean(input.model, 120) || (isLocalCli ? 'default' : '')
+    if (!isLocalCli && provider !== 'cloud-agent' && !model) fail('请填写模型名称')
     const existing = input.id ? bucket.items.find(item => item.id === input.id) : null
     const incomingKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : ''
     const apiKey = input.clearKey ? '' : (incomingKey || existing?.apiKey || '')
@@ -599,10 +601,32 @@ async function runCloudAgent({ agent, message, history, context, actor, origin }
   }
 }
 
+async function runLocalCliAgent({ agent, message, history, context, actor }) {
+  const system = buildSystemInstruction(agent, context, actor)
+  const transcript = history.slice(-6).flatMap(item => [
+    `用户：${item.prompt}`,
+    ...(item.reply ? [`助手：${item.reply}`] : []),
+  ])
+  const prompt = [...transcript, `用户：${message}`].join('\n\n')
+  try {
+    const reply = agent.provider === 'gemini-cli'
+      ? await runGeminiCli({ system, prompt, model: agent.model })
+      : await runCodexCli({ system, prompt, model: agent.model })
+    return { reply, toolCalls: [], dataChanged: false }
+  } catch (error) {
+    fail(error.message || '本机 CLI 执行失败，请确认已完成登录', 502)
+  }
+}
+
 export async function testAgentConnection(actor, id) {
   const { bucket } = await readUserAgents(actor.id)
   const agent = bucket.items.find(item => item.id === id)
   if (!agent) fail('找不到该外接 Agent', 404)
+  if (agent.provider === 'codex-cli' || agent.provider === 'gemini-cli') {
+    const status = await checkLocalCli(agent.provider)
+    if (!status.installed) fail(`本机未找到 ${agent.provider === 'gemini-cli' ? 'gemini' : 'codex'} CLI，请先安装`, 503)
+    return { ok: true, detail: `本机 CLI 已就绪（${status.version}）` }
+  }
   if (agent.provider === 'gemini') {
     const apiKey = resolveApiKey(agent)
     if (!apiKey) fail('尚未填写 Gemini API Key', 400)
@@ -653,7 +677,9 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   if (!agent) fail('请先配置一个外接 Agent')
   const toolRunner = (name, args) => executeWorkbenchTool(name, args, { actor, loadData, mutateData })
   let outcome
-  if (agent.provider === 'gemini') {
+  if (agent.provider === 'codex-cli' || agent.provider === 'gemini-cli') {
+    outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor })
+  } else if (agent.provider === 'gemini') {
     outcome = await runGeminiAgent({ agent, message, history, context: input.context, actor, toolRunner })
   } else if (agent.provider === 'openai') {
     outcome = await runOpenAIAgent({ agent, message, history, context: input.context, actor, toolRunner })

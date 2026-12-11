@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { generateText } from 'ai'
 import { cloud, fail, readJson } from './storage.mjs'
+import { checkLocalCli, runCodexCli, runGeminiCli } from './local-cli.mjs'
 
 const runFile = promisify(execFile)
 const documentLimit = 20000
@@ -246,20 +247,42 @@ export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 
     if (!base || !key || !model) fail('自有 AI 接口配置不完整，请联系管理员设置地址、密钥和文字模型', 503)
     text = await completeWithProvider({ key, base, model, system, prompt, maxOutputTokens })
   } else {
-    const gemini = await resolveGeminiFallback(actorId)
-    if (gemini) {
-      text = await completeWithGemini({ ...gemini, system, prompt, maxOutputTokens })
-    } else {
-      if (!cloud && !process.env.AI_GATEWAY_API_KEY && !process.env.VERCEL_OIDC_TOKEN) {
-        fail('AI 尚未配置，请先在右上角「云端 Agent」中填写 Gemini API Key', 503)
+    if (!cloud) {
+      const codex = await checkLocalCli('codex-cli')
+      if (codex.installed) {
+        try {
+          text = textValue(await runCodexCli({ system, prompt }), 18000)
+        } catch (error) {
+          console.error('Codex CLI text fallback:', error.message)
+        }
       }
-      try {
-        const result = await generateText({
-          model: process.env.WORKBENCH_AI_GATEWAY_MODEL?.trim() || 'openai/gpt-5-mini',
-          maxOutputTokens, maxRetries: 0, system, prompt, abortSignal: AbortSignal.timeout(60000),
-        })
-        text = textValue(result.text, 18000)
-      } catch (error) { modelFailure(error.statusCode, true) }
+      if (!text) {
+        const gemCli = await checkLocalCli('gemini-cli')
+        if (gemCli.installed) {
+          try {
+            text = textValue(await runGeminiCli({ system, prompt }), 18000)
+          } catch (error) {
+            console.error('Gemini CLI text fallback:', error.message)
+          }
+        }
+      }
+    }
+    if (!text) {
+      const gemini = await resolveGeminiFallback(actorId)
+      if (gemini) {
+        text = await completeWithGemini({ ...gemini, system, prompt, maxOutputTokens })
+      } else {
+        if (!cloud && !process.env.AI_GATEWAY_API_KEY && !process.env.VERCEL_OIDC_TOKEN) {
+          fail('未检测到本机 Codex / Gemini CLI，请在终端登录 CLI 后重试', 503)
+        }
+        try {
+          const result = await generateText({
+            model: process.env.WORKBENCH_AI_GATEWAY_MODEL?.trim() || 'openai/gpt-5-mini',
+            maxOutputTokens, maxRetries: 0, system, prompt, abortSignal: AbortSignal.timeout(60000),
+          })
+          text = textValue(result.text, 18000)
+        } catch (error) { modelFailure(error.statusCode, true) }
+      }
     }
   }
   if (!text) fail('AI 这次没有返回正文，请调整要求后重试', 502)
