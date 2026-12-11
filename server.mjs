@@ -3,9 +3,15 @@ import { readFile } from 'node:fs/promises'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { generateCover, sendCoverFace, sendCoverImage } from './cover.mjs'
+import {
+  adaptHorizontalCovers, cleanupExpiredCoverHistory, finalizeCover,
+  generateCover, listCoverHistory, normalizeDocKey, sendCoverFace, sendCoverImage,
+} from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { acceptLocalVideo, beginVideo, commitVideo, deleteVideo, prepareLocalPlayback, readComments, sendVideo, updateComments } from './review.mjs'
+import {
+  acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
+  prepareLocalPlayback, readComments, sendVideo, syncVideoCompletion, updateComments,
+} from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
 import { assistProjectStep, generateVideoPackaging, readProjectDocument } from './content-sources.mjs'
@@ -170,6 +176,13 @@ function json(response, status, value) {
 export async function api(request, response) {
   try {
     const url = new URL(request.url,'http://localhost')
+    if (request.method === 'GET' && url.pathname === '/api/app-release') {
+      return json(response, 200, {
+        version: process.env.WORKBENCH_APP_VERSION?.trim() || '0.3.0',
+        downloadUrl: process.env.WORKBENCH_APP_DOWNLOAD_URL?.trim() || '',
+        notes: process.env.WORKBENCH_APP_NOTES?.trim() || '优化审片、选题与封面生成体验',
+      })
+    }
     if (url.pathname !== '/api/workbench') return json(response, 404, { error: '找不到该地址' })
     const query = url.searchParams
     if (['POST', 'PUT'].includes(request.method) && request.headers.origin && new URL(request.headers.origin).host !== request.headers.host) fail('请求来源无效', 403)
@@ -203,6 +216,10 @@ export async function api(request, response) {
         if (!item) fail('找不到这条选题', 404)
         return await sendTopicThumb(item, response)
       }
+      if (query.has('coverHistory')) {
+        const docKey = query.get('docKey') || normalizeDocKey(query.get('docUrl') || '', query.get('projectId') || '')
+        return json(response, 200, { docKey, items: await listCoverHistory(docKey) })
+      }
       if (query.has('coverFace')) return await sendCoverFace(response, request.method)
       if (query.has('coverImage')) return await sendCoverImage(response,query.get('coverImage'),request.method)
       if (query.has('analytics')) {
@@ -227,7 +244,7 @@ export async function api(request, response) {
     if (query.has('cover')) {
       actor = await currentAccount(request)
       activityAction = 'cover.generate'
-      return await success(await generateCover(await bodyJson(request,3*1024*1024), actor.id))
+      return await success(await generateCover(await bodyJson(request,3*1024*1024), actor.id, actor))
     }
     const body = await bodyJson(request, 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {
@@ -306,6 +323,14 @@ export async function api(request, response) {
       return await success(await assistProjectStep({ key: input.key, projectName: project.name,
         sources: studioSources(project, input.key, input.text), instruction: input.instruction }))
     }
+    if (body.action === 'cover.finalize') {
+      const items = await finalizeCover(body.input)
+      return await success({ items })
+    }
+    if (body.action === 'cover.adaptHorizontal') {
+      const adapted = await adaptHorizontalCovers(body.input, actor.id)
+      return await success(adapted)
+    }
     if (body.action === 'video.begin') {
       const result = await beginVideo((await loadData()).data, body.input)
       activityTarget = body.input.name
@@ -316,7 +341,19 @@ export async function api(request, response) {
       const { data } = await loadData()
       const stage = data.stages.find(item => item.id === body.input.stageId)
       activityTarget = [data.projects.find(item => item.id === stage?.projectId)?.name, stage?.kind].filter(Boolean).join(' / ')
-      return await success(await updateComments(data, body.input, actor))
+      const comments = await updateComments(data, body.input, actor)
+      const allResolved = comments.items.length > 0 && comments.items.every(item => item.resolved)
+      const syncOp = writes.then(async () => {
+        const latest = await loadData(true)
+        const latestStage = latest.data.stages.find(item => item.id === body.input.stageId)
+        if (syncVideoCompletion(latestStage, body.input.videoId, allResolved)) {
+          latest.data.revision++
+          await persist(latest.data, latest.etag)
+        }
+      })
+      writes = syncOp.catch(() => {})
+      await syncOp
+      return await success(comments)
     }
     const operation = writes.then(async () => {
       const { data, etag } = await loadData(true)
@@ -336,7 +373,10 @@ export async function api(request, response) {
           if (video.review) {
             video.review.updatedBy = actor
             if (action === 'review.submit') video.review.submittedBy = actor
-            if (action === 'review.decide') video.review.decidedBy = actor
+            if (action === 'review.decide') {
+              video.review.decidedBy = actor
+              if (input.decision === 'approved') syncVideoCompletion(stage, input.videoId, true)
+            }
           }
           data.revision++
           await persist(data, etag)
@@ -414,6 +454,24 @@ const mime = {
   '.webp': 'image/webp',
 }
 
+export async function runMediaCleanup(now = Date.now()) {
+  const reviewOp = writes.then(async () => {
+    const { data, etag } = await loadData(true)
+    const { cleanedCount } = await cleanupExpiredReviewVideos(data, now)
+    if (cleanedCount > 0) {
+      data.revision++
+      await persist(data, etag)
+    }
+    return cleanedCount
+  })
+  writes = reviewOp.catch(() => {})
+  const [reviewCleaned, coverRes] = await Promise.all([
+    reviewOp.catch(() => 0),
+    cleanupExpiredCoverHistory(now).catch(() => ({ cleanedCount: 0 })),
+  ])
+  return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0 }
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const dist = join(root, 'dist')
   createServer(async (request, response) => {
@@ -429,5 +487,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       response.writeHead(404)
       response.end('页面未找到')
     }
-  }).listen(Number(process.env.PORT || 4173), '127.0.0.1', () => console.log('项目工作台已启动'))
+  }).listen(Number(process.env.PORT || 4173), process.env.HOST || '127.0.0.1', () => {
+    console.log('项目工作台已启动')
+    void runMediaCleanup()
+    setInterval(() => void runMediaCleanup(), 30 * 60 * 1000).unref()
+  })
 }

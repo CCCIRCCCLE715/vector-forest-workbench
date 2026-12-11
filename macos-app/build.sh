@@ -27,9 +27,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleDisplayName</key>
   <string>${APP_NAME}</string>
   <key>CFBundleVersion</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
@@ -121,6 +121,22 @@ if [ "$STANDALONE" = "--standalone" ]; then
   hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
   rm -rf "$STAGE_DIR"
   echo "Built shareable DMG: $DMG_PATH"
+fi
+
+if [ "$STANDALONE" = "--remote" ] && [ -n "${2:-}" ]; then
+  REMOTE_URL="$2"
+  echo "Building lightweight online macOS App pointing to $REMOTE_URL..."
+  APP_RES="$APP_BUNDLE/Contents/Resources/app"
+  mkdir -p "$APP_RES"
+  printf 'WORKBENCH_APP_URL=%s\n' "$REMOTE_URL" > "$APP_RES/.workbench.env"
+  codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
+  STAGE_DIR="$(mktemp -d)"
+  cp -R "$APP_BUNDLE" "$STAGE_DIR/"
+  ln -s /Applications "$STAGE_DIR/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+  rm -rf "$STAGE_DIR"
+  echo "Built lightweight online DMG: $DMG_PATH"
 fi
 
 echo "Built macOS App: $APP_BUNDLE"

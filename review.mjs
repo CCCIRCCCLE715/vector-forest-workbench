@@ -21,6 +21,10 @@ const validId = value => typeof value === 'string' && /^[A-Za-z0-9-]{1,72}$/.tes
 const typeFromName = name => videoTypes[name.split('.').at(-1)?.toLowerCase()]
 const emptyComments = () => ({ revision: 0, items: [] })
 export const maxVideosPerStage = 3
+export const reviewCleanupMs = () => {
+  const raw = Number(process.env.WORKBENCH_REVIEW_CLEANUP_MS)
+  return Number.isFinite(raw) && raw > 0 ? raw : 3 * 24 * 60 * 60 * 1000
+}
 let localCommentWrites = Promise.resolve()
 
 function playbackPath(stageId, videoId) {
@@ -202,6 +206,44 @@ export async function acceptLocalVideo(data, request, query) {
   } finally {
     await unlink(temporary).catch(() => {})
   }
+}
+
+export function syncVideoCompletion(stage, videoId, completed, now = Date.now()) {
+  const video = stage?.videos?.find(entry => entry.id === videoId)
+  if (!video) return false
+  if (completed) {
+    if (video.completedAt && video.cleanupAt) return false
+    const completedAt = new Date(now).toISOString()
+    video.completedAt = completedAt
+    video.cleanupAt = new Date(now + reviewCleanupMs()).toISOString()
+    return true
+  }
+  if (!video.completedAt && !video.cleanupAt) return false
+  delete video.completedAt
+  delete video.cleanupAt
+  return true
+}
+
+export async function cleanupExpiredReviewVideos(data, now = Date.now()) {
+  let cleanedCount = 0
+  const removals = []
+  for (const stage of data.stages || []) {
+    if (!Array.isArray(stage.videos) || !stage.videos.length) continue
+    const kept = []
+    for (const video of stage.videos) {
+      const dueAt = video.cleanupAt ? Date.parse(video.cleanupAt) : NaN
+      if (Number.isFinite(dueAt) && dueAt <= now) {
+        archiveVideoRecord(stage, video, 'auto_cleanup_3d')
+        removals.push(removeVideoFiles(stage.id, video))
+        cleanedCount++
+      } else {
+        kept.push(video)
+      }
+    }
+    stage.videos = kept
+  }
+  if (removals.length) await Promise.all(removals)
+  return { cleanedCount }
 }
 
 export function lookupVideo(data, stageId, videoId) {

@@ -81,7 +81,7 @@ async function downloadNodeImage(projectUuid, nodeId, outDir) {
   return ''
 }
 
-export async function renderCoverWithLibtv(prompt, face) {
+export async function renderCoverWithLibtv(prompt, face, { ratio = '3:4', refLabel = '人物参考' } = {}) {
   const status = await getLibtvStatus()
   if (!status.loggedIn) return { imageDataUrl: '', canvasUrl: '', skipped: true, reason: status.error }
 
@@ -96,13 +96,13 @@ export async function renderCoverWithLibtv(prompt, face) {
       const ext = face.type === 'image/png' ? 'png' : face.type === 'image/webp' ? 'webp' : 'jpg'
       const facePath = join(workDir, `face.${ext}`)
       await writeFile(facePath, face.bytes)
-      faceNodeName = `人物参考-${tag}`
+      faceNodeName = `${refLabel}-${tag}`
       await execLibtvJson(['upload', faceNodeName, '-p', projectUuid, '-t', 'image', '-f', facePath], { timeout: 60000 })
     }
 
-    const coverNodeName = `封面-${tag}`
+    const coverNodeName = `封面-${ratio.replace(':', 'x')}-${tag}`
     const finalPrompt = faceNodeName
-      ? `参考 {{Node "${faceNodeName}"}} 的人物脸部与五官特征作为身份锚点。\n${prompt}`
+      ? `参考 {{Node "${faceNodeName}"}} 的主体与视觉特征。\n${prompt}`
       : prompt
 
     const args = [
@@ -111,7 +111,7 @@ export async function renderCoverWithLibtv(prompt, face) {
       '-t', 'image',
       '--prompt', finalPrompt,
       '--set', `model=${model}`,
-      '--set', 'ratio=3:4',
+      '--set', `ratio=${ratio}`,
       '--set', 'quality=high',
       '--set', 'resolution=2K',
       ...(faceNodeName ? ['--left', faceNodeName] : []),

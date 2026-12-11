@@ -86,6 +86,8 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const [facePreview,setFacePreview]=useState('')
   const [busy,setBusy]=useState(false)
   const [saving,setSaving]=useState(false)
+  const [finalizing,setFinalizing]=useState(false)
+  const [adapting,setAdapting]=useState(false)
   const [problem,setProblem]=useState('')
   const [feedback,setFeedback]=useState('')
   const [view,setView]=useState(()=>results[0]?.imageUrl ? 'image' : results.length ? 'copy' : 'image')
@@ -206,6 +208,24 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     return ()=>lastRead.current?.abort()
   },[projectUrl,syncDocument])
 
+  useEffect(()=>{
+    let cancelled=false
+    const params=new URLSearchParams({ coverHistory:'1', projectId })
+    if (feishuLink(shownLink)) params.set('docUrl', shownLink.trim())
+    fetch('/api/workbench?'+params.toString())
+      .then(r=>r.ok ? r.json() : null)
+      .then(data=>{
+        if (cancelled || !data?.items) return
+        if (data.items.length) {
+          setResults(data.items)
+          const finalItem=data.items.find(i=>i.isFinal)
+          setSelected(prev=>data.items.some(i=>i.id===prev) ? prev : (finalItem?.id || data.items[0].id))
+        }
+      })
+      .catch(()=>{})
+    return ()=>{ cancelled=true }
+  },[projectId, shownLink])
+
   function updateDraft(key,value) {
     const next={ ...draft,[key]:value }
     setDraft(next)
@@ -225,6 +245,9 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
       const directionPrompt = directionOptions.filter(opt => selectedDirs.includes(opt.id)).map(opt => opt.prompt).join(' ')
       const body={
         script:sourceText,
+        docUrl:feishuLink(shownLink) ? shownLink.trim() : '',
+        docTitle:documentData?.title || project?.name || '',
+        projectId:projectId===generalKey ? '' : projectId,
         focus:draft.focus,
         creative:{
           firstSight:draft.focus || '',
@@ -242,13 +265,55 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
       const item=await response.json().catch(()=>({}))
       if (response.status===401) await refreshAuth?.()
       if (!response.ok) throw new Error(item.error||'生成暂时失败，请稍后重试')
-      const updated=[item,...results].slice(0,6)
+      const updated=[item,...results.filter(r=>r.id!==item.id)].slice(0,24)
       saveDraft(projectId,{ draft,results:updated })
       setResults(updated)
       setSelected(item.id)
       setView(item.imageUrl?'image':'copy')
     } catch (error) { setProblem(error.message) }
     finally { setBusy(false) }
+  }
+
+  async function selectFinalCover(item) {
+    if (!item || finalizing) return
+    setFinalizing(true)
+    setFeedback('')
+    try {
+      const response=await fetch('/api/workbench',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ action:'cover.finalize', input:{ id:item.id, docKey:item.docKey || '' } }),
+      })
+      const data=await response.json().catch(()=>({}))
+      if (response.status===401) await refreshAuth?.()
+      if (!response.ok) throw new Error(data.error || '设置最终封面失败')
+      if (Array.isArray(data.items) && data.items.length) {
+        setResults(data.items)
+        saveDraft(projectId,{ draft,results:data.items })
+      }
+      setFeedback('已确认最终封面，同文档其他旧版本将在 2 天后自动清理')
+    } catch (error) { setFeedback(error.message) }
+    finally { setFinalizing(false) }
+  }
+
+  async function generateHorizontal(item) {
+    if (!item || adapting) return
+    setAdapting(true)
+    setFeedback('')
+    try {
+      const response=await fetch('/api/workbench',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ action:'cover.adaptHorizontal', input:{ id:item.id, docKey:item.docKey || '' } }),
+      })
+      const data=await response.json().catch(()=>({}))
+      if (response.status===401) await refreshAuth?.()
+      if (!response.ok) throw new Error(data.error || '生成横版封面失败')
+      if (Array.isArray(data.items) && data.items.length) {
+        setResults(data.items)
+        saveDraft(projectId,{ draft,results:data.items })
+      }
+      setFeedback('已基于最终封面生成 16:9 和 4:3 横版封面')
+    } catch (error) { setFeedback(error.message) }
+    finally { setAdapting(false) }
   }
 
   async function saveOutput() {
@@ -492,20 +557,46 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
       <div className="panel-head"><div><h2>生成结果</h2>{(result?.style || result?.engine) && <p>{[result.style, result.engine].filter(Boolean).join(' · ')}</p>}</div>
         {result && <div className="tabs"><button type="button" className={view==='image'?'active':''} aria-pressed={view==='image'} onClick={()=>setView('image')}>封面</button><button type="button" className={view==='copy'?'active':''} aria-pressed={view==='copy'} onClick={()=>setView('copy')}>文案</button></div>}
       </div>
-      {results.length>1 && <div className="cover-versions">{results.map((item,index)=><Button key={item.id} size="sm" disabled={saving} variant={result.id===item.id?'secondary':'ghost'} onClick={()=>{setSelected(item.id);setFeedback('');setView(item.imageUrl?'image':'copy')}}>第 {results.length-index} 个结果</Button>)}</div>}
+      {results.length>1 && <div className="cover-versions">{results.map((item,index)=><Button key={item.id} size="sm" disabled={saving} variant={result.id===item.id?'secondary':'ghost'} onClick={()=>{setSelected(item.id);setFeedback('');setView(item.imageUrl?'image':'copy')}}>
+        {item.isFinal && <Check size={12}/>}
+        第 {results.length-index} 版{item.isFinal ? ' · 最终版' : item.expiresAt ? ' · 待清理' : ''}
+      </Button>)}</div>}
       {!result ? <div className="cover-empty"><ImageIcon size={29}/><p>生成后的封面和文案会显示在这里。</p></div> : <div className="cover-result">
         {result.warning && <p className="cover-warning" role="status">{result.warning}</p>}
         {view==='image' ? result.imageUrl ? <>
           <div className="cover-preview"><img src={result.imageUrl} alt="生成的封面" referrerPolicy="no-referrer"/></div>
-          <div style={{ display:'flex', gap:'8px', flexWrap:'wrap' }}>
+          <div className="cover-result-actions">
+            <Button type="button" size="sm" variant={result.isFinal ? 'default' : 'outline'} disabled={finalizing || adapting}
+              onClick={() => selectFinalCover(result)}>
+              <Check size={14}/>{result.isFinal ? '已选定为最终封面' : finalizing ? '确认中…' : '设为最终封面'}
+            </Button>
+            {result.isFinal && <Button type="button" size="sm" variant="outline" disabled={adapting || finalizing}
+              onClick={() => generateHorizontal(result)}>
+              {adapting ? <LoaderCircle size={14} className="cover-spinning"/> : <WandSparkles size={14}/>}
+              {adapting ? '正在延展双横版…' : (result.variants?.['16:9'] || result.variants?.['4:3']) ? '重新生成 16:9 / 4:3' : '延展 16:9 与 4:3 横版'}
+            </Button>}
             <Button asChild size="sm" variant="outline">{result.imageUrl.startsWith('/')?
-              <a href={result.imageUrl} download={(project?.name||'短视频')+'-封面.'+result.imageUrl.split('.').at(-1)}><Download size={15}/> 下载原图</a>:
+              <a href={result.imageUrl} download={(project?.name||'短视频')+'-封面-3x4.'+result.imageUrl.split('.').at(-1)}><Download size={15}/> 下载 3:4 原图</a>:
               <a href={result.imageUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 打开原图</a>}
             </Button>
             {result.canvasUrl && <Button asChild size="sm" variant="outline">
               <a href={result.canvasUrl} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15}/> 在 LibTV 画布中打开</a>
             </Button>}
           </div>
+          {result.expiresAt && !result.isFinal && <p className="cover-cleanup-note">未选为最终版，将于 2 天后自动从历史记录中清理。</p>}
+          {(result.variants?.['16:9']?.imageUrl || result.variants?.['4:3']?.imageUrl) && <div className="cover-variants-grid">
+            {['16:9', '4:3'].map(ratio => {
+              const v = result.variants?.[ratio]
+              if (!v?.imageUrl) return null
+              return <div key={ratio} className="cover-variant-card">
+                <div className="cover-variant-head">
+                  <strong>{ratio} 横版</strong>
+                  <a href={v.imageUrl} download={(project?.name||'短视频')+'-封面-'+ratio.replace(':','x')+'.'+v.imageUrl.split('.').at(-1)}><Download size={13}/>下载</a>
+                </div>
+                <img src={v.imageUrl} alt={ratio + ' 横版封面'} referrerPolicy="no-referrer"/>
+              </div>
+            })}
+          </div>}
         </> : <div className="cover-empty"><ImageIcon size={24}/><p>本次没有返回封面图。</p></div> : <>
           {result.titles?.length>0 && <section className="cover-copy"><h3>标题候选</h3>
             {result.titles.map((title,index)=><div key={index}><p>{title}</p><Button size="xs" variant="ghost" onClick={()=>copy(title)} aria-label={'复制标题 '+(index+1)}><Copy size={13}/>复制</Button></div>)}

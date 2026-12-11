@@ -151,6 +151,7 @@
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"向量森林工作台"];
     [appMenu addItemWithTitle:@"刷新工作台" action:@selector(reloadPage) keyEquivalent:@"r"];
+    [appMenu addItemWithTitle:@"检查更新…" action:@selector(checkForUpdatesManual) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"退出向量森林工作台" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = appMenu;
@@ -173,6 +174,68 @@
 
 - (void)reloadPage {
     [self.webView reload];
+}
+
+- (void)checkForUpdatesManual {
+    [self checkForUpdatesInteractive:YES];
+}
+
+- (void)checkForUpdatesInteractive:(BOOL)interactive {
+    if (!self.targetURL) return;
+    NSURL *releaseURL = [NSURL URLWithString:@"/api/app-release" relativeToURL:self.targetURL];
+    if (!releaseURL) return;
+    NSURLRequest *req = [NSURLRequest requestWithURL:releaseURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8.0];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data) {
+            if (interactive) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSAlert *alert = [[NSAlert alloc] init];
+                    alert.messageText = @"暂时无法检查更新";
+                    alert.informativeText = @"请检查网络连接后重试。";
+                    [alert addButtonWithTitle:@"好的"];
+                    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+                });
+            }
+            return;
+        }
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]]) return;
+        NSString *latest = [json[@"version"] isKindOfClass:[NSString class]] ? json[@"version"] : @"";
+        NSString *download = [json[@"downloadUrl"] isKindOfClass:[NSString class]] ? json[@"downloadUrl"] : @"";
+        NSString *notes = [json[@"notes"] isKindOfClass:[NSString class]] ? json[@"notes"] : @"";
+        NSString *current = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
+        BOOL hasNewer = latest.length > 0 && ([latest compare:current options:NSNumericSearch] == NSOrderedDescending);
+        if (!hasNewer) {
+            if (interactive) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSAlert *alert = [[NSAlert alloc] init];
+                    alert.messageText = [NSString stringWithFormat:@"当前已是最新版本（v%@）", current];
+                    [alert addButtonWithTitle:@"好的"];
+                    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+                });
+            }
+            return;
+        }
+        NSURL *dlURL = [NSURL URLWithString:download];
+        BOOL validDownload = dlURL && ([dlURL.scheme isEqualToString:@"https"] || [dlURL.scheme isEqualToString:@"http"]);
+        if (!validDownload && !interactive) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = [NSString stringWithFormat:@"发现新版本 v%@（当前 v%@）", latest, current];
+            alert.informativeText = notes.length ? notes : @"已发布新版本，点击立即下载安装更新。";
+            if (validDownload) {
+                [alert addButtonWithTitle:@"立即下载更新"];
+                [alert addButtonWithTitle:@"稍后提醒"];
+            } else {
+                [alert addButtonWithTitle:@"知道了"];
+            }
+            [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse returnCode) {
+                if (validDownload && returnCode == NSAlertFirstButtonReturn) {
+                    [[NSWorkspace sharedWorkspace] openURL:dlURL];
+                }
+            }];
+        });
+    }] resume];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -203,6 +266,9 @@
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self loadWorkbenchWithAttempt:0];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self checkForUpdatesInteractive:NO];
+    });
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
