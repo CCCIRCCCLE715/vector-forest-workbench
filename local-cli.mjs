@@ -23,7 +23,7 @@ function cliEnv() {
 function resolveBin(name) {
   const home = process.env.HOME || ''
   if (name === 'codex') return process.env.CODEX_BIN?.trim() || (home ? join(home, '.local', 'bin', 'codex') : 'codex')
-  if (name === 'gemini') return process.env.GEMINI_CLI_BIN?.trim() || (home ? join(home, '.local', 'bin', 'gemini') : 'gemini')
+  if (name === 'agy' || name === 'gemini') return process.env.AGY_BIN?.trim() || (home ? join(home, '.local', 'bin', 'agy') : 'agy')
   return name
 }
 
@@ -59,7 +59,7 @@ function spawnWithStdin(bin, args, input, { timeout = 120000, cwd = tmpdir() } =
 }
 
 export async function checkLocalCli(kind) {
-  const bin = kind === 'gemini-cli' ? resolveBin('gemini') : resolveBin('codex')
+  const bin = (kind === 'antigravity-cli' || kind === 'gemini-cli') ? resolveBin('agy') : resolveBin('codex')
   try {
     const { stdout } = await runFile(bin, ['--version'], { encoding: 'utf8', timeout: 8000, env: cliEnv() })
     return { installed: true, version: stdout.trim() || 'installed', bin }
@@ -93,25 +93,20 @@ export async function runCodexCli({ system = '', prompt, model = '', timeout = 1
   }
 }
 
-export async function runGeminiCli({ system = '', prompt, model = '', timeout = 120000 }) {
-  const bin = resolveBin('gemini')
+export async function runAntigravityCli({ system = '', prompt, model = '', timeout = 120000 }) {
+  const bin = resolveBin('agy')
   const fullPrompt = system ? `${system}\n\n---\n\n${prompt}` : prompt
   const args = [
-    '-p', '请严格按以上要求直接回复。',
-    '-o', 'text',
-    '--skip-trust',
-    '--approval-mode', 'plan',
-    ...(model && model !== 'default' ? ['-m', model] : []),
+    '-p', '请严格按以上内容直接回复。',
+    '--output-format', 'text',
+    '--mode', 'plan',
+    '--disable-slash-commands',
+    ...(model && model !== 'default' ? ['--model', model] : []),
   ]
-  try {
-    const { stdout } = await spawnWithStdin(bin, args, fullPrompt, { timeout })
-    const text = stdout.trim()
-    if (!text) throw new Error('Gemini CLI 未返回正文')
-    return text
-  } catch (error) {
-    if (/set an Auth method|GEMINI_API_KEY|GOOGLE_GENAI/i.test(error.message || '')) {
-      throw new Error('本机 Gemini CLI 尚未登录 Google 账号，请在终端运行 ~/.local/bin/gemini 完成一次 Google 登录后重试')
-    }
-    throw error
-  }
+  const { stdout } = await spawnWithStdin(bin, args, fullPrompt, { timeout })
+  const text = stdout.trim()
+  if (!text) throw new Error('Antigravity CLI 未返回正文')
+  return text
 }
+
+export const runGeminiCli = runAntigravityCli

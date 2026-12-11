@@ -5,7 +5,7 @@ import './agent.css'
 
 const providerMeta = {
   'codex-cli': { label: '本机 Codex CLI（ChatGPT 会员）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机 Codex 会员登录，无需 API Key', localCli: true },
-  'gemini-cli': { label: '本机 Gemini CLI（Google 账号）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机 Gemini CLI 登录，无需 API Key', localCli: true },
+  'antigravity-cli': { label: '本机 Antigravity CLI（反重力）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机反重力账号登录，无需 API Key', localCli: true },
   gemini: { label: 'Gemini 云端 API', defaultModel: 'gemini-3.6-flash', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: '填写 Google AI Studio / Gemini API Key' },
   openai: { label: 'OpenAI / Codex 兼容 API', defaultModel: 'gpt-6.2-sol', defaultUrl: 'https://api.openai.com/v1', keyHint: '填写 OpenAI 或兼容接口 API Key' },
   'cloud-agent': { label: '云端 Agent / 云端电脑', defaultModel: '', defaultUrl: 'https://your-cloud-agent.example.com/run', keyHint: '可选：Bearer 鉴权 Token' },
@@ -13,7 +13,7 @@ const providerMeta = {
 
 const emptyForm = (provider = 'codex-cli') => ({
   id: '',
-  name: provider === 'codex-cli' ? 'Codex CLI（ChatGPT 会员）' : provider === 'gemini-cli' ? 'Gemini CLI（Google 账号）' : provider === 'gemini' ? 'Gemini 云端助手' : provider === 'openai' ? 'Codex / OpenAI' : '我的云端电脑 Agent',
+  name: provider === 'codex-cli' ? 'Codex CLI（ChatGPT 会员）' : provider === 'antigravity-cli' ? 'Antigravity CLI（反重力）' : provider === 'gemini' ? 'Gemini 云端助手' : provider === 'openai' ? 'Codex / OpenAI' : '我的云端电脑 Agent',
   provider,
   model: providerMeta[provider].defaultModel,
   baseUrl: providerMeta[provider].defaultUrl,

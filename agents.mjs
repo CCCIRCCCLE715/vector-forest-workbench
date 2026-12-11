@@ -4,7 +4,7 @@ import { categories, projectStates, reviewKinds, stageStates, todayDate } from '
 import { readTopics, addTopic } from './topics.mjs'
 import { readComments, updateComments } from './review.mjs'
 import { readProjectDocument } from './content-sources.mjs'
-import { checkLocalCli, runCodexCli, runGeminiCli } from './local-cli.mjs'
+import { checkLocalCli, runAntigravityCli, runCodexCli } from './local-cli.mjs'
 
 const agentsPath = 'agents.json'
 const runsPath = 'agent-runs.json'
@@ -186,10 +186,10 @@ export async function saveAgentConfig(actor, input) {
   const run = queue.then(async () => {
     const { data, etag, bucket } = await readUserAgents(actor.id, true)
     const provider = clean(input.provider, 30)
-    if (!['codex-cli', 'gemini-cli', 'gemini', 'openai', 'cloud-agent'].includes(provider)) fail('请选择有效的 Agent 类型')
+    if (!['codex-cli', 'antigravity-cli', 'gemini-cli', 'gemini', 'openai', 'cloud-agent'].includes(provider)) fail('请选择有效的 Agent 类型')
     const name = clean(input.name, 60)
     if (!name) fail('请填写 Agent 名称')
-    const isLocalCli = provider === 'codex-cli' || provider === 'gemini-cli'
+    const isLocalCli = ['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(provider)
     const baseUrl = isLocalCli ? '' : clean(input.baseUrl, 400)
     if (baseUrl) {
       try {
@@ -609,8 +609,8 @@ async function runLocalCliAgent({ agent, message, history, context, actor }) {
   ])
   const prompt = [...transcript, `用户：${message}`].join('\n\n')
   try {
-    const reply = agent.provider === 'gemini-cli'
-      ? await runGeminiCli({ system, prompt, model: agent.model })
+    const reply = (agent.provider === 'antigravity-cli' || agent.provider === 'gemini-cli')
+      ? await runAntigravityCli({ system, prompt, model: agent.model })
       : await runCodexCli({ system, prompt, model: agent.model })
     return { reply, toolCalls: [], dataChanged: false }
   } catch (error) {
@@ -622,10 +622,11 @@ export async function testAgentConnection(actor, id) {
   const { bucket } = await readUserAgents(actor.id)
   const agent = bucket.items.find(item => item.id === id)
   if (!agent) fail('找不到该外接 Agent', 404)
-  if (agent.provider === 'codex-cli' || agent.provider === 'gemini-cli') {
+  if (['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(agent.provider)) {
     const status = await checkLocalCli(agent.provider)
-    if (!status.installed) fail(`本机未找到 ${agent.provider === 'gemini-cli' ? 'gemini' : 'codex'} CLI，请先安装`, 503)
-    return { ok: true, detail: `本机 CLI 已就绪（${status.version}）` }
+    const label = agent.provider === 'codex-cli' ? 'codex' : 'agy (Antigravity)'
+    if (!status.installed) fail(`本机未找到 ${label} CLI，请先安装`, 503)
+    return { ok: true, detail: `本机 ${label} CLI 已就绪（${status.version}）` }
   }
   if (agent.provider === 'gemini') {
     const apiKey = resolveApiKey(agent)
@@ -677,7 +678,7 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   if (!agent) fail('请先配置一个外接 Agent')
   const toolRunner = (name, args) => executeWorkbenchTool(name, args, { actor, loadData, mutateData })
   let outcome
-  if (agent.provider === 'codex-cli' || agent.provider === 'gemini-cli') {
+  if (['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(agent.provider)) {
     outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor })
   } else if (agent.provider === 'gemini') {
     outcome = await runGeminiAgent({ agent, message, history, context: input.context, actor, toolRunner })

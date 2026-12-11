@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { generateText } from 'ai'
 import { cloud, fail, readJson } from './storage.mjs'
-import { checkLocalCli, runCodexCli, runGeminiCli } from './local-cli.mjs'
+import { checkLocalCli, runAntigravityCli, runCodexCli } from './local-cli.mjs'
 
 const runFile = promisify(execFile)
 const documentLimit = 20000
@@ -257,12 +257,12 @@ export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 
         }
       }
       if (!text) {
-        const gemCli = await checkLocalCli('gemini-cli')
-        if (gemCli.installed) {
+        const agyCli = await checkLocalCli('antigravity-cli')
+        if (agyCli.installed) {
           try {
-            text = textValue(await runGeminiCli({ system, prompt }), 18000)
+            text = textValue(await runAntigravityCli({ system, prompt }), 18000)
           } catch (error) {
-            console.error('Gemini CLI text fallback:', error.message)
+            console.error('Antigravity CLI text fallback:', error.message)
           }
         }
       }
