@@ -33,7 +33,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAppTransportSecurity</key>
@@ -54,7 +54,7 @@ if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" ]; then
   SDK_ARGS=(-isysroot "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
 fi
 
-clang -O2 -fobjc-arc "${SDK_ARGS[@]}" "$SCRIPT_DIR/main.m" \
+clang -O2 -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 "${SDK_ARGS[@]}" "$SCRIPT_DIR/main.m" \
   -framework Cocoa \
   -framework WebKit \
   -o "$APP_BUNDLE/Contents/MacOS/WorkbenchApp"
