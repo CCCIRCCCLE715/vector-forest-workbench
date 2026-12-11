@@ -115,6 +115,7 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
   const confirmedTitle=activeTitleIndex>=0 ? titles[activeTitleIndex]?.text || '' : ''
   const confirmedCopy=activeCopyIndex>=0 ? copies[activeCopyIndex]?.text || '' : ''
   const sourceText=scriptText || confirmedCopy || confirmedTitle || copies[0]?.text || titles[0]?.text || ''
+  const isMobileNoAi=typeof window !== 'undefined' && !hasNativeCliBridge() && window.matchMedia?.('(max-width: 860px)').matches
 
   useEffect(()=>{
     if (!face) { setFacePreview(''); return }
@@ -390,13 +391,17 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
     setFace(file)
   }
 
-  return <div className="cover-workspace">
-    <Card className="panel cover-panel">
+  return <div className={'cover-workspace' + (isMobileNoAi ? ' is-mobile-no-ai' : '')}>
+    <Card className="panel cover-panel cover-form-card">
       <div className="panel-head">
         <div className="cover-panel-title">
           <h2>封面与文案</h2>
-          <span className="cover-skill-badge">内置 · 黄白封面 Skill</span>
-          <span className="cover-skill-badge">生图 · LibTV CLI</span>
+          {isMobileNoAi
+            ? <span className="cover-skill-badge">与桌面端实时同步</span>
+            : <>
+              <span className="cover-skill-badge">内置 · 黄白封面 Skill</span>
+              <span className="cover-skill-badge">生图 · LibTV CLI</span>
+            </>}
         </div>
       </div>
       <form className="cover-form" onSubmit={generate}>
@@ -436,11 +441,11 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
                 {key==='copy' && copies.length>0 && <em>{copies.length}</em>}
               </button>)}
             </div>
-            <Button type="button" size="xs" variant="outline" disabled={busy||packaging||scriptText.trim().length<10}
+            {!isMobileNoAi && <Button type="button" size="xs" variant="outline" disabled={busy||packaging||scriptText.trim().length<10}
               onClick={()=>analyzeScript(scriptText)}>
               {packaging ? <LoaderCircle size={13} className="cover-spinning"/> : <WandSparkles size={13}/>}
               {packaging ? 'AI 分析中…' : titles.length ? '重新生成' : 'AI 生成标题与文案'}
-            </Button>
+            </Button>}
           </div>
 
           {packaging && <p className="cover-packaging-status" role="status"><LoaderCircle size={14} className="cover-spinning"/>AI 正在读取飞书脚本，生成 6 个视频标题和 2 个视频文案…</p>}
@@ -469,8 +474,8 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
               </div>
             })}
           </div> : <div className="cover-tab-empty">
-            <p>粘贴飞书链接并点「同步正文」，AI 会自动生成 6 个视频标题供选择。</p>
-            {scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
+            <p>{isMobileNoAi ? '在电脑端生成标题后会自动同步到这里，也可切到「飞书脚本」同步查看正文。' : '粘贴飞书链接并点「同步正文」，AI 会自动生成 6 个视频标题供选择。'}</p>
+            {!isMobileNoAi && scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
           </div>)}
 
           {contentTab==='copy' && (copies.length > 0 ? <div className="cover-copy-list">
@@ -497,8 +502,8 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
               </div>
             })}
           </div> : <div className="cover-tab-empty">
-            <p>同步飞书脚本后，AI 会自动生成 2 个视频文案供选择。</p>
-            {scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
+            <p>{isMobileNoAi ? '在电脑端生成文案后会自动同步到这里，可随时一键复制发布。' : '同步飞书脚本后，AI 会自动生成 2 个视频文案供选择。'}</p>
+            {!isMobileNoAi && scriptText.trim().length >= 10 && <Button type="button" size="sm" variant="outline" disabled={packaging} onClick={() => analyzeScript(scriptText)}><WandSparkles size={14}/>立即根据当前脚本生成</Button>}
           </div>)}
 
           {contentTab==='script' && <>
@@ -512,6 +517,7 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
               <small>长文仅使用开头 {sourceLimit.toLocaleString('zh-CN')} 字。</small>}
           </>}
         </div>
+        {!isMobileNoAi && <>
         <fieldset className="cover-creative">
           <legend>封面创意 <small>可选，填得越具体出图越准</small></legend>
           <label>希望观众第一眼看到什么？
@@ -594,9 +600,10 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
           </Button>
           {busy && <small role="status">正在生成，请保持此页面打开。</small>}
         </div>
+        </>}
       </form>
     </Card>
-    <Card className="panel cover-panel">
+    <Card className="panel cover-panel cover-result-card">
       <div className="panel-head"><div><h2>生成结果</h2>{(result?.style || result?.engine) && <p>{[result.style, result.engine].filter(Boolean).join(' · ')}</p>}</div>
         {result && <div className="tabs"><button type="button" className={view==='image'?'active':''} aria-pressed={view==='image'} onClick={()=>setView('image')}>封面</button><button type="button" className={view==='copy'?'active':''} aria-pressed={view==='copy'} onClick={()=>setView('copy')}>文案</button></div>}
       </div>

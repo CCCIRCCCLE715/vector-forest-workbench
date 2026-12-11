@@ -116,18 +116,17 @@ test('个人登录、操作归属与服务端权限', async t => {
     const records=(await get('?activity=1',cookie)).data.items
     assert.ok(records.some(item=>item.action==='comments.resolved'&&item.accountId===secondUser.id))
   })
-  await t.test('提审人强制使用当前账号，审核人身份和结果留档', async () => {
+  await t.test('提审人强制使用当前账号，团队登录成员无需口令即可直接终审并留档', async () => {
+    delete process.env.WORKBENCH_REVIEW_CODE
     const result=await post('review.submit',{stageId:stage.id,videoId:video.id,submitter:'伪造提审人'},cookie)
     assert.equal(result.status,200)
     let review=result.data.stages.find(item=>item.id===stage.id).videos[0].review
     assert.equal(review.submitter,user.name)
     assert.equal(review.submittedBy.id,user.id)
-    process.env.WORKBENCH_REVIEW_CODE='private-review-code'
-    const decided=await post('review.decide',{stageId:stage.id,videoId:video.id,decision:'approved',reviewCode:process.env.WORKBENCH_REVIEW_CODE},secondCookie)
+    const decided=await post('review.decide',{stageId:stage.id,videoId:video.id,decision:'approved'},secondCookie)
     assert.equal(decided.status,200)
     review=decided.data.stages.find(item=>item.id===stage.id).videos[0].review
     assert.equal(review.decidedBy.id,secondUser.id)
-    assert.ok(!(await readFile(join(directory,'activity.json'),'utf8')).includes(process.env.WORKBENCH_REVIEW_CODE))
   })
   await t.test('错误密码被拒绝，登录持久化，退出后旧令牌立即失效', async () => {
     assert.equal((await post('account.signIn',{...credentials,password:'wrong-password'})).status,401)

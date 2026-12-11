@@ -53,20 +53,22 @@ export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initi
     run(() => onAction('review.withdraw', {}))
   }
 
+  function approveDirect() {
+    run(() => onAction('review.decide', { decision: 'approved' }))
+  }
+
   function save(event) {
     event.preventDefault()
     const values = new FormData(event.currentTarget)
-    const input = { decision: form, reviewCode: values.get('reviewCode') }
-    if (form === 'changes_requested') {
-      input.reason = values.get('reason').trim()
-      if (!input.reason) {
-        setError('请填写退回原因')
-        return
-      }
-      if (values.get('dueDate')) {
-        input.dueDate = values.get('dueDate')
-        input.duePeriod = values.get('duePeriod')
-      }
+    const input = { decision: 'changes_requested' }
+    input.reason = (values.get('reason') || '').toString().trim()
+    if (!input.reason) {
+      setError('请填写退回原因')
+      return
+    }
+    if (values.get('dueDate')) {
+      input.dueDate = values.get('dueDate')
+      input.duePeriod = values.get('duePeriod')
     }
     run(() => onAction('review.decide', input))
   }
@@ -76,14 +78,14 @@ export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initi
       <div className="review-workflow-title" aria-live="polite">
         <h2>版本审核</h2><ReviewBadge review={review}/>
         {review?.submittedAt && <small>{review.submitter ? `${review.submitter} · ` : ''}{timestamp.format(new Date(review.submittedAt))} 提审</small>}
-        {review?.decidedAt && <small>{timestamp.format(new Date(review.decidedAt))} 审核</small>}
+        {review?.decidedAt && <small>{review.decidedBy?.name ? `${review.decidedBy.name} · ` : ''}{timestamp.format(new Date(review.decidedAt))} 审核</small>}
       </div>
       <div className="review-workflow-actions">
         {canSubmit && <Button type="button" size="sm" disabled={busy} onClick={submitDirect}>{busy ? '正在提交…' : '提交审核'}</Button>}
         {canDecide && <>
           <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={withdrawDirect}>撤回审核</Button>
-          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => open('changes_requested')}>退回修改</Button>
-          <Button type="button" size="sm" disabled={busy} onClick={() => open('approved')}>通过</Button>
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => open(form === 'changes_requested' ? null : 'changes_requested')}>退回修改</Button>
+          <Button type="button" size="sm" disabled={busy} onClick={approveDirect}>{busy && !form ? '正在处理…' : '通过'}</Button>
         </>}
         <Button type="button" size="icon-xs" variant="ghost" title="刷新审核状态" aria-label="刷新审核状态" disabled={busy} onClick={() => run(onRefresh)}><RefreshCw size={14}/></Button>
       </div>
@@ -95,19 +97,16 @@ export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initi
       {reworkOwner && <span>负责人 {reworkOwner}</span>}
       {rework.dueDate && <span>截止 {rework.dueDate} {periodName(rework.duePeriod)}</span>}
     </p>}
-    {form && canDecide && <form className="review-workflow-form" key={form} onSubmit={save}>
-      <label>审核口令<input type="password" name="reviewCode" autoComplete="off" placeholder="请输入独立审核口令" required autoFocus/></label>
-      {form === 'changes_requested' && <>
-        <label className="review-workflow-reason-field">退回原因<textarea name="reason" rows={2} maxLength={500} required placeholder="写下需要修改的内容"/></label>
-        <div className="review-workflow-deadline">
-          <label>改稿截止日期<input type="date" name="dueDate" min={todayDate()} aria-describedby="review-deadline-hint"/></label>
-          <label>时段<select name="duePeriod" defaultValue="pm"><option value="am">上午</option><option value="pm">下午</option></select></label>
-        </div>
-        <small id="review-deadline-hint">日期留空时，沿用节点或项目尚未到期的排期。</small>
-      </>}
+    {form === 'changes_requested' && canDecide && <form className="review-workflow-form" onSubmit={save}>
+      <label className="review-workflow-reason-field">退回原因<textarea name="reason" rows={2} maxLength={500} required autoFocus placeholder="写下需要修改的内容"/></label>
+      <div className="review-workflow-deadline">
+        <label>改稿截止日期<input type="date" name="dueDate" min={todayDate()} aria-describedby="review-deadline-hint"/></label>
+        <label>时段<select name="duePeriod" defaultValue="pm"><option value="am">上午</option><option value="pm">下午</option></select></label>
+      </div>
+      <small id="review-deadline-hint">日期留空时，沿用节点或项目尚未到期的排期。</small>
       <div className="review-workflow-actions">
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => open(null)}>取消</Button>
-        <Button size="sm" disabled={busy}>{busy ? '正在处理…' : form === 'approved' ? '确认通过' : '确认退回'}</Button>
+        <Button size="sm" disabled={busy}>{busy ? '正在处理…' : '确认退回'}</Button>
       </div>
     </form>}
     {busy && !form && <p className="review-workflow-detail" role="status">正在更新审核状态…</p>}

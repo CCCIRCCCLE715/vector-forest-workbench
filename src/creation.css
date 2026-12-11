@@ -96,7 +96,11 @@
 .cover-post { white-space:pre-wrap; overflow-wrap:anywhere; margin-top:7px; }
 @keyframes cover-turn { to { transform:rotate(360deg); } }
 .cover-spinning { animation:cover-turn 1s linear infinite; }
-@media(max-width:850px) { .cover-workspace { grid-template-columns:1fr; } .cover-workspace > :last-child > .cover-empty { min-height:220px; } }
+@media(max-width:850px) {
+  .cover-workspace { grid-template-columns:1fr; }
+  .cover-workspace.is-mobile-no-ai .cover-result-card { order:-1; }
+  .cover-workspace > :last-child > .cover-empty { min-height:200px; }
+}
 @media(max-width:560px) {
   .cover-form,.cover-result { padding:0 14px 14px; }
   .cover-versions { padding:0 14px 8px; }

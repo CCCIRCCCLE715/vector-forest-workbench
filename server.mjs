@@ -380,10 +380,6 @@ export async function api(request, response) {
       if (['review.submit', 'review.decide', 'review.sync', 'review.withdraw'].includes(body.action)) {
         const { input, action } = body
         input.submitter = actor.name
-        if (action === 'review.decide') {
-          if (!process.env.WORKBENCH_REVIEW_CODE) fail('审核口令尚未配置', 503)
-          if (!equal(input.reviewCode, process.env.WORKBENCH_REVIEW_CODE)) fail('审核口令有误', 403)
-        }
         const review = updateReview(data, action, input, validDate)
         if (review.changed) {
           const video = stage.videos.find(item => item.id === input.videoId)
@@ -473,6 +469,8 @@ const mime = {
   '.png': 'image/png',
   '.webp': 'image/webp',
   '.dmg': 'application/x-apple-diskimage',
+  '.apk': 'application/vnd.android.package-archive',
+  '.mobileconfig': 'application/x-apple-aspen-config',
 }
 
 export async function runMediaCleanup(now = Date.now()) {
@@ -513,8 +511,16 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
           throw new Error('ENOENT')
         }
       }
-      response.writeHead(200, { 'Content-Type': mime[extname(target)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' })
-      response.end(body)
+      const ext = extname(target)
+      const headers = {
+        'Content-Type': mime[ext] || 'application/octet-stream',
+        'Content-Length': body.length,
+        'X-Content-Type-Options': 'nosniff',
+      }
+      if (ext === '.apk') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.apk"'
+      if (ext === '.dmg') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.dmg"'
+      response.writeHead(200, headers)
+      response.end(request.method === 'HEAD' ? undefined : body)
     } catch {
       response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('页面未找到')

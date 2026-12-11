@@ -95,25 +95,48 @@ function Empty({ children }) {
 function ProjectTable({ projects, owner, edit }) {
   return <Card className="panel">
     <div className="panel-head"><div><h2>项目信息 <span className="count-tag">{projects.length}</span></h2><p>点击字段可修改，也可点「编辑」修改整条项目信息。</p></div></div>
-    {projects.length ? <div className="table-scroll"><table className="project-table">
-      <thead><tr>{['项目名称','类型','负责人','排期','分发平台','状态','文档','备注'].map(item => <th key={item}>{item}</th>)}</tr></thead>
-      <tbody>{projects.map(project => {
-        const cell = (field, children, title = '') => <button type="button" className="project-cell" aria-label={'编辑「' + project.name + '」的' + projectFieldLabels[field]} title={title || '编辑' + projectFieldLabels[field]} onClick={() => edit(project,field)}>{children}</button>
-        return <tr key={project.id}>
-          <td><div className="project-name-cell">
-            <a className="project-link" href={'#studio/' + project.id}>{project.name}</a>
-            <Button type="button" variant="outline" size="xs" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'}><Pencil size={12}/>编辑</Button>
-          </div></td>
-          <td>{cell('category',<Badge value={project.category}/>)}</td>
-          <td>{cell('ownerId',<Avatar member={owner(project.ownerId)}/>)}</td>
-          <td className="numeric">{cell('date',dateRange(project.start,project.end,project.startPeriod,project.endPeriod),[project.start,project.end].filter(Boolean).join(' 至 '))}</td>
-          <td>{cell('platforms',<span className="platforms">{project.platforms.length ? project.platforms.map(platform => <span key={platform}>{platform}</span>) : '添加'}</span>)}</td>
-          <td>{cell('status',<Badge value={project.status}/>)}</td>
-          <td>{project.link ? <div className="project-document-cell"><ExternalLink href={project.link}>打开</ExternalLink>{cell('link',<Pencil size={13}/>)}</div> : cell('link','添加')}</td>
-          <td className="note">{cell('note',<span className="project-note-value">{project.note || '添加'}</span>,project.note)}</td>
-        </tr>
-      })}</tbody>
-    </table></div> : <Empty>当前筛选下没有项目</Empty>}
+    {projects.length ? <>
+      <div className="table-scroll desktop-only-table"><table className="project-table">
+        <thead><tr>{['项目名称','类型','负责人','排期','分发平台','状态','文档','备注'].map(item => <th key={item}>{item}</th>)}</tr></thead>
+        <tbody>{projects.map(project => {
+          const cell = (field, children, title = '') => <button type="button" className="project-cell" aria-label={'编辑「' + project.name + '」的' + projectFieldLabels[field]} title={title || '编辑' + projectFieldLabels[field]} onClick={() => edit(project,field)}>{children}</button>
+          return <tr key={project.id}>
+            <td><div className="project-name-cell">
+              <a className="project-link" href={'#studio/' + project.id}>{project.name}</a>
+              <Button type="button" variant="outline" size="xs" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'}><Pencil size={12}/>编辑</Button>
+            </div></td>
+            <td>{cell('category',<Badge value={project.category}/>)}</td>
+            <td>{cell('ownerId',<Avatar member={owner(project.ownerId)}/>)}</td>
+            <td className="numeric">{cell('date',dateRange(project.start,project.end,project.startPeriod,project.endPeriod),[project.start,project.end].filter(Boolean).join(' 至 '))}</td>
+            <td>{cell('platforms',<span className="platforms">{project.platforms.length ? project.platforms.map(platform => <span key={platform}>{platform}</span>) : '添加'}</span>)}</td>
+            <td>{cell('status',<Badge value={project.status}/>)}</td>
+            <td>{project.link ? <div className="project-document-cell"><ExternalLink href={project.link}>打开</ExternalLink>{cell('link',<Pencil size={13}/>)}</div> : cell('link','添加')}</td>
+            <td className="note">{cell('note',<span className="project-note-value">{project.note || '添加'}</span>,project.note)}</td>
+          </tr>
+        })}</tbody>
+      </table></div>
+      <div className="mobile-card-list">
+        {projects.map(project => (
+          <div className="mobile-data-card" key={project.id}>
+            <div className="mobile-data-card-top">
+              <a className="mobile-data-card-title" href={'#studio/' + project.id}>{project.name}<ChevronRight size={15}/></a>
+              <Badge value={project.status}/>
+            </div>
+            <div className="mobile-data-card-meta">
+              <Badge value={project.category}/>
+              <Avatar member={owner(project.ownerId)}/>
+              <span className="numeric">{dateRange(project.start,project.end,project.startPeriod,project.endPeriod)}</span>
+            </div>
+            {project.platforms.length > 0 && <div className="platforms">{project.platforms.map(p => <span key={p}>{p}</span>)}</div>}
+            {project.note && <p className="mobile-data-card-note">{project.note}</p>}
+            <div className="mobile-data-card-foot">
+              {project.link ? <ExternalLink href={project.link}>项目文档</ExternalLink> : <span/>}
+              <Button type="button" variant="outline" size="xs" onClick={() => edit(project)}><Pencil size={12}/>编辑</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </> : <Empty>当前筛选下没有项目</Empty>}
   </Card>
 }
 
@@ -131,19 +154,43 @@ function Tasks({ projects, data, owner, edit, startNew }) {
         <div className="tabs"><button className={mode==='table'?'active':''} aria-label="表格" onClick={() => setMode('table')}><List size={17}/></button><button className={mode==='board'?'active':''} aria-label="看板" onClick={() => setMode('board')}><LayoutGrid size={17}/></button></div>
       </div>
     </div>
-    {!visible.length ? <Empty>当前筛选下没有阶段</Empty> : mode === 'table' ? <div className="table-scroll"><table>
-      <thead><tr>{['项目','阶段','状态','执行人','排期','资料'].map(item => <th key={item}>{item}</th>)}</tr></thead>
-      <tbody>{visible.map(([stage,project],index) => <tr key={stage.id}>
-        <td>{index === 0 || visible[index-1][1].id !== project.id ? <div className="task-project">{project.name}<Button variant="ghost" size="icon-sm" className="icon-button small" aria-label={'为 ' + project.name + ' 添加阶段'} title="添加阶段" onClick={() => startNew(project)}><Plus size={14}/></Button></div> : null}</td>
-        <td><button className="project-link" title={stage.name} onClick={() => edit(project,stage)}>{stage.kind}<ChevronRight size={14}/></button></td>
-        <td><Badge value={stage.status}/></td>
-        <td><Avatar member={owner(stage.ownerId || project.ownerId)}/></td>
-        <td className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</td>
-        <td>{stage.link && <ExternalLink href={stage.link}>阶段资料</ExternalLink>}
-          {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片</a>
-            : reviewKinds.includes(stage.kind) ? <button className="text-button" onClick={()=>edit(project,stage)}>上传视频</button> : !stage.link && '—'}</td>
-      </tr>)}</tbody>
-    </table></div> : <div className="board">
+    {!visible.length ? <Empty>当前筛选下没有阶段</Empty> : mode === 'table' ? <>
+      <div className="table-scroll desktop-only-table"><table>
+        <thead><tr>{['项目','阶段','状态','执行人','排期','资料'].map(item => <th key={item}>{item}</th>)}</tr></thead>
+        <tbody>{visible.map(([stage,project],index) => <tr key={stage.id}>
+          <td>{index === 0 || visible[index-1][1].id !== project.id ? <div className="task-project">{project.name}<Button variant="ghost" size="icon-sm" className="icon-button small" aria-label={'为 ' + project.name + ' 添加阶段'} title="添加阶段" onClick={() => startNew(project)}><Plus size={14}/></Button></div> : null}</td>
+          <td><button className="project-link" title={stage.name} onClick={() => edit(project,stage)}>{stage.kind}<ChevronRight size={14}/></button></td>
+          <td><Badge value={stage.status}/></td>
+          <td><Avatar member={owner(stage.ownerId || project.ownerId)}/></td>
+          <td className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</td>
+          <td>{stage.link && <ExternalLink href={stage.link}>阶段资料</ExternalLink>}
+            {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片</a>
+              : reviewKinds.includes(stage.kind) ? <button className="text-button" onClick={()=>edit(project,stage)}>上传视频</button> : !stage.link && '—'}</td>
+        </tr>)}</tbody>
+      </table></div>
+      <div className="mobile-card-list">
+        {visible.map(([stage, project]) => (
+          <div className="mobile-data-card" key={stage.id} onClick={() => edit(project, stage)}>
+            <div className="mobile-data-card-top">
+              <strong className="mobile-data-card-title">{stage.kind}</strong>
+              <Badge value={stage.status}/>
+            </div>
+            <small className="mobile-data-card-sub">{project.name}</small>
+            <div className="mobile-data-card-meta">
+              <Avatar member={owner(stage.ownerId || project.ownerId)}/>
+              <span className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</span>
+            </div>
+            {(stage.link || stage.videos?.length || reviewKinds.includes(stage.kind)) && (
+              <div className="mobile-data-card-foot" onClick={e => e.stopPropagation()}>
+                {stage.link ? <ExternalLink href={stage.link}>阶段资料</ExternalLink> : <span/>}
+                {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片 →</a>
+                  : reviewKinds.includes(stage.kind) ? <Button size="xs" variant="outline" onClick={() => edit(project, stage)}>上传视频</Button> : null}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </> : <div className="board">
       {stageStates.filter(label => !status || label === status).map(label => <div className="board-column" key={label}>
         <div className="board-heading"><Badge value={label}/><span>{visible.filter(([stage]) => stage.status === label).length}</span></div>
         {visible.filter(([stage]) => stage.status === label).map(([stage,project]) => <button key={stage.id} className="board-card" onClick={() => edit(project,stage)}><strong>{stage.kind}</strong><small>{project.name}</small><span>{shortDate(stageEnd(stage,project))}　{owner(stage.ownerId || project.ownerId)?.name || '待分配'}</span></button>)}
@@ -154,9 +201,9 @@ function Tasks({ projects, data, owner, edit, startNew }) {
 
 const mobilePrimaryTabs = [
   ['studio', '协作', FolderKanban],
-  ['overview', '总览', LayoutGrid],
   ['review', '审片', Clapperboard],
   ['topics', '选题', BookOpen],
+  ['overview', '总览', LayoutGrid],
 ]
 const mobileSecondaryLabels = {
   timeline: '甘特图',
@@ -170,6 +217,7 @@ const mobileSecondaryLabels = {
 function isRunningStandalone() {
   if (typeof window === 'undefined') return false
   return Boolean(
+    window.WorkbenchMobileApp ||
     window.navigator?.standalone ||
     window.matchMedia?.('(display-mode: standalone)').matches ||
     window.webkit?.messageHandlers?.localCli
@@ -235,6 +283,7 @@ function App() {
       setRoute(currentRoute())
       setEditor(null)
       setMobileNavOpen(false)
+      window.scrollTo(0, 0)
     }
     const focusSearch = event => {
       if (event.key === 'Escape' && mobileNavOpen) {
@@ -476,20 +525,19 @@ function App() {
     localStorage.setItem('workbench-agent-width', String(clamped))
   }
 
+  const showMobileNewProject = ['studio', 'overview', 'timeline', 'tasks'].includes(page)
+
   return <div className={'workspace' + (agentOpen && user ? ' has-agent-dock' : '') + (mobileNavOpen ? ' is-mobile-nav-open' : '')}
     style={agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
-    <div className={'mobile-drawer-backdrop' + (mobileNavOpen ? ' is-open' : '')} aria-hidden={!mobileNavOpen} onClick={() => setMobileNavOpen(false)}/>
-    <aside className={'sidebar' + (mobileNavOpen ? ' is-open' : '')}>
+    <aside className="sidebar">
       <div className="sidebar-head">
-        <a className="brand" href="#studio" onClick={() => setMobileNavOpen(false)}><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
-        <button type="button" className="icon-button mobile-drawer-close" aria-label="收起导航菜单" onClick={() => setMobileNavOpen(false)}><X size={18}/></button>
+        <a className="brand" href="#studio"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
       </div>
       <nav aria-label="工作台">
         {sections.map(([section, keys]) => <React.Fragment key={section}>
           <span className="studio-nav-group">{section}</span>
           {pages.filter(([key]) => keys.includes(key)).map(([key,label,Icon]) => <a key={key}
             href={navHref(key)}
-            onClick={() => setMobileNavOpen(false)}
             aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}>
             <Icon size={18}/><span>{label}</span>
             {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
@@ -497,30 +545,28 @@ function App() {
           </a>)}
         </React.Fragment>)}
       </nav>
-      {!standalone && <button type="button" className="mobile-install-entry" onClick={triggerInstall}>
-        <Smartphone size={16}/><span>安装到手机桌面</span>
+      {!standalone && <button type="button" className="sidebar-download-entry" onClick={triggerInstall}>
+        <Smartphone size={15}/><span>下载手机 / 电脑客户端</span>
       </button>}
       <AccountControl/>
     </aside>
     <div className="main">
       <div className="topbar">
         <div className="topbar-lead">
-          <button type="button" className="icon-button mobile-menu-btn" aria-label="打开导航菜单" aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen(true)}>
-            <Menu size={20}/>
-          </button>
+          <span className="mobile-app-brand" aria-hidden="true"><Layers3 size={16}/></span>
           <div className="breadcrumbs"><span className="breadcrumbs-root">项目工作台</span><ChevronRight className="breadcrumbs-sep" size={14}/><strong>{activePage[1]}</strong></div>
         </div>
         <div className="topbar-actions">
-          {user && <Button variant={agentOpen ? 'default' : 'outline'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span className="hide-text-xs">云端 Agent</span><span className="show-text-xs">Agent</span></Button>}
-          <Button size="sm" className="topbar-new-btn" onClick={() => editProject()} disabled={!data || !user}><Plus size={16}/><span className="hide-text-xs">新建项目</span><span className="show-text-xs">新建</span></Button>
+          {user && <Button variant={agentOpen ? 'default' : 'outline'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span>云端 Agent</span></Button>}
+          <Button size="sm" className={'topbar-new-btn' + (!showMobileNewProject ? ' hide-on-mobile' : '')} onClick={() => editProject()} disabled={!data || !user}><Plus size={16}/><span className="hide-text-xs">新建项目</span><span className="show-text-xs">新建</span></Button>
           <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={user ? `账号：${user.name}` : '登录账号'}>
-            {user ? <span className="mobile-account-avatar">{user.name.slice(-2)}</span> : <UserRound size={17}/>}
+            {user ? <span className="mobile-account-avatar">{user.name.slice(-2)}</span> : <UserRound size={16}/>}
           </button>
         </div>
       </div>
       <main className={'content' + (page === 'review' ? ' is-review-page' : '')}>
         <header className="page-heading"><h1>{activePage[1]}</h1>{activePage[3] && <p>{activePage[3]}</p>}</header>
-        {user === null ? <Card className="panel account-welcome"><h2>登录后开始协作</h2><p>你的选题、修改意见和操作记录会自动保留姓名与账号。</p><Button onClick={openAccount}>登录账号</Button></Card>
+        {user === null ? <Card className="panel account-welcome"><h2>登录后开始协作</h2><p>你的选题、修改意见和操作记录会自动保留姓名与账号，手机与电脑端同时在线同步。</p><div className="account-welcome-actions"><Button onClick={openAccount}>登录账号</Button>{!standalone && <Button variant="outline" onClick={triggerInstall}><Download size={15}/>下载客户端</Button>}</div></Card>
         : data ? (page==='studio' ? <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
           stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={key => { location.hash = '#studio/' + selectedStudio.id + '/' + key }}
           editProject={editProject} editStage={editStudioStage} request={request} save={save} newProject={() => editProject()}/>
@@ -559,13 +605,42 @@ function App() {
         </>) : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
       </main>
     </div>
+    <div className={'mobile-sheet-backdrop' + (mobileNavOpen ? ' is-open' : '')} aria-hidden={!mobileNavOpen} onClick={() => setMobileNavOpen(false)}/>
+    <section className={'mobile-app-sheet' + (mobileNavOpen ? ' is-open' : '')} aria-label="全部功能面板" aria-hidden={!mobileNavOpen}>
+      <div className="mobile-sheet-grabber" aria-hidden="true"/>
+      <div className="mobile-sheet-head">
+        <strong>工作台全部功能</strong>
+        <button type="button" className="icon-button" aria-label="收起面板" onClick={() => setMobileNavOpen(false)}><X size={18}/></button>
+      </div>
+      <div className="mobile-sheet-grid">
+        {pages.map(([key, label, Icon]) => (
+          <a key={key} href={navHref(key)} onClick={() => setMobileNavOpen(false)}
+            className={'mobile-app-tile' + (page === key ? ' active' : '')}>
+            <span className="mobile-app-tile-icon">
+              <Icon size={20}/>
+              {key === 'review' && pendingReviewCount > 0 && <em>{pendingReviewCount}</em>}
+            </span>
+            <span>{label}</span>
+          </a>
+        ))}
+      </div>
+      <div className="mobile-sheet-foot">
+        <button type="button" className="mobile-sheet-action" onClick={() => { setMobileNavOpen(false); openAccount() }}>
+          <span className="mobile-account-avatar">{user ? user.name.slice(-2) : <UserRound size={15}/>}</span>
+          <span>{user ? `${user.name} · 账号与记录` : '登录账号'}</span>
+        </button>
+        {!standalone && <button type="button" className="mobile-sheet-action is-outline" onClick={triggerInstall}>
+          <Download size={15}/><span>下载独立安装包</span>
+        </button>}
+      </div>
+    </section>
     <nav className="mobile-bottom-nav" aria-label="手机快捷导航">
       {mobilePrimaryTabs.map(([key, label, Icon]) => (
         <a key={key} href={navHref(key)} aria-current={page === key ? 'page' : undefined}
           className={'mobile-tab' + (page === key ? ' active' : '')}
           onClick={() => setMobileNavOpen(false)}>
           <span className="mobile-tab-icon">
-            <Icon size={19}/>
+            <Icon size={20}/>
             {key === 'review' && pendingReviewCount > 0 && <em className="mobile-tab-badge">{pendingReviewCount}</em>}
           </span>
           <span>{label}</span>
@@ -573,8 +648,8 @@ function App() {
       ))}
       <button type="button" className={'mobile-tab' + (mobileNavOpen || isSecondaryMobilePage ? ' active' : '')}
         aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen(v => !v)}>
-        <span className="mobile-tab-icon"><MoreHorizontal size={19}/></span>
-        <span>{isSecondaryMobilePage ? (mobileSecondaryLabels[page] || '更多') : '更多'}</span>
+        <span className="mobile-tab-icon"><Layers3 size={20}/></span>
+        <span>{isSecondaryMobilePage ? (mobileSecondaryLabels[page] || '工作台') : '工作台'}</span>
       </button>
     </nav>
     {editor && <Editor editor={editor} data={data} close={() => setEditor(null)} save={save} onUploaded={setData}/>}
@@ -584,29 +659,26 @@ function App() {
         <Dialog.Overlay className="dialog-overlay"/>
         <Dialog.Content className="dialog-content install-guide-dialog">
           <div className="dialog-head">
-            <Dialog.Title>安装「向量森林」到手机</Dialog.Title>
-            <Dialog.Description>安装后拥有独立桌面图标与全屏沉浸体验，数据与电脑端实时同步，同一账号可同时在线。</Dialog.Description>
+            <Dialog.Title>下载「向量森林」独立客户端</Dialog.Title>
+            <Dialog.Description>支持安卓、苹果 iPhone 与 Mac 独立安装，数据实时同步，同一账号可多端同时登录。</Dialog.Description>
           </div>
-          <Dialog.Close className="icon-button dialog-close" aria-label="关闭安装说明"><X size={18}/></Dialog.Close>
+          <Dialog.Close className="icon-button dialog-close" aria-label="关闭安装窗口"><X size={18}/></Dialog.Close>
           <div className="install-guide-steps">
-            {installPrompt && <Button type="button" onClick={confirmNativeInstall}><Download size={15}/>立即一键安装到设备</Button>}
             <div className="install-guide-card">
-              <strong>iPhone / iPad（Safari 浏览器）</strong>
-              <ol>
-                <li>点击底部工具栏中间的「分享」图标 <Share size={13} style={{ display:'inline', verticalAlign:'-2px' }}/></li>
-                <li>下滑菜单，选择「添加到主屏幕」→ 点击右上角「添加」即可</li>
-              </ol>
+              <strong>安卓手机独立安装包（Android APK）</strong>
+              <p className="install-card-desc">原生壳独立 App，支持相册上传视频/发票、持久登录与全屏手势。</p>
+              <Button asChild size="sm"><a href="/downloads/workbench-android.apk" download="向量森林工作台-安卓版.apk"><Download size={15}/>下载安卓安装包 (.apk)</a></Button>
             </div>
             <div className="install-guide-card">
-              <strong>安卓手机（Chrome / 系统自带浏览器）</strong>
-              <ol>
-                <li>点击右上角或底部的浏览器菜单「⋮ / ≡」</li>
-                <li>选择「添加到主屏幕」或「安装应用」即可生成桌面图标</li>
-              </ol>
+              <strong>苹果手机独立安装包（iPhone / iPad）</strong>
+              <p className="install-card-desc">点击下载安装描述文件后，打开系统「设置 → 已下载描述文件 → 安装」，即生成全屏独立桌面 App。</p>
+              <Button asChild size="sm" variant="outline"><a href="/downloads/workbench-ios.mobileconfig"><Download size={15}/>下载苹果安装包 (.mobileconfig)</a></Button>
             </div>
-          </div>
-          <div className="form-actions">
-            <Button onClick={() => setInstallOpen(false)}>知道了</Button>
+            <div className="install-guide-card">
+              <strong>macOS 桌面客户端（Apple / Intel 通用）</strong>
+              <p className="install-card-desc">内置本机 ChatGPT / 反重力 / LibTV CLI 零费用桥接。</p>
+              <Button asChild size="sm" variant="outline"><a href="/downloads/workbench-macos.dmg" download="向量森林工作台-线上团队版.dmg"><Download size={15}/>下载 Mac 客户端 (.dmg)</a></Button>
+            </div>
           </div>
         </Dialog.Content>
       </Dialog.Portal>
