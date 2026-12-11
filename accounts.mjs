@@ -12,6 +12,7 @@ const teamAccounts = [
   ['yilingwang076@gmail.com', '奕伶'],
   ['lzy15217557446@gmail.com', '正源'],
   ['yaozu2002@163.com', '豹朴'],
+  ['543386025@qq.com', '绍泰'],
 ]
 let writes = Promise.resolve()
 const digest = value => createHash('sha256').update(value).digest('hex')
