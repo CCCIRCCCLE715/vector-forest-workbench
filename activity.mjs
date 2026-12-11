@@ -13,8 +13,10 @@ const labels = {
   'content.read': '读取项目文档', 'content.assist': 'AI 辅助起草', 'cover.generate': '生成封面与文案',
   'comments.add': '提交修改意见', 'comments.edit': '编辑修改意见', 'comments.delete': '删除修改意见',
   'comments.open': '标为待修改', 'comments.resolved': '标为已修改',
+  'ops.expense.add': '提交报销', 'ops.expense.status': '更新报销状态', 'ops.expense.delete': '删除报销',
+  'ops.attendance.add': '提交加班休假', 'ops.attendance.status': '更新加班休假状态', 'ops.attendance.delete': '删除加班休假',
 }
-const pageNames = { studio: '项目协作', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片资料', topics: '选题中台', cover: '封面与文案', analytics: '数据看板' }
+const pageNames = { studio: '项目协作', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', analytics: '数据看板', expenses: '报销', attendance: '请假加班' }
 
 export function recordActivity(actor, action, target = '') {
   const entry = { id: randomUUID(), accountId: actor.id, username: actor.username, name: actor.name,
