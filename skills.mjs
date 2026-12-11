@@ -241,7 +241,8 @@ export function inspectSkillEntries(rawEntries, subpath = '') {
     cleaned.find(e => e.path === 'SKILL.md') ||
     cleaned.find(e => e.path.toLowerCase() === 'skill.md') ||
     cleaned.find(e => e.path.toLowerCase().endsWith('/skill.md')) ||
-    cleaned.find(e => e.path.toLowerCase() === 'readme.md')
+    cleaned.find(e => e.path.toLowerCase() === 'readme.md') ||
+    cleaned.find(e => /\.md$/i.test(e.path))
 
   const skillMarkdown = skillDocEntry ? skillDocEntry.data.toString('utf8').slice(0, 24000) : ''
   const parsed = parseSkillFrontmatter(skillMarkdown)
