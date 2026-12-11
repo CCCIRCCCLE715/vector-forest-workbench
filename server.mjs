@@ -481,11 +481,22 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
       const file = resolve(dist, '.' + (path === '/' ? '/index.html' : path))
       if (!file.startsWith(dist + sep)) fail('找不到该地址', 404)
-      const body = await readFile(file)
-      response.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' })
+      let body
+      let target = file
+      try {
+        body = await readFile(file)
+      } catch {
+        if (!extname(path)) {
+          target = join(dist, 'index.html')
+          body = await readFile(target)
+        } else {
+          throw new Error('ENOENT')
+        }
+      }
+      response.writeHead(200, { 'Content-Type': mime[extname(target)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' })
       response.end(body)
     } catch {
-      response.writeHead(404)
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('页面未找到')
     }
   }).listen(Number(process.env.PORT || 4173), process.env.HOST || '127.0.0.1', () => {
