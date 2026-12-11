@@ -99,11 +99,19 @@ export async function runGeminiCli({ system = '', prompt, model = '', timeout = 
   const args = [
     '-p', '请严格按以上要求直接回复。',
     '-o', 'text',
+    '--skip-trust',
     '--approval-mode', 'plan',
     ...(model && model !== 'default' ? ['-m', model] : []),
   ]
-  const { stdout } = await spawnWithStdin(bin, args, fullPrompt, { timeout })
-  const text = stdout.trim()
-  if (!text) throw new Error('Gemini CLI 未返回正文')
-  return text
+  try {
+    const { stdout } = await spawnWithStdin(bin, args, fullPrompt, { timeout })
+    const text = stdout.trim()
+    if (!text) throw new Error('Gemini CLI 未返回正文')
+    return text
+  } catch (error) {
+    if (/set an Auth method|GEMINI_API_KEY|GOOGLE_GENAI/i.test(error.message || '')) {
+      throw new Error('本机 Gemini CLI 尚未登录 Google 账号，请在终端运行 ~/.local/bin/gemini 完成一次 Google 登录后重试')
+    }
+    throw error
+  }
 }
