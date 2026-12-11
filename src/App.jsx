@@ -6,7 +6,7 @@ import { Button } from './components/ui/button.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
-import { BarChart3, Bell, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
+import { BarChart3, Bell, Blocks, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
@@ -19,6 +19,7 @@ import Analytics from './Analytics.jsx'
 import ProjectStudio from './ProjectStudio.jsx'
 import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
+import SkillLibrary from './SkillLibrary.jsx'
 
 const pages = [
   ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
@@ -28,6 +29,7 @@ const pages = [
   ['review', '审片中台', Clapperboard, ''],
   ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
   ['cover', '封面与文案', WandSparkles, '使用项目脚本、飞书文档或自备内容制作封面和文案。'],
+  ['skills', 'Skill', Blocks, '管理团队共享 Skill，支持上传自动解析用途、重新上传或读取 GitHub 仓库更新。'],
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, ''],
@@ -209,6 +211,7 @@ const mobileSecondaryLabels = {
   timeline: '甘特图',
   tasks: '任务',
   cover: '封面',
+  skills: 'Skill',
   analytics: '看板',
   expenses: '报销',
   attendance: '请假加班',
@@ -462,7 +465,7 @@ function App() {
   const pendingReviewCount = useMemo(() => (data?.stages || []).reduce((sum, st) =>
     sum + (st.videos || []).filter(v => v.review?.status === 'submitted').length, 0), [data?.stages])
   const isSecondaryMobilePage = !mobilePrimaryTabs.some(([key]) => key === page)
-  const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
+  const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
   function selectProject(id, tab) {
     setStudioProjectId(id)
     location.hash = '#' + tab + (id ? '/' + id : tab === 'cover' ? '/~' : '')
@@ -514,7 +517,7 @@ function App() {
       page === 'studio' && selectedStudio?.name ? `项目「${selectedStudio.name}」` : '',
       page === 'review' && reviewContext?.projectName ? `项目「${reviewContext.projectName}」` : '',
       page === 'review' && reviewContext?.videoName ? `视频「${reviewContext.videoName}」` : '',
-      month && !['studio', 'review', 'topics', 'cover', 'analytics', 'expenses', 'attendance'].includes(page) ? `月份 ${month}` : '',
+      month && !['studio', 'review', 'topics', 'cover', 'skills', 'analytics', 'expenses', 'attendance'].includes(page) ? `月份 ${month}` : '',
     ].filter(Boolean).join(' · '),
   }
 
@@ -575,6 +578,7 @@ function App() {
         : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}
           workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
           onProjectChange={id => selectProject(id, 'cover')} onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
+        : page==='skills' ? <SkillLibrary refreshAuth={refresh}/>
         : page==='analytics' ? <Analytics/>
         : page==='expenses' ? <ExpensesWorkspace members={data.members} refreshAuth={refresh}/>
         : page==='attendance' ? <AttendanceWorkspace members={data.members} refreshAuth={refresh}/> : <>

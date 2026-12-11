@@ -21,8 +21,9 @@ const labels = {
   'agent.test': '测试 Agent 连接', 'agent.tool': 'Agent 调用中台工具',
   'ops.expense.add': '提交报销', 'ops.expense.status': '更新报销状态', 'ops.expense.delete': '删除报销',
   'ops.attendance.add': '提交加班休假', 'ops.attendance.status': '更新加班休假状态', 'ops.attendance.delete': '删除加班休假',
+  'skills.package': '上传 Skill 文件', 'skills.save': '上传 Skill', 'skills.update': '更新 Skill', 'skills.delete': '删除 Skill',
 }
-const pageNames = { studio: '项目协作', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', analytics: '数据看板', expenses: '报销', attendance: '请假加班' }
+const pageNames = { studio: '项目协作', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班' }
 
 export function recordActivity(actor, action, target = '') {
   const pageLabel = pageNames[target.split('/')[0]]

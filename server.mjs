@@ -27,6 +27,9 @@ import {
   readTeamOps, sendOpsFile, updateAttendanceStatus, updateExpenseStatus,
 } from './team-ops.mjs'
 import {
+  acceptSkillPackage, deleteSkill, readSkills, saveSkill, sendSkillPackage,
+} from './skills.mjs'
+import {
   chatWithAgent, clearAgentRuns, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
   testAgentConnection, workbenchToolSpecs,
@@ -197,7 +200,7 @@ export async function api(request, response) {
       await recordActivity(actor, activityAction, activityTarget)
       return json(response, status, value)
     }
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload')))) {
       if (query.has('account')) return json(response, 200, { user: await currentAccount(request, false) })
       if (query.has('agent_tools')) {
         const scoped = resolveScopedToken(request)
@@ -207,6 +210,8 @@ export async function api(request, response) {
       actor = await currentAccount(request)
       if (query.has('agents')) return json(response, 200, await getAgentState(actor))
       if (query.has('activity')) return json(response, 200, await readActivity(query, actor))
+      if (query.has('skills')) return json(response, 200, await readSkills())
+      if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) return json(response, 200, await readTopics())
@@ -236,6 +241,12 @@ export async function api(request, response) {
       if (query.has('media')) return await sendVideo(data,request,response,query)
       if (query.has('comments')) return json(response,200,await readComments(data,query.get('stage'),query.get('video')))
       return json(response, 200, { ...data, currentAccount: actor })
+    }
+    if (request.method === 'PUT' && query.has('skillPackage')) {
+      actor = await currentAccount(request)
+      activityAction = 'skills.package'
+      activityTarget = query.get('name') || ''
+      return await success(await acceptSkillPackage(request, query.get('name') || ''), 201)
     }
     if (!cloud && request.method === 'PUT' && query.has('upload')) {
       actor = await currentAccount(request)
@@ -324,6 +335,16 @@ export async function api(request, response) {
     if (body.action === 'ops.attendance.add') return await success(await addAttendance(body.input, actor))
     if (body.action === 'ops.attendance.status') return await success(await updateAttendanceStatus(body.input, actor))
     if (body.action === 'ops.attendance.delete') return await success(await deleteAttendance(body.input))
+    if (body.action === 'skills.save') {
+      activityAction = body.input.id ? 'skills.update' : 'skills.save'
+      activityTarget = body.input.name || body.input.githubUrl || body.input.id || ''
+      return await success(await saveSkill(body.input, actor))
+    }
+    if (body.action === 'skills.delete') {
+      activityAction = 'skills.delete'
+      activityTarget = body.input.name || body.input.id || ''
+      return await success(await deleteSkill(body.input))
+    }
     if (body.action === 'topics.add') return await success(await addTopic(body.input, actor))
     if (body.action === 'topics.enrich') return await success(await enrichTopic(body.input))
     if (body.action === 'topics.update') return await success(await updateTopic(body.input, actor))
