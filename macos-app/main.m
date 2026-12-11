@@ -281,9 +281,20 @@
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self.webView loadRequest:[NSURLRequest requestWithURL:self.targetURL]];
-    });
+    if (error.code == NSURLErrorCancelled) return;
+    NSString *msg = error.localizedDescription ?: @"网络连接失败";
+    NSString *urlStr = self.targetURL.absoluteString ?: @"";
+    NSString *html = [NSString stringWithFormat:
+        @"<!doctype html><html><head><meta charset='utf-8'><style>"
+        "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#111}"
+        ".box{max-width:420px;padding:28px;border:1px solid #e5e5e5;border-radius:12px;background:#fff;text-align:center}"
+        "h3{margin:0 0 8px;font-size:16px}p{margin:0 0 14px;color:#666;font-size:13px;line-height:1.5}"
+        "button{padding:8px 18px;border-radius:8px;border:0;background:#111;color:#fff;font-size:13px;cursor:pointer}"
+        "</style></head><body><div class='box'><h3>暂时无法连接工作台</h3><p>%@<br><small style='color:#999'>%@</small></p>"
+        "<p style='font-size:12px;color:#888'>如果开启了全局代理，请尝试切换为规则模式或将 118.196.95.140 加入直连。</p>"
+        "<button onclick=\"location.href='%@'\">重新连接</button></div></body></html>",
+        msg, urlStr, urlStr];
+    [self.webView loadHTMLString:html baseURL:nil];
 }
 
 - (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> * _Nullable))completionHandler {
