@@ -143,7 +143,7 @@ export function VideoUpload({ stage, onUploaded, onBusy, dropzone = false, uploa
   return <section className={'video-upload'+(dropzone ? ' video-upload-dropzone' : '')+(!uploader && dragging ? ' is-dragging' : '')} {...(uploader ? {} : dropProps)}>
     <div className="video-upload-head">
       <div><strong>{dropzone ? '拖入视频，或点击上传' : '审片视频'}</strong><small>支持 MP4、MOV、M4V、WebM、MKV、AVI（多编码自动兼容）· 最大 1 GB</small></div>
-      <input ref={picker} type="file" accept=".mp4,.mov,.m4v,.webm,.mkv,.avi" aria-label={stage.kind+'视频文件'} className="sr-only" tabIndex={-1} onChange={event=>{
+      <input ref={picker} type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" aria-label={stage.kind+'视频文件'} className="sr-only" tabIndex={-1} onChange={event=>{
         const file = event.target.files[0]
         event.target.value=''
         if (file) store(file,null)
@@ -163,7 +163,7 @@ export function VideoUpload({ stage, onUploaded, onBusy, dropzone = false, uploa
 }
 
 export default function VideoReview({ stage, project, video, reworkOwner, refreshAuth, onReviewUpdated, embedded = false, onVersionChange, onUploaded, onUploadBusy }) {
-  const { user } = useAccount()
+  const { user, openAccount } = useAccount()
   const player=useRef(null)
   const screen=useRef(null)
   const note=useRef(null)
@@ -227,7 +227,13 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
     const refresh=()=>{ if (!document.hidden) refreshComments(controller.signal) }
     const timer=setInterval(refresh,12000)
     addEventListener('focus',refresh)
-    return ()=>{ controller.abort(); clearInterval(timer); removeEventListener('focus',refresh) }
+    document.addEventListener('visibilitychange',refresh)
+    return ()=>{
+      controller.abort()
+      clearInterval(timer)
+      removeEventListener('focus',refresh)
+      document.removeEventListener('visibilitychange',refresh)
+    }
   },[video.id])
 
   useEffect(() => {
@@ -410,6 +416,9 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
       {(stage.videos?.length || 0)>1 && <label className="footage-version">版本<select aria-label="审片版本" value={video.id} onChange={event=>{if (onVersionChange) onVersionChange(event.target.value); else location.hash=videoReviewLink(stage.id,event.target.value)}}>
         {stage.videos.map((item,index)=><option key={item.id} value={item.id}>第 {index+1} 版</option>)}
       </select></label>}
+      {!embedded && user && <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={`账号：${user.name}`}>
+        <span className="mobile-account-avatar">{user.name.slice(-2)}</span>
+      </button>}
     </header>
     {notice && <p className="footage-notice" role="status">{notice}</p>}
     <div className="footage-layout">

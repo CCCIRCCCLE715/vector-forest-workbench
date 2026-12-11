@@ -40,6 +40,7 @@
 .footage-markers button { position:absolute; transform:translateX(-50%); top:0; border:0; border-radius:50%; width:7px; height:7px; background:#d4d4d4; }
 .footage-markers button:hover { outline:3px solid #ffffff60; }
 .footage-control-row { display:flex; align-items:center; flex-wrap:wrap; gap:13px; min-height:34px; font-size:12px; color:#f5f5f5; font-variant-numeric:tabular-nums; }
+.footage-control-row button,.footage-control-row select,.footage-control-row > span { white-space:nowrap; }
 .footage-control-row button,.footage-control-row select { color:inherit; border:0; background:none; padding:3px; }
 .footage-control-row i { color:#a3a3a3; font-style:normal; }
 .footage-speed { margin-left:auto; }
@@ -187,18 +188,22 @@
 .footage-review .review-workflow-delivery li { color:var(--muted-foreground); }
 @media(min-width:1600px) { .workspace:not(.has-agent-dock) .review-empty-layout, .workspace:not(.has-agent-dock) .footage-embedded .footage-layout { grid-template-columns:minmax(0,1fr) 345px; } }
 @media(max-width:1100px) { .review-empty-layout,.footage-embedded .footage-layout { grid-template-columns:minmax(0,1fr) 310px; gap:14px; } .review-drop-area { min-height:370px; padding:20px; } .review-summary { gap:8px; } }
-@media(max-width:800px) {
+@media(max-width:860px) {
   .footage-layout { grid-template-columns:1fr; gap:12px; }
-  .footage-header { min-height:65px; column-gap:6px; }
-  .footage-notes { min-height:440px; }
+  .footage-review:not(.footage-embedded) { padding-top:env(safe-area-inset-top, 0px); padding-bottom:calc(24px + env(safe-area-inset-bottom, 0px)); }
+  .footage-header { min-height:60px; column-gap:8px; }
+  .footage-notes { min-height:420px; }
   .footage-player { min-height:0; }
-  .footage-control-row { gap:8px; }
+  .footage-controls { padding:7px 10px; }
+  .footage-control-row { gap:4px 7px; font-size:11px; flex-wrap:wrap; }
+  .footage-speed select { font-size:12px !important; padding:2px; }
   .review-empty-layout,.footage-embedded .footage-layout { grid-template-columns:1fr; }
   .review-workspace-owner { display:none; }
-  .review-workspace-toolbar > button { margin-left:auto; }
-  .review-workspace-toolbar > label { flex:1; }
-  .review-drop-area { min-height:340px; }
+  .review-workspace-toolbar { gap:8px; }
+  .review-workspace-toolbar > label { flex:1 1 140px; max-width:none; }
+  .review-drop-area { min-height:300px; padding:20px 16px; }
   .footage-embedded .footage-screen { min-height:0; }
   .footage-embedded .footage-header { gap:9px; }
   .footage-embedded .footage-header > button { padding-inline:8px; font-size:10px; }
+  .video-upload-head { flex-wrap:wrap; }
 }

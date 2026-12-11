@@ -57,7 +57,9 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
 
   useEffect(() => { if (open) load() }, [open])
   useEffect(() => {
-    if (open && tab === 'chat') requestAnimationFrame(() => inputRef.current?.focus())
+    if (open && tab === 'chat' && window.innerWidth > 860) {
+      requestAnimationFrame(() => inputRef.current?.focus())
+    }
   }, [open, tab])
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight
@@ -69,7 +71,15 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
   const currentAgent = agents.find(item => item.id === selectedId) || agents[0]
   const runs = state?.runs || []
   const tools = state?.tools || []
-  const ready = currentAgent && (providerMeta[currentAgent.provider]?.localCli ? true : currentAgent.provider === 'cloud-agent' ? Boolean(currentAgent.baseUrl) : (currentAgent.hasKey || currentAgent.hasEnvKey))
+  const isAgentCliReady = agent => hasNativeCliBridge() || Boolean(state?.serverCli?.[agent?.provider])
+  const isCurrentLocalCli = Boolean(currentAgent && providerMeta[currentAgent.provider]?.localCli)
+  const ready = Boolean(currentAgent && (
+    isCurrentLocalCli
+      ? isAgentCliReady(currentAgent)
+      : currentAgent.provider === 'cloud-agent'
+        ? Boolean(currentAgent.baseUrl)
+        : (currentAgent.hasKey || currentAgent.hasEnvKey)
+  ))
 
   async function send(presetText) {
     const message = (typeof presetText === 'string' ? presetText : input).trim()
@@ -206,7 +216,9 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
     setResizing(false)
   }
 
-  return <aside className={'agent-dock' + (resizing ? ' is-resizing' : '')} aria-label="外接 Agent 助手">
+  return <>
+    <div className="agent-backdrop" aria-hidden="true" onClick={onClose}/>
+    <aside className={'agent-dock' + (resizing ? ' is-resizing' : '')} aria-label="外接 Agent 助手">
     <div className="agent-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整 Agent 聊天框宽度"
       tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
       onKeyDown={event => {
@@ -224,7 +236,7 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
         <span className="agent-badge-icon"><Bot size={16}/></span>
         <div>
           <strong>云端 Agent</strong>
-          <small>{currentAgent ? currentAgent.name : '未配置'}</small>
+          <small>{!state ? '读取中…' : currentAgent ? currentAgent.name : '未配置'}</small>
         </div>
       </div>
       <div className="agent-dock-tabs" role="tablist">
@@ -240,19 +252,23 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select>
         <span className={'agent-status ' + (ready ? 'is-ready' : 'is-pending')}>
-          <i/>{ready ? '云端就绪' : '待填 Key'}
+          <i/>{ready ? (isCurrentLocalCli ? 'CLI 就绪' : '云端就绪') : (isCurrentLocalCli ? '仅桌面端' : '待填 Key')}
         </span>
-        {!ready && <Button size="xs" variant="outline" onClick={() => { setTab('config'); if (currentAgent) setEditing({ ...currentAgent, apiKey: '' }) }}><KeyRound size={12}/>去配置</Button>}
+        {!ready && <Button size="xs" variant="outline" onClick={() => { setTab('config'); if (currentAgent && !isCurrentLocalCli) setEditing({ ...currentAgent, apiKey: '' }) }}><KeyRound size={12}/>{isCurrentLocalCli ? '切换' : '去配置'}</Button>}
         {runs.length > 0 && <button type="button" className="agent-link-btn" onClick={clearHistory}>清空</button>}
       </div>
 
       {context?.summary && <div className="agent-context"><Sparkles size={13}/><span>上下文：{context.summary}</span></div>}
+      {isCurrentLocalCli && !ready && <div className="agent-cli-hint">本机 CLI 复用 Mac 客户端上的会员登录；在手机或网页端可点击「外接管理 → 新增」配置云端 API Agent，或在 Mac 客户端中使用。</div>}
 
       <div className="agent-messages" ref={listRef}>
-        {runs.length === 0 ? <div className="agent-empty">
+        {!state ? <div className="agent-empty">
+          <RefreshCw size={22} className="spin"/>
+          <strong>正在读取 Agent 配置…</strong>
+        </div> : runs.length === 0 ? <div className="agent-empty">
           <Bot size={26} strokeWidth={1.4}/>
-          <strong>外接云端 Agent 已就位</strong>
-          <p>{ready ? '直接下达任务，Agent 会调用中台工具读写项目、排期、审片意见或选题。' : '请先在「外接管理」填入 Gemini API Key（或接入云端电脑 Agent），即可直接操作中台。'}</p>
+          <strong>{ready ? '外接 Agent 已就位' : isCurrentLocalCli ? '当前为桌面端本机 CLI 模式' : '外接云端 Agent 待配置'}</strong>
+          <p>{ready ? '直接下达任务，Agent 会调用中台工具读写项目、排期、审片意见或选题。' : isCurrentLocalCli ? '手机与网页浏览器无法直接调用你 Mac 电脑上的本地会员 CLI；在 Mac 桌面客户端打开即可零费用对话，也可在「外接管理」新增云端接口。' : '请先在「外接管理」填入 API Key（或接入云端电脑 Agent），即可直接操作中台。'}</p>
           <div className="agent-quick-list">
             {['帮我汇总当前所有项目的进度和排期', '新建一个本月的 AIGC 视频项目', '查看选题中台最近收集了哪些参考'].map(prompt => (
               <button key={prompt} type="button" disabled={sending || !ready} onClick={() => send(prompt)}>{prompt}</button>
@@ -275,12 +291,13 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
 
       <form className="agent-composer" onSubmit={event => { event.preventDefault(); send() }}>
         <textarea ref={inputRef} value={input} rows={3} maxLength={4000}
+          disabled={!ready}
           onChange={event => setInput(event.target.value)}
           onKeyDown={event => { if (isPlainEnter(event)) { event.preventDefault(); send() } }}
-          placeholder={ready ? '交代任务… 回车发送，Shift + 回车换行' : '请先在「外接管理」中填入 Gemini API Key'}/>
+          placeholder={ready ? '交代任务… 回车发送，Shift + 回车换行' : isCurrentLocalCli ? '请在 Mac 桌面客户端使用本机 CLI，或在「外接管理」切换云端 Agent' : '请先在「外接管理」中填入 API Key'}/>
         <div className="agent-composer-foot">
           <span>支持直接读写项目、排期、审片意见与选题</span>
-          <Button size="sm" disabled={sending || !input.trim() || !currentAgent}><Send size={13}/>发送</Button>
+          <Button size="sm" disabled={sending || !ready || !input.trim() || !currentAgent}><Send size={13}/>发送</Button>
         </div>
       </form>
     </> : <div className="agent-config-body">
@@ -333,7 +350,8 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
         <div className="agent-cards">
           {agents.map(agent => {
             const isDefault = agent.id === state?.defaultId
-            const hasCred = providerMeta[agent.provider]?.localCli ? true : agent.provider === 'cloud-agent' ? Boolean(agent.baseUrl) : (agent.hasKey || agent.hasEnvKey)
+            const isLocal = Boolean(providerMeta[agent.provider]?.localCli)
+            const hasCred = isLocal ? isAgentCliReady(agent) : agent.provider === 'cloud-agent' ? Boolean(agent.baseUrl) : (agent.hasKey || agent.hasEnvKey)
             return <div className={'agent-card' + (isDefault ? ' is-default' : '')} key={agent.id}>
               <div className="agent-card-top">
                 <span className="agent-card-icon">{agent.provider === 'cloud-agent' ? <Cloud size={15}/> : <Plug size={15}/>}</span>
@@ -341,10 +359,10 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
                   <strong>{agent.name} {isDefault && <em>默认</em>}</strong>
                   <small>{providerMeta[agent.provider]?.label}{agent.model ? ' · ' + agent.model : ''}</small>
                 </div>
-                <span className={'agent-dot ' + (hasCred ? 'ok' : 'warn')} title={hasCred ? '已配置凭据' : '待配置凭据'}/>
+                <span className={'agent-dot ' + (hasCred ? 'ok' : 'warn')} title={hasCred ? '已就绪' : isLocal ? '仅在 Mac 桌面客户端可用' : '待配置凭据'}/>
               </div>
               <div className="agent-card-meta">
-                <span>{agent.hasKey ? `Key: ${agent.maskedKey}` : agent.hasEnvKey ? '使用服务端环境变量 Key' : '尚未填写 API Key'}</span>
+                <span>{isLocal ? (hasCred ? '已连接本机会员 CLI（0 API 费用）' : '需在 Mac 桌面客户端运行本机 CLI') : agent.hasKey ? `Key: ${agent.maskedKey}` : agent.hasEnvKey ? '使用服务端环境变量 Key' : '尚未填写 API Key'}</span>
               </div>
               <div className="agent-card-actions">
                 {!isDefault && <button type="button" onClick={() => setDefault(agent.id)}>设为默认</button>}
@@ -365,4 +383,5 @@ export default function AgentDock({ open, width = 370, onResize, onClose, contex
       </>}
     </div>}
   </aside>
+  </>
 }

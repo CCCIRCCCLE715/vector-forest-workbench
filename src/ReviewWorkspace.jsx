@@ -56,7 +56,12 @@ export default function ReviewWorkspace({ projects, stages, members, refreshAuth
     }
     const timer = setInterval(update, 12000)
     addEventListener('focus', update)
-    return () => { clearInterval(timer); removeEventListener('focus', update) }
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      clearInterval(timer)
+      removeEventListener('focus', update)
+      document.removeEventListener('visibilitychange', update)
+    }
   }, [uploading])
 
   usePreventWindowFileDrop()

@@ -169,16 +169,32 @@ async function readUserRuns(actorId, forWrite = false) {
   return { ...loaded, data: { users }, items: users[actorId] }
 }
 
+let cliStatusCache = { at: 0, value: null }
+
+async function getServerCliAvailability() {
+  const now = Date.now()
+  if (cliStatusCache.value && now - cliStatusCache.at < 30_000) return cliStatusCache.value
+  const [codex, agy] = await Promise.all([
+    checkLocalCli('codex-cli').catch(() => ({ installed: false })),
+    checkLocalCli('antigravity-cli').catch(() => ({ installed: false })),
+  ])
+  const value = { 'codex-cli': Boolean(codex.installed), 'antigravity-cli': Boolean(agy.installed) }
+  cliStatusCache = { at: now, value }
+  return value
+}
+
 export async function getAgentState(actor) {
-  const [{ bucket }, { items }] = await Promise.all([
+  const [{ bucket }, { items }, serverCli] = await Promise.all([
     readUserAgents(actor.id),
     readUserRuns(actor.id),
+    getServerCliAvailability(),
   ])
   return {
     defaultId: bucket.defaultId || bucket.items[0]?.id || '',
     agents: bucket.items.map(sanitizeAgent),
     runs: items.slice(-40),
     tools: workbenchToolSpecs.map(({ name, description }) => ({ name, description })),
+    serverCli,
   }
 }
 

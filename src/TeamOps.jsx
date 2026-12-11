@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Clock, Copy, Download, FileText, ImagePlus, Receipt, Trash2, Upload, X } from 'lucide-react'
+import { ArrowUpRight, Check, Clock, Copy, Download, FileText, ImagePlus, Receipt, Trash2, Upload, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { todayDate } from './model.js'
@@ -55,7 +55,18 @@ function useOpsData(refreshAuth) {
     }
   }
 
-  useEffect(() => { load() }, [])
+  useEffect(() => {
+    const sync = () => { if (!document.hidden) load() }
+    load()
+    const timer = setInterval(sync, 12000)
+    addEventListener('focus', sync)
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      clearInterval(timer)
+      removeEventListener('focus', sync)
+      document.removeEventListener('visibilitychange', sync)
+    }
+  }, [])
   return { data, setData, loading, error, setError, reload: load }
 }
 
@@ -306,9 +317,10 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       <div className="ops-modal-box" onClick={e => e.stopPropagation()}>
         <div className="ops-modal-head">
           <strong>{previewModal.name}</strong>
-          <div style={{ display:'flex', alignItems:'center', gap:'6px' }}>
+          <div className="ops-modal-actions">
+            <Button asChild size="xs" variant="outline"><a href={previewModal.url} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={13}/>打开</a></Button>
             <Button asChild size="xs" variant="outline"><a href={previewModal.url} download={previewModal.name}><Download size={13}/>下载</a></Button>
-            <Button type="button" size="icon-sm" variant="ghost" onClick={() => setPreviewModal(null)}><X size={16}/></Button>
+            <Button type="button" size="icon-sm" variant="ghost" aria-label="关闭预览" onClick={() => setPreviewModal(null)}><X size={16}/></Button>
           </div>
         </div>
         {previewModal.mime === 'application/pdf'

@@ -6,13 +6,15 @@ const derive = promisify(scrypt)
 const path = storagePrefix + 'accounts.json'
 const empty = () => ({ users: [], sessions: [] })
 const cookieName = 'workbench_account'
-const lifetime = 7 * 24 * 60 * 60
+const lifetime = 30 * 24 * 60 * 60
+const renewThresholdMs = 15 * 24 * 60 * 60 * 1000
+const maxSessionsPerAccount = 24
 const teamAccounts = [
-  ['huang987358947@gmail.com', '黄白'],
-  ['yilingwang076@gmail.com', '奕伶'],
-  ['lzy15217557446@gmail.com', '正源'],
-  ['yaozu2002@163.com', '豹朴'],
-  ['543386025@qq.com', '绍泰'],
+  ['huang987358947@gmail.com', '黄白', '12345678'],
+  ['yilingwang076@gmail.com', '奕伶', '12345678'],
+  ['lzy15217557446@gmail.com', '正源', '12345678'],
+  ['yaozu2002@163.com', '豹朴', '12345678'],
+  ['543386025@qq.com', '绍泰', 'hst666888'],
 ]
 let writes = Promise.resolve()
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -36,10 +38,20 @@ function change(operation) {
 export async function currentAccount(request, required = true) {
   const token = tokenFrom(request)
   if (token && /^[a-f0-9]{64}$/.test(token)) {
+    const tokenHash = digest(token)
     const { data } = await readJson(path, empty)
-    const session = data.sessions.find(item => item.tokenHash === digest(token) && item.expiresAt > Date.now())
+    const now = Date.now()
+    const session = data.sessions.find(item => item.tokenHash === tokenHash && item.expiresAt > now)
     const user = session && data.users.find(item => item.id === session.accountId)
-    if (user) return identity(user)
+    if (user) {
+      if (session.expiresAt - now < renewThresholdMs) {
+        void change(latest => {
+          const target = latest.sessions.find(item => item.tokenHash === tokenHash)
+          if (target) target.expiresAt = Date.now() + lifetime * 1000
+        }).catch(() => {})
+      }
+      return identity(user)
+    }
   }
   if (required) throw Object.assign(new Error('请先登录账号'), { status: 401, code: 'ACCOUNT_REQUIRED' })
   return null
@@ -59,8 +71,8 @@ export async function signInAccount(input, response, register = false) {
   if (register && (!name || name.length > 40)) fail('请填写 40 字以内的姓名')
   const token = randomBytes(32).toString('hex')
   const user = await change(async data => {
-    for (const [email, name] of teamAccounts) {
-      if (!data.users.some(item => item.username === email)) data.users.push(await createAccount(email, name, '12345678'))
+    for (const [seedEmail, seedName, seedPassword = '12345678'] of teamAccounts) {
+      if (!data.users.some(item => item.username === seedEmail)) data.users.push(await createAccount(seedEmail, seedName, seedPassword))
     }
     let account = data.users.find(item => item.username === username)
     if (register) {
@@ -71,7 +83,13 @@ export async function signInAccount(input, response, register = false) {
       const hash = await derive(password, account?.salt || 'workbench-sign-in', 64)
       if (!account || !timingSafeEqual(hash, Buffer.from(account.passwordHash, 'hex'))) fail('邮箱或密码不正确', 401)
     }
-    data.sessions.push({ tokenHash: digest(token), accountId: account.id, expiresAt: Date.now() + lifetime * 1000 })
+    const otherSessions = data.sessions.filter(item => item.accountId !== account.id)
+    const ownSessions = data.sessions.filter(item => item.accountId === account.id).slice(-(maxSessionsPerAccount - 1))
+    data.sessions = [
+      ...otherSessions,
+      ...ownSessions,
+      { tokenHash: digest(token), accountId: account.id, expiresAt: Date.now() + lifetime * 1000 },
+    ]
     return identity(account)
   })
   setCookie(response, token)

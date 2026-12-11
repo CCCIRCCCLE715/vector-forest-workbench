@@ -10,3 +10,4 @@ data/
 macos-app/*.app/
 macos-app/*.dmg
 macos-app/release/
+.DS_Store

@@ -231,20 +231,32 @@ function AICoverWorkspace({ projectId, projects, project, workflow, refreshAuth,
 
   useEffect(()=>{
     let cancelled=false
-    const params=new URLSearchParams({ coverHistory:'1', projectId })
-    if (feishuLink(shownLink)) params.set('docUrl', shownLink.trim())
-    fetch('/api/workbench?'+params.toString())
-      .then(r=>r.ok ? r.json() : null)
-      .then(data=>{
-        if (cancelled || !data?.items) return
-        if (data.items.length) {
-          setResults(data.items)
-          const finalItem=data.items.find(i=>i.isFinal)
-          setSelected(prev=>data.items.some(i=>i.id===prev) ? prev : (finalItem?.id || data.items[0].id))
-        }
-      })
-      .catch(()=>{})
-    return ()=>{ cancelled=true }
+    const loadHistory=()=>{
+      if (document.hidden) return
+      const params=new URLSearchParams({ coverHistory:'1', projectId })
+      if (feishuLink(shownLink)) params.set('docUrl', shownLink.trim())
+      fetch('/api/workbench?'+params.toString())
+        .then(r=>r.ok ? r.json() : null)
+        .then(data=>{
+          if (cancelled || !data?.items) return
+          if (data.items.length) {
+            setResults(data.items)
+            const finalItem=data.items.find(i=>i.isFinal)
+            setSelected(prev=>data.items.some(i=>i.id===prev) ? prev : (finalItem?.id || data.items[0].id))
+          }
+        })
+        .catch(()=>{})
+    }
+    loadHistory()
+    const timer=setInterval(loadHistory, 15000)
+    addEventListener('focus', loadHistory)
+    document.addEventListener('visibilitychange', loadHistory)
+    return ()=>{
+      cancelled=true
+      clearInterval(timer)
+      removeEventListener('focus', loadHistory)
+      document.removeEventListener('visibilitychange', loadHistory)
+    }
   },[projectId, shownLink])
 
   function updateDraft(key,value) {

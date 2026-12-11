@@ -62,6 +62,7 @@ export default function TopicLibrary({ members = [], refreshAuth }) {
   const [commentBusy, setCommentBusy] = useState(false)
   const [editItem, setEditItem] = useState(null)
   const [editBusy, setEditBusy] = useState(false)
+  const [mobilePeriodOpen, setMobilePeriodOpen] = useState(false)
 
   async function refresh(signal) {
     try {
@@ -80,7 +81,13 @@ export default function TopicLibrary({ members = [], refreshAuth }) {
     update()
     const timer = setInterval(update, 12000)
     addEventListener('focus', update)
-    return () => { controller.abort(); clearInterval(timer); removeEventListener('focus', update) }
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+      removeEventListener('focus', update)
+      document.removeEventListener('visibilitychange', update)
+    }
   }, [])
 
   const hasParsing = Boolean(library?.items?.some(item => item.parseStatus === 'parsing'))
@@ -282,6 +289,13 @@ export default function TopicLibrary({ members = [], refreshAuth }) {
   }
 
   const allCount = memberCount('all')
+  const currentPeriodSummary = periodMode === 'favorites'
+    ? `${favTargetName} 的收藏库`
+    : periodMode === 'deleted'
+      ? '已删除归档'
+      : periodMode === 'month'
+        ? (selectedMonth === 'all' ? '全部月份' : selectedMonth)
+        : (selectedWeek === 'all' ? '全部周表' : `${topicWeekLabel(selectedWeek)}${selectedDate !== 'all' ? ' · ' + selectedDate.slice(5) : ''}`)
 
   return <section className="topic-workspace">
     <Card className="topic-collector panel">
@@ -348,7 +362,12 @@ export default function TopicLibrary({ members = [], refreshAuth }) {
     </section>
 
     <div className="topic-board-layout">
-      <Card className="topic-period-nav panel">
+      <Card className={'topic-period-nav panel' + (mobilePeriodOpen ? ' is-mobile-open' : '')}>
+        <button type="button" className="topic-period-mobile-toggle" aria-expanded={mobilePeriodOpen} onClick={() => setMobilePeriodOpen(v => !v)}>
+          <span><CalendarDays size={14}/>时间与收藏筛选：<strong>{currentPeriodSummary}</strong></span>
+          <ChevronDown size={15}/>
+        </button>
+        <div className="topic-period-body">
         <div className="topic-period-modes" role="tablist" aria-label="时间归档方式">
           <button type="button" role="tab" aria-selected={periodMode === 'week'} onClick={() => { setPeriodMode('week'); setSelectedDate('all') }}>按周表</button>
           <button type="button" role="tab" aria-selected={periodMode === 'month'} onClick={() => setPeriodMode('month')}>按月份</button>
@@ -395,6 +414,7 @@ export default function TopicLibrary({ members = [], refreshAuth }) {
             <span><Trash2 size={13}/>已删除</span>
             <small>{deletedItems.filter(i => matchesMember(i)).length}</small>
           </button>
+        </div>
         </div>
       </Card>
 

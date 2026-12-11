@@ -5,7 +5,8 @@ import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BarChart3, Bell, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Pencil, Plus, Receipt, Search, Users, WandSparkles, X } from 'lucide-react'
+import * as Dialog from '@radix-ui/react-dialog'
+import { BarChart3, Bell, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
@@ -45,7 +46,7 @@ function Badge({ value }) {
 
 function Avatar({ member }) {
   const name = member?.name || ''
-  if (!name) return <span className="owner"><span aria-hidden className="avatar">—</span>待分配</span>
+  if (!name || name === '待分配') return <span className="owner"><span aria-hidden className="avatar">—</span>待分配</span>
   return <span className="owner" title={name}><span className="avatar">{name.slice(-2)}</span>{name.length > 2 && name}</span>
 }
 
@@ -151,6 +152,30 @@ function Tasks({ projects, data, owner, edit, startNew }) {
   </Card>
 }
 
+const mobilePrimaryTabs = [
+  ['studio', '协作', FolderKanban],
+  ['overview', '总览', LayoutGrid],
+  ['review', '审片', Clapperboard],
+  ['topics', '选题', BookOpen],
+]
+const mobileSecondaryLabels = {
+  timeline: '甘特图',
+  tasks: '任务',
+  cover: '封面',
+  analytics: '看板',
+  expenses: '报销',
+  attendance: '请假加班',
+}
+
+function isRunningStandalone() {
+  if (typeof window === 'undefined') return false
+  return Boolean(
+    window.navigator?.standalone ||
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    window.webkit?.messageHandlers?.localCli
+  )
+}
+
 function App() {
   const { user, setUser, openAccount } = useAccount()
   const [data, setData] = useState(null)
@@ -163,6 +188,10 @@ function App() {
   const [editor, setEditor] = useState(null)
   const [toast, setToast] = useState(null)
   const [agentOpen, setAgentOpen] = useState(false)
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [installOpen, setInstallOpen] = useState(false)
+  const [installPrompt, setInstallPrompt] = useState(null)
+  const [standalone, setStandalone] = useState(isRunningStandalone)
   const [agentWidth, setAgentWidth] = useState(() => {
     const saved = Number(localStorage.getItem('workbench-agent-width'))
     return Number.isFinite(saved) && saved >= 300 && saved <= 760 ? saved : 370
@@ -185,7 +214,7 @@ function App() {
     if (response.status === 401) {
       setData(null)
       setUser(null)
-      return
+      return null
     }
     if (!response.ok) throw new Error('暂时无法读取工作台')
     const next = await response.json()
@@ -198,11 +227,20 @@ function App() {
       setMonth(monthOnce.current)
     }
     setProblem('')
+    return next
   }
 
   useEffect(() => {
-    const changePage = () => { setRoute(currentRoute()); setEditor(null) }
+    const changePage = () => {
+      setRoute(currentRoute())
+      setEditor(null)
+      setMobileNavOpen(false)
+    }
     const focusSearch = event => {
+      if (event.key === 'Escape' && mobileNavOpen) {
+        setMobileNavOpen(false)
+        return
+      }
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         setAgentOpen(value => !value)
@@ -213,12 +251,34 @@ function App() {
         search.current.focus()
       }
     }
+    const syncOnWake = () => {
+      if (!document.hidden) refresh().catch(error => setProblem(error.message))
+    }
+    const onBeforeInstall = event => {
+      event.preventDefault()
+      setInstallPrompt(event)
+    }
+    const onInstalled = () => {
+      setInstallPrompt(null)
+      setStandalone(true)
+      setInstallOpen(false)
+    }
     addEventListener('hashchange',changePage)
     addEventListener('keydown',focusSearch)
-    const focus = () => refresh().catch(error => setProblem(error.message))
-    addEventListener('focus',focus)
-    return () => { removeEventListener('hashchange',changePage); removeEventListener('keydown',focusSearch); removeEventListener('focus',focus); clearTimeout(toastTimer.current) }
-  },[])
+    addEventListener('focus',syncOnWake)
+    document.addEventListener('visibilitychange',syncOnWake)
+    addEventListener('beforeinstallprompt',onBeforeInstall)
+    addEventListener('appinstalled',onInstalled)
+    return () => {
+      removeEventListener('hashchange',changePage)
+      removeEventListener('keydown',focusSearch)
+      removeEventListener('focus',syncOnWake)
+      document.removeEventListener('visibilitychange',syncOnWake)
+      removeEventListener('beforeinstallprompt',onBeforeInstall)
+      removeEventListener('appinstalled',onInstalled)
+      clearTimeout(toastTimer.current)
+    }
+  },[mobileNavOpen])
 
   useEffect(() => {
     setData(null)
@@ -230,7 +290,9 @@ function App() {
 
   useEffect(() => {
     if (!user?.id) return
-    const timer = setInterval(() => { refresh().catch(() => {}) }, 8000)
+    const timer = setInterval(() => {
+      if (!document.hidden && !writing.current) refresh().catch(() => {})
+    }, 8000)
     return () => clearInterval(timer)
   }, [user?.id])
 
@@ -291,11 +353,22 @@ function App() {
     if (writing.current) throw new Error('上一项修改正在保存，请稍后重试')
     writing.current = true
     try {
-      const response = await fetch('/api/workbench', {
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:data.revision }),
+      let currentRevision = data.revision
+      let response = await fetch('/api/workbench', {
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:currentRevision }),
       })
-      const next = await response.json()
-      if (response.status === 409 || response.status === 401) await refresh()
+      let next = await response.json()
+      if (response.status === 409) {
+        const latest = await refresh()
+        if (!id && latest && Number.isFinite(latest.revision)) {
+          response = await fetch('/api/workbench', {
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:latest.revision }),
+          })
+          next = await response.json()
+        }
+      } else if (response.status === 401) {
+        await refresh()
+      }
       if (!response.ok) throw new Error(next.error || '暂时无法保存')
       updateData(next)
       if (action === 'project.save' && !id && month && month !== input.month) setMonth(input.month)
@@ -337,11 +410,35 @@ function App() {
   const filteredBy = Object.values(filters).some(Boolean)
   const selectedStudio = data?.projects.find(project => project.id === (reviewStageId || studioProjectId)) || projectsForMonth[0] || data?.projects[0]
   const selectedCoverId = reviewStageId === '~' ? '' : reviewStageId || studioProjectId
+  const pendingReviewCount = useMemo(() => (data?.stages || []).reduce((sum, st) =>
+    sum + (st.videos || []).filter(v => v.review?.status === 'submitted').length, 0), [data?.stages])
+  const isSecondaryMobilePage = !mobilePrimaryTabs.some(([key]) => key === page)
   const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
   function selectProject(id, tab) {
     setStudioProjectId(id)
     location.hash = '#' + tab + (id ? '/' + id : tab === 'cover' ? '/~' : '')
   }
+
+  function triggerInstall() {
+    setMobileNavOpen(false)
+    setInstallOpen(true)
+  }
+
+  async function confirmNativeInstall() {
+    if (!installPrompt) return
+    installPrompt.prompt()
+    const choice = await installPrompt.userChoice.catch(() => null)
+    if (choice?.outcome === 'accepted') {
+      setInstallPrompt(null)
+      setInstallOpen(false)
+    }
+  }
+
+  const navHref = key => '#' + key + (
+    key === 'cover' && page === 'studio' && selectedStudio ? '/' + selectedStudio.id
+      : key === 'studio' && page === 'cover' && selectedCoverId ? '/' + selectedCoverId
+        : ''
+  )
 
   if (page === 'review' && reviewStageId && data && user) {
     const stage=data.stages.find(item=>item.id===reviewStageId)
@@ -379,26 +476,46 @@ function App() {
     localStorage.setItem('workbench-agent-width', String(clamped))
   }
 
-  return <div className={'workspace' + (agentOpen && user ? ' has-agent-dock' : '')}
+  return <div className={'workspace' + (agentOpen && user ? ' has-agent-dock' : '') + (mobileNavOpen ? ' is-mobile-nav-open' : '')}
     style={agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
-    <aside className="sidebar">
-      <a className="brand" href="#studio"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
+    <div className={'mobile-drawer-backdrop' + (mobileNavOpen ? ' is-open' : '')} aria-hidden={!mobileNavOpen} onClick={() => setMobileNavOpen(false)}/>
+    <aside className={'sidebar' + (mobileNavOpen ? ' is-open' : '')}>
+      <div className="sidebar-head">
+        <a className="brand" href="#studio" onClick={() => setMobileNavOpen(false)}><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
+        <button type="button" className="icon-button mobile-drawer-close" aria-label="收起导航菜单" onClick={() => setMobileNavOpen(false)}><X size={18}/></button>
+      </div>
       <nav aria-label="工作台">
         {sections.map(([section, keys]) => <React.Fragment key={section}>
           <span className="studio-nav-group">{section}</span>
           {pages.filter(([key]) => keys.includes(key)).map(([key,label,Icon]) => <a key={key}
-            href={'#' + key + (key === 'cover' && page === 'studio' && selectedStudio ? '/' + selectedStudio.id : key === 'studio' && page === 'cover' && selectedCoverId ? '/' + selectedCoverId : '')}
-            aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}><Icon size={18}/><span>{label}</span>{page === key && <i/>}</a>)}
+            href={navHref(key)}
+            onClick={() => setMobileNavOpen(false)}
+            aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}>
+            <Icon size={18}/><span>{label}</span>
+            {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
+            {page === key && <i/>}
+          </a>)}
         </React.Fragment>)}
       </nav>
+      {!standalone && <button type="button" className="mobile-install-entry" onClick={triggerInstall}>
+        <Smartphone size={16}/><span>安装到手机桌面</span>
+      </button>}
       <AccountControl/>
     </aside>
     <div className="main">
       <div className="topbar">
-        <div className="breadcrumbs"><span>项目工作台</span><ChevronRight size={14}/><strong>{activePage[1]}</strong></div>
+        <div className="topbar-lead">
+          <button type="button" className="icon-button mobile-menu-btn" aria-label="打开导航菜单" aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen(true)}>
+            <Menu size={20}/>
+          </button>
+          <div className="breadcrumbs"><span className="breadcrumbs-root">项目工作台</span><ChevronRight className="breadcrumbs-sep" size={14}/><strong>{activePage[1]}</strong></div>
+        </div>
         <div className="topbar-actions">
-          {user && <Button variant={agentOpen ? 'default' : 'outline'} onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/> 云端 Agent</Button>}
-          <Button onClick={() => editProject()} disabled={!data || !user}><Plus size={17}/> 新建项目</Button>
+          {user && <Button variant={agentOpen ? 'default' : 'outline'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span className="hide-text-xs">云端 Agent</span><span className="show-text-xs">Agent</span></Button>}
+          <Button size="sm" className="topbar-new-btn" onClick={() => editProject()} disabled={!data || !user}><Plus size={16}/><span className="hide-text-xs">新建项目</span><span className="show-text-xs">新建</span></Button>
+          <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={user ? `账号：${user.name}` : '登录账号'}>
+            {user ? <span className="mobile-account-avatar">{user.name.slice(-2)}</span> : <UserRound size={17}/>}
+          </button>
         </div>
       </div>
       <main className={'content' + (page === 'review' ? ' is-review-page' : '')}>
@@ -442,8 +559,58 @@ function App() {
         </>) : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
       </main>
     </div>
+    <nav className="mobile-bottom-nav" aria-label="手机快捷导航">
+      {mobilePrimaryTabs.map(([key, label, Icon]) => (
+        <a key={key} href={navHref(key)} aria-current={page === key ? 'page' : undefined}
+          className={'mobile-tab' + (page === key ? ' active' : '')}
+          onClick={() => setMobileNavOpen(false)}>
+          <span className="mobile-tab-icon">
+            <Icon size={19}/>
+            {key === 'review' && pendingReviewCount > 0 && <em className="mobile-tab-badge">{pendingReviewCount}</em>}
+          </span>
+          <span>{label}</span>
+        </a>
+      ))}
+      <button type="button" className={'mobile-tab' + (mobileNavOpen || isSecondaryMobilePage ? ' active' : '')}
+        aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen(v => !v)}>
+        <span className="mobile-tab-icon"><MoreHorizontal size={19}/></span>
+        <span>{isSecondaryMobilePage ? (mobileSecondaryLabels[page] || '更多') : '更多'}</span>
+      </button>
+    </nav>
     {editor && <Editor editor={editor} data={data} close={() => setEditor(null)} save={save} onUploaded={setData}/>}
     {user && <AgentDock open={agentOpen} width={agentWidth} onResize={changeAgentWidth} onClose={() => setAgentOpen(false)} context={agentContext} request={request} onDataChanged={refresh}/>}
+    <Dialog.Root open={installOpen} onOpenChange={setInstallOpen}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="dialog-overlay"/>
+        <Dialog.Content className="dialog-content install-guide-dialog">
+          <div className="dialog-head">
+            <Dialog.Title>安装「向量森林」到手机</Dialog.Title>
+            <Dialog.Description>安装后拥有独立桌面图标与全屏沉浸体验，数据与电脑端实时同步，同一账号可同时在线。</Dialog.Description>
+          </div>
+          <Dialog.Close className="icon-button dialog-close" aria-label="关闭安装说明"><X size={18}/></Dialog.Close>
+          <div className="install-guide-steps">
+            {installPrompt && <Button type="button" onClick={confirmNativeInstall}><Download size={15}/>立即一键安装到设备</Button>}
+            <div className="install-guide-card">
+              <strong>iPhone / iPad（Safari 浏览器）</strong>
+              <ol>
+                <li>点击底部工具栏中间的「分享」图标 <Share size={13} style={{ display:'inline', verticalAlign:'-2px' }}/></li>
+                <li>下滑菜单，选择「添加到主屏幕」→ 点击右上角「添加」即可</li>
+              </ol>
+            </div>
+            <div className="install-guide-card">
+              <strong>安卓手机（Chrome / 系统自带浏览器）</strong>
+              <ol>
+                <li>点击右上角或底部的浏览器菜单「⋮ / ≡」</li>
+                <li>选择「添加到主屏幕」或「安装应用」即可生成桌面图标</li>
+              </ol>
+            </div>
+          </div>
+          <div className="form-actions">
+            <Button onClick={() => setInstallOpen(false)}>知道了</Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
     {reviewAlert && <div className="review-alert-popup" role="alertdialog" aria-label="新视频待审提醒">
       <div className="review-alert-head"><Bell size={16}/><strong>有一条视频待审</strong><button type="button" className="icon-button" aria-label="关闭提醒" onClick={() => setReviewAlert(null)}><X size={15}/></button></div>
       <p>{reviewAlert.submitter ? `${reviewAlert.submitter} 提交了 ` : ''}「{reviewAlert.projectName} · {reviewAlert.stageKind}」</p>
