@@ -137,15 +137,34 @@ function ownerId(data, value) {
   return value || ''
 }
 
+function ownerIds(data, input) {
+  if (Array.isArray(input.ownerIds)) {
+    return [...new Set(input.ownerIds.map(id => ownerId(data, id)).filter(Boolean))]
+  }
+  const single = ownerId(data, input.ownerId)
+  return single ? [single] : []
+}
+
+function normalizedCategories(input) {
+  const raw = Array.isArray(input.categories)
+    ? input.categories
+    : (input.category !== undefined ? [input.category] : [])
+  const list = [...new Set(raw.filter(item => categories.includes(item)))]
+  if (!list.length) fail('请选择类型和排期状态')
+  return list
+}
+
 function normalizeProject(input, data) {
   const name = string(input.name)
   if (!name) fail('请填写项目名称')
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.month)) fail('请选择归属月份')
-  if (!categories.includes(input.category) || !projectStates.includes(input.status)) fail('请选择类型和排期状态')
+  if (!projectStates.includes(input.status)) fail('请选择类型和排期状态')
+  const projectCats = normalizedCategories(input)
+  const projectOwners = ownerIds(data, input)
   if (!Array.isArray(input.platforms)) fail('请选择分发平台')
   return {
-    name, month: input.month, category: input.category, status: input.status,
-    ownerId: ownerId(data, input.ownerId),
+    name, month: input.month, category: projectCats[0], categories: projectCats, status: input.status,
+    ownerId: projectOwners[0] || '', ownerIds: projectOwners,
     ...(input.reviewerId !== undefined ? { reviewerId: ownerId(data, input.reviewerId) } : {}),
     ...(input.sourceTopicId !== undefined ? { sourceTopicId: string(input.sourceTopicId, 80) } : {}),
     ...(input.dealId !== undefined ? { dealId: string(input.dealId, 80) } : {}),
@@ -189,7 +208,7 @@ function changeData(data, { action, id, input, revision }, actor, source) {
     if (id && !existing) fail('项目已找不到', 404)
     if (existing) {
       if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
-        const impact = analyzeScheduleImpact(data, existing.id, project.end, project.endPeriod, project.ownerId)
+        const impact = analyzeScheduleImpact(data, existing.id, project.end, project.endPeriod, project.ownerIds)
         if (impact.requiresConfirm) {
           throw Object.assign(new Error('修改发布日期会影响现有阶段或产生负责人时间冲突，请核对后再确认保存'), {
             status: 409,
@@ -509,7 +528,12 @@ export async function api(request, response) {
           const startPeriod = checkedPeriod(body.input.startPeriod, 'am')
           if (start && end && halfNumber(start, startPeriod) > halfNumber(end, endPeriod)) fail('结束时间应在开始时间之后')
           const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.input.month) ? body.input.month : (end || todayDate()).slice(0, 7)
-          const category = categories.includes(body.input.category) ? body.input.category : categories[0]
+          const projectCats = Array.isArray(body.input.categories)
+            ? [...new Set(body.input.categories.filter(c => categories.includes(c)))]
+            : (categories.includes(body.input.category) ? [body.input.category] : [])
+          const finalCats = projectCats.length ? projectCats : [categories[0]]
+          const rawOwners = ownerIds(data, body.input)
+          const finalOwners = rawOwners.length ? rawOwners : [actor.id]
           const projectName = string(body.input.name) || string(topic.title) || string(topic.recommendations?.[0]?.text, 60) || '新立项视频'
           const projectId = randomUUID()
           const reasonSummary = [
@@ -524,9 +548,11 @@ export async function api(request, response) {
             createdById: actor.id,
             name: projectName,
             month,
-            category,
+            category: finalCats[0],
+            categories: finalCats,
             status: end ? '已排期' : '未排期',
-            ownerId: ownerId(data, body.input.ownerId) || actor.id,
+            ownerId: finalOwners[0] || '',
+            ownerIds: finalOwners,
             reviewerId: ownerId(data, body.input.reviewerId),
             sourceTopicId: topic.id,
             ...(body.input.dealId ? { dealId: string(body.input.dealId, 80) } : {}),
@@ -602,7 +628,12 @@ export async function api(request, response) {
           const end = validDate(body.input.end || deal.deliveryDate)
           const endPeriod = checkedPeriod(body.input.endPeriod || deal.deliveryPeriod, 'pm')
           const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.input.month) ? body.input.month : (end || todayDate()).slice(0, 7)
-          const category = categories.includes(body.input.category) ? body.input.category : categories[0]
+          const projectCats = Array.isArray(body.input.categories)
+            ? [...new Set(body.input.categories.filter(c => categories.includes(c)))]
+            : (categories.includes(body.input.category) ? [body.input.category] : [])
+          const finalCats = projectCats.length ? projectCats : [categories[0]]
+          const rawOwners = ownerIds(data, Array.isArray(body.input.ownerIds) ? body.input : { ownerId: body.input.ownerId || deal.ownerId })
+          const finalOwners = rawOwners.length ? rawOwners : [actor.id]
           const projectName = string(body.input.name) || deal.title || `${deal.client}商单项目`
           const projectId = randomUUID()
           const sourceTopicId = string(body.input.topicId || deal.topicIds?.[0] || '', 80)
@@ -611,9 +642,11 @@ export async function api(request, response) {
             createdById: actor.id,
             name: projectName,
             month,
-            category,
+            category: finalCats[0],
+            categories: finalCats,
             status: end ? '已排期' : '未排期',
-            ownerId: ownerId(data, body.input.ownerId || deal.ownerId) || actor.id,
+            ownerId: finalOwners[0] || '',
+            ownerIds: finalOwners,
             reviewerId: ownerId(data, body.input.reviewerId),
             dealId: deal.id,
             ...(sourceTopicId ? { sourceTopicId } : {}),

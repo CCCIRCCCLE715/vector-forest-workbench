@@ -15,7 +15,7 @@ import { watchRefresh } from './background-refresh.js'
 import { topicReferenced, topicReferences } from './studio-links.js'
 import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, topicDecisions } from './model.js'
-import { OwnerOptions, options } from './editors.jsx'
+import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
   extractVideoShare, formatLikes, isTopicOwner, itemCollectedDate, itemMonth, itemWeekStart,
   matchesTopicMember, matchesTopicScope, normalizeTopicTags, orderedMemberNames, sourceLabel,
@@ -609,7 +609,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 existingProjectId: '',
                 name: selected.title || selected.recommendations?.[0]?.text?.slice(0, 32) || '新定题项目',
                 category: categories[0],
+                categories: [categories[0]],
                 ownerId: user?.id || '',
+                ownerIds: user?.id ? [user.id] : [],
                 reviewerId: '',
                 end: '',
                 endPeriod: 'pm',
@@ -715,8 +717,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           </label>
           {!promoteDraft.existingProjectId && <>
             <label className="span-2">项目名称<input required value={promoteDraft.name} onChange={e => setPromoteDraft(cur => ({ ...cur, name: e.target.value }))}/></label>
-            <label>项目类型<select value={promoteDraft.category} onChange={e => setPromoteDraft(cur => ({ ...cur, category: e.target.value }))}>{options(categories)}</select></label>
-            <label>项目负责人<select value={promoteDraft.ownerId} onChange={e => setPromoteDraft(cur => ({ ...cur, ownerId: e.target.value }))}><OwnerOptions members={members}/></select></label>
+            <CategoryChecks value={promoteDraft.categories || (promoteDraft.category ? [promoteDraft.category] : [])} onChange={next => setPromoteDraft(cur => ({ ...cur, categories: next, category: next[0] || '' }))}/>
+            <OwnerChecks legend="项目负责人" members={members} value={promoteDraft.ownerIds || (promoteDraft.ownerId ? [promoteDraft.ownerId] : [])} onChange={next => setPromoteDraft(cur => ({ ...cur, ownerIds: next, ownerId: next[0] || '' }))}/>
             <label>审核人<select value={promoteDraft.reviewerId} onChange={e => setPromoteDraft(cur => ({ ...cur, reviewerId: e.target.value }))}><OwnerOptions members={members} empty="项目负责人兼任"/></select></label>
             <div className="date-field">
               <label htmlFor="promote-topic-end">计划发布日</label>

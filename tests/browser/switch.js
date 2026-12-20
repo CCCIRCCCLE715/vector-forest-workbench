@@ -18,6 +18,18 @@ async function until(ready) {
   }
 }
 
+await until(() => active() === 'overview')
+const order = selector => Array.from(document.querySelectorAll(selector), link => link.hash.split('/')[0].slice(1)).join(',')
+for (const selector of ['.navitem', '.mobile-app-tile']) {
+  if (order(selector) !== 'overview,studio,deals,timeline,tasks,review,topics,cover,skills,analytics,expenses,attendance') issues.push(selector + ' order')
+}
+if (order('.mobile-tab[href]') !== 'overview,studio,review,topics') issues.push('mobile tabs')
+if (find('.navitem[href^="#review"]').previousElementSibling.textContent !== '内容工具') issues.push('review group')
+click('review')
+await until(() => active() === 'review')
+if (find('.breadcrumbs-root') || find('.breadcrumbs-sep') || find('.breadcrumbs h1')?.textContent !== '审片中台') issues.push('review breadcrumb')
+if (innerWidth > 860 && (!find('.sidebar .nav-toggle') || find('.topbar .nav-toggle'))) issues.push('nav toggle placement')
+click('studio')
 await until(() => find('.studio textarea'))
 const input = find('.studio textarea')
 Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, '保留工作稿')
@@ -57,4 +69,37 @@ history.back()
 await until(() => active() === 'topics')
 history.forward()
 await until(() => active() === 'studio')
+if (innerWidth > 860) {
+  click('overview')
+  await until(() => find('.project-table .project-edit-icon'))
+  const editBtn = find('.project-table .project-edit-icon')
+  const editStyle = getComputedStyle(editBtn)
+  if (editBtn.textContent.trim() !== '' || !editBtn.querySelector('svg') || editBtn.dataset.variant !== 'ghost' || parseFloat(editStyle.borderTopWidth) > 0) {
+    issues.push('project edit button should be borderless icon-only')
+  }
+  if (find('.project-table .project-tags')?.querySelectorAll('[data-slot="badge"]').length !== 2) {
+    issues.push('project table multi categories display')
+  }
+  if (find('.project-table .owners-list')?.querySelectorAll('.owner').length !== 2) {
+    issues.push('project table multi owners display')
+  }
+  editBtn.click()
+  await until(() => find('.edit-form fieldset'))
+  const legends = Array.from(document.querySelectorAll('.edit-form fieldset legend'), el => el.textContent)
+  if (!legends.includes('项目类型') || !legends.includes('负责人')) {
+    issues.push('editor multi-select fieldsets missing: ' + legends.join(','))
+  }
+  find('.dialog-close')?.click()
+  await until(() => !find('.edit-form'))
+
+  find('.sidebar-download-entry')?.click()
+  await until(() => find('.install-guide-dialog a[data-slot="button"][data-variant="default"]'))
+  const primaryLink = find('.install-guide-dialog a[data-slot="button"][data-variant="default"]')
+  const style = getComputedStyle(primaryLink)
+  if (style.color === style.backgroundColor || style.color !== 'rgb(255, 255, 255)') {
+    issues.push('primary link button color ' + style.color + ' on ' + style.backgroundColor)
+  }
+  find('.install-guide-dialog .dialog-close')?.click()
+  await until(() => !find('.install-guide-dialog'))
+}
 window.navigationIssues = issues

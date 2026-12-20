@@ -4,13 +4,14 @@ import './style.css'
 import { Badge as UIBadge } from './components/ui/badge.jsx'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
+import { BrandMark, BrandWordmark } from './components/BrandMark.jsx'
 import React, { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { coldResource, preparePage } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
 import { BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
-import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
+import { categories, colors, dateRange, kinds, monthLabel, projectCategories, projectOwnerIds, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
 import VideoReview, { VideoDropButton } from './VideoReview.jsx'
@@ -30,9 +31,9 @@ import SkillLibrary from './SkillLibrary.jsx'
 import DealsBoard from './DealsBoard.jsx'
 
 const pages = [
+  ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
   ['deals', '商务排期', Briefcase, '记录客户需求、交付日期、提案与反馈，定题后关联项目。'],
-  ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
   ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
   ['review', '审片中台', Clapperboard, ''],
@@ -48,7 +49,7 @@ const statusTone = { '暂定':'warning', '已停滞':'warning', '已取消':'can
 const emptyFilters = { owner:'', type:'', status:'', query:'' }
 const currentRoute = () => {
   const route = location.hash.slice(1)
-  return pages.some(page => page[0] === route.split('/')[0]) ? route : 'studio'
+  return pages.some(page => page[0] === route.split('/')[0]) ? route : 'overview'
 }
 
 function Badge({ value }) {
@@ -61,12 +62,22 @@ function Avatar({ member }) {
   return <span className="owner" title={name}><span className="avatar">{name.slice(-2)}</span>{name.length > 2 && name}</span>
 }
 
+function Owners({ members }) {
+  const list = (members || []).filter(Boolean)
+  if (!list.length) return <Avatar member={null}/>
+  if (list.length === 1) return <Avatar member={list[0]}/>
+  return <span className="owners-list" title={list.map(member => member.name).join('、')}>
+    {list.map(member => <Avatar key={member.id} member={member}/>)}
+  </span>
+}
+
 function Stat({ icon: Icon, title, number, detail }) {
   return <Card className="stat panel"><div className="stat-label"><span className="stat-icon"><Icon size={17}/></span>{title}</div><strong>{number}</strong><small>{detail}</small></Card>
 }
 
 function TypeChart({ projects, onFilter, selection }) {
-  const counts = categories.map(category => projects.filter(project => project.category === category).length)
+  const counts = categories.map(category => projects.filter(project => projectCategories(project).includes(category)).length)
+  const total = counts.reduce((sum, count) => sum + count, 0) || 1
   let offset = 0
   return <Card className="panel chart-panel">
     <div className="panel-head"><div><h2>项目类型分布</h2><p>按归属月份统计</p></div><span className="panel-icon"><LayoutGrid size={17}/></span></div>
@@ -76,7 +87,7 @@ function TypeChart({ projects, onFilter, selection }) {
           <circle cx="70" cy="70" r="54" stroke="var(--muted)" fill="none" strokeWidth="14"/>
           {counts.map((count,index) => {
             if (!count) return null
-            const percent = count/projects.length*100
+            const percent = count/total*100
             const before = offset
             offset += percent
             return <circle key={index} cx="70" cy="70" r="54" pathLength="100" stroke={colors[index]} fill="none" strokeWidth="14" transform="rotate(-90 70 70)" strokeDashoffset={-before} strokeDasharray={(percent === 100 ? 100 : percent-0.9) + ' 100'}/>
@@ -90,7 +101,13 @@ function TypeChart({ projects, onFilter, selection }) {
 }
 
 function OwnerChart({ projects, members, onFilter, selection }) {
-  const owners = [...members, { id:'', name:'待分配' }].map(member => ({ ...member, count:projects.filter(project => project.ownerId === member.id).length })).filter(member => member.count).sort((a,b) => b.count-a.count)
+  const owners = [...members, { id:'', name:'待分配' }].map(member => ({
+    ...member,
+    count: projects.filter(project => {
+      const ids = projectOwnerIds(project)
+      return member.id ? ids.includes(member.id) : ids.length === 0
+    }).length,
+  })).filter(member => member.count).sort((a,b) => b.count-a.count)
   return <Card className="panel chart-panel">
     <div className="panel-head"><div><h2>负责人分布</h2><p>按项目负责人统计</p></div><span className="panel-icon"><Users size={17}/></span></div>
     {owners.length ? <div className="owner-chart">{owners.map((member) => <button key={member.id} className={'owner-row'+(selection === (member.id || 'unassigned') ? ' highlight' : '')} onClick={() => { const id = member.id || 'unassigned'; onFilter(selection === id ? '' : id) }}>
@@ -104,20 +121,23 @@ function Empty({ children }) {
 }
 
 function ProjectTable({ projects, owner, edit }) {
+  const ownersOf = project => projectOwnerIds(project).map(owner).filter(Boolean)
   return <Card className="panel">
-    <div className="panel-head"><div><h2>项目信息 <span className="count-tag">{projects.length}</span></h2><p>点击字段可修改，也可点「编辑」修改整条项目信息。</p></div></div>
+    <div className="panel-head"><div><h2>项目信息 <span className="count-tag">{projects.length}</span></h2><p>点击字段可修改，也可点名称旁的编辑图标修改整条项目信息。</p></div></div>
     {projects.length ? <>
       <div className="table-scroll desktop-only-table"><table className="project-table">
         <thead><tr>{['项目名称','类型','负责人','排期','分发平台','状态','文档','备注'].map(item => <th key={item}>{item}</th>)}</tr></thead>
         <tbody>{projects.map(project => {
+          const cats = projectCategories(project)
+          const projectOwners = ownersOf(project)
           const cell = (field, children, title = '') => <button type="button" className="project-cell" aria-label={'编辑「' + project.name + '」的' + projectFieldLabels[field]} title={title || '编辑' + projectFieldLabels[field]} onClick={() => edit(project,field)}>{children}</button>
           return <tr key={project.id}>
             <td><div className="project-name-cell">
               <a className="project-link" href={'#studio/' + project.id}>{project.name}</a>
-              <Button type="button" variant="outline" size="xs" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'}><Pencil size={12}/>编辑</Button>
+              <Button type="button" variant="ghost" size="icon-xs" className="icon-button project-edit-icon" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'} title="编辑"><Pencil size={13}/></Button>
             </div></td>
-            <td>{cell('category',<Badge value={project.category}/>)}</td>
-            <td>{cell('ownerId',<Avatar member={owner(project.ownerId)}/>)}</td>
+            <td>{cell('category',<span className="project-tags">{cats.map(cat => <Badge key={cat} value={cat}/>)}</span>,cats.join('、'))}</td>
+            <td>{cell('ownerId',<Owners members={projectOwners}/>,projectOwners.map(m => m.name).join('、') || '待分配')}</td>
             <td className="numeric">{cell('date',dateRange(project.start,project.end,project.startPeriod,project.endPeriod),[project.start,project.end].filter(Boolean).join(' 至 '))}</td>
             <td>{cell('platforms',<span className="platforms">{project.platforms.length ? project.platforms.map(platform => <span key={platform}>{platform}</span>) : '添加'}</span>)}</td>
             <td>{cell('status',<Badge value={project.status}/>)}</td>
@@ -127,25 +147,27 @@ function ProjectTable({ projects, owner, edit }) {
         })}</tbody>
       </table></div>
       <div className="mobile-card-list">
-        {projects.map(project => (
-          <div className="mobile-data-card" key={project.id}>
+        {projects.map(project => {
+          const cats = projectCategories(project)
+          const projectOwners = ownersOf(project)
+          return <div className="mobile-data-card" key={project.id}>
             <div className="mobile-data-card-top">
               <a className="mobile-data-card-title" href={'#studio/' + project.id}>{project.name}<ChevronRight size={15}/></a>
               <Badge value={project.status}/>
             </div>
             <div className="mobile-data-card-meta">
-              <Badge value={project.category}/>
-              <Avatar member={owner(project.ownerId)}/>
+              <span className="project-tags">{cats.map(cat => <Badge key={cat} value={cat}/>)}</span>
+              <Owners members={projectOwners}/>
               <span className="numeric">{dateRange(project.start,project.end,project.startPeriod,project.endPeriod)}</span>
             </div>
             {project.platforms.length > 0 && <div className="platforms">{project.platforms.map(p => <span key={p}>{p}</span>)}</div>}
             {project.note && <p className="mobile-data-card-note">{project.note}</p>}
             <div className="mobile-data-card-foot">
               {project.link ? <ExternalLink href={project.link}>项目文档</ExternalLink> : <span/>}
-              <Button type="button" variant="outline" size="xs" onClick={() => edit(project)}><Pencil size={12}/>编辑</Button>
+              <Button type="button" variant="ghost" size="icon-xs" className="icon-button project-edit-icon" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'} title="编辑"><Pencil size={14}/></Button>
             </div>
           </div>
-        ))}
+        })}
       </div>
     </> : <Empty>当前筛选下没有项目</Empty>}
   </Card>
@@ -172,7 +194,7 @@ function Tasks({ projects, data, owner, edit, startNew, onUploaded }) {
           <td>{index === 0 || visible[index-1][1].id !== project.id ? <div className="task-project">{project.name}<Button variant="ghost" size="icon-sm" className="icon-button small" aria-label={'为 ' + project.name + ' 添加阶段'} title="添加阶段" onClick={() => startNew(project)}><Plus size={14}/></Button></div> : null}</td>
           <td><button className="project-link" title={stage.name} onClick={() => edit(project,stage)}>{stage.kind}<ChevronRight size={14}/></button></td>
           <td><Badge value={stage.status}/></td>
-          <td><Avatar member={owner(stage.ownerId || project.ownerId)}/></td>
+          <td><Owners members={stage.ownerId ? [owner(stage.ownerId)] : projectOwnerIds(project).map(owner)}/></td>
           <td className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</td>
           <td>{stage.link && <ExternalLink href={stage.link}>阶段资料</ExternalLink>}
             {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片</a>
@@ -188,7 +210,7 @@ function Tasks({ projects, data, owner, edit, startNew, onUploaded }) {
             </div>
             <small className="mobile-data-card-sub">{project.name}</small>
             <div className="mobile-data-card-meta">
-              <Avatar member={owner(stage.ownerId || project.ownerId)}/>
+              <Owners members={stage.ownerId ? [owner(stage.ownerId)] : projectOwnerIds(project).map(owner)}/>
               <span className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</span>
             </div>
             {(stage.link || stage.videos?.length || reviewKinds.includes(stage.kind)) && (
@@ -204,17 +226,17 @@ function Tasks({ projects, data, owner, edit, startNew, onUploaded }) {
     </> : <div className="board">
       {stageStates.filter(label => !status || label === status).map(label => <div className="board-column" key={label}>
         <div className="board-heading"><Badge value={label}/><span>{visible.filter(([stage]) => stage.status === label).length}</span></div>
-        {visible.filter(([stage]) => stage.status === label).map(([stage,project]) => <button key={stage.id} className="board-card" onClick={() => edit(project,stage)}><strong>{stage.kind}</strong><small>{project.name}</small><span>{shortDate(stageEnd(stage,project))}　{owner(stage.ownerId || project.ownerId)?.name || '待分配'}</span></button>)}
+        {visible.filter(([stage]) => stage.status === label).map(([stage,project]) => <button key={stage.id} className="board-card" onClick={() => edit(project,stage)}><strong>{stage.kind}</strong><small>{project.name}</small><span>{shortDate(stageEnd(stage,project))}　{(stage.ownerId ? owner(stage.ownerId)?.name : projectOwnerIds(project).map(id => owner(id)?.name).filter(Boolean).join('、')) || '待分配'}</span></button>)}
       </div>)}
     </div>}
   </Card>
 }
 
 const mobilePrimaryTabs = [
+  ['overview', '总览', LayoutGrid],
   ['studio', '协作', FolderKanban],
   ['review', '审片', Clapperboard],
   ['topics', '选题', BookOpen],
-  ['overview', '总览', LayoutGrid],
 ]
 const mobileSecondaryLabels = {
   timeline: '甘特图',
@@ -583,9 +605,9 @@ function App() {
   const months = useMemo(() => [...new Set([month,...(data?.projects || []).map(project => project.month)].filter(Boolean))].sort().reverse(), [data,month])
   const projectsForMonth = useMemo(() => (data?.projects || []).filter(project => !month || project.month === month),[data,month])
   const filtered = useMemo(() => projectsForMonth.filter(project =>
-    (!filters.type || project.category === filters.type) && (!filters.status || project.status === filters.status) &&
-    (!filters.owner || project.ownerId === (filters.owner === 'unassigned' ? '' : filters.owner)) &&
-    (!filters.query.trim() || [project.name,project.note,...project.platforms].join(' ').toLowerCase().includes(filters.query.trim().toLowerCase()))
+    (!filters.type || projectCategories(project).includes(filters.type)) && (!filters.status || project.status === filters.status) &&
+    (!filters.owner || (filters.owner === 'unassigned' ? projectOwnerIds(project).length === 0 : projectOwnerIds(project).includes(filters.owner))) &&
+    (!filters.query.trim() || [project.name,project.note,...project.platforms,...projectCategories(project)].join(' ').toLowerCase().includes(filters.query.trim().toLowerCase()))
   ).sort((first,second) => (first.end || '9999').localeCompare(second.end || '9999')), [projectsForMonth, filters])
   const owner = id => {
     const index = data?.members.findIndex(member => member.id === id)
@@ -604,7 +626,7 @@ function App() {
   const pendingReviewCount = useMemo(() => (data?.stages || []).reduce((sum, st) =>
     sum + (st.videos || []).filter(v => v.review?.status === 'submitted').length, 0), [data?.stages])
   const isSecondaryMobilePage = !mobilePrimaryTabs.some(([key]) => key === page)
-  const sections = [['协作', ['studio', 'deals', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
+  const sections = [['协作', ['overview', 'studio', 'deals', 'timeline', 'tasks']], ['内容工具', ['review', 'topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
   function selectProject(id, tab) {
     setStudioProjectId(id)
     navigate(tab + (id ? '/' + id : tab === 'cover' ? '/~' : ''))
@@ -710,14 +732,16 @@ function App() {
   }
 
   const showNewProject = ['studio', 'overview', 'timeline', 'tasks'].includes(page) && (page !== 'studio' || selectedStudio)
-  const sectionTitle = sections.find(([, keys]) => keys.includes(page))?.[0]
   const navAction = compactNav ? '展开导航' : '收起导航'
 
   const workspace = <div onClick={followLink} className={'workspace' + (compactNav ? ' is-compact' : '') + (agentOpen && user ? ' has-agent-dock' : '') + (mobileNavOpen ? ' is-mobile-nav-open' : '')}
     style={standaloneReview ? { display: 'none' } : agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
     <aside className="sidebar" id="workspace-navigation">
       <div className="sidebar-head">
-        <a className="brand" href="#studio" aria-label="向量森林项目工作台"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
+        <a className="brand" href="#overview" aria-label="向量森林"><span className="brand-mark"><BrandMark size={28}/></span><BrandWordmark height={17}/></a>
+        <button type="button" className="nav-toggle" aria-expanded={!compactNav} aria-controls="workspace-navigation" aria-label={navAction} title={navAction} onClick={toggleNavigation}>
+          {compactNav ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}
+        </button>
       </div>
       <nav aria-label="工作台">
         {sections.map(([section, keys]) => <React.Fragment key={section}>
@@ -738,14 +762,11 @@ function App() {
     <div className="main">
       <div className="topbar">
         <div className="topbar-lead">
-          <button type="button" className="nav-toggle" aria-expanded={!compactNav} aria-controls="workspace-navigation" aria-label={navAction} title={navAction} onClick={toggleNavigation}>
-            {compactNav ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}
-          </button>
-          <span className="mobile-app-brand" aria-hidden="true"><Layers3 size={16}/></span>
-          <div className="breadcrumbs"><span className="breadcrumbs-root">{sectionTitle}</span><ChevronRight className="breadcrumbs-sep" size={14}/><h1 title={activePage[3] || undefined}>{activePage[1]}</h1></div>
+          <span className="mobile-app-brand" aria-hidden="true"><BrandMark size={26}/></span>
+          <div className="breadcrumbs"><h1 title={activePage[3] || undefined}>{activePage[1]}</h1></div>
         </div>
         <div className="topbar-actions">
-          {user && <Button aria-pressed={agentOpen} variant={agentOpen ? 'secondary' : 'ghost'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span>云端 Agent</span></Button>}
+          {user && <Button aria-pressed={agentOpen} variant={agentOpen ? 'secondary' : 'ghost'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开本地 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span>本地 Agent</span></Button>}
           {showNewProject && <Button size="sm" className="topbar-new-btn" onClick={() => editProject()} disabled={!data || !user}><Plus size={16}/><span className="hide-text-xs">新建项目</span><span className="show-text-xs">新建</span></Button>}
           <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={user ? `账号：${user.name}` : '登录账号'}>
             {user ? <span className="mobile-account-avatar">{user.name.slice(-2)}</span> : <UserRound size={16}/>}

@@ -3,7 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { Bell, Check, ChevronDown, Clapperboard, FileText, Trash2, Upload, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import VideoReview, { VideoDropButton, useVideoUpload, VideoUpload } from './VideoReview.jsx'
-import { categories, maxVideosPerStage, projectStates, reviewKinds, todayDate } from './model.js'
+import { categories, maxVideosPerStage, projectOwnerIds, projectStates, reviewKinds, todayDate } from './model.js'
 import { reviewSelection, reviewVideoLabel, teamReviewVideos } from './review-list.js'
 
 export default function ReviewWorkspace({ projects, stages, members, refreshAuth, onUpdated, save, request, newProject, editStage, onContextChange, initialTarget, onTargetConsumed, refreshProblem }) {
@@ -19,7 +19,7 @@ export default function ReviewWorkspace({ projects, stages, members, refreshAuth
   const pendingReviews = teamVideos.filter(row => row.video.review?.status === 'submitted')
     .sort((a, b) => (b.video.review.submittedAt || '').localeCompare(a.video.review.submittedAt || ''))
   const { project, reviewStages, stage, versions, video } = reviewSelection(projects, stages, teamVideos, initialTarget || selection)
-  const owner = members.find(item => item.id === project?.ownerId)
+  const owners = projectOwnerIds(project).map(id => members.find(item => item.id === id)).filter(Boolean)
 
   useEffect(() => {
     if (recentUpload && recentUpload.id !== video?.id) setRecentUpload(null)
@@ -132,7 +132,7 @@ export default function ReviewWorkspace({ projects, stages, members, refreshAuth
         {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select><ChevronDown size={14}/></label>
       {reviewStages.length > 0 && <label className="review-stage-select"><select disabled={uploading} aria-label="选择审片阶段" value={stage.id} onChange={event => setSelection({ projectId: project.id, stageId: event.target.value })}>{reviewStages.map(item => <option key={item.id} value={item.id}>{item.kind}</option>)}</select><ChevronDown size={14}/></label>}
-      <span className="review-workspace-owner">{owner && <><span className="topic-avatar" title={owner.name}>{owner.name.slice(-2)}</span>{owner.name.length > 2 && owner.name}</>}</span>
+      <span className="review-workspace-owner">{owners.map(person => <span key={person.id} className="owner" title={person.name}><span className="topic-avatar">{person.name.slice(-2)}</span>{person.name.length > 2 && person.name}</span>)}</span>
       {project?.link && <Button variant="outline" size="sm" asChild><a href={project.link} target="_blank" rel="noopener noreferrer"><FileText size={15}/>项目文档</a></Button>}
       {stage?.link && <Button variant="outline" size="sm" asChild><a href={stage.link} target="_blank" rel="noopener noreferrer">阶段资料</a></Button>}
       {stage?.reviewUrl && <Button variant="outline" size="sm" asChild><a href={stage.reviewUrl} target="_blank" rel="noopener noreferrer">外部审片</a></Button>}

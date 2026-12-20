@@ -7,7 +7,7 @@ import { Badge as UIBadge } from './components/ui/badge.jsx'
 import { useAccount, usePageState } from './Account.jsx'
 import { watchRefresh } from './background-refresh.js'
 import { categories, dealStates, periodName, shortDate } from './model.js'
-import { OwnerOptions, ExternalLink, options } from './editors.jsx'
+import { CategoryChecks, OwnerChecks, OwnerOptions, ExternalLink, options } from './editors.jsx'
 
 export default function DealsBoard({ projects = [], members = [], onWorkspaceUpdated, refreshAuth }) {
   const { user } = useAccount()
@@ -168,7 +168,9 @@ export default function DealsBoard({ projects = [], members = [], onWorkspaceUpd
                     existingProjectId: '',
                     name: deal.title || `${deal.client}合作视频`,
                     category: categories[0],
+                    categories: [categories[0]],
                     ownerId: deal.ownerId || user?.id || '',
+                    ownerIds: (deal.ownerId || user?.id) ? [deal.ownerId || user?.id] : [],
                     reviewerId: '',
                     end: deal.deliveryDate || '',
                     endPeriod: deal.deliveryPeriod || 'pm',
@@ -240,8 +242,8 @@ export default function DealsBoard({ projects = [], members = [], onWorkspaceUpd
             </label>
             {!promoting.existingProjectId && <>
               <label className="span-2">项目名称<input required value={promoting.name} onChange={e => setPromoting(cur => ({ ...cur, name: e.target.value }))}/></label>
-              <label>项目类型<select value={promoting.category} onChange={e => setPromoting(cur => ({ ...cur, category: e.target.value }))}>{options(categories)}</select></label>
-              <label>项目负责人<select value={promoting.ownerId} onChange={e => setPromoting(cur => ({ ...cur, ownerId: e.target.value }))}><OwnerOptions members={members}/></select></label>
+              <CategoryChecks value={promoting.categories || (promoting.category ? [promoting.category] : [])} onChange={next => setPromoting(cur => ({ ...cur, categories: next, category: next[0] || '' }))}/>
+              <OwnerChecks legend="项目负责人" members={members} value={promoting.ownerIds || (promoting.ownerId ? [promoting.ownerId] : [])} onChange={next => setPromoting(cur => ({ ...cur, ownerIds: next, ownerId: next[0] || '' }))}/>
               <label>终审 / 审核人<select value={promoting.reviewerId} onChange={e => setPromoting(cur => ({ ...cur, reviewerId: e.target.value }))}><OwnerOptions members={members} empty="项目负责人兼任"/></select></label>
               <div className="date-field">
                 <label htmlFor="promote-deal-end">计划发布日</label>

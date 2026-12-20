@@ -2,7 +2,7 @@ import { FileDrop, fileDrop, singleFile } from './FileDrop.jsx'
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUpRight, CalendarDays, Check, ChevronRight, Clapperboard, FileText, FolderKanban, Link2, Sparkles, UserRound } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
-import { dateRange, monthLabel, periodName, videoReviewLink } from './model.js'
+import { dateRange, monthLabel, periodName, projectOwnerIds, videoReviewLink } from './model.js'
 import { extras, mergedSteps, latestStageVideo, linkedStage, nextHandoverActions, releaseDeliverables, syncedOwner, stageTypesFor, workflowBlockers, workflowGroups, workflowStatus, workflowSteps } from './studio-model.js'
 import { ReviewBadge } from './ReviewWorkflow.jsx'
 import { acceptMaterials, readMaterial } from './project-material.js'
@@ -155,7 +155,9 @@ export default function ProjectStudio({ project, projects, stages, members, step
   const blockers = workflowBlockers(project, projectStages, step.key, progress)
   const artifacts = project.workflow?.artifacts
   const extra = step.key === 'topic' ? extras.brief : step.key === 'publish' ? extras.share : null
-  const owner = members.find(member => member.id === project.ownerId)
+  const projectOwners = projectOwnerIds(project).map(id => members.find(member => member.id === id)).filter(Boolean)
+  const owner = projectOwners[0] || null
+  const ownerNames = projectOwners.map(member => member.name).join('、')
   const stepOwner = step.sync && syncedOwner(project, projectStages, members, step.key, progress)
 
   function onStep(key) {
@@ -201,7 +203,7 @@ export default function ProjectStudio({ project, projects, stages, members, step
         <Button variant="outline" size="sm" onClick={() => editProject(project)}>编辑项目</Button>
       </div>
       <h2>{project.name}</h2>
-      <div className="studio-project-meta"><span><UserRound size={14}/>{owner?.name || '负责人待分配'}</span>
+      <div className="studio-project-meta"><span><UserRound size={14}/>{ownerNames || '负责人待分配'}</span>
         {project.reviewerId && <span>审核：{members.find(m => m.id === project.reviewerId)?.name || '已指定'}</span>}
         <span><CalendarDays size={14}/>{dateRange(project.start, project.end, project.startPeriod, project.endPeriod)}</span>
         {project.platforms?.length > 0 && <span>{project.platforms.join(' · ')}</span>}

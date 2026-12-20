@@ -2,7 +2,7 @@ import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CalendarDays, CalendarRange, CircleHelp, Diamond, GripVertical, Layers3, Plus } from 'lucide-react'
-import { addDays, halfDate, halfLabel, halfNumber, halfPeriod, monthLabel, projectFirst, projectLast, release, stageColors, kinds, stageEnd, stagePoint, todayDate } from './model.js'
+import { addDays, halfDate, halfLabel, halfNumber, halfPeriod, monthLabel, projectFirst, projectLast, projectOwnerIds, release, stageColors, kinds, stageEnd, stagePoint, todayDate } from './model.js'
 
 const columns = { '半天': 34, '天': 20, '周': 12 }
 const weekday = ['日', '一', '二', '三', '四', '五', '六']
@@ -212,7 +212,7 @@ export default function Timeline({ data, projects, month, owner, editProject, ed
             return <div className="timeline-row" key={project.id} style={{ minHeight: 66+offset, '--offset': offset + 'px' }}>
               <div className="timeline-fixed">
                 <button className={'timeline-project' + (show === project.id ? ' selected' : '')} onClick={() => setShow(show === project.id ? '' : project.id)} aria-expanded={show === project.id}>
-                  <span>{project.name}</span><small>{owner(project.ownerId)?.name || '待分配'} · {stages.length} 个阶段</small>
+                  <span>{project.name}</span><small>{projectOwnerIds(project).map(id => owner(id)?.name).filter(Boolean).join('、') || '待分配'} · {stages.length} 个阶段</small>
                 </button>
                 <Button variant="ghost" size="icon-sm" className="icon-button" title="添加节点" aria-label={'为 ' + project.name + ' 添加节点'} onClick={() => editStage(project)}><Plus size={15}/></Button>
               </div>

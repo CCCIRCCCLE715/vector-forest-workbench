@@ -348,7 +348,7 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
       <div className="agent-dock-title">
         <span className="agent-badge-icon"><Bot size={16}/></span>
         <div>
-          <strong>云端 Agent</strong>
+          <strong>本地 Agent</strong>
           <small>{!state ? '读取中…' : currentAgent ? currentAgent.name : '未配置'}</small>
         </div>
       </div>

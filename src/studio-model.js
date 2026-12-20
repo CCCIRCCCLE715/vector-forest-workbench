@@ -132,7 +132,8 @@ export function syncedOwner(project, stages, members, key, progress) {
     : key === 'cover' ? cover?.final?.author || cover?.latest?.author || cover?.copy?.author || project.workflow?.artifacts?.author
     : active ? active.video.uploadedBy?.name
     : ['publish','retrospective'].includes(key) ? names(progress?.metrics?.rows) : ''
-  return source || member(project.ownerId) || '未分配'
+  const fallbackOwners = (Array.isArray(project.ownerIds) && project.ownerIds.length ? project.ownerIds : (project.ownerId ? [project.ownerId] : [])).map(member).filter(Boolean).join('、')
+  return source || fallbackOwners || '未分配'
 }
 
 export function workflowBlockers(project, stages, key, progress) {

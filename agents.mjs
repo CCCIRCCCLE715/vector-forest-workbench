@@ -368,8 +368,10 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
         name: project.name,
         month: project.month,
         category: project.category,
+        categories: Array.isArray(project.categories) && project.categories.length ? project.categories : (project.category ? [project.category] : []),
         status: project.status,
-        owner: data.members.find(m => m.id === project.ownerId)?.name || '待分配',
+        owner: (Array.isArray(project.ownerIds) && project.ownerIds.length ? project.ownerIds : (project.ownerId ? [project.ownerId] : []))
+          .map(id => data.members.find(m => m.id === id)?.name).filter(Boolean).join('、') || '待分配',
         start: project.start,
         end: project.end,
         note: project.note,

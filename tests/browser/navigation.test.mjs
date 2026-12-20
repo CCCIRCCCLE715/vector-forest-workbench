@@ -13,8 +13,9 @@ import { build } from 'vite'
 
 const run = promisify(execFile)
 const user = { id: 'u', name: '小林', username: 'lin@example.org' }
+const member2 = { id: 'u2', name: '黄白', username: 'hb@example.org' }
 const now = new Date().toISOString()
-const project = { id: 'p', name: '短片', ownerId: 'u', month: now.slice(0, 7), platforms: [] }
+const project = { id: 'p', name: '短片', category: 'AIGC 类', categories: ['AIGC 类', '设计类'], status: '已排期', ownerId: 'u', ownerIds: ['u', 'u2'], month: now.slice(0, 7), platforms: [] }
 const items = Array.from({ length: 16 }, (_, id) => ({
   id: String(id), url: 'https://example.org/', createdAt: now, category: '参考',
   title: '镜头与构图', owner: user, hasThumb: true, comments: [], recommendations: [],
@@ -41,7 +42,7 @@ async function handle(req, res, files) {
   if (searchParams.has('topics')) return res.end(JSON.stringify({ items, revision: 1 }))
   if (searchParams.has('studioProgress')) return res.end(JSON.stringify({ projectId: 'p', topics: [] }))
   if (searchParams.size) return res.end('{"items":[]}')
-  res.end(JSON.stringify({ currentAccount: user, members: [user], projects: [project], stages: [], revision: 1 }))
+  res.end(JSON.stringify({ currentAccount: user, members: [user, member2], projects: [project], stages: [], revision: 1 }))
 }
 
 test('WebKit 栏目切换保留草稿和封面，慢响应不抢回页面', { skip: process.platform !== 'darwin' }, async t => {

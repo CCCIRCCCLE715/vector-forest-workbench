@@ -6,12 +6,37 @@ import { ArrowUpRight, Check, Trash2, X } from 'lucide-react'
 import { VideoUpload } from './VideoReview.jsx'
 import { acceptMaterials, materialKind, readMaterial } from './project-material.js'
 import { linkedStepKey, stageReviewLocks } from './studio-model.js'
-import { categories, kinds, platforms, projectStates, release, stageStates, reviewKinds } from './model.js'
+import { categories, kinds, platforms, projectCategories, projectOwnerIds, projectStates, release, stageStates, reviewKinds } from './model.js'
 
 export const options = values => values.map(value => <option key={value} value={value}>{value}</option>)
 
 export function OwnerOptions({ members, empty = '待分配' }) {
   return <><option value="">{empty}</option>{members.map(member => <option value={member.id} key={member.id}>{member.name}</option>)}</>
+}
+
+export function CategoryChecks({ value = [], onChange, legend = '项目类型' }) {
+  return <fieldset className="span-2"><legend>{legend}</legend><div className="checks">
+    {categories.map(item => {
+      const checked = value.includes(item)
+      return <label key={item} className={checked ? 'checked' : ''}>
+        <input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked ? [...value, item] : value.filter(v => v !== item))}/>
+        {checked && <Check size={13}/>} {item}
+      </label>
+    })}
+  </div></fieldset>
+}
+
+export function OwnerChecks({ members, value = [], onChange, legend = '负责人' }) {
+  return <fieldset className="span-2"><legend>{legend}</legend><div className="checks">
+    {members.map(member => {
+      const checked = value.includes(member.id)
+      return <label key={member.id} className={checked ? 'checked' : ''}>
+        <input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked ? [...value, member.id] : value.filter(id => id !== member.id))}/>
+        {checked && <Check size={13}/>} {member.name}
+      </label>
+    })}
+    {!value.length && <span className="checks-hint">未选即为待分配</span>}
+  </div></fieldset>
 }
 
 export function ExternalLink({ href, children }) {
@@ -30,15 +55,26 @@ export function Editor({ editor, data, close, save, onUploaded }) {
   const field = editingProject ? editor.field : null
   const showField = key => !field || field === key
   const formRef = useRef(null)
-  const [form, setForm] = useState(() => editingProject ? {
-    name: '', month: editor.month, ownerId: '', reviewerId: '', category: 'AIGC 类', status: '未排期',
-    start: '', end: '', startPeriod: 'am', endPeriod: 'pm', link: '', note: '', platforms: [],
-    ...editor.record,
-  } : {
-    kind: editor.kind || kinds[0], name: '', start: editor.date || '', end: editor.date || '', startPeriod: editor.period || 'am', endPeriod: editor.period || 'pm',
-    projectId: project.id, status: '未开始', ownerId: '', reviewerId: '', link: '', reviewUrl: '',
-    ...editor.record,
-    ...(editor.record?.kind === release ? { start: '', end: project.end, endPeriod: project.endPeriod || 'pm' } : {}),
+  const [form, setForm] = useState(() => {
+    if (!editingProject) {
+      return {
+        kind: editor.kind || kinds[0], name: '', start: editor.date || '', end: editor.date || '', startPeriod: editor.period || 'am', endPeriod: editor.period || 'pm',
+        projectId: project.id, status: '未开始', ownerId: '', reviewerId: '', link: '', reviewUrl: '',
+        ...editor.record,
+        ...(editor.record?.kind === release ? { start: '', end: project.end, endPeriod: project.endPeriod || 'pm' } : {}),
+      }
+    }
+    const initCategories = editor.record ? projectCategories(editor.record) : ['AIGC 类']
+    const initOwnerIds = editor.record ? projectOwnerIds(editor.record) : []
+    return {
+      name: '', month: editor.month, ownerId: '', ownerIds: [], reviewerId: '', category: 'AIGC 类', categories: ['AIGC 类'], status: '未排期',
+      start: '', end: '', startPeriod: 'am', endPeriod: 'pm', link: '', note: '', platforms: [],
+      ...editor.record,
+      category: initCategories[0] || 'AIGC 类',
+      categories: initCategories,
+      ownerId: initOwnerIds[0] || '',
+      ownerIds: initOwnerIds,
+    }
   })
   const [error, setError] = useState('')
   const [scheduleImpact, setScheduleImpact] = useState(null)
@@ -97,6 +133,10 @@ export function Editor({ editor, data, close, save, onUploaded }) {
   const submit = async (event, confirmImpact = false) => {
     event?.preventDefault?.()
     if (uploading) return
+    if (editingProject && (!field || field === 'category') && !(form.categories && form.categories.length)) {
+      setError('请至少选择一个项目类型')
+      return
+    }
     const fields = formRef.current ? Object.fromEntries(new FormData(formRef.current)) : {}
     setPending('save')
     setError('')
@@ -106,7 +146,13 @@ export function Editor({ editor, data, close, save, onUploaded }) {
       if (field) {
         const latest = data.projects.find(item => item.id === editor.record.id)
         if (!latest) throw new Error('项目已找不到')
-        const keys = field === 'date' ? ['start','end','startPeriod','endPeriod'] : [field]
+        const keys = field === 'date'
+          ? ['start','end','startPeriod','endPeriod']
+          : field === 'category'
+            ? ['category','categories']
+            : field === 'ownerId'
+              ? ['ownerId','ownerIds']
+              : [field]
         payload = { ...latest, ...Object.fromEntries(keys.map(key => [key,edited[key]])) }
       }
       if (editor.record && (editingProject || isRelease)) {
@@ -142,8 +188,8 @@ export function Editor({ editor, data, close, save, onUploaded }) {
           {editingProject ? <>
             {showField('name') && <label className="span-2">项目名称{input('name', { required: true, placeholder: '填写项目名称' })}</label>}
             {!field && <label>归属月份{input('month', {type: 'month', required: true})}</label>}
-            {showField('category') && <label className={field?'span-2':undefined}>项目类型{select('category', options(categories))}</label>}
-            {showField('ownerId') && <label className={field?'span-2':undefined}>负责人{select('ownerId', <OwnerOptions members={data.members}/>)}</label>}
+            {showField('category') && <CategoryChecks value={form.categories || []} onChange={next => setForm(cur => ({ ...cur, categories: next, category: next[0] || '' }))}/>}
+            {showField('ownerId') && <OwnerChecks members={data.members} value={form.ownerIds || []} onChange={next => setForm(cur => ({ ...cur, ownerIds: next, ownerId: next[0] || '' }))}/>}
             {!field && <label>审核人{select('reviewerId', <OwnerOptions members={data.members} empty="项目负责人兼任"/>)}</label>}
             {showField('status') && <label className={field?'span-2':undefined}>排期状态{select('status', options(projectStates))}</label>}
             {showField('date') && <>{dateField('start','项目开始')}{dateField('end','项目结束')}</>}

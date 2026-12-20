@@ -1,6 +1,23 @@
 import { roughKind, fineKinds } from './studio-model.js'
 
 export const categories = ['AIGC 类', '设计类', 'Coding 类', '办公类', '其他']
+
+export function projectCategories(project) {
+  if (!project) return []
+  const list = Array.isArray(project.categories) && project.categories.length
+    ? project.categories
+    : (project.category ? [project.category] : [])
+  const valid = [...new Set(list.filter(item => categories.includes(item)))]
+  return valid.length ? valid : (project.category ? [project.category] : [])
+}
+
+export function projectOwnerIds(project) {
+  if (!project) return []
+  const list = Array.isArray(project.ownerIds)
+    ? project.ownerIds
+    : (project.ownerId ? [project.ownerId] : [])
+  return [...new Set(list.filter(Boolean))]
+}
 export const projectStates = ['未排期', '暂定', '已排期', '已完成', '已取消']
 export const stageStates = ['未开始', '进行中', '已完成', '已停滞']
 export const dealStates = ['待提案', '已发提案', '客户反馈中', '已定题', '已交付', '已终止']
@@ -44,7 +61,7 @@ export const stagePeriod = (stage, project, atStart) => {
   return stage.end ? stage.endPeriod : stage.startPeriod
 }
 
-export function analyzeScheduleImpact(data, projectId, nextEnd, nextEndPeriod = 'pm', nextOwnerId) {
+export function analyzeScheduleImpact(data, projectId, nextEnd, nextEndPeriod = 'pm', nextOwnerIds) {
   const project = (data?.projects || []).find(item => item.id === projectId)
   if (!project || !nextEnd) {
     return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
@@ -56,21 +73,27 @@ export function analyzeScheduleImpact(data, projectId, nextEnd, nextEndPeriod = 
     return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
   }
   const memberName = id => (data?.members || []).find(m => m.id === id)?.name || '待分配'
-  const effectiveProjectOwner = nextOwnerId !== undefined ? nextOwnerId : project.ownerId
+  const memberNames = ids => ids.length ? ids.map(memberName).join('、') : '待分配'
+  const effectiveProjectOwners = nextOwnerIds !== undefined
+    ? (Array.isArray(nextOwnerIds) ? [...new Set(nextOwnerIds.filter(Boolean))] : (nextOwnerIds ? [nextOwnerIds] : []))
+    : projectOwnerIds(project)
+  const effectiveProjectOwner = effectiveProjectOwners[0] || ''
   const nextEndSlot = halfNumber(nextEnd, nextEndPeriod)
   const projectStages = (data?.stages || []).filter(stage => stage.projectId === projectId)
 
   const affectedStages = projectStages
     .filter(stage => stage.status !== '已完成')
     .map(stage => {
-      const assignedId = stage.ownerId || effectiveProjectOwner || ''
+      const assignedIds = stage.ownerId ? [stage.ownerId] : effectiveProjectOwners
+      const assignedId = assignedIds[0] || ''
       return {
         id: stage.id,
         kind: stage.kind,
         name: stage.name || stage.kind,
         status: stage.status,
         ownerId: assignedId,
-        ownerName: memberName(assignedId),
+        ownerIds: assignedIds,
+        ownerName: memberNames(assignedIds),
         end: stage.kind === release ? nextEnd : (stage.end || stage.start || ''),
         endPeriod: stage.kind === release ? nextEndPeriod : (stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am')),
       }
@@ -89,21 +112,23 @@ export function analyzeScheduleImpact(data, projectId, nextEnd, nextEndPeriod = 
       name: stage.name || stage.kind,
       date: stage.end || stage.start,
       period: stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am'),
-      ownerName: memberName(stage.ownerId || effectiveProjectOwner),
+      ownerName: memberNames(stage.ownerId ? [stage.ownerId] : effectiveProjectOwners),
     }))
 
-  const involvedOwnerIds = new Set(affectedStages.map(item => item.ownerId).filter(Boolean))
-  if (effectiveProjectOwner) involvedOwnerIds.add(effectiveProjectOwner)
+  const involvedOwnerIds = new Set(affectedStages.flatMap(item => item.ownerIds || (item.ownerId ? [item.ownerId] : [])).filter(Boolean))
+  for (const id of effectiveProjectOwners) involvedOwnerIds.add(id)
 
   const ownerConflicts = []
   for (const otherProject of (data?.projects || [])) {
     if (otherProject.id === projectId || ['已完成', '已取消'].includes(otherProject.status)) continue
     const otherStages = (data?.stages || []).filter(s => s.projectId === otherProject.id && s.status !== '已完成')
+    const otherProjectOwners = projectOwnerIds(otherProject)
     for (const st of otherStages) {
-      const stOwner = st.ownerId || otherProject.ownerId || ''
-      if (!stOwner || !involvedOwnerIds.has(stOwner)) continue
+      const stOwners = st.ownerId ? [st.ownerId] : otherProjectOwners
       const slot = stagePoint(st, otherProject)
-      if (slot !== null && slot === nextEndSlot) {
+      if (slot === null || slot !== nextEndSlot) continue
+      for (const stOwner of stOwners) {
+        if (!stOwner || !involvedOwnerIds.has(stOwner)) continue
         ownerConflicts.push({
           projectId: otherProject.id,
           projectName: otherProject.name,
