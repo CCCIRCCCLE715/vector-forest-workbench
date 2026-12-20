@@ -1,13 +1,25 @@
-import React, { useEffect, useRef, useState } from 'react'
+import { hasFiles } from './FileDrop.jsx'
+import { copyPlainText } from './clipboard.js'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { watchRefresh } from './background-refresh.js'
 import { ArrowLeft, Check, ChevronDown, ChevronUp, CircleHelp, Clapperboard, Clock3, Copy, Download, Maximize, MessageSquare, Pause, Play, Upload, Volume2, VolumeX } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
-import { videoLimit, videoReviewLink, videoTypes } from './model.js'
+import { maxVideosPerStage, videoLimit, videoReplacementPrompt, videoReviewLink, videoTypes } from './model.js'
+import { runVideoUpload } from './review-transfer.js'
+import { reviewDate } from './review-list.js'
 import ReviewWorkflow, { ReviewBadge } from './ReviewWorkflow.jsx'
 import './video-review.css'
 import { useAccount } from './Account.jsx'
 
 const api = '/api/workbench'
+function describeChange(change) {
+  const action = change.previousText !== undefined
+    ? '编辑了意见，原文「' + change.previousText + '」'
+    : change.resolved ? '标为已修改' : '改回待修改'
+  return reviewDate(change.at) + ' · ' + change.by + ' ' + action
+}
+
 const safeFileName = name => name.replace(/[\\/:*?"<>|]/g,'-')
 const timecode = seconds => {
   const hundredths = Math.max(0,Math.floor((seconds || 0)*100))
@@ -19,7 +31,9 @@ const timecode = seconds => {
 
 async function parse(response) {
   const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw Object.assign(new Error(result.error || '暂时无法完成，请重试'), { status:response.status })
+  if (!response.ok) throw Object.assign(new Error(result.error || '暂时无法完成，请重试'), {
+    status: response.status, code: result.code, replaceVideoId: result.replaceVideoId,
+  })
   return result
 }
 
@@ -27,77 +41,63 @@ function post(action,input) {
   return fetch(api,{ method:'POST',headers:{'Content-Type':'application/json'}, body:JSON.stringify({ action,input }) }).then(parse)
 }
 
-const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files')
-
-export function usePreventWindowFileDrop() {
-  useEffect(() => {
-    const prevent = event => { if (hasFiles(event)) event.preventDefault() }
-    window.addEventListener('dragover', prevent)
-    window.addEventListener('drop', prevent)
-    return () => {
-      window.removeEventListener('dragover', prevent)
-      window.removeEventListener('drop', prevent)
-    }
-  }, [])
-}
+let activeUploads = 0
+const resumeLabel = pending => pending.ready ? '重试同步' : '继续上传'
 
 export function useVideoUpload({ stage, ensureStage, onUploaded, onBusy }) {
   const [busy,setBusy] = useState(false)
+  const {user} = useAccount()
+  const controller = useRef(null)
+  const pause = () => controller.current?.abort()
   const [progress,setProgress] = useState(null)
-  const [pending,setPending] = useState(null)
-  const [problem,setProblem] = useState('')
+  const [estimate,setEstimate] = useState('')
+  const [pendingUpload,setPending] = useState(null)
+  const [failure,setFailure] = useState(null)
+  const pending = pendingUpload?.descriptor.stageId === stage?.id ? pendingUpload : null
+  const paused = pending && failure?.paused
+  const problem = failure && failure.stageId === stage?.id ? failure.message : ''
+  const setProblem = (message, stageId = stage?.id, paused = false) => setFailure(message ? { message, stageId, paused } : null)
   const [dragging,setDragging] = useState(false)
 
   async function store(file, retry = pending) {
     if ((!stage && !ensureStage) || busy) return
-    const name = retry?.name || file?.name
-    const size = retry?.size ?? file?.size
+    const { name, size } = retry?.descriptor || file
     if (!name) return
     const extension = name.split('.').at(-1)?.toLowerCase()
     if (!Object.hasOwn(videoTypes,extension) || !size || size > videoLimit) {
       setProblem('请选择 1 GB 以内的 MP4、MOV、M4V、WebM、MKV 或 AVI 视频')
       return
     }
+    let replaceVideoId = retry?.descriptor.replaceVideoId
+    if (!retry && stage?.videos?.length >= maxVideosPerStage) {
+      const oldest = stage.videos[0]
+      if (!confirm(videoReplacementPrompt(oldest))) return
+      replaceVideoId = oldest.id
+    }
+    const control = new AbortController()
+    controller.current = control
+    const bridge = window.webkit?.messageHandlers?.reviewUpload
+    if (++activeUploads === 1) bridge?.postMessage(true)
     setBusy(true)
     onBusy?.(true)
-    setProgress(retry ? 100 : 0)
+    setProgress(retry?.ready ? 100 : Math.floor((retry?.transfer?.offset || 0) * 100 / size))
+    setEstimate('')
     setProblem('')
+    let targetStage = stage
     try {
-      const targetStage = retry ? { id: retry.stageId } : (stage || await ensureStage(file))
+      if (!targetStage) targetStage = await ensureStage(file)
       if (!targetStage) return
-      const descriptor = retry || { stageId:targetStage.id, name, size }
-      let uploaded = retry
-      if (!uploaded) {
-        const target = await post('video.begin',descriptor)
-        if (target.local) {
-          const query = new URLSearchParams({ upload:'1',stage:targetStage.id,video:target.id,ext:extension })
-          await fetch(api+'?'+query,{ method:'PUT',headers:{'Content-Type':target.type},body:file }).then(parse)
-        } else {
-          const { put } = await import('@vercel/blob/client')
-          await put(target.pathname,file,{
-            access:'private', token:target.token, contentType:target.type, multipart:file.size > 8*1024*1024,
-            onUploadProgress:({percentage})=>setProgress(Math.round(percentage)),
-          })
-        }
-        uploaded = { ...descriptor, videoId:target.id }
-        setPending(uploaded)
-      }
-      setProgress(100)
-      let result
-      for (let attempt=0; attempt<3; attempt++) {
-        try {
-          result = await post('video.commit',uploaded)
-          break
-        } catch (error) {
-          if (error.status !== 409 || attempt === 2) throw error
-          await new Promise(resolve => setTimeout(resolve,250*(attempt+1)))
-        }
-      }
+      const job = retry || { file, descriptor:{ stageId:targetStage.id, name, size, replaceVideoId, accountId:user.id } }
+      setPending(job)
+      const result = await runVideoUpload(job,control.signal,setProgress,setEstimate)
       setPending(null)
-      onUploaded(result, targetStage)
+      onUploaded(result, targetStage, {id:job.descriptor.videoId, file:job.file})
     } catch (error) {
-      setProblem(error.message || '上传失败，请重试')
+      if (control.signal.aborted) setProblem('上传已暂停，可从已保存的位置继续。', targetStage?.id, true)
+      else setProblem(error.message || '上传失败，请重试', targetStage?.id)
     } finally {
+      if (--activeUploads === 0) bridge?.postMessage(false)
+      controller.current = null
       setBusy(false)
       onBusy?.(false)
       setProgress(null)
@@ -126,43 +126,64 @@ export function useVideoUpload({ stage, ensureStage, onUploaded, onBusy }) {
       event.preventDefault()
       event.stopPropagation()
       setDragging(false)
-      const file = event.dataTransfer?.files?.[0]
-      if (!busy && file) store(file, null)
+      if (busy) return
+      if (event.dataTransfer.files.length > 1) return setProblem('每次只可上传一版视频')
+      if (event.dataTransfer.files.length) store(event.dataTransfer.files[0], null)
     },
   } : {}
 
-  return { busy, progress, pending, problem, setProblem, dragging, store, dropProps }
+  return { busy, progress, estimate, pending, paused, problem, setProblem, dragging, store, pause, dropProps }
+}
+
+export function VideoDropButton({ stage, onUploaded, onClick, onBusy, disabled, version = false }) {
+  const { dropProps, busy, dragging, progress, estimate, problem, pending, paused, store, pause } = useVideoUpload({ stage, onUploaded, onBusy })
+  return <span>
+    <Button type="button" size="sm" variant={version ? 'default' : 'ghost'} disabled={busy || disabled} onClick={onClick}
+      className={'video-drop-trigger' + (dragging ? ' is-dragging' : '')} title="点击或拖入视频" {...(disabled ? {} : dropProps)}>
+      {version && <Upload size={15}/>}{busy ? '上传中 ' + (progress || 0) + '%' : dragging ? '松开上传' : version ? '上传新版本' : '上传视频'}
+    </Button>
+    {busy && !pending?.ready && <Button type="button" size="sm" variant="ghost" onClick={pause}>暂停上传</Button>}
+    {busy && estimate && <small className="video-transfer-rate" role="status">{estimate}</small>}
+    {problem && <small role={paused ? 'status' : 'alert'} className={paused ? 'video-paused' : 'form-error'}>{problem} {pending && <button type="button" disabled={disabled} onClick={()=>store(null)}>{resumeLabel(pending)}</button>}</small>}
+  </span>
 }
 
 export function VideoUpload({ stage, onUploaded, onBusy, dropzone = false, uploader }) {
   const picker = useRef(null)
   const local = useVideoUpload({ stage: uploader ? null : stage, onUploaded, onBusy })
-  const { busy, progress, pending, problem, dragging, store, dropProps } = uploader || local
+  const { busy, progress, estimate, pending, paused, problem, dragging, store, pause, dropProps } = uploader || local
   const videos = stage.videos || []
 
   return <section className={'video-upload'+(dropzone ? ' video-upload-dropzone' : '')+(!uploader && dragging ? ' is-dragging' : '')} {...(uploader ? {} : dropProps)}>
     <div className="video-upload-head">
-      <div><strong>{dropzone ? '拖入视频，或点击上传' : '审片视频'}</strong><small>支持 MP4、MOV、M4V、WebM、MKV、AVI（多编码自动兼容）· 最大 1 GB</small></div>
+      <div>{!dropzone && <strong>审片视频</strong>}<small>点击或拖入 MP4、MOV、M4V、WebM、MKV、AVI · 最大 1 GB</small>
+        <small>换网自动重连。中断后 24 小时内，可用原账号在此重选原片续传</small>
+      </div>
       <input ref={picker} type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" aria-label={stage.kind+'视频文件'} className="sr-only" tabIndex={-1} onChange={event=>{
         const file = event.target.files[0]
         event.target.value=''
         if (file) store(file,null)
       }}/>
-      <Button variant="outline" size="sm" type="button" disabled={busy} onClick={()=>pending ? store(null) : picker.current?.click()}>
-        <Upload size={15}/>{busy ? '正在上传' : pending ? '重试生成链接' : videos.length ? '上传新版本' : '上传视频'}
-      </Button>
+      <div className="video-upload-actions">
+        {busy && !pending?.ready && <Button type="button" variant="ghost" size="sm" onClick={pause}>暂停上传</Button>}
+        {pending && !busy && <Button variant="ghost" size="sm" type="button" onClick={()=>picker.current?.click()}>重新选择</Button>}
+        <Button variant="outline" size="sm" type="button" disabled={busy} onClick={()=>pending ? store(null) : picker.current?.click()}>
+          <Upload size={15}/>{busy ? '正在上传' : pending ? resumeLabel(pending) : videos.length ? '上传新版本' : '上传视频'}
+        </Button>
+      </div>
     </div>
-    {busy && <div className="video-progress"><progress max="100" value={progress ?? 0}/><span>{progress === 100 ? '正在生成链接…' : progress+'%'}</span></div>}
-    {problem && <p className="form-error" role="alert">{problem}</p>}
+    {busy && <div className="video-progress"><progress max="100" value={progress ?? 0}/><span>{progress === 100 ? '正在同步到团队…' : progress+'%'}</span></div>}
+    {busy && estimate && <small className="video-transfer-rate" role="status">{estimate}</small>}
+    {problem && <p className={paused ? 'video-paused' : 'form-error'} role={paused ? 'status' : 'alert'}>{problem}</p>}
     {[...videos].reverse().map((video,index) => <div className="uploaded-video" key={video.id}>
       <Clapperboard size={16}/><span title={video.name}>第 {videos.length-index} 版 · {video.name}</span>
-      <ReviewBadge review={video.review}/>
+      <ReviewBadge review={video.review} hasComments={video.hasComments}/>
       <Button size="sm" variant="outline" type="button" asChild><a href={videoReviewLink(stage.id,video.id)}>打开审片</a></Button>
     </div>)}
   </section>
 }
 
-export default function VideoReview({ stage, project, video, reworkOwner, refreshAuth, onReviewUpdated, embedded = false, onVersionChange, onUploaded, onUploadBusy }) {
+export default function VideoReview({ stage, project, video, localFile, reworkOwner, refreshAuth, onReviewUpdated, embedded = false, onVersionChange, onUploaded, onUploadBusy, uploading }) {
   const { user, openAccount } = useAccount()
   const player=useRef(null)
   const screen=useRef(null)
@@ -174,7 +195,16 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
   const q=new URLSearchParams({ stage:stage.id,video:video.id })
   const [sourceVersion,setSourceVersion]=useState(0)
   const retryCount=useRef(0)
-  const prevPlayback=useRef(video.playbackState)
+  const retryTimer=useRef(null)
+  const resumeAt=useRef(null)
+  const [preferred,setPreferred]=useState(localFile ? 'original' : 'smooth')
+  const [localFailed,setLocalFailed]=useState(false)
+  const [buffering,setBuffering]=useState(false)
+  const processing = video.playbackState === 'processing'
+  const ready = video.playbackState === 'ready'
+  const quality = ready ? preferred : 'original'
+  const file = quality === 'original' && !localFailed ? localFile : null
+  const remoteSource = api+'?media=1&'+q+'&quality='+quality+'&retry='+sourceVersion
   const [current,setCurrent]=useState(0)
   const [duration,setDuration]=useState(0)
   const [playing,setPlaying]=useState(false)
@@ -191,12 +221,26 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
   const [busy,setBusy]=useState(false)
   const [problem,setProblem]=useState('')
   const [notice,setNotice]=useState('')
-  usePreventWindowFileDrop()
+  const noticeTimer = useRef()
+  useEffect(() => () => clearTimeout(noticeTimer.current), [])
+  const reviewUrl = new URL(videoReviewLink(stage.id, video.id), location.href).href
+  const linkInput = useRef(null)
+  async function copyReviewLink() {
+    clearTimeout(noticeTimer.current)
+    try {
+      await copyPlainText(reviewUrl)
+      setNotice('已复制当前版本的审片链接')
+      noticeTimer.current = setTimeout(() => setNotice(''), 2200)
+    } catch {
+      linkInput.current.select()
+      setNotice('已选中链接，请手动复制')
+    }
+  }
   const uploader = useVideoUpload({
     stage,
     onBusy: onUploadBusy,
-    onUploaded(next) {
-      if (onUploaded) onUploaded(next)
+    onUploaded(next, targetStage, local) {
+      if (onUploaded) onUploaded(next, targetStage, local)
       else {
         onReviewUpdated(next)
         const latest = next.stages.find(item => item.id === stage.id)?.videos?.at(-1)
@@ -212,7 +256,7 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
   async function refreshComments(signal) {
     try {
       const result=await fetch(api+'?comments=1&'+q,{ signal }).then(parse)
-      setComments(current=>current && current.revision > result.revision ? current : result)
+      setComments(current=>current && current.revision >= result.revision ? current : result)
       return result
     } catch (error) {
       if (error.name === 'AbortError') return
@@ -224,41 +268,62 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
   useEffect(()=>{
     const controller=new AbortController()
     refreshComments(controller.signal)
-    const refresh=()=>{ if (!document.hidden) refreshComments(controller.signal) }
-    const timer=setInterval(refresh,12000)
-    addEventListener('focus',refresh)
-    document.addEventListener('visibilitychange',refresh)
+    const stop=watchRefresh(()=>refreshComments(controller.signal),3000)
     return ()=>{
       controller.abort()
-      clearInterval(timer)
-      removeEventListener('focus',refresh)
-      document.removeEventListener('visibilitychange',refresh)
+      stop()
     }
   },[video.id])
 
-  useEffect(() => {
-    if (video.playbackState !== 'processing') {
-      if (prevPlayback.current === 'processing') {
-        retryCount.current = 0
-        setMediaError(false)
-        setSourceVersion(v => v + 1)
-      }
-      prevPlayback.current = video.playbackState
-      return
+  // 切走时暂停，保留播放器、缓冲和当前帧，回到审片时无需重新装载视频。
+  useLayoutEffect(() => {
+    const media = player.current
+    return () => {
+      clearTimeout(retryTimer.current)
+      media.pause()
+      if (resumeAt.current) resumeAt.current.play = false
     }
-    prevPlayback.current = 'processing'
-    const timer = setInterval(() => { if (!document.hidden) refreshAuth?.() }, 2500)
-    return () => clearInterval(timer)
-  }, [video.id, video.playbackState])
+  }, [])
+
+  // Keep the element in place across quality changes, including in fullscreen.
+  useLayoutEffect(() => {
+    const media = player.current
+    if (!file && media.getAttribute('src') === remoteSource) return
+    clearTimeout(retryTimer.current)
+    const source = file ? URL.createObjectURL(file) : remoteSource
+    resumeAt.current ??= {time:media.currentTime, play:!media.paused && !media.ended}
+    setMediaError(false)
+    setBuffering(false)
+    media.src = source
+    if (resumeAt.current.play) play(media)
+    if (file) return () => URL.revokeObjectURL(source)
+  }, [file, remoteSource])
+
+  function loaded(media) {
+    const restore = resumeAt.current
+    resumeAt.current = null
+    if (restore?.time) media.currentTime = Math.min(restore.time,media.duration)
+    setDuration(media.duration)
+    setMediaError(false)
+  }
 
   function handleMediaError() {
-    if (video.playbackState === 'processing') return
-    if (retryCount.current < 2) {
-      retryCount.current += 1
-      const delay = retryCount.current * 900
-      setTimeout(() => { setMediaError(false); setSourceVersion(v => v + 1) }, delay)
+    const media = player.current
+    if (!media?.error) return
+    resumeAt.current ??= {time:media.currentTime || current, play:playing}
+    setBuffering(false)
+    if (file) setLocalFailed(true)
+    if (quality === 'original' && (file || ready)) {
+      setPreferred('smooth')
       return
     }
+    if (processing) return
+    if (retryCount.current < 2) {
+      retryCount.current += 1
+      retryTimer.current = setTimeout(() => setSourceVersion(v => v + 1), retryCount.current * 900)
+      return
+    }
+    setPlaying(false)
     setMediaError(true)
   }
 
@@ -273,10 +338,19 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
     setPinned(null)
   }
 
+  function play(media) {
+    media.play().catch(error => {
+      if (error.name === 'AbortError' || media.error) return
+      setPlaying(false)
+      setBuffering(false)
+      if (error.name !== 'NotAllowedError') setMediaError(true)
+    })
+  }
+
   function toggle() {
     const element=player.current
     if (!element) return
-    if (element.paused) element.play().catch(()=>setMediaError(true))
+    if (element.paused) play(element)
     else element.pause()
   }
 
@@ -297,6 +371,9 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
         ...input, stageId:stage.id,videoId:video.id,revision:comments.revision,
       })
       setComments(current=>current && current.revision > result.revision ? current : result)
+      if (embedded && Boolean(result.items.length) !== Boolean(comments.items.length)) {
+        refreshAuth().catch(error => setProblem(error.message))
+      }
       return true
     } catch (error) {
       if (error.status === 401) await refreshAuth()
@@ -337,17 +414,18 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
     }
   }
 
+  useLayoutEffect(() => {
+    if (!editing) return
+    const element = editBox.current
+    element.focus()
+    element.setSelectionRange(element.value.length, element.value.length)
+  }, [editing])
+
   function edit(comment) {
     seek(comment.time)
     player.current?.pause()
     setEditing(comment)
     setEditText(comment.text)
-    requestAnimationFrame(()=>{
-      const element = editBox.current
-      if (!element) return
-      element.focus()
-      element.setSelectionRange(element.value.length, element.value.length)
-    })
   }
 
   command.current = event => {
@@ -391,6 +469,13 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
         <Button size="sm" type="button" disabled={busy||!editText.trim()||!comments} onClick={saveEdit}><Check size={14}/>{busy?'正在保存…':'保存'}</Button>
       </div>
     </div> : <p>{item.text}</p>}
+    {item.history?.length > 0
+      ? <details className="review-note-history">
+          <summary>修改记录 · {item.history.length}</summary>
+          <div>{reviewDate(item.createdAt)} · {item.author} 提出意见</div>
+          {item.history.map((change, i) => <div key={i}>{describeChange(change)}</div>)}
+        </details>
+      : <div className="review-note-history">{reviewDate(item.createdAt)}</div>}
     <footer>
       <button disabled={busy} onClick={()=>edit(item)}>编辑</button>
       <button disabled={busy} onClick={()=>{ if(confirm('删除这条批注？')) { if (editing?.id === item.id) { setEditing(null); setEditText('') } update({ operation:'delete',id:item.id }) } }}>删除</button>
@@ -400,7 +485,7 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
 
   function download() {
     const csv=cell=>'"'+String(cell).replaceAll('"','""').replace(/^[=+@-]/,"'$&")+'"'
-    const lines=[['时间','署名','状态','批注'],...items.map(c=>[timecode(c.time),c.author,c.resolved?'已修改':'未修改',c.text])]
+    const lines=[['时间','署名','状态','批注','评论时间','修改记录'],...items.map(c=>[timecode(c.time),c.author,c.resolved?'已修改':'未修改',c.text,reviewDate(c.createdAt),c.history?.map(describeChange).join('\n') || ''])]
     const url=URL.createObjectURL(new Blob(['\uFEFF'+lines.map(row=>row.map(csv).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}))
     const link=document.createElement('a')
     link.href=url
@@ -413,9 +498,13 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
     <header className="footage-header">
       {!embedded && <Button variant="outline" size="sm" asChild><a href="#review"><ArrowLeft size={15}/>审片中台</a></Button>}
       <div className="footage-title"><p>{project.name} / {stage.kind} / 第 {version} 版</p><h1>{video.name}</h1></div>
-      {(stage.videos?.length || 0)>1 && <label className="footage-version">版本<select aria-label="审片版本" value={video.id} onChange={event=>{if (onVersionChange) onVersionChange(event.target.value); else location.hash=videoReviewLink(stage.id,event.target.value)}}>
+      {(stage.videos?.length || 0)>1 && <label className="footage-version">版本<select aria-label="审片版本" disabled={uploading || uploader.busy} value={video.id} onChange={event=>{if (onVersionChange) onVersionChange(event.target.value); else location.hash=videoReviewLink(stage.id,event.target.value)}}>
         {stage.videos.map((item,index)=><option key={item.id} value={item.id}>第 {index+1} 版</option>)}
       </select></label>}
+      <div className="footage-link">
+        <input ref={linkInput} aria-label="当前审片链接" readOnly value={reviewUrl} onFocus={event => event.target.select()}/>
+        <Button type="button" size="sm" variant="ghost" onClick={copyReviewLink}><Copy size={14}/>复制审片链接</Button>
+      </div>
       {!embedded && user && <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={`账号：${user.name}`}>
         <span className="mobile-account-avatar">{user.name.slice(-2)}</span>
       </button>}
@@ -425,20 +514,22 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
       <section className="footage-left">
         <div className={'footage-player'+(uploader.dragging ? ' is-dragging' : '')} ref={screen} {...uploader.dropProps}>
           <div className="footage-screen">
-            <video key={sourceVersion} ref={player} src={api+'?media=1&'+q+'&retry='+sourceVersion} preload="auto" playsInline aria-label="待审阅视频"
-              onLoadedMetadata={event=>{retryCount.current=0;setDuration(event.currentTarget.duration);setMediaError(false)}} onTimeUpdate={event=>setCurrent(event.currentTarget.currentTime)}
-              onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)} onEnded={()=>setPlaying(false)} onError={handleMediaError} onClick={toggle}/>
-            {!playing && !mediaError && video.playbackState !== 'processing' && !uploader.dragging && !uploader.busy && <button className="footage-play" onClick={toggle} aria-label="播放视频"><Play size={25} fill="currentColor"/></button>}
-            {video.playbackState === 'processing' && !uploader.dragging && !uploader.busy && <div className="footage-error" role="status"><p>正在自动优化视频编码与加载速度，请稍候…</p></div>}
-            {mediaError && video.playbackState !== 'processing' && !uploader.dragging && !uploader.busy && <div className="footage-error"><p>视频加载遇到波动，可点击重新加载。</p><button onClick={()=>{retryCount.current=0;setMediaError(false);setSourceVersion(value=>value+1)}}>重新加载视频</button></div>}
+            <video ref={player} preload={processing && !file ? 'none' : 'auto'} playsInline aria-label="待审阅视频"
+              onLoadedMetadata={event=>loaded(event.currentTarget)} onTimeUpdate={event=>setCurrent(event.currentTarget.currentTime)}
+              onWaiting={()=>setBuffering(true)} onPlaying={()=>{retryCount.current=0;setBuffering(false);setPlaying(true)}}
+              onPlay={()=>setPlaying(true)} onPause={()=>{setPlaying(false);setBuffering(false)}} onEnded={()=>setPlaying(false)} onError={handleMediaError} onClick={toggle}/>
+            {!playing && !mediaError && !uploader.dragging && !uploader.busy && <button className="footage-play" onClick={toggle} aria-label="播放视频"><Play size={25} fill="currentColor"/></button>}
+            {playing && buffering && <span className="footage-buffering" role="status">正在缓冲…</span>}
+            {mediaError && !uploader.dragging && !uploader.busy && <div className="footage-error"><p>视频加载遇到波动，可点击重新加载。</p><button onClick={()=>{retryCount.current=0;setMediaError(false);setSourceVersion(value=>value+1)}}>重新加载视频</button></div>}
             {(uploader.dragging || uploader.busy) && <div className="footage-drop-overlay" role="status">
               <Upload size={26}/>
-              <strong>{uploader.busy ? (uploader.progress === 100 ? '正在生成新版本链接…' : '正在上传新版本 ' + (uploader.progress ?? 0) + '%') : '松开上传为新版本'}</strong>
-              <small>支持 MP4、MOV、M4V、WebM、MKV、AVI（多编码自动兼容）· 最大 1 GB</small>
+              <strong>{uploader.busy ? (uploader.progress === 100 ? '正在同步到团队…' : '正在上传新版本 ' + (uploader.progress ?? 0) + '%') : '松开上传为新版本'}</strong>
+              <small>{uploader.busy ? uploader.estimate : '点击或拖入 MP4、MOV、M4V、WebM、MKV、AVI · 最大 1 GB'}</small>
+              {uploader.busy && !uploader.pending?.ready && <Button type="button" variant="outline" size="sm" onClick={uploader.pause}>暂停上传</Button>}
               {uploader.busy && <progress max="100" value={uploader.progress ?? 0}/>}
             </div>}
           </div>
-          <div className="footage-controls">
+        <div className="footage-controls">
             <input type="range" min="0" max={duration} step="0.01" value={Math.min(current,duration)} disabled={!duration} onChange={event=>seek(Number(event.target.value))} aria-label="视频进度"/>
             <div className="footage-markers">{duration>0&&items.map(item=><button key={item.id} style={{ left:Math.min(item.time/duration*100,100)+'%' }} title={item.text}
               aria-label={'跳到批注 '+timecode(item.time)} onClick={()=>seek(item.time)}/>)}</div>
@@ -447,19 +538,26 @@ export default function VideoReview({ stage, project, video, reworkOwner, refres
               <button onClick={()=>seek(current-5)} aria-label="后退五秒">−5 秒</button>
               <button onClick={()=>seek(current+5)} aria-label="前进五秒">+5 秒</button>
               <span>{timecode(current)} <i>/</i> {timecode(duration)}</span>
-              <label className="footage-speed"><select aria-label="播放速度" defaultValue="1" onChange={event=>{player.current.playbackRate=Number(event.target.value)}}>
-                {[0.5,0.75,1,1.25,1.5,2].map(speed=><option value={speed} key={speed}>{speed} 倍</option>)}
-              </select></label>
-              <button onClick={()=>{ const value=!player.current.muted; player.current.muted=value;setMuted(value) }} aria-label={muted?'开启声音':'静音'}>{muted?<VolumeX size={17}/>:<Volume2 size={17}/>}</button>
-              <button onClick={()=>{ if (document.fullscreenElement) document.exitFullscreen(); else if(screen.current.requestFullscreen) screen.current.requestFullscreen().catch(()=>{}); else player.current.webkitEnterFullscreen?.() }} aria-label="全屏"><Maximize size={17}/></button>
+              <div className="footage-settings">
+                <label className="footage-speed"><select aria-label="播放速度" defaultValue="1" onChange={event=>{player.current.defaultPlaybackRate=player.current.playbackRate=Number(event.target.value)}}>
+                  {[0.5,0.75,1,1.25,1.5,2].map(speed=><option value={speed} key={speed}>{speed} 倍</option>)}
+                </select></label>
+                {ready && <select className="footage-quality" aria-label="播放画质" value={quality} onChange={event=>{retryCount.current=0;setPreferred(event.target.value)}}>
+                  <option value="smooth">流畅</option>
+                  <option value="original">{localFile && !localFailed ? '本机原片' : '原片'}</option>
+                </select>}
+                {processing && <span className="footage-preparing">{file ? '本机原片' : '流畅版准备中'}</span>}
+                <button onClick={()=>{ const value=!player.current.muted; player.current.muted=value;setMuted(value) }} aria-label={muted?'开启声音':'静音'}>{muted?<VolumeX size={17}/>:<Volume2 size={17}/>}</button>
+                <button onClick={()=>{ if (document.fullscreenElement) document.exitFullscreen(); else if(screen.current.requestFullscreen) screen.current.requestFullscreen().catch(()=>{}); else player.current.webkitEnterFullscreen?.() }} aria-label="全屏"><Maximize size={17}/></button>
+              </div>
             </div>
           </div>
         </div>
-        {uploader.problem && <div className="footage-upload-error" role="alert"><span>{uploader.problem}</span>{uploader.pending && <Button size="sm" variant="outline" onClick={()=>uploader.store(null)}>重试生成链接</Button>}<button type="button" onClick={()=>uploader.setProblem('')}>关闭</button></div>}
+        {uploader.problem && <div className={'footage-upload-error'+(uploader.paused ? ' video-paused' : '')} role={uploader.paused ? 'status' : 'alert'}><span>{uploader.problem}</span>{uploader.pending && <Button size="sm" variant="outline" onClick={()=>uploader.store(null)}>{resumeLabel(uploader.pending)}</Button>}<button type="button" onClick={()=>uploader.setProblem('')}>关闭</button></div>}
         <div className="footage-hints"><span><CircleHelp size={15}/> <kbd>空格</kbd>播放 / 暂停 <kbd>←</kbd><kbd>→</kbd> 前后 5 秒 <kbd>C</kbd> 暂停并批注</span><Button size="sm" variant="ghost" onClick={download} disabled={!items.length}><Download size={15}/>导出批注</Button></div>
       </section>
       <Card className="footage-notes">
-        <div className="review-notes-heading"><h2>修改意见</h2><div className="review-summary" role="status"><span>共 <b>{items.length}</b> 条</span><span>待修改 <b>{items.length-complete}</b> 条</span><span>已修改 <b>{complete}</b> 条</span></div></div>
+        <div className="review-notes-heading"><h2>修改意见</h2><div className="sr-only" role="status"><span>共 <b>{items.length}</b> 条</span><span>待修改 <b>{items.length-complete}</b> 条</span><span>已修改 <b>{complete}</b> 条</span></div></div>
         <div className="footage-filters" aria-label="批注状态">
           {[['all','全部',items.length],['open','待修改',items.length-complete],['resolved','已修改',complete]].map(([key,label,count])=><button key={key} aria-pressed={filter===key} onClick={()=>setFilter(key)}>{label} <span>{count}</span></button>)}
         </div>

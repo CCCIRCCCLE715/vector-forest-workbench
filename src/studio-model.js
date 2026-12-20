@@ -22,31 +22,31 @@ export const reviewChecks = {
 
 export const workflowGroups = [
   { key: 'planning', label: '策划', items: [
-    { key: 'collect', label: '收集选题', help: '记录一句话选题、出处和参考视频。', hint: '选题｜来源链接｜值得参考的细节' },
-    { key: 'topic', label: '整理选题', deps: ['collect'], ai: true, help: '确认受众、核心问题、内容角度、制作成本和优先级。' },
-    { key: 'brief', label: '商单对接', help: '确认品牌卖点、交付物、截止、费用、限制和返修规则。自选内容可写明无商单。' },
-    { key: 'demo', label: '跑 Demo', deps: ['topic'], ai: true, help: '记录可复现的小样、限制与替代方案，确认可行后再写大纲。' },
-    { key: 'outline', label: '写大纲', deps: ['demo'], ai: true, help: '写清开头、核心观点、案例、演示、结尾和素材需求。' },
-    { key: 'script', label: '写脚本', deps: ['outline'], sources: ['brief'], ai: true, help: '按阶段写口播与对应画面。缺失素材标明对应段落、所缺内容和用途。' },
+    { key: 'topic', sync: '选题中台', label: '选题', help: '收集参考，确定这一期拍什么、给谁看。', hint: '写下选题方向，或贴一段视频分享文案' },
+    { key: 'demo', label: '跑 Demo', sources: ['topic'], ai: true, help: '留下可查看的成果和实测结论。', hint: '做出了什么？哪些效果值得放进大纲？' },
+    { key: 'outline', label: '写大纲', deps: ['demo'], help: '黄白写稿会结合项目文档、选题和 Demo 起草大纲。' },
+    { key: 'script', label: '写脚本', deps: ['outline'], help: '黄白写稿会把已确认的大纲细化成逐句口播和对应画面。' },
   ] },
   { key: 'production', label: '制作', items: [
-    { key: 'materials', label: '准备素材', deps: ['outline'], sources: ['script'], ai: true, help: '按段列出素材及来源，标出已齐、待补和缺项。可和写脚本并行。' },
-    { key: 'record', label: '录制素材', deps: ['script'], sources: ['materials'], help: '逐段录制并保留关键备用镜头，标明录屏文件或素材位置。' },
-    { key: 'aroll', label: roughKind, deps: ['script'], video: true, help: '从多遍口播中选出最佳版本，只整理口播并保留剪辑余量。审核通过后进入精剪。' },
-    { key: 'fine', label: '精剪与审片', deps: ['aroll'], sources: ['record', 'materials'], video: true, help: '分段剪辑。每轮先完成三层自检，负责人再完整审核两遍。' },
-    { key: 'share', label: '分享文档', deps: ['materials'], sources: ['script'], ai: true, help: '随素材同步整理工具、链接和步骤，成片稳定后校对。' },
-    { key: 'copy', label: '标题与文案', deps: ['script'], sources: ['outline', 'fine'], ai: true, help: '按成片重点确定主标题、至少两个备选、正文和标签。' },
-    { key: 'cover', label: '封面制作', deps: ['script'], sources: ['copy'], help: '从脚本和文案提炼一个视觉重点，检查缩略图、人物和平台尺寸。' },
+    { key: 'materials', label: '素材与录制', deps: ['outline'], sources: ['script'], ai: true, help: '按段准备素材，记录录屏、拍摄和备用镜头的位置。' },
+    { key: 'aroll', sync: '审片中台', label: roughKind, deps: ['script'], video: true, help: '选出最佳口播并保留剪辑余量。审核通过后进入精剪。' },
+    { key: 'fine', sync: '审片中台', label: '精剪与审片', deps: ['aroll'], sources: ['materials'], video: true, help: '分段剪辑。每轮先完成三层自检，负责人再完整审核两遍。' },
+    { key: 'cover', sync: '封面与文案', label: '封面与文案', deps: ['script'], sources: ['fine'], ai: true, help: '从脚本提炼封面看点，核对成图、标题和发布文案。' },
   ] },
   { key: 'operations', label: '运营', items: [
-    { key: 'publish', label: '上传发布', deps: ['fine', 'share', 'copy', 'cover'], help: '核对版本、链接、商单标识、画质和时间，登记平台及作品地址。' },
-    { key: 'comments', label: '评论区维护', deps: ['publish'], help: '记录重要回复、风险评论和高频问题。' },
-    { key: 'community', label: '社群维护', deps: ['publish'], help: '记录社群同步、共性问题和收到的案例。' },
-    { key: 'retrospective', label: '数据复盘', deps: ['comments', 'community'], sources: ['publish'], ai: true, help: '基于数据和反馈写下保留、改进、停止的做法，记录下一条选题。' },
+    { key: 'publish', sync: '发布排期与数据看板', label: '发布与分享', deps: ['fine', 'cover'], help: '核对版本、商单标识和分享资料，登记平台及作品地址。' },
+    { key: 'comments', label: '互动维护', sources: ['publish'], help: '汇总评论区和社群里的重要反馈、高频问题与回复。' },
+    { key: 'retrospective', sync: '数据看板', label: '数据复盘', deps: ['comments'], sources: ['publish'], ai: true, help: '根据数据和反馈，记录下一条的改进方向。' },
   ] },
 ]
 
 export const workflowSteps = Object.fromEntries(workflowGroups.flatMap(group => group.items.map(item => [item.key, item])))
+export const mergedSteps = { collect: 'topic', record: 'materials', community: 'comments', copy: 'cover', brief: 'topic', share: 'publish' }
+export const extras = {
+  brief: { key: 'brief', label: '品牌 brief', help: '品牌要求、限制和交付物' },
+  share: { key: 'share', label: '分享文档', sources: ['script', 'materials'], ai: true, help: '整理工具、素材和操作步骤' },
+}
+Object.assign(workflowSteps, extras)
 
 export function stageTypesFor(key) {
   if (key === 'aroll') return [roughKind]
@@ -63,21 +63,78 @@ export function linkedStepKey(kind) {
   return ['topic', 'outline', 'script', 'publish'].find(key => stageTypesFor(key)[0] === kind)
 }
 
+const isArchivedApproval = video => video.reason === 'auto_cleanup_3d' && video.review?.status === 'approved'
+
+export function stageReviewLocks(stage) {
+  const videos = stage?.videos || []
+  const retainedApproval = (stage?.archivedVideos || []).some(isArchivedApproval)
+  return {
+    kindLocked: retainedApproval || videos.length > 0,
+    statusLocked: retainedApproval || videos.some(video => video.review),
+  }
+}
+
 export function latestStageVideo(stages, key) {
   const types = stageTypesFor(key)
-  return stages.filter(stage => types.includes(stage.kind)).flatMap(stage =>
-    (stage.videos || []).map(video => ({ stage, video })))
+  return stages.filter(stage => types.includes(stage.kind)).flatMap(stage => {
+    const approvals = (stage.archivedVideos || []).filter(isArchivedApproval)
+    return [...(stage.videos || []), ...approvals].map(video => ({ stage, video }))
+  })
     .sort((a, b) => (b.video.createdAt || '').localeCompare(a.video.createdAt || ''))[0]
 }
 
-export function workflowStatus(project, stages, key) {
+export function workflowStatus(project, stages, key, progress) {
   if (!workflowSteps[key]?.video) {
-    return project.workflow?.steps?.[key]?.status || { 已完成: 'done', 进行中: 'draft' }[linkedStage(stages, key)?.status] || 'todo'
+    const steps = project.workflow?.steps
+    const stage = linkedStage(stages, key)
+    const scheduled = { 已完成: 'done', 进行中: 'draft', 已停滞: 'paused' }[stage?.status]
+    const status = workflowSteps[key].sync ? scheduled || steps?.[key]?.status : steps?.[key]?.status || scheduled
+    if (status === 'done') return status
+    if (key === 'cover') {
+      if (progress?.cover) return progress.cover.finalWithCopy ? 'done' : 'draft'
+      if (project.workflow?.artifacts || project.workflow?.copyDraft) return 'draft'
+    }
+    if (key === 'topic') {
+      if (progress?.topics?.some(item => item.category === '选题') || steps?.topic?.adopted) return 'done'
+      if (progress?.topics?.length || stage?.link) return 'draft'
+    }
+    const rows = progress?.metrics?.rows
+    if (key === 'publish') {
+      if (rows?.some(row => row.published)) return 'done'
+      if (rows?.length || stage?.link) return 'draft'
+    }
+    if (key === 'retrospective' && rows?.length) {
+      return rows.some(row => ['views','likes','comments','saves','shares','gained','impressions'].some(field => Number.isFinite(row[field]))) ? 'done' : 'draft'
+    }
+    if (status) return status
+    return Object.keys(mergedSteps).some(old => !extras[old] && mergedSteps[old] === key && steps?.[old]) ? 'draft' : 'todo'
   }
   const video = latestStageVideo(stages, key)?.video
-  return { approved: 'done', submitted: 'review', changes_requested: 'changes' }[video?.review?.status] || (video ? 'draft' : 'todo')
+  if (!video) return 'todo'
+  const decision = { approved: 'done', submitted: 'review', changes_requested: 'changes' }[video.review?.status]
+  if (decision) return decision
+  const comments = progress?.reviews?.[key]
+  return comments?.id === video.id && comments.open ? 'changes' : 'draft'
 }
 
-export function workflowBlockers(project, stages, key) {
-  return (workflowSteps[key]?.deps || []).filter(dep => workflowStatus(project, stages, dep) !== 'done')
+// Show assigned owners first. Source authors are fallbacks, never new assignments.
+export function syncedOwner(project, stages, members, key, progress) {
+  const member = id => members.find(item => item.id === id)?.name
+  const active = workflowSteps[key].video && latestStageVideo(stages, key)
+  const stage = active?.stage || (workflowSteps[key].video
+    ? stages.find(item => stageTypesFor(key).includes(item.kind) && item.ownerId)
+    : linkedStage(stages, key === 'retrospective' ? 'publish' : key))
+  const assigned = member(active?.video.review?.rework?.ownerId) || member(stage?.ownerId) || member(project.workflow?.steps?.[key]?.ownerId)
+  if (assigned) return assigned
+  const names = list => [...new Set(list?.map(item => item.owner).filter(Boolean))].join('、')
+  const cover = progress?.cover
+  const source = key === 'topic' ? names(progress?.topics) || project.workflow?.steps?.topic?.author
+    : key === 'cover' ? cover?.final?.author || cover?.latest?.author || cover?.copy?.author || project.workflow?.artifacts?.author
+    : active ? active.video.uploadedBy?.name
+    : ['publish','retrospective'].includes(key) ? names(progress?.metrics?.rows) : ''
+  return source || member(project.ownerId) || '未分配'
+}
+
+export function workflowBlockers(project, stages, key, progress) {
+  return (workflowSteps[key]?.deps || []).filter(dep => workflowStatus(project, stages, dep, progress) !== 'done')
 }

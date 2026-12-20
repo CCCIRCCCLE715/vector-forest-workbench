@@ -1,6 +1,6 @@
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CalendarDays, CalendarRange, CircleHelp, Diamond, GripVertical, Layers3, Plus } from 'lucide-react'
 import { addDays, halfDate, halfLabel, halfNumber, halfPeriod, monthLabel, projectFirst, projectLast, release, stageColors, kinds, stageEnd, stagePoint, todayDate } from './model.js'
 
@@ -47,9 +47,12 @@ export default function Timeline({ data, projects, month, owner, editProject, ed
   const today = todayDate()
   const fit = visibleLength * width * 2
 
-  useEffect(() => {
-    if (scroll.current) scroll.current.scrollLeft = 0
-  }, [month, zoom])
+  const axis = month + '/' + zoom
+  const previousAxis = useRef(axis)
+  useLayoutEffect(() => {
+    if (previousAxis.current !== axis && scroll.current) scroll.current.scrollLeft = 0
+    previousAxis.current = axis
+  }, [axis])
 
   function begin(event, details) {
     if (event.button !== 0) return

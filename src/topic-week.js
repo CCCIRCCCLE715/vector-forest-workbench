@@ -1,7 +1,5 @@
 const dayMs = 86400000
 
-export const MEMBER_ORDER = ['黄白', '正源', '豹朴', '奕伶']
-export const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 
 export function shanghaiDate(at = new Date()) {
   const value = new Date(at)
@@ -21,16 +19,6 @@ export function topicWeekEnd(start) {
   return new Date(Date.parse(start + 'T00:00:00Z') + 6 * dayMs).toISOString().slice(0, 10)
 }
 
-export function topicWeekDates(start) {
-  const base = Date.parse(start + 'T00:00:00Z')
-  return Array.from({ length: 7 }, (_, index) => new Date(base + index * dayMs).toISOString().slice(0, 10))
-}
-
-export function topicDateWeekday(dateStr) {
-  const day = new Date(dateStr + 'T00:00:00Z').getUTCDay()
-  return WEEKDAY_NAMES[day] || ''
-}
-
 export function topicWeekLabel(start) {
   const end = topicWeekEnd(start)
   return `${start.slice(5)} – ${end.slice(5)}`
@@ -48,6 +36,51 @@ export function itemWeekStart(item) {
 export function itemMonth(item) {
   if (item.month && /^\d{4}-(0[1-9]|1[0-2])$/.test(item.month)) return item.month
   return itemCollectedDate(item).slice(0, 7)
+}
+
+// 旧记录可能只有署名。只要存有账号 ID，就不能再用同名匹配。
+function matchesAccount(id, name, user) {
+  return id ? id === user.id : Boolean(name && name === user.name)
+}
+
+export function isTopicOwner(item, user) {
+  const first = item.recommendations?.[0]
+  return matchesAccount(item.owner?.id || first?.accountId, item.owner?.name || first?.author, user)
+}
+
+export function ownRecommendation(item, user) {
+  return item.recommendations?.find(rec => matchesAccount(rec.accountId, rec.author, user))
+}
+
+export function topicEditDraft(item, user) {
+  const own = ownRecommendation(item, user)
+  const original = { category: item.category, title: item.title || '' }
+  if (own) original.recommendation = own.text
+  return { id: item.id, ...original, original }
+}
+
+export function topicEditChanges({ id, original, ...values }) {
+  const input = { id }
+  for (const key of Object.keys(original)) {
+    if (values[key] !== original[key]) input[key] = values[key]
+  }
+  return input
+}
+
+export function matchesTopicMember(item, name) {
+  return name === 'all' || item.owner?.name === name || Boolean(item.recommendations?.some(rec => rec.author === name))
+}
+
+export function matchesTopicScope(item, period, member, currentUserName) {
+  if (period.mode === 'deleted') return Boolean(item.deletedAt) && matchesTopicMember(item, member)
+  if (item.deletedAt) return false
+  if (period.mode === 'favorites') {
+    const target = member === 'all' ? currentUserName : member
+    return (item.favorites || []).includes(target)
+  }
+  if (!matchesTopicMember(item, member)) return false
+  if (period.mode === 'month') return period.month === 'all' || itemMonth(item) === period.month
+  return period.week === 'all' || itemWeekStart(item) === period.week
 }
 
 export function topicCategoryLabel(category) {
@@ -91,6 +124,19 @@ export function extractVideoShare(raw) {
   return { url, title, sourceAuthor }
 }
 
+// A pasted share or its title is source material, not a recommendation.
+export function topicReasonIssue(reason, share, title) {
+  const normalize = value => typeof value === 'string' ? value.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim() : ''
+  const text = normalize(reason)
+  if (!text) return '请填写推荐理由'
+  if (reason.trim().length > 2000) return '推荐理由最多 2000 字'
+  if (text === normalize(share) || text === normalize(title) || text === normalize(extractVideoShare(share).title) ||
+      !/[\p{L}\p{N}]/u.test(text.replace(/https?:\/\/[^\s，。！？]+/gi, ''))) {
+    return '请用自己的话说明为什么适合我们的账号'
+  }
+  return ''
+}
+
 export function formatLikes(value) {
   if (value === null || value === undefined || value === '') return ''
   if (typeof value === 'string') {
@@ -106,7 +152,6 @@ export function formatLikes(value) {
 
 export function orderedMemberNames(members = [], items = []) {
   const names = new Set()
-  for (const name of MEMBER_ORDER) names.add(name)
   for (const member of members) {
     if (member?.name) names.add(member.name)
   }

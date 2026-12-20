@@ -1,5 +1,5 @@
 import { fail } from './storage.mjs'
-import { lookupVideo } from './review.mjs'
+import { lookupVideo, reopenLinkedRework } from './review.mjs'
 import { fineKinds, reviewChecks, roughKind, workflowStatus } from './src/studio-model.js'
 
 const pending = () => ({ state: 'pending' })
@@ -38,6 +38,7 @@ export function updateReview(data, action, input, validDate, now = new Date()) {
   if (action === 'review.withdraw') {
     if (!current) return { changed: false }
     if (current.status !== 'submitted') fail('只能撤回待审核状态的提交', 409)
+    reopenLinkedRework(data, stage, video)
     delete video.review
     return { changed: true }
   }

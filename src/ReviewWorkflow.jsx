@@ -13,8 +13,8 @@ const timestamp = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
 })
 
-export function ReviewBadge({ review }) {
-  return <strong className="video-review-badge" data-status={review?.status}>{labels[review?.status] || '未提审'}</strong>
+export function ReviewBadge({ review, hasComments }) {
+  return <strong className="video-review-badge" data-status={review?.status}>{labels[review?.status] || (hasComments ? '已提审' : '未提审')}</strong>
 }
 
 export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initialSubmitter, onAction, onRefresh }) {
@@ -76,7 +76,7 @@ export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initi
   return <section className="review-workflow" aria-label="版本审核">
     <div className="review-workflow-head">
       <div className="review-workflow-title" aria-live="polite">
-        <h2>版本审核</h2><ReviewBadge review={review}/>
+        <h2>版本审核</h2>{review && <ReviewBadge review={review}/>}
         {review?.submittedAt && <small>{review.submitter ? `${review.submitter} · ` : ''}{timestamp.format(new Date(review.submittedAt))} 提审</small>}
         {review?.decidedAt && <small>{review.decidedBy?.name ? `${review.decidedBy.name} · ` : ''}{timestamp.format(new Date(review.decidedAt))} 审核</small>}
       </div>
@@ -90,7 +90,7 @@ export default function ReviewWorkflow({ video, kind, latest, reworkOwner, initi
         <Button type="button" size="icon-xs" variant="ghost" title="刷新审核状态" aria-label="刷新审核状态" disabled={busy} onClick={() => run(onRefresh)}><RefreshCw size={14}/></Button>
       </div>
     </div>
-    {!review && <p className="review-workflow-detail">{latest ? '点击「提交审核」后，其他成员会立即收到待审提醒，并出现在审片中台的「待审片」中。' : '请切换到最新视频版本提审。'}</p>}
+    {!review && <p className="review-workflow-detail">{latest ? '团队成员已可查看和批注。点击「提交审核」后，会加入待审片列表并提醒其他成员。' : '请切换到最新视频版本提审。'}</p>}
     {review?.reason && <p className="review-workflow-reason"><strong>退回原因</strong> {review.reason}</p>}
     {rework && <p className="review-workflow-detail">
       <strong>{rework.state === 'resubmitted' ? '已提交改稿' : '待提交改稿'}</strong>

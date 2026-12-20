@@ -51,5 +51,11 @@ export const videoTypes = {
   mkv: 'video/x-matroska',
   avi: 'video/x-msvideo',
 }
+export const maxVideosPerStage = 3
+export function videoReplacementPrompt(oldest) {
+  const warning = oldest.review?.status === 'submitted' || oldest.review?.rework?.state === 'open'
+    ? '这版仍有未完成的审核或改稿。' : ''
+  return `此阶段最多保留 ${maxVideosPerStage} 版。上传成功后会删除最早的「${oldest.name}」和对应批注，只保留归档记录。${warning}确定继续上传吗？`
+}
 export const videoLimit = 1024 ** 3
 export const videoReviewLink = (stageId, videoId) => '#review/' + stageId + '/' + videoId

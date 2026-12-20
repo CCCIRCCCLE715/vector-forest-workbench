@@ -1,3 +1,4 @@
+import './team-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -43,7 +44,7 @@ test('内容工具 Skill：内置初始化、上传自动分析用途、重新�
     assert.equal((await post('skills.delete', { id: 'x' })).status, 401)
   })
 
-  const signIn = await post('account.signIn', { email: 'huang987358947@gmail.com', password: '12345678' })
+  const signIn = await post('account.signIn', { email: 'member1@example.org', password: 'member-test-pass' })
   assert.equal(signIn.status, 200)
   const cookie = signIn.cookie
 

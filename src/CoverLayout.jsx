@@ -1,3 +1,4 @@
+import { FileDrop, fileDrop, singleFile } from './FileDrop.jsx'
 import React, { useEffect, useState } from 'react'
 import { Download, ImagePlus } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
@@ -60,6 +61,15 @@ export default function CoverLayout() {
   const [preview,setPreview]=useState('')
   const [error,setError]=useState('')
 
+  const pickImage = singleFile(file => {
+    if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size > 12*1024*1024 || !file.size) {
+      setError('请选择 12 MB 以内的 PNG、JPG 或 WebP')
+      return
+    }
+    setError('')
+    setSource(file)
+  }, setError)
+
   useEffect(()=>{
     if (!source || !title.trim()) { setPreview(''); return }
     const url=URL.createObjectURL(source)
@@ -74,29 +84,21 @@ export default function CoverLayout() {
     <Card className="panel cover-panel">
       <div className="panel-head"><h2>排版素材</h2></div>
       <div className="cover-form">
-        <label>封面底图<input type="file" accept="image/png,image/jpeg,image/webp" aria-label="封面底图" onChange={event=>{
-          const file=event.target.files[0]
-          if (!file) return
-          if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size>12*1024*1024) {
-            setError('请选择 12 MB 以内的 PNG、JPG 或 WebP')
-            return
-          }
-          setError('')
-          setSource(file)
-        }}/></label>
-        <label>封面主标题<textarea value={title} maxLength={28} rows={2} onChange={event=>setTitle(event.target.value)} placeholder="输入主标题，可用回车排两行"/></label>
-        <label>封面副标题 <small>可选</small><input value={subtitle} maxLength={30} onChange={event=>setSubtitle(event.target.value)} placeholder="用一行短文字补充重点"/></label>
+        <FileDrop label="封面底图" hint={source ? source.name + ' · 拖入或点击更换' : '点击或拖入 PNG、JPG、WebP · 最大 12 MB'}
+          accept="image/png,image/jpeg,image/webp" onFiles={pickImage}/>
+        <label>主标题<textarea value={title} maxLength={28} rows={2} onChange={event=>setTitle(event.target.value)} placeholder="按回车可分为两行"/></label>
+        <label>副标题（选填）<input value={subtitle} maxLength={30} onChange={event=>setSubtitle(event.target.value)} placeholder="补充一句话"/></label>
         <label>风格<select value={style} onChange={event=>setStyle(event.target.value)}>
           {Object.keys(palettes).map(name=><option key={name}>{name}</option>)}
         </select></label>
         {error&&<p className="form-error" role="alert">{error}</p>}
       </div>
     </Card>
-    <Card className="panel cover-panel">
-      <div className="panel-head"><div><h2>封面预览</h2><p>3:4 竖版</p></div></div>
+    <Card {...fileDrop(pickImage)} className={'panel cover-panel cover-result-card' + (!preview ? ' is-empty' : '')}>
+      <div className="panel-head"><h2>封面预览</h2><span className="cover-ratio">3:4 竖版</span></div>
       {preview?<div className="cover-result"><div className="cover-preview"><img src={preview} alt="排版封面预览"/></div>
         <Button asChild size="sm" variant="outline"><a href={preview} download={(title.trim().replace(/[\\/:*?"<>|\n]+/g,'-')||'短视频')+'-封面.png'}><Download size={15}/> 下载封面</a></Button>
-      </div>:<div className="cover-empty"><ImagePlus size={26}/><p>选一张底图并填写主标题。</p></div>}
+      </div>:<div className="cover-empty"><span className="cover-empty-frame" aria-hidden="true"><ImagePlus size={24}/></span><p>{source ? '已选底图，输入主标题即可预览' : '拖入底图并输入主标题'}</p></div>}
     </Card>
   </div>
 }

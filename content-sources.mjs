@@ -31,12 +31,12 @@ function permissionFailure(value) {
   return /forbidden|permission|scope|access denied|no auth|unauthori[sz]ed|无权|权限|授权/i.test(String(value || ''))
 }
 
-async function requestFeishu(path, authorization, body) {
+export async function requestFeishu(path, authorization, body, method = body ? 'POST' : 'GET') {
   let response
   let result
   try {
     response = await fetch(feishuOrigin + path, {
-      method: body ? 'POST' : 'GET',
+      method,
       headers: {
         Accept: 'application/json',
         ...(authorization ? { Authorization: 'Bearer ' + authorization } : {}),
@@ -51,11 +51,13 @@ async function requestFeishu(path, authorization, body) {
     fail('暂时无法连接飞书，请稍后重新读取', 502)
   }
   if (response.ok && result?.code === 0) return result
-  if (body) fail('飞书应用凭据不可用，请联系管理员检查配置', 503)
+  if (body && !authorization) fail('飞书应用凭据不可用，请联系管理员检查配置', 503)
   if (response.status === 404 || /not found|not exist|不存在/i.test(result?.msg || '')) fail('飞书未返回这份文档，请核对链接和应用权限', 404)
   if ([401, 403].includes(response.status) || permissionFailure(result?.msg) || result?.error?.permission_violations?.length) {
+    if (method === 'PUT') fail('请给工作台飞书应用授予此文档的编辑权限', 403)
     fail('工作台应用没有读取权限，请把这份飞书文档共享给应用', 403)
   }
+  if (method === 'PUT') fail('飞书未确认写入，请检查文档版本和编辑权限', 502)
   if (response.status === 429) fail('飞书读取次数较多，请稍后再试', 429)
   fail('飞书暂时无法读取这份文档，可先使用现有正文', 502)
 }
@@ -70,7 +72,7 @@ async function appAccessToken(appId, appSecret) {
   return tenantAccess.token
 }
 
-async function readSharedDocument(link, appId, appSecret) {
+async function feishuTarget(link, appId, appSecret) {
   const accessToken = await appAccessToken(appId, appSecret)
   let token = link.token
   let titleFromWiki = ''
@@ -83,6 +85,17 @@ async function readSharedDocument(link, appId, appSecret) {
     token = node.obj_token
     titleFromWiki = node.title
   }
+  return { accessToken, token, titleFromWiki }
+}
+
+export async function projectDocumentTarget(value) {
+  const { FEISHU_APP_ID, FEISHU_APP_SECRET } = process.env
+  if (!FEISHU_APP_ID || !FEISHU_APP_SECRET) fail('自动回写需要配置团队飞书应用', 503)
+  return feishuTarget(documentLink(value), FEISHU_APP_ID.trim(), FEISHU_APP_SECRET.trim())
+}
+
+async function readSharedDocument(link, appId, appSecret) {
+  const { accessToken, token, titleFromWiki } = await feishuTarget(link, appId, appSecret)
   const path = `/docx/v1/documents/${token}`
   const [metadata, body] = await Promise.all([
     requestFeishu(path, accessToken),
@@ -150,7 +163,7 @@ async function readLocalDocument(link) {
   }
 }
 
-export async function readProjectDocument(value) {
+export async function readProjectDocument(value, limit = documentLimit) {
   const link = documentLink(value)
   const appId = process.env.FEISHU_APP_ID?.trim()
   const appSecret = process.env.FEISHU_APP_SECRET?.trim()
@@ -161,8 +174,8 @@ export async function readProjectDocument(value) {
   const text = textValue(source.text)
   if (!text) fail('这份飞书文档没有可读取的正文', 422)
   return {
-    title: textValue(source.title, 180) || '飞书文档', text: text.slice(0, documentLimit),
-    sourceUrl: link.sourceUrl, readAt: new Date().toISOString(), truncated: text.length > documentLimit,
+    title: textValue(source.title, 180) || '飞书文档', text: text.slice(0, limit),
+    sourceUrl: link.sourceUrl, readAt: new Date().toISOString(), truncated: text.length > limit,
   }
 }
 
@@ -173,20 +186,23 @@ function modelFailure(status, gateway = false) {
   fail('AI 暂时无法完成生成，已填写的内容仍可继续编辑', 502)
 }
 
-async function completeWithProvider({ key, base, model, system, prompt, maxOutputTokens }) {
+async function completeWithProvider({ key, base, model, system, prompt, maxOutputTokens, images = [] }) {
   let endpoint
   try { endpoint = new URL(base) } catch { fail('AI 服务地址配置无效，请联系管理员', 503) }
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
     fail('AI 服务地址需要使用不含密钥和查询参数的 HTTPS 地址', 503)
   }
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + '/chat/completions'
+  const content = images.length ? [{ type: 'text', text: prompt }, ...images.map(data => ({
+    type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + data },
+  }))] : prompt
   const limitKey = endpoint.hostname === 'api.openai.com' || /^(o\d|gpt-5)/.test(model) ? 'max_completion_tokens' : 'max_tokens'
   let response
   try {
     response = await fetch(endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, [limitKey]: maxOutputTokens, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }),
+      body: JSON.stringify({ model, [limitKey]: maxOutputTokens, messages: [{ role: 'system', content: system }, { role: 'user', content }] }),
     })
   } catch { modelFailure() }
   if (!response.ok) modelFailure(response.status)
@@ -217,7 +233,7 @@ export async function resolveGeminiFallback(actorId) {
   return apiKey ? { apiKey, model, baseUrl } : null
 }
 
-async function completeWithGemini({ apiKey, model, baseUrl, system, prompt, maxOutputTokens }) {
+async function completeWithGemini({ apiKey, model, baseUrl, system, prompt, maxOutputTokens, images = [] }) {
   const url = `${baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
   let response
   try {
@@ -226,7 +242,7 @@ async function completeWithGemini({ apiKey, model, baseUrl, system, prompt, maxO
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        contents: [{ role: 'user', parts: [{ text: prompt }, ...images.map(data => ({ inlineData: { mimeType: 'image/jpeg', data } }))] }],
         generationConfig: { maxOutputTokens },
       }),
       signal: AbortSignal.timeout(60000),
@@ -236,6 +252,20 @@ async function completeWithGemini({ apiKey, model, baseUrl, system, prompt, maxO
   if (!response.ok) fail(payload?.error?.message || `Gemini 接口返回 ${response.status}`, 502)
   const parts = payload?.candidates?.[0]?.content?.parts || []
   return textValue(parts.map(p => p.text).filter(Boolean).join('\n'), 18000)
+}
+
+// Automatic project analysis uses only the team's configured service.
+// Never select another member's saved key or start a server shell.
+export async function completeTeamText({ system, prompt, maxOutputTokens = 2800, images }) {
+  const base = process.env.WORKBENCH_AI_BASE_URL?.trim()
+  const key = process.env.WORKBENCH_AI_API_KEY?.trim()
+  const model = process.env.WORKBENCH_AI_TEXT_MODEL?.trim()
+  const request = { system, prompt, maxOutputTokens, images }
+  if (base && key && model) return completeWithProvider({ ...request, base, key, model })
+  const apiKey = process.env.GEMINI_API_KEY?.trim()
+  if (!apiKey) fail('尚未接通团队 AI', 503)
+  return completeWithGemini({ ...request, apiKey, model: process.env.WORKBENCH_GEMINI_MODEL?.trim() || 'gemini-3.6-flash',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta' })
 }
 
 export async function completeWorkbenchText({ system, prompt, maxOutputTokens = 2300, actorId = '' }) {
@@ -343,7 +373,7 @@ const writingTasks = {
   script: '写可直接录制的中文口播稿。按内容段落写明口播、画面、操作、素材位置和预计时长，按资料准确表达商单信息。用自然口语。',
   materials: '按段落整理素材清单。注明来源、对应脚本段落、录屏或配画要求、缺失项和交付方法。拆出可以与脚本细化并行的工作。',
   share: '写与成片一致、可单独阅读的中文分享文档。包括会学到的内容、前置条件、工具链接、操作步骤、检查方式和需要补充的资料。',
-  copy: '给出一个主标题、至少两个备选标题、发布正文与标签。标题准确且能看懂收益点，保留品牌或产品的正确叫法，避免夸张和虚构案例。',
+  cover: '给出一个主标题、至少两个备选标题、发布正文与标签。标题准确且能看懂收益点，保留品牌或产品的正确叫法，避免夸张和虚构案例。',
   retrospective: '按目标、实际数据及反馈、保留、改进、停止、下轮建议整理复盘。缺数据时指出需补充的指标、时间范围或平台，避免下假结论。',
 }
 

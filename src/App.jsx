@@ -1,22 +1,29 @@
+import { usePreventWindowFileDrop } from './FileDrop.jsx'
 import './theme.css'
 import './style.css'
 import { Badge as UIBadge } from './components/ui/badge.jsx'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { coldResource, preparePage } from './page-data.js'
+import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
-import { BarChart3, Bell, Blocks, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
+import { BarChart3, Bell, Blocks, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
-import VideoReview from './VideoReview.jsx'
+import VideoReview, { VideoDropButton } from './VideoReview.jsx'
 import { CoverWorkspace } from './Creation.jsx'
 import TopicLibrary from './TopicLibrary.jsx'
 import ReviewWorkspace from './ReviewWorkspace.jsx'
 import { AccountControl, AccountProvider, useAccount } from './Account.jsx'
 import Analytics from './Analytics.jsx'
 import ProjectStudio from './ProjectStudio.jsx'
+import { isStudioStepChange } from './studio-navigation.js'
+import { latestStageVideo, stageTypesFor } from './studio-model.js'
+import { runLocalPlan } from './ProjectPlans.jsx'
+import { hasNativeCliBridge, setPreferredLocalCli } from './local-cli-bridge.js'
 import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
@@ -28,8 +35,8 @@ const pages = [
   ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
   ['review', '审片中台', Clapperboard, ''],
   ['topics', '选题中台', BookOpen, '查看团队选题和参考视频。'],
-  ['cover', '封面与文案', WandSparkles, '使用项目脚本、飞书文档或自备内容制作封面和文案。'],
-  ['skills', 'Skill', Blocks, '管理团队共享 Skill，支持上传自动解析用途、重新上传或读取 GitHub 仓库更新。'],
+  ['cover', '封面与文案', WandSparkles, '用脚本生成封面和文案，或上传图片排版'],
+  ['skills', 'Skill 库', Blocks, '查找、上传和更新团队 Skill'],
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, ''],
@@ -142,7 +149,7 @@ function ProjectTable({ projects, owner, edit }) {
   </Card>
 }
 
-function Tasks({ projects, data, owner, edit, startNew }) {
+function Tasks({ projects, data, owner, edit, startNew, onUploaded }) {
   const [mode, setMode] = useState('table')
   const [status, setStatus] = useState('')
   const projectById = new Map(projects.map(project => [project.id, project]))
@@ -167,7 +174,7 @@ function Tasks({ projects, data, owner, edit, startNew }) {
           <td className="numeric">{dateRange(stageStart(stage,project),stageEnd(stage,project),stagePeriod(stage,project,true),stagePeriod(stage,project,false))}</td>
           <td>{stage.link && <ExternalLink href={stage.link}>阶段资料</ExternalLink>}
             {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片</a>
-              : reviewKinds.includes(stage.kind) ? <button className="text-button" onClick={()=>edit(project,stage)}>上传视频</button> : !stage.link && '—'}</td>
+              : reviewKinds.includes(stage.kind) ? <VideoDropButton stage={stage} onUploaded={onUploaded} onClick={()=>edit(project,stage)}/> : !stage.link && '—'}</td>
         </tr>)}</tbody>
       </table></div>
       <div className="mobile-card-list">
@@ -186,7 +193,7 @@ function Tasks({ projects, data, owner, edit, startNew }) {
               <div className="mobile-data-card-foot" onClick={e => e.stopPropagation()}>
                 {stage.link ? <ExternalLink href={stage.link}>阶段资料</ExternalLink> : <span/>}
                 {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片 →</a>
-                  : reviewKinds.includes(stage.kind) ? <Button size="xs" variant="outline" onClick={() => edit(project, stage)}>上传视频</Button> : null}
+                  : reviewKinds.includes(stage.kind) ? <VideoDropButton stage={stage} onUploaded={onUploaded} onClick={()=>edit(project,stage)}/> : null}
               </div>
             )}
           </div>
@@ -227,8 +234,17 @@ function isRunningStandalone() {
   )
 }
 
+// Keep the last visible tree and its project props. Hidden activities disconnect
+// effects (polling, shortcuts, media) without discarding the DOM or form state.
+function WorkspacePage({ active, children }) {
+  const [content, setContent] = useState(null)
+  if (active && content !== children) setContent(children)
+  return content && <Activity mode={active ? 'visible' : 'hidden'}>{content}</Activity>
+}
+
 function App() {
-  const { user, setUser, openAccount } = useAccount()
+  usePreventWindowFileDrop()
+  const { user, setUser, openAccount, pages: store } = useAccount()
   const [data, setData] = useState(null)
   const [problem, setProblem] = useState('')
   const [route, setRoute] = useState(currentRoute)
@@ -239,6 +255,12 @@ function App() {
   const [editor, setEditor] = useState(null)
   const [toast, setToast] = useState(null)
   const [agentOpen, setAgentOpen] = useState(false)
+  const [topicPanel, setTopicPanel] = useState(null)
+  const [compactNav, setCompactNav] = useState(() => localStorage.getItem('workbench-compact-nav') === '1')
+  function toggleNavigation() {
+    setCompactNav(!compactNav)
+    localStorage.setItem('workbench-compact-nav', compactNav ? '0' : '1')
+  }
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [installOpen, setInstallOpen] = useState(false)
   const [installPrompt, setInstallPrompt] = useState(null)
@@ -252,7 +274,6 @@ function App() {
   const [reviewAlert, setReviewAlert] = useState(null)
   const writing = useRef(false)
   const seenReviews = useRef(null)
-  const toastTimer = useRef()
   const search = useRef()
   const monthOnce = useRef(null)
 
@@ -260,8 +281,8 @@ function App() {
     setData(current => current && current.revision > next.revision ? current : next)
   }
 
-  async function refresh() {
-    const response = await fetch('/api/workbench')
+  async function refresh(signal) {
+    const response = await fetch('/api/workbench', { signal })
     if (response.status === 401) {
       setData(null)
       setUser(null)
@@ -269,8 +290,9 @@ function App() {
     }
     if (!response.ok) throw new Error('暂时无法读取工作台')
     const next = await response.json()
-    setUser(next.currentAccount)
-    updateData(next)
+    const account = next.currentAccount
+    setUser(current => current?.id === account.id && current.name === account.name && current.username === account.username ? current : account)
+    setData(current => current && current.revision >= next.revision ? current : next)
     if (!monthOnce.current) {
       const current = todayDate().slice(0,7)
       const months = [...new Set(next.projects.map(project => project.month))].sort()
@@ -281,13 +303,99 @@ function App() {
     return next
   }
 
-  useEffect(() => {
-    const changePage = () => {
-      setRoute(currentRoute())
-      setEditor(null)
-      setMobileNavOpen(false)
-      window.scrollTo(0, 0)
+  const previousRoute = useRef(route)
+  const positions = useMemo(() => new Map(), [store])
+  const pending = useRef(null)
+  const [opening, setOpening] = useState('')
+
+  function cancelOpen() {
+    pending.current?.abort()
+    pending.current = null
+    setOpening('')
+  }
+
+  function showRoute(next) {
+    setRoute(next)
+    setEditor(null)
+    setMobileNavOpen(false)
+  }
+
+  // Only cold data-backed pages need to wait. Leave the current pane visible
+  // and interactive until the next one can paint, even on a slow connection.
+  async function navigate(next) {
+    cancelOpen()
+    const destination = next.split('/')[0]
+    const key = user && data && coldResource(store, destination)
+    if (key) {
+      const controller = new AbortController()
+      pending.current = controller
+      setOpening(destination)
+      try {
+        const status = await preparePage(store, key, controller.signal)
+        if (controller.signal.aborted) return
+        if (status === 401) {
+          setUser(null)
+          return
+        }
+        if (status) throw new Error('读取失败')
+      } catch {
+        if (!controller.signal.aborted) notify('暂时无法打开该栏目，请重新点击', true)
+        return
+      } finally {
+        if (pending.current === controller) {
+          pending.current = null
+          setOpening('')
+        }
+      }
     }
+    showRoute(next)
+  }
+
+  function followLink(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const link = event.target.closest('a[href^="#"]')
+    if (!link || link.target || link.hasAttribute('download')) return
+    const next = link.hash.slice(1)
+    const key = next.split('/')[0]
+    if (!pages.some(item => item[0] === key)) return
+    event.preventDefault()
+    if (link.matches('.navitem, .mobile-app-tile, .mobile-tab')) selectNav(key)
+    navigate(next)
+  }
+
+  useLayoutEffect(() => {
+    const before = previousRoute.current
+    previousRoute.current = route
+    if (currentRoute() !== route) history.pushState(null, '', '#' + route)
+    if (before !== route && !isStudioStepChange(before, route)) {
+      window.scrollTo(0, positions.get(route) || 0)
+    }
+    // Record the old position before a shorter destination can clamp it.
+    const remember = () => positions.set(route, window.scrollY)
+    window.addEventListener('scroll', remember, { passive: true })
+    return () => window.removeEventListener('scroll', remember)
+  }, [route, positions])
+
+  useLayoutEffect(() => {
+    cancelOpen()
+    return () => pending.current?.abort()
+  }, [store])
+
+  useEffect(() => {
+    const restoration = history.scrollRestoration
+    history.scrollRestoration = 'manual'
+    const changePage = () => {
+      cancelOpen()
+      showRoute(currentRoute())
+    }
+    addEventListener('hashchange', changePage)
+    return () => {
+      removeEventListener('hashchange', changePage)
+      history.scrollRestoration = restoration
+    }
+  }, [])
+
+  useEffect(() => {
     const focusSearch = event => {
       if (event.key === 'Escape' && mobileNavOpen) {
         setMobileNavOpen(false)
@@ -303,9 +411,6 @@ function App() {
         search.current.focus()
       }
     }
-    const syncOnWake = () => {
-      if (!document.hidden) refresh().catch(error => setProblem(error.message))
-    }
     const onBeforeInstall = event => {
       event.preventDefault()
       setInstallPrompt(event)
@@ -315,38 +420,49 @@ function App() {
       setStandalone(true)
       setInstallOpen(false)
     }
-    addEventListener('hashchange',changePage)
     addEventListener('keydown',focusSearch)
-    addEventListener('focus',syncOnWake)
-    document.addEventListener('visibilitychange',syncOnWake)
     addEventListener('beforeinstallprompt',onBeforeInstall)
     addEventListener('appinstalled',onInstalled)
     return () => {
-      removeEventListener('hashchange',changePage)
       removeEventListener('keydown',focusSearch)
-      removeEventListener('focus',syncOnWake)
-      document.removeEventListener('visibilitychange',syncOnWake)
       removeEventListener('beforeinstallprompt',onBeforeInstall)
       removeEventListener('appinstalled',onInstalled)
-      clearTimeout(toastTimer.current)
     }
   },[mobileNavOpen])
 
   useEffect(() => {
-    setData(null)
     setEditor(null)
     seenReviews.current = null
     setReviewAlert(null)
-    refresh().catch(error => setProblem(error.message))
-  },[user?.id])
+    if (user === null) {
+      setData(null)
+      setReviewContext(null)
+      setReviewTarget(null)
+    } else if (user?.id && hasNativeCliBridge()) {
+      fetch('/api/workbench?agents=1')
+        .then(r => r.ok ? r.json() : null)
+        .then(res => {
+          const def = (res?.agents || []).find(item => item.id === res?.defaultId)
+          if (def) setPreferredLocalCli(def)
+        })
+        .catch(() => {})
+    }
+  }, [user?.id ?? user])
 
+  const reviewing = page === 'review'
   useEffect(() => {
-    if (!user?.id) return
-    const timer = setInterval(() => {
-      if (!document.hidden && !writing.current) refresh().catch(() => {})
-    }, 8000)
-    return () => clearInterval(timer)
-  }, [user?.id])
+    const controller = new AbortController()
+    const sync = () => {
+      if (writing.current) return
+      refresh(controller.signal).catch(error => {
+        if (error.name !== 'AbortError') setProblem(error.message)
+      })
+    }
+    // 恢复已有会话时，首次响应已同时带回账号和项目。
+    if (user !== null && !data) sync()
+    const stop = watchRefresh(sync, user ? (reviewing ? 3000 : 8000) : 0)
+    return () => { controller.abort(); stop() }
+  }, [user?.id ?? user, reviewing])
 
   useEffect(() => {
     if (!data || !user) return
@@ -395,10 +511,14 @@ function App() {
     request('activity.visit', { route }).catch(error => notify(error.message, true))
   },[route, user?.id])
 
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(null), 4500)
+    return () => clearTimeout(timer)
+  }, [toast])
+
   function notify(message, danger = false) {
-    clearTimeout(toastTimer.current)
     setToast({message,danger})
-    toastTimer.current = setTimeout(() => setToast(null),4500)
   }
 
   async function save(action, id, input) {
@@ -406,15 +526,16 @@ function App() {
     writing.current = true
     try {
       let currentRevision = data.revision
+      const localPlan = hasNativeCliBridge()
       let response = await fetch('/api/workbench', {
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:currentRevision }),
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:currentRevision,localPlan }),
       })
       let next = await response.json()
       if (response.status === 409) {
         const latest = await refresh()
         if (!id && latest && Number.isFinite(latest.revision)) {
           response = await fetch('/api/workbench', {
-            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:latest.revision }),
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:latest.revision,localPlan }),
           })
           next = await response.json()
         }
@@ -422,10 +543,27 @@ function App() {
         await refresh()
       }
       if (!response.ok) throw new Error(next.error || '暂时无法保存')
+      if (next.localPlan) {
+        const task = next.localPlan
+        delete next.localPlan
+        void runLocalPlan(task, request).catch(error => notify(error.message, true))
+      }
       updateData(next)
       if (action === 'project.save' && !id && month && month !== input.month) setMonth(input.month)
-      if (action === 'project.save' && !id && page === 'studio') location.hash = '#studio/' + next.projects.at(-1).id
-      notify({ 'project.save': '项目已保存', 'stage.save': '阶段已保存', 'workflow.cover': '已保存到项目' }[action] || (input.confirm ? '节点已确认交付' : '草稿已保存'))
+      if (action === 'project.save' && !id) {
+        const created = next.projects.at(-1)
+        setStudioProjectId(created.id)
+        if (page === 'studio') {
+          const first = created.workflow?.steps?.script ? '/script' : created.workflow?.steps?.brief ? '/brief' : ''
+          navigate('studio/' + created.id + first)
+        }
+      }
+      if (action === 'project.delete') {
+        if (studioProjectId === id) setStudioProjectId('')
+        if (page === 'studio') navigate('studio')
+      }
+      const material = action === 'workflow.step' && ['topic','brief','share'].includes(input.key)
+      notify({ 'project.save': '项目已保存', 'project.delete': '项目已删除', 'stage.save': '阶段已保存', 'workflow.cover': '已保存到项目', 'workflow.copyDraft': '标题和文案已同步到项目', 'workflow.work': input.detach ? '已解除作品关联' : '作品已关联项目', 'workflow.sync': '正在同步项目资料' }[action] || (material ? '已更新项目资料' : input.confirm ? '节点已确认交付' : '草稿已保存'))
       return next
     } finally {
       writing.current = false
@@ -454,7 +592,6 @@ function App() {
   const filter = (key,value) => setFilters(current => ({...current,[key]:value}))
   const editProject = (record, field) => setEditor({ type:'project', record, field, month:month || todayDate().slice(0,7) })
   const editStage = (project, record, date, period) => setEditor({ type:'stage', project, record, date, period })
-  const editStudioStage = (project, record, kind) => setEditor({ type:'stage', project, record, kind })
   const activePage = pages.find(item => item[0] === page)
   const planned = filtered.filter(project => project.status === '已排期').length
   const needsPlan = filtered.filter(project => ['未排期','暂定'].includes(project.status)).length
@@ -468,7 +605,11 @@ function App() {
   const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
   function selectProject(id, tab) {
     setStudioProjectId(id)
-    location.hash = '#' + tab + (id ? '/' + id : tab === 'cover' ? '/~' : '')
+    navigate(tab + (id ? '/' + id : tab === 'cover' ? '/~' : ''))
+  }
+
+  function selectStudioStep(key) {
+    navigate('studio/' + selectedStudio.id + '/' + key)
   }
 
   function triggerInstall() {
@@ -486,19 +627,45 @@ function App() {
     }
   }
 
-  const navHref = key => '#' + key + (
-    key === 'cover' && page === 'studio' && selectedStudio ? '/' + selectedStudio.id
-      : key === 'studio' && page === 'cover' && selectedCoverId ? '/' + selectedCoverId
-        : ''
-  )
+  const contextId = {
+    studio: selectedStudio?.id, review: reviewContext?.projectId, cover: selectedCoverId,
+    topics: reviewStageId, analytics: reviewStageId,
+  }[page]
+  function navHref(key) {
+    if (page === key) return '#' + route
+    if (contextId && key === 'studio' && page !== 'studio') {
+      const step = page === 'review'
+        ? ['aroll','fine'].find(id => stageTypesFor(id).includes(reviewContext.stageKind))
+        : { cover: 'cover', topics: 'topic', analytics: 'retrospective' }[page]
+      return '#studio/' + contextId + (step ? '/' + step : '')
+    }
+    if (contextId && ['cover','topics','analytics'].includes(key)) return '#' + key + '/' + contextId
+    return '#' + key
+  }
 
+  function selectNav(key) {
+    if (page === 'review' || !contextId || key !== 'review') return
+    if (page !== 'studio' || !['aroll','fine'].includes(reviewVideoId)) {
+      setReviewTarget({ projectId: contextId })
+      return
+    }
+    const stages = data.stages.filter(item => item.projectId === contextId)
+    const step = reviewVideoId
+    const latest = latestStageVideo(stages, step)
+    const stage = latest?.stage || stages.find(item => stageTypesFor(step).includes(item.kind))
+    setReviewTarget({ projectId: contextId, stageId: stage?.id, videoId: latest?.video.id })
+  }
+
+  // A shared video link takes over the screen, but Back must keep the workspace drafts.
+  let standaloneReview = null
   if (page === 'review' && reviewStageId && data && user) {
     const stage=data.stages.find(item=>item.id===reviewStageId)
     const video=stage?.videos?.find(item=>item.id===reviewVideoId)
     const project=stage && data.projects.find(item=>item.id===stage.projectId)
-    if (stage && video && project) return <><VideoReview key={video.id} stage={stage} project={project} video={video}
+    standaloneReview = stage && video && project
+      ? <><VideoReview key={video.id} stage={stage} project={project} video={video}
       reworkOwner={owner(video.review?.rework?.ownerId)?.name} refreshAuth={refresh} onReviewUpdated={updateData}/><AccountControl floating/></>
-    return <div className="sign-in"><Card className="sign-in-card"><h1>找不到这版视频</h1><Button asChild><a href="#review">返回审片中台</a></Button></Card></div>
+      : <div className="sign-in"><Card className="sign-in-card"><h1>找不到这版视频</h1><Button asChild><a href="#review">返回审片中台</a></Button></Card></div>
   }
 
   const agentContext = {
@@ -528,85 +695,113 @@ function App() {
     localStorage.setItem('workbench-agent-width', String(clamped))
   }
 
-  const showMobileNewProject = ['studio', 'overview', 'timeline', 'tasks'].includes(page)
+  const showNewProject = ['studio', 'overview', 'timeline', 'tasks'].includes(page) && (page !== 'studio' || selectedStudio)
+  const sectionTitle = sections.find(([, keys]) => keys.includes(page))?.[0]
+  const navAction = compactNav ? '展开导航' : '收起导航'
 
-  return <div className={'workspace' + (agentOpen && user ? ' has-agent-dock' : '') + (mobileNavOpen ? ' is-mobile-nav-open' : '')}
-    style={agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
-    <aside className="sidebar">
+  const workspace = <div onClick={followLink} className={'workspace' + (compactNav ? ' is-compact' : '') + (agentOpen && user ? ' has-agent-dock' : '') + (mobileNavOpen ? ' is-mobile-nav-open' : '')}
+    style={standaloneReview ? { display: 'none' } : agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
+    <aside className="sidebar" id="workspace-navigation">
       <div className="sidebar-head">
-        <a className="brand" href="#studio"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
+        <a className="brand" href="#studio" aria-label="向量森林项目工作台"><span className="brand-mark"><Layers3 size={21}/></span><span><strong>向量森林</strong><small>项目工作台</small></span></a>
       </div>
       <nav aria-label="工作台">
         {sections.map(([section, keys]) => <React.Fragment key={section}>
           <span className="studio-nav-group">{section}</span>
           {pages.filter(([key]) => keys.includes(key)).map(([key,label,Icon]) => <a key={key}
-            href={navHref(key)}
+            href={navHref(key)} aria-busy={opening === key || undefined} title={compactNav ? label : undefined} aria-label={label}
             aria-current={page === key ? 'page' : undefined} className={'navitem'+(page === key ? ' active' : '')}>
-            <Icon size={18}/><span>{label}</span>
+            <Icon size={17}/><span>{label}</span>
             {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
-            {page === key && <i/>}
           </a>)}
         </React.Fragment>)}
       </nav>
-      {!standalone && <button type="button" className="sidebar-download-entry" onClick={triggerInstall}>
-        <Smartphone size={15}/><span>下载手机 / 电脑客户端</span>
+      {!standalone && <button type="button" className="sidebar-download-entry" aria-label="下载客户端" title="下载客户端" onClick={triggerInstall}>
+        <Smartphone size={15}/><span>下载客户端</span>
       </button>}
       <AccountControl/>
     </aside>
     <div className="main">
       <div className="topbar">
         <div className="topbar-lead">
+          <button type="button" className="nav-toggle" aria-expanded={!compactNav} aria-controls="workspace-navigation" aria-label={navAction} title={navAction} onClick={toggleNavigation}>
+            {compactNav ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}
+          </button>
           <span className="mobile-app-brand" aria-hidden="true"><Layers3 size={16}/></span>
-          <div className="breadcrumbs"><span className="breadcrumbs-root">项目工作台</span><ChevronRight className="breadcrumbs-sep" size={14}/><strong>{activePage[1]}</strong></div>
+          <div className="breadcrumbs"><span className="breadcrumbs-root">{sectionTitle}</span><ChevronRight className="breadcrumbs-sep" size={14}/><h1 title={activePage[3] || undefined}>{activePage[1]}</h1></div>
         </div>
         <div className="topbar-actions">
-          {user && <Button variant={agentOpen ? 'default' : 'outline'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span>云端 Agent</span></Button>}
-          <Button size="sm" className={'topbar-new-btn' + (!showMobileNewProject ? ' hide-on-mobile' : '')} onClick={() => editProject()} disabled={!data || !user}><Plus size={16}/><span className="hide-text-xs">新建项目</span><span className="show-text-xs">新建</span></Button>
+          {user && <Button aria-pressed={agentOpen} variant={agentOpen ? 'secondary' : 'ghost'} size="sm" className="topbar-agent-btn" onClick={() => setAgentOpen(value => !value)} title="打开云端 Agent 侧栏 (⌘⇧K)"><Bot size={16}/><span>云端 Agent</span></Button>}
+          {showNewProject && <Button size="sm" className="topbar-new-btn" onClick={() => editProject()} disabled={!data || !user}><Plus size={16}/><span className="hide-text-xs">新建项目</span><span className="show-text-xs">新建</span></Button>}
           <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={user ? `账号：${user.name}` : '登录账号'}>
             {user ? <span className="mobile-account-avatar">{user.name.slice(-2)}</span> : <UserRound size={16}/>}
           </button>
         </div>
       </div>
       <main className={'content' + (page === 'review' ? ' is-review-page' : '')}>
-        <header className="page-heading"><h1>{activePage[1]}</h1>{activePage[3] && <p>{activePage[3]}</p>}</header>
         {user === null ? <Card className="panel account-welcome"><h2>登录后开始协作</h2><p>你的选题、修改意见和操作记录会自动保留姓名与账号，手机与电脑端同时在线同步。</p><div className="account-welcome-actions"><Button onClick={openAccount}>登录账号</Button>{!standalone && <Button variant="outline" onClick={triggerInstall}><Download size={15}/>下载客户端</Button>}</div></Card>
-        : data ? (page==='studio' ? <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
-          stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={key => { location.hash = '#studio/' + selectedStudio.id + '/' + key }}
-          editProject={editProject} editStage={editStudioStage} request={request} save={save} newProject={() => editProject()}/>
-        : page==='topics' ? <TopicLibrary members={data.members} refreshAuth={refresh}/>
-        : page==='review' ? <ReviewWorkspace projects={data.projects} stages={data.stages} members={data.members} refreshAuth={refresh} onUpdated={updateData} save={save} request={request} newProject={() => editProject()} editStage={editStage} onContextChange={setReviewContext} initialTarget={reviewTarget} onTargetConsumed={() => setReviewTarget(null)}/>
-        : page==='cover' ? <CoverWorkspace projects={data.projects} refreshAuth={refresh}
-          workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
-          onProjectChange={id => selectProject(id, 'cover')} onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
-        : page==='skills' ? <SkillLibrary refreshAuth={refresh}/>
-        : page==='analytics' ? <Analytics/>
-        : page==='expenses' ? <ExpensesWorkspace members={data.members} refreshAuth={refresh}/>
-        : page==='attendance' ? <AttendanceWorkspace members={data.members} refreshAuth={refresh}/> : <>
-          <div className="toolbar">
-            <div className="select-box month-select"><CalendarDays size={17}/><select aria-label="月度筛选" value={month || ''} onChange={event => setMonth(event.target.value)}><option value="">全部月度</option>{months.map(item => <option key={item} value={item}>{monthLabel(item)}</option>)}</select><ChevronDown size={15}/></div>
-            <div className="filter-divider"/>
-            <label className="select-box"><Users size={15}/><select aria-label="负责人筛选" value={filters.owner} onChange={event => filter('owner',event.target.value)}><OwnerOptions members={data.members} empty="全部负责人"/><option value="unassigned">待分配</option></select><ChevronDown size={14}/></label>
-            <label className="select-box hide-icon-mobile"><LayoutGrid size={15}/><select aria-label="类型筛选" value={filters.type} onChange={event => filter('type',event.target.value)}><option value="">全部类型</option>{options(categories)}</select><ChevronDown size={14}/></label>
-            <label className="select-box hide-icon-mobile"><ListFilter size={15}/><select aria-label="项目状态筛选" value={filters.status} onChange={event => filter('status',event.target.value)}><option value="">全部状态</option>{options(projectStates)}</select><ChevronDown size={14}/></label>
-            {filteredBy && <Button variant="ghost" size="icon-sm" className="icon-button clear-button" aria-label="清空筛选" onClick={() => setFilters(emptyFilters)}><X size={17}/></Button>}
-            <label className="search"><Search size={17}/><input ref={search} aria-label="搜索项目" placeholder="搜索项目…" value={filters.query} onChange={event => filter('query',event.target.value)}/><kbd>⌘ K</kbd></label>
-          </div>
-          {page === 'overview' && <>
-            <div className="stats">
-              <Stat title="项目总数" icon={FolderKanban} number={filtered.length} detail={month ? monthLabel(month) : '全部月度'}/>
-              <Stat title="已排期" icon={CalendarDays} number={planned} detail="排期已确认"/>
-              <Stat title="待确认排期" icon={ListFilter} number={needsPlan} detail="未排期及暂定"/>
-              <Stat title="已完成" icon={CircleCheck} number={finished} detail="项目已完成"/>
-            </div>
-            <div className="charts">
-              <TypeChart projects={filtered} selection={filters.type} onFilter={value => filter('type',value)}/>
-              <OwnerChart projects={filtered} members={data.members} selection={filters.owner} onFilter={value => filter('owner',value)}/>
-            </div>
-            <ProjectTable projects={filtered} owner={owner} edit={editProject}/>
-          </>}
-          {page === 'timeline' && <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>}
-          {page === 'tasks' && <Tasks data={data} projects={filtered} owner={owner} edit={editStage} startNew={editStage}/>}
-        </>) : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
+        : data ? <>
+          <WorkspacePage active={page === 'review' && !standaloneReview}>
+            <ReviewWorkspace projects={data.projects} stages={data.stages} members={data.members} refreshAuth={refresh} onUpdated={updateData} save={save} request={request} newProject={() => editProject()} editStage={editStage} onContextChange={setReviewContext} initialTarget={reviewTarget} onTargetConsumed={() => setReviewTarget(null)} refreshProblem={problem}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'studio'}>
+            <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
+              stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={selectStudioStep}
+              editProject={editProject} request={request} save={save} newProject={() => editProject()}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'topics'}>
+            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} onProjectChange={id => selectProject(id, 'topics')} project={data.projects.find(item => item.id === reviewStageId)} members={data.members} refreshAuth={refresh}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'cover'}>
+            <CoverWorkspace projects={data.projects} refreshAuth={refresh}
+              workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
+              onProjectChange={id => selectProject(id, 'cover')} onCopyDraft={(id, output) => save('workflow.copyDraft', id, output)}
+              onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'skills'}>
+            <SkillLibrary refreshAuth={refresh}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'analytics'}>
+            <Analytics projects={data.projects} stages={data.stages} save={save}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'expenses'}>
+            <ExpensesWorkspace members={data.members} refreshAuth={refresh}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'attendance'}>
+            <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
+          </WorkspacePage>
+          {['overview', 'timeline', 'tasks'].includes(page) &&
+            <div className="toolbar">
+              <div className="select-box month-select"><CalendarDays size={17}/><select aria-label="月度筛选" value={month || ''} onChange={event => setMonth(event.target.value)}><option value="">全部月度</option>{months.map(item => <option key={item} value={item}>{monthLabel(item)}</option>)}</select><ChevronDown size={15}/></div>
+              <div className="filter-divider"/>
+              <label className="select-box"><Users size={15}/><select aria-label="负责人筛选" value={filters.owner} onChange={event => filter('owner',event.target.value)}><OwnerOptions members={data.members} empty="全部负责人"/><option value="unassigned">待分配</option></select><ChevronDown size={14}/></label>
+              <label className="select-box hide-icon-mobile"><LayoutGrid size={15}/><select aria-label="类型筛选" value={filters.type} onChange={event => filter('type',event.target.value)}><option value="">全部类型</option>{options(categories)}</select><ChevronDown size={14}/></label>
+              <label className="select-box hide-icon-mobile"><ListFilter size={15}/><select aria-label="项目状态筛选" value={filters.status} onChange={event => filter('status',event.target.value)}><option value="">全部状态</option>{options(projectStates)}</select><ChevronDown size={14}/></label>
+              {filteredBy && <Button variant="ghost" size="icon-sm" className="icon-button clear-button" aria-label="清空筛选" onClick={() => setFilters(emptyFilters)}><X size={17}/></Button>}
+              <label className="search"><Search size={17}/><input ref={search} aria-label="搜索项目" placeholder="搜索项目…" value={filters.query} onChange={event => filter('query',event.target.value)}/><kbd>⌘ K</kbd></label>
+            </div>}
+          <WorkspacePage active={page === 'overview'}>
+            <>
+              <div className="stats">
+                <Stat title="项目总数" icon={FolderKanban} number={filtered.length} detail={month ? monthLabel(month) : '全部月度'}/>
+                <Stat title="已排期" icon={CalendarDays} number={planned} detail="排期已确认"/>
+                <Stat title="待确认排期" icon={ListFilter} number={needsPlan} detail="未排期及暂定"/>
+                <Stat title="已完成" icon={CircleCheck} number={finished} detail="项目已完成"/>
+              </div>
+              <div className="charts">
+                <TypeChart projects={filtered} selection={filters.type} onFilter={value => filter('type',value)}/>
+                <OwnerChart projects={filtered} members={data.members} selection={filters.owner} onFilter={value => filter('owner',value)}/>
+              </div>
+              <ProjectTable projects={filtered} owner={owner} edit={editProject}/>
+            </>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'timeline'}>
+            <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>
+          </WorkspacePage>
+          <WorkspacePage active={page === 'tasks'}>
+            <Tasks onUploaded={updateData} data={data} projects={filtered} owner={owner} edit={editStage} startNew={editStage}/>
+          </WorkspacePage>
+        </> : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
       </main>
     </div>
     <div className={'mobile-sheet-backdrop' + (mobileNavOpen ? ' is-open' : '')} aria-hidden={!mobileNavOpen} onClick={() => setMobileNavOpen(false)}/>
@@ -618,7 +813,7 @@ function App() {
       </div>
       <div className="mobile-sheet-grid">
         {pages.map(([key, label, Icon]) => (
-          <a key={key} href={navHref(key)} onClick={() => setMobileNavOpen(false)}
+          <a key={key} href={navHref(key)} aria-busy={opening === key || undefined}
             className={'mobile-app-tile' + (page === key ? ' active' : '')}>
             <span className="mobile-app-tile-icon">
               <Icon size={20}/>
@@ -642,7 +837,7 @@ function App() {
       {mobilePrimaryTabs.map(([key, label, Icon]) => (
         <a key={key} href={navHref(key)} aria-current={page === key ? 'page' : undefined}
           className={'mobile-tab' + (page === key ? ' active' : '')}
-          onClick={() => setMobileNavOpen(false)}>
+          aria-busy={opening === key || undefined}>
           <span className="mobile-tab-icon">
             <Icon size={20}/>
             {key === 'review' && pendingReviewCount > 0 && <em className="mobile-tab-badge">{pendingReviewCount}</em>}
@@ -657,7 +852,7 @@ function App() {
       </button>
     </nav>
     {editor && <Editor editor={editor} data={data} close={() => setEditor(null)} save={save} onUploaded={setData}/>}
-    {user && <AgentDock open={agentOpen} width={agentWidth} onResize={changeAgentWidth} onClose={() => setAgentOpen(false)} context={agentContext} request={request} onDataChanged={refresh}/>}
+    {user && <AgentDock topicPanel={page === 'topics' ? topicPanel : null} open={agentOpen} width={agentWidth} onResize={changeAgentWidth} onClose={() => setAgentOpen(false)} context={agentContext} request={request} onDataChanged={refresh}/>}
     <Dialog.Root open={installOpen} onOpenChange={setInstallOpen}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay"/>
@@ -695,12 +890,13 @@ function App() {
         <Button size="sm" onClick={() => {
           setReviewTarget({ projectId: reviewAlert.projectId, stageId: reviewAlert.stageId, videoId: reviewAlert.videoId })
           setReviewAlert(null)
-          location.hash = '#review'
+          navigate('review')
         }}>立即去审片</Button>
       </div>
     </div>}
     {toast && <div className={'toast'+(toast.danger ? ' alert':'')} role="status">{toast.danger ? <X size={17}/> : <Check size={17}/>} {toast.message}</div>}
   </div>
+  return <>{workspace}{standaloneReview}</>
 }
 
 createRoot(document.querySelector('#root')).render(<AccountProvider><App/></AccountProvider>)

@@ -9,6 +9,7 @@ import { del, get, put } from '@vercel/blob'
 import { generateImage } from 'ai'
 import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { completeWorkbenchText, resolveGeminiFallback } from './content-sources.mjs'
+import { coverCreative } from './cover-creative.mjs'
 import { renderCoverWithLibtv } from './libtv.mjs'
 import { isOssEnabled, ossDelete, ossGet, ossHead, ossPut } from './oss.mjs'
 
@@ -122,22 +123,19 @@ export async function cleanupExpiredCoverHistory(now = Date.now()) {
   return queueHistoryWrite(async () => {
     const { data, etag } = await readJson(coverHistoryFile, emptyHistory, true)
     const items = Array.isArray(data.items) ? data.items : []
-    const kept = []
-    const toDelete = []
-    for (const item of items) {
-      const exp = !item.isFinal && item.expiresAt ? Date.parse(item.expiresAt) : NaN
-      if (Number.isFinite(exp) && exp <= now) {
-        toDelete.push(item)
-      } else {
-        kept.push(item)
-      }
-    }
+    const expired = item => !item.isFinal && item.expiresAt && Date.parse(item.expiresAt) <= now
+    if (!items.some(expired)) return { cleanedCount: 0 }
+    // A project can adopt a draft independently of the document's final cover.
+    const { data: workbench } = await readJson(storagePrefix + 'workbench.json', () => ({ projects: [] }))
+    const inUse = new Set(workbench.projects.map(project => project.workflow?.artifacts?.coverImageUrl).filter(Boolean))
+    const toDelete = items.filter(item => expired(item) && !inUse.has(item.imageUrl))
     if (!toDelete.length) return { cleanedCount: 0 }
+    const removed = new Set(toDelete)
+    await writeJson(coverHistoryFile, { items: items.filter(item => !removed.has(item)) }, etag)
     await Promise.all(toDelete.flatMap(item => [
       removeCoverImageUrl(item.imageUrl),
       ...Object.values(item.variants || {}).map(v => removeCoverImageUrl(v?.imageUrl)),
     ]))
-    await writeJson(coverHistoryFile, { items: kept }, etag)
     return { cleanedCount: toDelete.length }
   })
 }
@@ -156,7 +154,9 @@ export async function finalizeCover({ id, docKey }) {
     const items = Array.isArray(data.items) ? data.items : []
     const target = items.find(item => item.id === id)
     if (!target) fail('找不到这条封面记录', 404)
-    const groupKey = docKey || target.docKey
+    const groupKey = target.docKey
+    if (docKey && docKey !== groupKey) fail('封面与当前文档不匹配，请刷新后重试', 409)
+    if (!target.imageUrl) fail('请选择带有图片的封面版本')
     const now = Date.now()
     const finalizedAt = new Date(now).toISOString()
     const expiresAt = new Date(now + coverCleanupMs()).toISOString()
@@ -181,18 +181,21 @@ export async function adaptHorizontalCovers({ id, docKey }, actorId = '') {
   const { data } = await readJson(coverHistoryFile, emptyHistory)
   const target = (data.items || []).find(item => item.id === id)
   if (!target || !target.imageUrl) fail('请先选择已生成封面的记录', 404)
+  if (docKey && docKey !== target.docKey) fail('封面与当前文档不匹配，请刷新后重试', 409)
+  if (!target.isFinal) fail('请先选定最终封面', 409)
   const sourceImage = await readPublishedCoverImage(target.imageUrl)
   const ratios = ['16:9', '4:3']
-  const variants = { ...(target.variants || {}) }
-  for (const ratio of ratios) {
-    const prompt = [
-      `基于输入的竖版 3:4 最终定稿封面，延展生成同系列 ${ratio} 横版短视频封面（严格遵循黄白封面 Skill 横版延展规范）。`,
-      `保持完全一致的人物身份、表情气质、核心视觉物、色彩风格（${target.style || '原风格'}）与高字型粗壮主标题「${target.coverTitle || ''}」` + (target.subtitle ? `及副标题「${target.subtitle}」` : '') + '。',
-      '不要简单拉伸或裁切原图！重新构图适配横版画幅：将画面空间自然横向展开（左右分栏或主体居右/居左、高字型大标题居另一侧或压顶），保持移动端缩略图一眼可读，不新增无关元素、水印、假 logo 或小字。',
-    ].join('\n')
-    const rendered = await renderCover(prompt, sourceImage, actorId, { ratio, refLabel: '定稿竖版母版' })
-    const imageUrl = await publishImage(rendered.imageDataUrl)
-    if (imageUrl) {
+  const variants = {}
+  try {
+    for (const ratio of ratios) {
+      const prompt = [
+        `基于输入的竖版 3:4 最终定稿封面，延展生成同系列 ${ratio} 横版短视频封面（严格遵循黄白封面 Skill 横版延展规范）。`,
+        `保持完全一致的人物身份、表情气质、核心视觉物、色彩风格（${target.style || '原风格'}）与高字型粗壮主标题「${target.coverTitle || ''}」` + (target.subtitle ? `及副标题「${target.subtitle}」` : '') + '。',
+        '不要简单拉伸或裁切原图！重新构图适配横版画幅：将画面空间自然横向展开（左右分栏或主体居右/居左、高字型大标题居另一侧或压顶），保持移动端缩略图一眼可读，不新增无关元素、水印、假 logo 或小字。',
+      ].join('\n')
+      const rendered = await renderCover(prompt, sourceImage, actorId, { ratio, refLabel: '定稿竖版母版' })
+      const imageUrl = await publishImage(rendered.imageDataUrl)
+      if (!imageUrl) fail(`生图服务未返回有效的 ${ratio} 封面，原有版本已保留`, 502)
       variants[ratio] = {
         imageUrl,
         canvasUrl: rendered.canvasUrl || '',
@@ -200,17 +203,20 @@ export async function adaptHorizontalCovers({ id, docKey }, actorId = '') {
         createdAt: new Date().toISOString(),
       }
     }
+    return await queueHistoryWrite(async () => {
+      const { data: latest, etag } = await readJson(coverHistoryFile, emptyHistory, true)
+      const items = Array.isArray(latest.items) ? latest.items : []
+      const item = items.find(entry => entry.id === id)
+      if (!item) fail('找不到这条封面记录', 404)
+      if (!item.isFinal || item.imageUrl !== target.imageUrl) fail('最终封面已变更，请刷新后重试', 409)
+      item.variants = { ...item.variants, ...variants }
+      await writeJson(coverHistoryFile, { items }, etag)
+      return { item, items: items.filter(entry => entry.docKey === item.docKey) }
+    })
+  } catch (error) {
+    await Promise.all(Object.values(variants).map(v => removeCoverImageUrl(v.imageUrl)))
+    throw error
   }
-  const groupKey = docKey || target.docKey
-  return queueHistoryWrite(async () => {
-    const { data: latest, etag } = await readJson(coverHistoryFile, emptyHistory, true)
-    const items = Array.isArray(latest.items) ? latest.items : []
-    const item = items.find(entry => entry.id === id)
-    if (!item) fail('找不到这条封面记录', 404)
-    item.variants = variants
-    await writeJson(coverHistoryFile, { items }, etag)
-    return { item, items: items.filter(entry => entry.docKey === groupKey) }
-  })
 }
 
 function decodeImage(data, maximum) {
@@ -428,7 +434,7 @@ async function renderCoverWithGemini(prompt, face, actorId, ratio = '3:4') {
 async function renderCover(prompt, face, actorId = '', { ratio = '3:4', refLabel = '人物参考' } = {}) {
   const { WORKBENCH_AI_IMAGE_MODEL: model, WORKBENCH_AI_BASE_URL: base, WORKBENCH_AI_API_KEY: key,
     WORKBENCH_AI_IMAGE_SIZE: size = '1152x1536' } = process.env
-  const ratioSize = ratio === '16:9' ? '1536x1024' : ratio === '4:3' ? '1536x1024' : size
+  const ratioSize = ratio === '16:9' ? '1536x864' : ratio === '4:3' ? '1536x1152' : size
   if (model) {
     if (!base || !key) fail('请联系管理员检查生图服务配置', 503)
     const headers = { Authorization: 'Bearer ' + key }
@@ -480,15 +486,16 @@ async function renderCover(prompt, face, actorId = '', { ratio = '3:4', refLabel
 
 export async function generateCover(input, actorId = '', actor = null) {
   const script = value(input?.script, 10001)
-  const focus = value(input?.creative?.firstSight || input?.focus, 240)
-  const highlight = value(input?.creative?.highlight, 240)
-  const idea = value(input?.creative?.idea, 240)
-  const creative = { firstSight: focus, highlight, idea }
-  const direction = value(input?.direction, 600)
+  const { creative, direction, issue } = coverCreative({
+    firstSight: input?.creative?.firstSight ?? input?.focus,
+    highlight: input?.creative?.highlight,
+    idea: input?.creative?.idea,
+  }, input?.directions)
   const docKey = normalizeDocKey(input?.docUrl, input?.projectId)
   const docTitle = value(input?.docTitle, 180)
   if (script.length < 20 || script.length > 10000) fail('请输入 20 到 10000 字的脚本或文案')
 
+  if (issue) fail(issue)
   const face = await readFace(input)
   let brief
   try { brief = await generateBrief(script, creative, direction, actorId) }
@@ -544,9 +551,61 @@ export async function generateCover(input, actorId = '', actor = null) {
     const existingFinal = items.find(i => i.docKey === docKey && i.isFinal)
     if (existingFinal) record.expiresAt = new Date(Date.now() + coverCleanupMs()).toISOString()
     items.unshift(record)
-    await writeJson(coverHistoryFile, { items: items.slice(0, 200) }, etag)
+    // Keep final covers and pending cleanup records beyond the recent history window.
+    await writeJson(coverHistoryFile, { items: items.filter((item, index) => index < 200 || item.isFinal || item.expiresAt) }, etag)
   })
   return record
+}
+
+// A lost HTTP response can be replayed with the same job ID, never a new model call.
+export async function saveCodexCover(input, actor) {
+  const { jobId, ratio, image, actorId } = input
+  if (actorId !== actor.id) fail('当前账号已改变，请切回原账号保存', 409)
+  if (!/^[a-f0-9]{32}$/.test(jobId) || !['3:4', '16:9', '4:3'].includes(ratio)) fail('封面任务信息无效')
+  const decoded = decodeImage(image, sizeLimit)
+  const bytes = decoded?.bytes
+  const png = decoded?.extension === 'png' && bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' && bytes.subarray(-8).toString('hex') === '49454e44ae426082'
+  const jpeg = decoded?.extension === 'jpeg' && bytes.subarray(0, 3).toString('hex') === 'ffd8ff' && bytes.subarray(-2).toString('hex') === 'ffd9'
+  if (!png && !jpeg) fail('未收到完整的封面图，已保留原版本', 422)
+  return queueHistoryWrite(async () => {
+    const { data, etag } = await readJson(coverHistoryFile, emptyHistory, true)
+    const items = data.items
+    const variant = ratio !== '3:4'
+    const prior = items.find(item => {
+      const entry = variant ? item.variants?.[ratio] : item
+      return entry?.jobId === jobId && entry.createdBy.id === actor.id
+    })
+    if (prior) return prior
+    const target = variant && items.find(item => item.id === input.id)
+    if (variant && (!target?.isFinal || target.imageUrl !== input.sourceUrl)) fail('定稿已变更，横版未覆盖原图', 409)
+    const imageUrl = await publishImage(image)
+    const entry = {
+      imageUrl, jobId, engine: 'Codex CLI · 内置生图', createdAt: new Date().toISOString(),
+      createdBy: { id: actor.id, name: actor.name },
+    }
+    try {
+      if (variant) {
+        target.variants = { ...target.variants, [ratio]: entry }
+        await writeJson(coverHistoryFile, { items }, etag)
+        return target
+      }
+      const projectId = value(input.projectId, 72)
+      const docKey = normalizeDocKey(value(input.docUrl, 2048), projectId)
+      const record = {
+        ...entry, id: randomUUID(), projectId, docKey, docTitle: value(input.docTitle, 180),
+        coverTitle: value(input.coverTitle, 120), subtitle: '', style: '黄白封面', skill: '黄白封面 Skill',
+        titles: Array.isArray(input.titles) ? input.titles.slice(0, 6).map(t => value(t, 120)).filter(Boolean) : [],
+        post: value(input.post, 4500), isFinal: false, finalizedAt: '', variants: {},
+        expiresAt: items.some(i => i.docKey === docKey && i.isFinal) ? new Date(Date.now() + coverCleanupMs()).toISOString() : '',
+      }
+      items.unshift(record)
+      await writeJson(coverHistoryFile, { items: items.filter((item, index) => index < 200 || item.isFinal || item.expiresAt) }, etag)
+      return record
+    } catch (error) {
+      await removeCoverImageUrl(imageUrl)
+      throw error
+    }
+  })
 }
 
 export async function sendCoverImage(response,id,method) {

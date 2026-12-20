@@ -1,9 +1,11 @@
+import { FileDrop, fileDrop, singleFile } from './FileDrop.jsx'
 import { Button } from './components/ui/button.jsx'
 import React, { useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { ArrowUpRight, Check, X } from 'lucide-react'
+import { ArrowUpRight, Check, Trash2, X } from 'lucide-react'
 import { VideoUpload } from './VideoReview.jsx'
-import { linkedStepKey } from './studio-model.js'
+import { acceptMaterials, materialKind, readMaterial } from './project-material.js'
+import { linkedStepKey, stageReviewLocks } from './studio-model.js'
 import { categories, kinds, platforms, projectStates, release, stageStates, reviewKinds } from './model.js'
 
 export const options = values => values.map(value => <option key={value} value={value}>{value}</option>)
@@ -39,10 +41,26 @@ export function Editor({ editor, data, close, save, onUploaded }) {
     ...(editor.record?.kind === release ? { start: '', end: project.end, endPeriod: project.endPeriod || 'pm' } : {}),
   })
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [pending, setPending] = useState('')
+  const busy = Boolean(pending)
   const [uploading,setUploading] = useState(false)
+  async function attachMaterial(file) {
+    if (form.materialText && !confirm('用文件正文替换当前项目资料？')) return
+    setUploading(true)
+    setError('')
+    try {
+      const materialText = await readMaterial(file)
+      setForm(current => ({ ...current, materialName: file.name, materialText,
+        materialType: materialKind(file.name, materialText) }))
+    } catch (failure) {
+      setError(failure.message)
+    } finally { setUploading(false) }
+  }
+  const pickMaterial = singleFile(attachMaterial, setError)
   const videoStage = !editingProject && editor.record && data.stages.find(stage=>stage.id===editor.record.id)
-  const managedStatus = !editingProject && (project.workflow?.steps?.[linkedStepKey(form.kind)] || videoStage?.videos?.some(video => video.review))
+  const { kindLocked, statusLocked } = stageReviewLocks(videoStage)
+  const stepKey = linkedStepKey(form.kind)
+  const managedStatus = !editingProject && (statusLocked || (project.workflow?.steps?.[stepKey] && !['topic','publish'].includes(stepKey)))
   const set = (key, value) => setForm(current => ({ ...current, [key]: value }))
   const input = (key, props) => <input {...props} name={key} value={form[key]} onChange={event => set(key, event.target.value)}/>
   const select = (key, children) => <select value={form[key]} onChange={event => set(key, event.target.value)}>{children}</select>
@@ -61,11 +79,25 @@ export function Editor({ editor, data, close, save, onUploaded }) {
   const availableKinds = kinds.slice(0, -1)
   const effectiveStart = project?.start || ''
   const effectiveEnd = project?.end || ''
+  async function deleteProject() {
+    const { id, name } = editor.record
+    if (!confirm(`确定删除「${name}」？\n项目、排期、任务和审片记录将从团队工作台移除。外部文档不受影响，审片文件仍按原期限清理。`)) return
+    setPending('delete')
+    setError('')
+    try {
+      await save('project.delete', id, { name })
+      close()
+    } catch (failure) {
+      setError(failure.message)
+    } finally {
+      setPending('')
+    }
+  }
   const submit = async event => {
     event.preventDefault()
     if (uploading) return
     const fields = Object.fromEntries(new FormData(event.currentTarget))
-    setBusy(true)
+    setPending('save')
     setError('')
     try {
       const edited = { ...form, ...fields }
@@ -81,7 +113,7 @@ export function Editor({ editor, data, close, save, onUploaded }) {
     } catch (failure) {
       setError(failure.message)
     } finally {
-      setBusy(false)
+      setPending('')
     }
   }
   return <Dialog.Root open onOpenChange={open => { if (!open && !busy && !uploading) close() }}>
@@ -110,17 +142,34 @@ export function Editor({ editor, data, close, save, onUploaded }) {
                 {form.platforms.includes(platform) && <Check size={13}/>} {platform}
               </label>)}
             </div></fieldset>}
-            {showField('link') && <label className="span-2">项目文档链接{input('link', {type:'url', placeholder:'https://'})}</label>}
+            {showField('link') && <label className="span-2">项目文档链接{input('link', {type:'url', placeholder:'粘贴飞书链接，选题和脚本共用这份文档'})}</label>}
+            {!editor.record && <details className="span-2 studio-extra" {...fileDrop(pickMaterial, busy || uploading)}><summary>补充项目资料（可拖入文件）</summary>
+              <div className="studio-extra-body"><label>项目资料
+                <select value={form.materialType || 'auto'} onChange={event => set('materialType', event.target.value)}>
+                  <option value="auto">自动识别</option>
+                  <option value="brief">品牌 brief</option>
+                  <option value="script">视频脚本</option>
+                </select>
+              </label>
+              <FileDrop label={form.materialName ? '更换项目资料' : '上传项目资料'} hint="点击或拖入 DOCX、TXT、MD、SRT" accept={acceptMaterials}
+                disabled={busy || uploading} onFiles={pickMaterial}/>
+              <label className="span-2">{uploading ? '正在读取…' : form.materialName || '资料正文'}
+                <textarea rows="3" maxLength={36000} value={form.materialText || ''} onChange={event => set('materialText', event.target.value)}
+                  placeholder="粘贴 brief 或脚本，也可直接使用上方飞书链接"/>
+                <small>保存后自动匹配选题或准备封面与文案。优先使用正文，其次读取飞书。</small>
+              </label></div>
+            </details>}
             {showField('note') && <label className="span-2">备注<textarea rows="3" value={form.note} onChange={event => set('note', event.target.value)} placeholder="补充项目要求或待确认事项"/></label>}
           </> : <>
             <label className="span-2">阶段名称{input('name', {placeholder: form.kind})}</label>
             {isRelease ? <div className="release-hint span-2">发布日期与项目结束日期联动。</div> : <label>阶段类型
-              <select value={availableKinds.includes(form.kind) ? form.kind : '自定义'} onChange={event => set('kind', event.target.value)}>
-                {options([...availableKinds, '自定义'])}
-              </select>
+              {kindLocked ? <input name="kind" value={videoStage.kind} readOnly title="已有审片视频或保留审核结果，不能更换类型"/>
+                : <select value={availableKinds.includes(form.kind) ? form.kind : '自定义'} onChange={event => set('kind', event.target.value)}>
+                    {options([...availableKinds, '自定义'])}
+                  </select>}
             </label>}
-            {!isRelease && !availableKinds.includes(form.kind) && <label>自定义类型{input('kind', {required:true})}</label>}
-            <label>阶段状态{managedStatus ? <input value={form.status} readOnly title="由项目协作或视频审核更新"/> : select('status', options(stageStates))}</label>
+            {!isRelease && !kindLocked && !availableKinds.includes(form.kind) && <label>自定义类型{input('kind', {required:true})}</label>}
+            <label>阶段状态{managedStatus ? <input value={videoStage?.status || form.status} readOnly title="由项目协作或视频审核更新"/> : select('status', options(stageStates))}</label>
             <label>执行人{select('ownerId', <OwnerOptions members={data.members} empty="沿用项目负责人"/>)}</label>
             {isRelease ? dateField('end','发布日期', { min:effectiveStart || undefined }) : <>
               {dateField('start','开始日期')}
@@ -133,8 +182,12 @@ export function Editor({ editor, data, close, save, onUploaded }) {
           </>}
           {error && <p role="alert" className="form-error span-2">{error}</p>}
           <div className="form-actions span-2">
+            {editingProject && !field && editor.record?.canDelete &&
+              <Button type="button" className="mr-auto text-destructive" variant="ghost" onClick={deleteProject} disabled={busy||uploading}>
+                <Trash2 size={15}/>{pending === 'delete' ? '删除中…' : '删除项目'}
+              </Button>}
             <Button type="button" variant="outline" onClick={close} disabled={busy||uploading}>取消</Button>
-            <Button disabled={busy||uploading}>{busy ? '保存中…' : '保存'}</Button>
+            <Button disabled={busy||uploading}>{pending === 'save' ? '保存中…' : '保存'}</Button>
           </div>
         </form>
         {videoStage && (reviewKinds.includes(videoStage.kind) || videoStage.videos?.length>0) &&

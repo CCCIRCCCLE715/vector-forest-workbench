@@ -1,12 +1,18 @@
+import { pageResult } from './page-data.js'
+import { hasFiles } from './FileDrop.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { copyPlainText } from './clipboard.js'
+import { usePageState } from './Account.jsx'
+import { watchRefresh } from './background-refresh.js'
+import { DropdownMenu } from 'radix-ui'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  ArrowUpRight, Blocks, Check, Clock, Copy, Download, FileCode2,
-  FolderUp, GitBranch, Plus, RefreshCw, Search, Sparkles, Trash2, Upload, X,
+  Copy, Download, MoreHorizontal,
+  FolderUp, GitBranch, Plus, RefreshCw, Search, Trash2, Upload, X,
 } from 'lucide-react'
-import { Card } from './components/ui/card.jsx'
+import { skillSummary, skillUpdateDate } from './skill-summary.js'
 import { Button } from './components/ui/button.jsx'
-import { callNativeCli, hasNativeCliBridge } from './local-cli-bridge.js'
+import { hasNativeCliBridge, runLocalCliChat } from './local-cli-bridge.js'
 import './skills.css'
 
 const IGNORED_PATH = /(^|\/)(\.git|node_modules|__pycache__|\.venv|venv|\.DS_Store|__MACOSX)(\/|$)/
@@ -122,50 +128,22 @@ async function readDroppedEntries(dataTransfer) {
   return collected
 }
 
-function formatDateTime(iso) {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (!Number.isFinite(+date)) return '—'
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(date).replace(/\//g, '-')
-}
-
-function formatBytes(bytes) {
-  const n = Number(bytes || 0)
-  if (!n) return '—'
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function shortRepoLabel(url) {
-  return String(url || '').replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '')
-}
-
 async function generatePurposeViaLocalCli({ name, files, skillMarkdown }) {
   if (!hasNativeCliBridge() || !skillMarkdown || skillMarkdown.trim().length < 20) return ''
-  const system = '你是团队 AI Skill 知识库管理员。请阅读上传的 SKILL.md 与文件列表，用 1—2 句清晰务实的中文概括该 Skill 的核心用途与适用场景（50—140 字）。只输出纯文字说明本身，不要加标题、引号或多余寒暄。'
+  const system = '请用一句简短的中文说明这个 Skill 能完成什么任务。直接从动作写起，建议 12 到 26 字。只输出用途，不重复名称，不列技术参数、文件或链接。'
   const prompt = `Skill 名称：${name}\n包含文件（共 ${files.length} 个）：${files.slice(0, 25).join(', ')}\n\nSKILL.md 内容：\n${skillMarkdown.slice(0, 8000)}`
-  for (const provider of ['codex-cli', 'antigravity-cli']) {
-    try {
-      const res = await callNativeCli({ op: 'chat', provider, system, prompt, model: 'default' }, 45000)
-      const text = String(res?.reply || '').replace(/^["'「『]|["'」』]$/g, '').replace(/\s+/g, ' ').trim()
-      if (text.length >= 12) return text.slice(0, 500)
-    } catch {}
-  }
+  try {
+    const res = await runLocalCliChat({ system, prompt, timeoutMs: 45000 })
+    const text = String(res?.reply || '').replace(/^["'「『]|["'」』]$/g, '').replace(/\s+/g, ' ').trim()
+    if (text.length >= 12) return text.slice(0, 500)
+  } catch {}
   return ''
 }
 
 export default function SkillLibrary({ refreshAuth }) {
-  const [items, setItems] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [records, setItems, refreshOnShow] = usePageState('skills', null)
+  const items = records ?? []
+  const [loading, setLoading] = useState(!records)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
@@ -183,8 +161,10 @@ export default function SkillLibrary({ refreshAuth }) {
   const [submitStatus, setSubmitStatus] = useState('')
   const [formError, setFormError] = useState('')
 
-  const [detailSkill, setDetailSkill] = useState(null)
-  const [copiedDoc, setCopiedDoc] = useState(false)
+  const [copyStatus, setCopyStatus] = useState('')
+  const copyTimer = useRef()
+  const readVersion = useRef(0)
+  useEffect(() => () => clearTimeout(copyTimer.current), [])
   const [deleteTarget, setDeleteTarget] = useState(null)
   const [deleting, setDeleting] = useState(false)
 
@@ -192,33 +172,31 @@ export default function SkillLibrary({ refreshAuth }) {
   const folderInputRef = useRef(null)
 
   async function loadSkills() {
+    const version = ++readVersion.current
     try {
       const res = await fetch('/api/workbench?skills=1')
       const json = await res.json().catch(() => ({}))
+      if (version !== readVersion.current) return
       if (res.status === 401) {
         await refreshAuth?.()
         return
       }
       if (!res.ok) throw new Error(json.error || '暂时无法读取 Skill 列表')
-      setItems(Array.isArray(json.items) ? json.items : [])
+      setItems(pageResult('skills', json))
       setError('')
     } catch (err) {
-      setError(err.message)
+      if (version === readVersion.current) setError(err.message)
     } finally {
-      setLoading(false)
+      if (version === readVersion.current) setLoading(false)
     }
   }
 
   useEffect(() => {
-    const sync = () => { if (!document.hidden) loadSkills() }
-    loadSkills()
-    const timer = setInterval(sync, 12000)
-    addEventListener('focus', sync)
-    document.addEventListener('visibilitychange', sync)
+    refreshOnShow(loadSkills)
+    const stop = watchRefresh(loadSkills, 12000)
     return () => {
-      clearInterval(timer)
-      removeEventListener('focus', sync)
-      document.removeEventListener('visibilitychange', sync)
+      readVersion.current++
+      stop()
     }
   }, [])
 
@@ -228,7 +206,7 @@ export default function SkillLibrary({ refreshAuth }) {
       if (filter === 'builtin' && !skill.builtin) return false
       if (filter === 'custom' && skill.builtin) return false
       if (!q) return true
-      return [skill.name, skill.slug, skill.description, skill.githubUrl, skill.uploadedBy?.name]
+      return [skill.name, skillSummary(skill), skill.description, skill.slug, skill.githubUrl, skill.uploadedBy?.name]
         .filter(Boolean)
         .join(' ')
         .toLowerCase()
@@ -299,9 +277,6 @@ export default function SkillLibrary({ refreshAuth }) {
       if (!res.ok) throw new Error(json.error || '上传 Skill 文件失败')
 
       setStaged({ ...json, label: uploadName })
-      if (modal?.kind === 'create' && !nameInput.trim() && json.detectedName) {
-        setNameInput(json.detectedName)
-      }
     } catch (err) {
       setFormError(err.message)
     } finally {
@@ -318,26 +293,28 @@ export default function SkillLibrary({ refreshAuth }) {
     const useGithub = sourceMode === 'github'
 
     if (useGithub && !githubInput.trim()) {
-      setFormError('请填写 GitHub 仓库地址（例如 https://github.com/huangbai-AI/huangbai-script）')
+      setFormError('请填写 GitHub 仓库地址')
       return
     }
     if (!useGithub && !isUpdate && !staged?.packageToken) {
-      setFormError('请先选择要上传的 Skill 文件夹或 .zip / SKILL.md 文件')
+      setFormError('请先选择文件或文件夹')
       return
     }
     if (!useGithub && isUpdate && !staged?.packageToken && !nameInput.trim() && !descInput.trim() && !refreshAiDesc) {
-      setFormError('请上传新的 Skill 文件，或切换到「读取 GitHub 仓库」进行更新')
+      setFormError('请选择文件或从 GitHub 更新')
       return
     }
 
     setSubmitting(true)
     setFormError('')
     try {
-      const trimmedDesc = isUpdate && refreshAiDesc ? '' : descInput.trim()
+      // Preserving an existing description also preserves its builtin/AI source.
+      const keepDescription = isUpdate && !refreshAiDesc && descInput.trim() === (modal.skill.description || '').trim()
+      const trimmedDesc = keepDescription || (isUpdate && refreshAiDesc) ? '' : descInput.trim()
       let clientAiDescription = ''
 
-      if (!trimmedDesc && !useGithub && staged?.skillMarkdown && hasNativeCliBridge()) {
-        setSubmitStatus('AI 正在读取 Skill 并分析用途…')
+      if (!keepDescription && !trimmedDesc && !useGithub && staged?.skillMarkdown && hasNativeCliBridge()) {
+        setSubmitStatus('正在提取用途…')
         clientAiDescription = await generatePurposeViaLocalCli({
           name: nameInput.trim() || staged.detectedName || 'Skill',
           files: staged.files || [],
@@ -347,9 +324,9 @@ export default function SkillLibrary({ refreshAuth }) {
 
       setSubmitStatus(
         useGithub
-          ? '正在读取 GitHub 仓库并同步更新…'
-          : !trimmedDesc
-            ? 'AI 正在读取 Skill 并保存用途说明…'
+          ? '正在同步…'
+          : !keepDescription && !trimmedDesc
+            ? '正在整理用途…'
             : '正在保存 Skill…'
       )
 
@@ -376,10 +353,17 @@ export default function SkillLibrary({ refreshAuth }) {
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '保存 Skill 失败')
 
+      readVersion.current++
+      setLoading(false)
       if (Array.isArray(json.items)) setItems(json.items)
       else await loadSkills()
       setModal(null)
       setStaged(null)
+      setError('')
+      if (!isUpdate) {
+        setFilter('all')
+        setQuery('')
+      }
     } catch (err) {
       setFormError(err.message)
     } finally {
@@ -400,9 +384,10 @@ export default function SkillLibrary({ refreshAuth }) {
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '删除 Skill 失败')
+      readVersion.current++
+      setLoading(false)
       if (Array.isArray(json.items)) setItems(json.items)
       else setItems(current => current.filter(item => item.id !== deleteTarget.id))
-      if (detailSkill?.id === deleteTarget.id) setDetailSkill(null)
       setDeleteTarget(null)
     } catch (err) {
       setError(err.message)
@@ -415,181 +400,98 @@ export default function SkillLibrary({ refreshAuth }) {
   async function copySkillMarkdown(text) {
     if (!text) return
     try {
-      await navigator.clipboard.writeText(text)
-      setCopiedDoc(true)
-      setTimeout(() => setCopiedDoc(false), 1800)
-    } catch {}
+      await copyPlainText(text)
+      setCopyStatus('已复制 Skill 指令')
+    } catch { setCopyStatus('复制失败，可从菜单下载 Skill 包') }
+    clearTimeout(copyTimer.current)
+    copyTimer.current = setTimeout(() => setCopyStatus(''), 3000)
   }
 
-  const builtinCount = items.filter(item => item.builtin).length
-  const customCount = items.length - builtinCount
+  const filters = [['all', '全部'], ['builtin', '团队内置'], ['custom', '成员上传']]
 
   return (
     <div className="skills-workspace">
-      <Card className="panel skills-toolbar-card">
-        <div className="skills-toolbar-left">
-          <label className="skills-search">
-            <Search size={16}/>
-            <input
-              aria-label="搜索 Skill"
-              placeholder="搜索 Skill 名称、标识或用途说明…"
-              value={query}
-              onChange={event => setQuery(event.target.value)}
-            />
-            {query && (
-              <button type="button" className="icon-button small" aria-label="清空搜索" onClick={() => setQuery('')}>
-                <X size={14}/>
-              </button>
-            )}
-          </label>
-          <div className="skills-filter-tabs" role="tablist" aria-label="Skill 分类筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'all'}
-              className={'skills-filter-tab' + (filter === 'all' ? ' is-active' : '')}
-              onClick={() => setFilter('all')}
-            >
-              全部 ({items.length})
+      <div className="skills-toolbar">
+        <div className="skills-filters" role="group" aria-label="Skill 来源">
+          {filters.map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>
+              {label}{value === 'all' && !loading && <span>{items.length}</span>}
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'builtin'}
-              className={'skills-filter-tab' + (filter === 'builtin' ? ' is-active' : '')}
-              onClick={() => setFilter('builtin')}
-            >
-              团队内置 ({builtinCount})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'custom'}
-              className={'skills-filter-tab' + (filter === 'custom' ? ' is-active' : '')}
-              onClick={() => setFilter('custom')}
-            >
-              成员上传 ({customCount})
-            </button>
-          </div>
-        </div>
-        <div className="skills-toolbar-right">
-          <Button onClick={openCreateModal}>
-            <Plus size={16}/>上传 Skill
-          </Button>
-        </div>
-      </Card>
-
-      {error && (
-        <div className="skills-error-banner" role="alert">
-          <span>{error}</span>
-          <Button size="xs" variant="outline" onClick={loadSkills}>重试</Button>
-        </div>
-      )}
-
-      {loading ? (
-        <Card className="panel empty">正在读取团队 Skill…</Card>
-      ) : filteredItems.length === 0 ? (
-        <Card className="panel empty">
-          <Blocks size={26}/>
-          <p>{items.length === 0 ? '还没有上传任何 Skill，点击右上角「上传 Skill」添加第一个团队技能。' : '当前筛选下没有匹配的 Skill'}</p>
-        </Card>
-      ) : (
-        <div className="skills-list">
-          {filteredItems.map(skill => (
-            <Card className="panel skill-card" key={skill.id}>
-              <div className="skill-card-main">
-                <div className="skill-card-head">
-                  <span className="skill-card-icon" aria-hidden="true"><Blocks size={16}/></span>
-                  <h2 className="skill-card-title">{skill.name}</h2>
-                  <code className="skill-slug-chip">{skill.slug}</code>
-                  {skill.builtin && <span className="skill-tag is-builtin">团队内置</span>}
-                  {skill.descriptionSource === 'ai' && (
-                    <span className="skill-tag is-ai"><Sparkles size={11}/>AI 自动解析</span>
-                  )}
-                </div>
-
-                <p className="skill-description">{skill.description || '暂无用途说明'}</p>
-
-                <div className="skill-meta-row">
-                  <span className="skill-meta-item">
-                    <Clock size={13}/>
-                    <span>上传时间：<strong>{formatDateTime(skill.createdAt)}</strong></span>
-                  </span>
-                  <span className="skill-meta-item">
-                    <RefreshCw size={12.5}/>
-                    <span>更新时间：<strong>{formatDateTime(skill.updatedAt)}</strong></span>
-                  </span>
-                  <span className="skill-meta-item">
-                    <FileCode2 size={13}/>
-                    <span>{skill.fileCount || 1} 个文件 · {formatBytes(skill.packageSize)}</span>
-                  </span>
-                  {skill.githubUrl && (
-                    <a
-                      className="skill-repo-link"
-                      href={skill.githubUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      title={skill.githubUrl}
-                    >
-                      <GitBranch size={13}/>
-                      <span>{shortRepoLabel(skill.githubUrl)}{skill.githubCommit ? ` @${skill.githubCommit}` : ''}</span>
-                      <ArrowUpRight size={12}/>
-                    </a>
-                  )}
-                  <span className="skill-sub-links">
-                    <button type="button" className="skill-text-action" onClick={() => setDetailSkill(skill)}>
-                      查看详情
-                    </button>
-                    <a
-                      className="skill-text-action"
-                      href={`/api/workbench?skillDownload=${encodeURIComponent(skill.id)}`}
-                      download={`${skill.slug || 'skill'}.zip`}
-                    >
-                      <Download size={12.5}/>下载包
-                    </a>
-                  </span>
-                </div>
-              </div>
-
-              <div className="skill-card-actions">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => openUpdateModal(skill)}
-                  aria-label={`更新「${skill.name}」`}
-                >
-                  <RefreshCw size={14}/>更新
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="skill-delete-btn"
-                  onClick={() => setDeleteTarget(skill)}
-                  aria-label={`删除「${skill.name}」`}
-                >
-                  <Trash2 size={14}/>删除
-                </Button>
-              </div>
-            </Card>
           ))}
         </div>
-      )}
+        <div className="skills-search">
+          <Search size={16} aria-hidden="true"/>
+          <input aria-label="搜索 Skill" placeholder="搜索名称或用途" value={query}
+            onChange={event => setQuery(event.target.value)}/>
+          {query && <button type="button" className="icon-button small" aria-label="清空搜索" onClick={() => setQuery('')}>
+            <X size={14}/>
+          </button>}
+        </div>
+        <Button type="button" className="skills-upload" onClick={openCreateModal}>
+          <Plus size={16}/>上传 Skill
+        </Button>
+      </div>
+
+      {error && <div className="skills-error-banner" role="alert">
+        <span>{error}</span>
+        <Button size="xs" variant="outline" onClick={loadSkills}>重试</Button>
+      </div>}
+      {copyStatus && <div className="toast" role="status">{copyStatus}</div>}
+
+      {loading ? <p className="skills-empty" role="status">正在加载…</p>
+        : filteredItems.length === 0 ? (
+          !error && <div className="skills-empty" role="status">
+            {items.length === 0 ? '点击「上传 Skill」添加团队技能' : <>
+              <span>{query.trim() ? '没有找到匹配的 Skill' : '这个分类还没有 Skill'}</span>
+              <button type="button" onClick={() => { setFilter('all'); setQuery('') }}>显示全部</button>
+            </>}
+          </div>
+        ) : (
+          <ul className="skills-list" aria-label="团队 Skill">
+            {filteredItems.map(skill => {
+              const updated = skillUpdateDate(skill)
+              return <li className="skill-row" key={skill.id}>
+                <h2>{skill.name}</h2>
+                <p>{skillSummary(skill)}</p>
+                {updated && <time dateTime={updated}>更新于 {updated}</time>}
+                <DropdownMenu.Root modal={false}>
+                  <DropdownMenu.Trigger asChild>
+                    <Button className="skill-more" variant="ghost" size="icon" aria-label={`更多操作「${skill.name}」`} title="更多操作">
+                      <MoreHorizontal size={18}/>
+                    </Button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content align="end" sideOffset={4} collisionPadding={10} className="skill-menu">
+                      <DropdownMenu.Item onSelect={() => openUpdateModal(skill)}><RefreshCw size={15}/>编辑与更新</DropdownMenu.Item>
+                      {skill.skillMarkdown && <DropdownMenu.Item onSelect={() => copySkillMarkdown(skill.skillMarkdown)}>
+                        <Copy size={15}/>复制指令
+                      </DropdownMenu.Item>}
+                      <DropdownMenu.Item asChild>
+                        <a href={`/api/workbench?skillDownload=${encodeURIComponent(skill.id)}`} download={`${skill.slug || 'skill'}.zip`}>
+                          <Download size={15}/>下载包
+                        </a>
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Separator className="skill-menu-separator"/>
+                      <DropdownMenu.Item className="skill-delete-btn" onSelect={() => setDeleteTarget(skill)}><Trash2 size={15}/>删除</DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+              </li>
+            })}
+          </ul>
+        )}
 
       {/* Upload & Update Dialog */}
       <Dialog.Root open={Boolean(modal)} onOpenChange={open => { if (!open) closeModal() }}>
         <Dialog.Portal>
-          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Overlay className="dialog-overlay skill-overlay"/>
           <Dialog.Content className="dialog-content skill-dialog-content">
             <div className="dialog-head">
               <Dialog.Title>
-                {modal?.kind === 'update' ? `更新 Skill · ${modal.skill?.name}` : '上传团队 Skill'}
+                {modal?.kind === 'update' ? `更新「${modal.skill?.name}」` : '上传 Skill'}
               </Dialog.Title>
-              <Dialog.Description>
-                {modal?.kind === 'update'
-                  ? '支持重新上传本地 Skill 文件夹 / 压缩包，或直接读取 GitHub 仓库同步最新版本。'
-                  : '上传 Skill 文件夹或 .zip / SKILL.md 文件，未填写用途说明时将由 AI 自动读取分析。'}
+              <Dialog.Description className="sr-only">
+                {modal?.kind === 'update' ? '修改信息，或用新文件替换团队版本。' : '从本地或 GitHub 添加团队技能。'}
               </Dialog.Description>
             </div>
             <Dialog.Close className="icon-button dialog-close" aria-label="关闭窗口" disabled={submitting || uploadingPkg}>
@@ -616,16 +518,17 @@ export default function SkillLibrary({ refreshAuth }) {
                   onClick={() => { setSourceMode('github'); setFormError('') }}
                 >
                   <GitBranch size={14}/>
-                  {modal?.kind === 'update' ? '读取 GitHub 仓库' : '从 GitHub 导入'}
+                  {modal?.kind === 'update' ? '从 GitHub 更新' : '从 GitHub 导入'}
                 </button>
               </div>
 
               {sourceMode === 'upload' ? (
                 <div
                   className={'skill-dropzone' + (dragging ? ' is-dragging' : '')}
-                  onDragOver={event => { event.preventDefault(); setDragging(true) }}
+                  onDragOver={event => { if (hasFiles(event) && !uploadingPkg && !submitting) { event.preventDefault(); setDragging(true) } }}
                   onDragLeave={() => setDragging(false)}
                   onDrop={async event => {
+                    if (!hasFiles(event) || uploadingPkg || submitting) return
                     event.preventDefault()
                     setDragging(false)
                     const entries = await readDroppedEntries(event.dataTransfer)
@@ -662,18 +565,18 @@ export default function SkillLibrary({ refreshAuth }) {
                     <div className="skill-staged-summary">
                       <div className="skill-staged-info">
                         <strong>{staged.detectedName || staged.label}</strong>
-                        <small>{staged.fileCount} 个文件 · {formatBytes(staged.packageSize)} · 标识 {staged.detectedSlug}</small>
+                        <small>已选择文件</small>
                       </div>
                       <Button type="button" variant="ghost" size="xs" onClick={() => setStaged(null)}>
-                        重新选择
+                        移除
                       </Button>
                     </div>
                   ) : (
                     <>
                       <p className="skill-dropzone-title">
-                        {uploadingPkg ? '正在解析上传的 Skill 包…' : '拖拽 Skill 文件夹或压缩包到这里'}
+                        {uploadingPkg ? '正在解析上传的 Skill 包…' : '拖入文件或文件夹'}
                       </p>
-                      <p className="skill-dropzone-hint">支持整个 Skill 文件夹、.zip / .skill 压缩包或单个 SKILL.md 文件</p>
+                      <p className="skill-dropzone-hint">支持 .zip、.skill、.md，最大 80 MB</p>
                     </>
                   )}
 
@@ -685,7 +588,7 @@ export default function SkillLibrary({ refreshAuth }) {
                       disabled={uploadingPkg || submitting}
                       onClick={() => folderInputRef.current?.click()}
                     >
-                      <FolderUp size={14}/>选择 Skill 文件夹
+                      <FolderUp size={14}/>选择文件夹
                     </Button>
                     <Button
                       type="button"
@@ -694,7 +597,7 @@ export default function SkillLibrary({ refreshAuth }) {
                       disabled={uploadingPkg || submitting}
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      <Upload size={14}/>选择 .zip / SKILL.md
+                      <Upload size={14}/>选择文件
                     </Button>
                   </div>
                 </div>
@@ -707,73 +610,71 @@ export default function SkillLibrary({ refreshAuth }) {
                   <input
                     id="skill-github-url"
                     type="url"
-                    placeholder="https://github.com/huangbai-AI/huangbai-script"
+                    placeholder="https://github.com/owner/repo"
                     value={githubInput}
                     onChange={event => setGithubInput(event.target.value)}
                   />
                 </div>
               )}
 
-              <div className="skill-form-fields">
-                <div className="skill-field">
-                  <label className="skill-field-label" htmlFor="skill-name-input">
-                    <span>Skill 名称</span>
-                    <span className="skill-field-hint">选填，留空自动从 SKILL.md 提取</span>
-                  </label>
-                  <input
-                    id="skill-name-input"
-                    type="text"
-                    placeholder={staged?.detectedName || '例如：黄白写稿'}
-                    value={nameInput}
-                    onChange={event => setNameInput(event.target.value)}
-                  />
-                </div>
-
-                {sourceMode === 'upload' && (
+              <details className="skill-optional" key={modal?.kind} onInvalid={event => { event.currentTarget.open = true }} open={modal?.kind === 'update'}>
+                <summary>{modal?.kind === 'update' ? '编辑信息' : '自定义信息（选填）'}</summary>
+                <div className="skill-form-fields">
                   <div className="skill-field">
-                    <label className="skill-field-label" htmlFor="skill-repo-optional">
-                      <span>关联 GitHub 仓库</span>
-                      <span className="skill-field-hint">选填，绑定后支持一键从仓库拉取更新</span>
+                    <label className="skill-field-label" htmlFor="skill-name-input">
+                      <span>Skill 名称</span>
+                      <span className="skill-field-hint">留空自动识别</span>
                     </label>
                     <input
-                      id="skill-repo-optional"
-                      type="url"
-                      placeholder="https://github.com/owner/repo"
-                      value={githubInput}
-                      onChange={event => setGithubInput(event.target.value)}
+                      id="skill-name-input"
+                      type="text"
+                      placeholder={(sourceMode === 'upload' && staged?.detectedName) || '例如，黄白写稿'}
+                      value={nameInput}
+                      onChange={event => setNameInput(event.target.value)}
                     />
                   </div>
-                )}
 
-                <div className="skill-field">
-                  <label className="skill-field-label" htmlFor="skill-desc-input">
-                    <span>用途说明</span>
-                    <span className="skill-field-hint">选填，不填则由 AI 自动读取分析</span>
-                  </label>
-                  <textarea
-                    id="skill-desc-input"
-                    placeholder="可填写该 Skill 的用途与适用场景；若留空，AI 会自动读取 SKILL.md 并分析生成用途说明。"
-                    value={descInput}
-                    disabled={modal?.kind === 'update' && refreshAiDesc}
-                    onChange={event => setDescInput(event.target.value)}
-                  />
-                  {modal?.kind === 'update' ? (
-                    <label className="skill-checkbox-row">
+                  {sourceMode === 'upload' && (
+                    <div className="skill-field">
+                      <label className="skill-field-label" htmlFor="skill-repo-optional">
+                        <span>关联 GitHub 仓库</span>
+                        <span className="skill-field-hint">选填，用于后续更新</span>
+                      </label>
                       <input
-                        type="checkbox"
-                        checked={refreshAiDesc}
-                        onChange={event => setRefreshAiDesc(event.target.checked)}
+                        id="skill-repo-optional"
+                        type="url"
+                        placeholder="https://github.com/owner/repo"
+                        value={githubInput}
+                        onChange={event => setGithubInput(event.target.value)}
                       />
-                      <span>让 AI 根据最新 Skill 内容重新生成用途说明</span>
-                    </label>
-                  ) : (
-                    <p className="skill-ai-tip">
-                      <Sparkles size={13}/>
-                      <span>留空直接提交即可，系统会自动读取该 Skill 的指令文件并总结用途。</span>
-                    </p>
+                    </div>
                   )}
+
+                  <div className="skill-field">
+                    <label className="skill-field-label" htmlFor="skill-desc-input">
+                      <span>用途说明</span>
+                      <span className="skill-field-hint">留空自动提取</span>
+                    </label>
+                    <textarea
+                      id="skill-desc-input"
+                      placeholder="用一句话说明能完成什么任务"
+                      value={descInput}
+                      disabled={modal?.kind === 'update' && refreshAiDesc}
+                      onChange={event => setDescInput(event.target.value)}
+                    />
+                    {modal?.kind === 'update' && (
+                      <label className="skill-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={refreshAiDesc}
+                          onChange={event => setRefreshAiDesc(event.target.checked)}
+                        />
+                        <span>用 AI 重新提取用途</span>
+                      </label>
+                    )}
+                  </div>
                 </div>
-              </div>
+              </details>
 
               {formError && <div className="skills-error-banner" style={{ marginTop: 12 }} role="alert">{formError}</div>}
 
@@ -785,8 +686,8 @@ export default function SkillLibrary({ refreshAuth }) {
                   {submitting
                     ? (submitStatus || '处理中…')
                     : modal?.kind === 'update'
-                      ? (sourceMode === 'github' ? '读取仓库并更新' : '确认更新')
-                      : (sourceMode === 'github' ? '读取仓库并导入' : '上传并保存')}
+                      ? '确认更新'
+                      : (sourceMode === 'github' ? '导入' : '上传')}
                 </Button>
               </div>
             </form>
@@ -794,88 +695,15 @@ export default function SkillLibrary({ refreshAuth }) {
         </Dialog.Portal>
       </Dialog.Root>
 
-      {/* Detail Preview Dialog */}
-      <Dialog.Root open={Boolean(detailSkill)} onOpenChange={open => { if (!open) setDetailSkill(null) }}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="dialog-overlay"/>
-          <Dialog.Content className="dialog-content skill-detail-dialog">
-            {detailSkill && (
-              <>
-                <div className="dialog-head">
-                  <Dialog.Title>{detailSkill.name}</Dialog.Title>
-                  <Dialog.Description>{detailSkill.description}</Dialog.Description>
-                </div>
-                <Dialog.Close className="icon-button dialog-close" aria-label="关闭详情">
-                  <X size={18}/>
-                </Dialog.Close>
-
-                <div className="skill-detail-meta">
-                  <span>标识：<code>{detailSkill.slug}</code></span>
-                  <span>上传时间：{formatDateTime(detailSkill.createdAt)}</span>
-                  <span>更新时间：{formatDateTime(detailSkill.updatedAt)}</span>
-                  <span>大小：{detailSkill.fileCount || 1} 个文件 · {formatBytes(detailSkill.packageSize)}</span>
-                </div>
-
-                {Array.isArray(detailSkill.files) && detailSkill.files.length > 0 && (
-                  <div className="skill-files-box">
-                    {detailSkill.files.slice(0, 30).map(file => (
-                      <span className="skill-file-pill" key={file}>{file}</span>
-                    ))}
-                    {detailSkill.fileCount > 30 && (
-                      <span className="skill-file-pill">…共 {detailSkill.fileCount} 个文件</span>
-                    )}
-                  </div>
-                )}
-
-                {detailSkill.skillMarkdown && (
-                  <div className="skill-markdown-box">
-                    <div className="skill-markdown-head">
-                      <span>SKILL.md</span>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => copySkillMarkdown(detailSkill.skillMarkdown)}
-                      >
-                        {copiedDoc ? <><Check size={13}/>已复制</> : <><Copy size={13}/>复制全文</>}
-                      </Button>
-                    </div>
-                    <pre className="skill-markdown-pre">{detailSkill.skillMarkdown}</pre>
-                  </div>
-                )}
-
-                <div className="skill-dialog-foot">
-                  {detailSkill.githubUrl && (
-                    <Button asChild variant="outline" size="sm">
-                      <a href={detailSkill.githubUrl} target="_blank" rel="noreferrer">
-                        <GitBranch size={14}/>打开 GitHub 仓库
-                      </a>
-                    </Button>
-                  )}
-                  <Button asChild size="sm">
-                    <a
-                      href={`/api/workbench?skillDownload=${encodeURIComponent(detailSkill.id)}`}
-                      download={`${detailSkill.slug || 'skill'}.zip`}
-                    >
-                      <Download size={14}/>下载完整安装包 (.zip)
-                    </a>
-                  </Button>
-                </div>
-              </>
-            )}
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
-
       {/* Delete Confirm Dialog */}
       <Dialog.Root open={Boolean(deleteTarget)} onOpenChange={open => { if (!open && !deleting) setDeleteTarget(null) }}>
         <Dialog.Portal>
-          <Dialog.Overlay className="dialog-overlay"/>
-          <Dialog.Content className="dialog-content" style={{ width: 'min(420px, calc(100vw - 24px))' }}>
+          <Dialog.Overlay className="dialog-overlay skill-overlay"/>
+          <Dialog.Content className="dialog-content skill-dialog-content" style={{ width: 'min(420px, calc(100vw - 24px))' }}>
             <div className="dialog-head">
               <Dialog.Title>确认删除 Skill</Dialog.Title>
               <Dialog.Description>
-                确定要删除「{deleteTarget?.name}」吗？删除后团队成员将无法在工作台中查看或下载该 Skill。
+                删除「{deleteTarget?.name}」后，团队成员将无法再从这里获取它。
               </Dialog.Description>
             </div>
             <Dialog.Close className="icon-button dialog-close" aria-label="取消删除" disabled={deleting}>

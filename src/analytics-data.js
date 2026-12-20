@@ -1,10 +1,10 @@
 import { addDays, dayNumber, todayDate } from './model.js'
 
 export const platforms = [
-  { id:'xhs', name:'小红书', color:'#d84962', source:'https://creator.xiaohongshu.com/statistics/account/v2?source=official' },
-  { id:'douyin', name:'抖音', color:'#1d2939' },
-  { id:'bilibili', name:'B 站', color:'#2987ac' },
-  { id:'channels', name:'视频号', color:'#4f886d' },
+  { id:'xhs', name:'小红书', color:'var(--chart-1)', source:'https://creator.xiaohongshu.com/statistics/account/v2?source=official' },
+  { id:'douyin', name:'抖音', color:'var(--chart-3)' },
+  { id:'bilibili', name:'B 站', color:'var(--chart-2)' },
+  { id:'channels', name:'视频号', color:'var(--chart-4)' },
 ]
 
 export const metrics = [

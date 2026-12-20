@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { todayDate } from './src/model.js'
+import { attendanceInterval, isCalendarDate } from './team-ops-time.mjs'
 
 const opsFile = storagePrefix + 'team-ops.json'
 const emptyOps = () => ({ expenses: [], attendance: [] })
@@ -26,24 +28,22 @@ function queueWrite(fn) {
   return op
 }
 
-function decodeAttachment(dataUrl) {
-  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null
-  const comma = dataUrl.indexOf(',')
-  if (comma < 0) return null
-  const header = dataUrl.slice(5, comma)
-  const match = /^([a-zA-Z0-9/+.-]+);base64$/i.exec(header)
+function decodeAttachment(dataUrl, mode) {
+  const match = typeof dataUrl === 'string' && /^data:([a-zA-Z0-9/+.-]+);base64,/i.exec(dataUrl)
   if (!match) fail('附件格式不支持，请上传 JPG、PNG、WebP 或 PDF 文件')
   const mime = match[1].toLowerCase()
   const ext = allowedMime[mime]
   if (!ext) fail('附件仅支持 JPG、PNG、WebP 或 PDF 格式')
-  const bytes = Buffer.from(dataUrl.slice(comma + 1), 'base64')
-  if (!bytes.length || bytes.length > maxAttachmentBytes) fail('附件大小不能超过 10 MB')
+  if (mode === 'no-invoice' && ext === 'pdf') fail('交易截图仅支持 JPG、PNG 或 WebP 格式')
+  const encoded = dataUrl.slice(match[0].length)
+  const bytes = Buffer.from(encoded, 'base64')
+  if (bytes.length > maxAttachmentBytes) fail('附件大小不能超过 10 MB')
+  if (!bytes.length || bytes.toString('base64') !== encoded) fail('附件数据不完整，请重新上传')
   return { bytes, mime, ext }
 }
 
-async function saveAttachment(dataUrl, rawName) {
-  const decoded = decodeAttachment(dataUrl)
-  if (!decoded) return null
+async function saveAttachment(dataUrl, rawName, mode) {
+  const decoded = decodeAttachment(dataUrl, mode)
   const id = `${randomUUID()}.${decoded.ext}`
   await mkdir(fileDir(), { recursive: true, mode: 0o700 })
   await writeFile(join(fileDir(), id), decoded.bytes, { mode: 0o600 })
@@ -68,34 +68,41 @@ export async function addExpense(input, actor) {
   const mode = input?.mode === 'no-invoice' ? 'no-invoice' : 'invoice'
   const item = clean(input?.item, 120)
   const purpose = clean(input?.purpose, 1000)
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(clean(input?.date, 20)) ? clean(input.date, 20) : new Date().toISOString().slice(0, 10)
-  const rawAmount = input?.amount === '' || input?.amount == null ? null : Number(input.amount)
-  const amount = rawAmount != null && Number.isFinite(rawAmount) && rawAmount >= 0 && rawAmount <= 10000000
-    ? Math.round(rawAmount * 100) / 100
-    : null
+  const date = clean(input?.date, 20) || todayDate()
+  const rawAmount = typeof input?.amount === 'string' ? input.amount.trim() : input?.amount
+  const amount = rawAmount === '' || rawAmount == null ? null : Number(rawAmount)
   if (!item) fail('请填写报销物品名称')
   if (!purpose) fail('请填写用途说明')
+  if (!isCalendarDate(date)) fail('请选择有效的消费日期')
+  if (amount !== null && (!['string', 'number'].includes(typeof rawAmount) || !Number.isFinite(amount) || amount < 0 || amount > 10000000)) {
+    fail('报销金额应在 0 到 10000000 元之间')
+  }
   if (!input?.fileDataUrl) fail(mode === 'invoice' ? '请上传发票文件（图片或 PDF）' : '请上传交易截图')
-  const attachment = await saveAttachment(input.fileDataUrl, input.fileName)
+  const attachment = await saveAttachment(input.fileDataUrl, input.fileName, mode)
   const record = {
     id: randomUUID(),
     mode,
     item,
     purpose,
-    amount,
+    amount: amount === null ? null : Math.round(amount * 100) / 100,
     date,
     attachment,
     status: '待报销',
     submitter: { id: actor.id, name: actor.name, username: actor.username },
     createdAt: new Date().toISOString(),
   }
-  return queueWrite(async () => {
-    const { data, etag } = await readJson(opsFile, emptyOps, true)
-    data.expenses = [record, ...(Array.isArray(data.expenses) ? data.expenses : [])]
-    data.attendance = Array.isArray(data.attendance) ? data.attendance : []
-    await writeJson(opsFile, data, etag)
-    return data
-  })
+  try {
+    return await queueWrite(async () => {
+      const { data, etag } = await readJson(opsFile, emptyOps, true)
+      data.expenses = [record, ...(Array.isArray(data.expenses) ? data.expenses : [])]
+      data.attendance = Array.isArray(data.attendance) ? data.attendance : []
+      await writeJson(opsFile, data, etag)
+      return data
+    })
+  } catch (error) {
+    await unlink(join(fileDir(), attachment.id)).catch(() => {})
+    throw error
+  }
 }
 
 export async function updateExpenseStatus(input, actor) {
@@ -137,12 +144,11 @@ export async function addAttendance(input, actor) {
   const endTime = clean(input?.endTime, 10)
   const hours = Number(input?.hours)
   const note = clean(input?.note, 1000)
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) fail('请选择开始日期')
-  if (!/^\d{2}:\d{2}$/.test(startTime)) fail('请选择开始时间（时:分）')
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate) fail('结束日期不能早于开始日期')
-  if (!/^\d{2}:\d{2}$/.test(endTime)) fail('请选择结束时间（时:分）')
-  if (endDate === startDate && endTime <= startTime) fail('结束时间应晚于开始时间')
-  if (!Number.isFinite(hours) || hours <= 0 || hours > 744) fail('请填写大于 0 的实际时长（小时）')
+  const interval = attendanceInterval(startDate, startTime, endDate, endTime)
+  if (interval.error) fail(interval.error)
+  const roundedHours = Math.round(hours * 100) / 100
+  if (!Number.isFinite(hours) || roundedHours <= 0 || hours > 744) fail('实际时长应大于 0 且不超过 744 小时')
+  if (roundedHours > interval.hours) fail('实际时长不能超过起止时间的间隔')
   const record = {
     id: randomUUID(),
     kind,
@@ -151,7 +157,7 @@ export async function addAttendance(input, actor) {
     startTime,
     endDate,
     endTime,
-    hours: Math.round(hours * 100) / 100,
+    hours: roundedHours,
     note,
     status: '待确认',
     submitter: { id: actor.id, name: actor.name, username: actor.username },

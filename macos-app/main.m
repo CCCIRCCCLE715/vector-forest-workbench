@@ -3,12 +3,27 @@
 #import <arpa/inet.h>
 #import <sys/socket.h>
 #import <unistd.h>
+#import "FavoriteReader.h"
+#import "InstagramReader.h"
+#import "CoverCodex.h"
+#ifdef WORKBENCH_SPARKLE
+#import <Sparkle/Sparkle.h>
+#endif
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply>
+@property BOOL coverBusy;
+#ifdef WORKBENCH_SPARKLE
+@property (strong) SPUStandardUpdaterController *updaterController;
+#endif
 @property (strong) NSWindow *window;
 @property (strong) WKWebView *webView;
+@property (strong) id uploadActivity;
+@property (strong) WKPreferences *webPreferences;
+@property NSInteger idlePolicy;
 @property (strong) NSTask *serverTask;
+@property (copy) NSString *favoriteAccount;
 @property (strong) NSURL *targetURL;
+@property (copy) NSString *bundledUI;
 @property (strong) NSDictionary<NSString *, NSString *> *bundledEnv;
 @end
 
@@ -39,6 +54,8 @@
             ?: self.bundledEnv[@"WORKBENCH_APP_URL"]
             ?: @"http://127.0.0.1:4173";
         self.targetURL = [NSURL URLWithString:envURL] ?: [NSURL URLWithString:@"http://127.0.0.1:4173"];
+        NSString *uiPath = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"app/index.html"];
+        self.bundledUI = [NSString stringWithContentsOfFile:uiPath encoding:NSUTF8StringEncoding error:nil];
     }
     return self;
 }
@@ -135,8 +152,18 @@
 }
 
 - (void)loadWorkbenchWithAttempt:(int)attempt {
+    if (self.bundledUI.length) {
+        // Preserve the team's origin for session cookies, media URLs and review links.
+        // Only the page itself comes from the signed application bundle.
+        NSURLComponents *url = [NSURLComponents componentsWithURL:self.targetURL resolvingAgainstBaseURL:YES];
+        if (self.webView.URL.fragment.length) {
+            url.percentEncodedFragment = [NSURLComponents componentsWithURL:self.webView.URL resolvingAgainstBaseURL:YES].percentEncodedFragment;
+        }
+        [self.webView loadSimulatedRequest:[NSURLRequest requestWithURL:url.URL] responseHTMLString:self.bundledUI];
+        return;
+    }
     int port = self.targetURL.port ? self.targetURL.port.intValue : 4173;
-    if (attempt < 25 && ![self isPortOpen:port] && ([self.targetURL.host isEqualToString:@"127.0.0.1"] || [self.targetURL.host isEqualToString:@"localhost"])) {
+    if (attempt < 25 && ([self.targetURL.host isEqualToString:@"127.0.0.1"] || [self.targetURL.host isEqualToString:@"localhost"]) && ![self isPortOpen:port]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self loadWorkbenchWithAttempt:attempt + 1];
         });
@@ -151,9 +178,14 @@
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"向量森林工作台"];
     [appMenu addItemWithTitle:@"刷新工作台" action:@selector(reloadPage) keyEquivalent:@"r"];
+#ifdef WORKBENCH_SPARKLE
+    NSMenuItem *check = [appMenu addItemWithTitle:@"检查更新…" action:@selector(checkForUpdates:) keyEquivalent:@""];
+    check.target = self.updaterController;
+#else
     [appMenu addItemWithTitle:@"检查更新…" action:@selector(checkForUpdatesManual) keyEquivalent:@""];
+#endif
     [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"退出向量森林工作台" action:@selector(terminate:) keyEquivalent:@"q"];
+    [appMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
     appItem.submenu = appMenu;
     [mainMenu addItem:appItem];
 
@@ -173,9 +205,11 @@
 }
 
 - (void)reloadPage {
-    [self.webView reload];
+    if (self.bundledUI.length) [self loadWorkbenchWithAttempt:0];
+    else [self.webView reload];
 }
 
+#ifndef WORKBENCH_SPARKLE
 - (void)checkForUpdatesManual {
     [self checkForUpdatesInteractive:YES];
 }
@@ -238,7 +272,14 @@
     }] resume];
 }
 
+#endif
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+#ifdef WORKBENCH_SPARKLE
+    self.updaterController = [[SPUStandardUpdaterController alloc] initWithUpdaterDelegate:nil userDriverDelegate:nil];
+    SPUUpdater *updater = self.updaterController.updater;
+    if (updater.automaticallyChecksForUpdates) [updater checkForUpdatesInBackground];
+#endif
     [self setupMenus];
     [self startLocalServerIfNeeded];
 
@@ -252,12 +293,25 @@
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = @"向量森林 · 团队工作台";
+    self.window.delegate = self;
+    self.window.releasedWhenClosed = NO;
     self.window.minSize = NSMakeSize(960, 640);
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    self.webPreferences = config.preferences;
+    if (@available(macOS 14.0, *)) self.idlePolicy = config.preferences.inactiveSchedulingPolicy;
     [config.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+    InstagramReader *instagram = [InstagramReader new];
+    instagram.origin = self.targetURL;
+    [config.userContentController addScriptMessageHandlerWithReply:instagram contentWorld:WKContentWorld.pageWorld name:@"instagramPost"];
+    [config.userContentController addScriptMessageHandlerWithReply:instagram contentWorld:WKContentWorld.pageWorld name:@"topicPlayback"];
+    FavoriteReader *reader = [FavoriteReader new];
+    reader.origin = self.targetURL;
+    [config.userContentController addScriptMessageHandler:reader name:@"favoriteReader"];
     [config.userContentController addScriptMessageHandler:self name:@"notify"];
+    [config.userContentController addScriptMessageHandler:self name:@"reviewUpload"];
     [config.userContentController addScriptMessageHandler:self name:@"localCli"];
+    [config.userContentController addScriptMessageHandlerWithReply:self contentWorld:WKContentWorld.pageWorld name:@"coverCodex"];
     self.webView = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds configuration:config];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.UIDelegate = self;
@@ -267,16 +321,75 @@
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self loadWorkbenchWithAttempt:0];
+#ifndef WORKBENCH_SPARKLE
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self checkForUpdatesInteractive:NO];
     });
+#endif
+}
+
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (![url.scheme isEqual:@"vfworkbench"] || ![url.host isEqual:@"favorites"]) return;
+    NSUUID *account = [[NSUUID alloc] initWithUUIDString:url.lastPathComponent];
+    if (!account) return;
+    self.favoriteAccount = account.UUIDString.lowercaseString;
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    if (self.webView.URL && !self.webView.loading) [self showFavorites];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (self.favoriteAccount) [self showFavorites];
+}
+
+- (void)showFavorites {
+    if (![self.webView.URL.host isEqual:self.targetURL.host]) return;
+    [self.webView callAsyncJavaScript:@"location.hash='topics/sync/'+account" arguments:@{@"account":self.favoriteAccount}
+                             inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    self.favoriteAccount = nil;
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    // Keep the same web view, including file handles, drafts and network requests.
+    [sender orderOut:nil];
+    return NO;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    if (self.window.miniaturized) [self.window deminiaturize:nil];
+    [self.window makeKeyAndOrderFront:nil];
+    return NO;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
-    return YES;
+    return NO;
+}
+
+- (void)setReviewUploading:(BOOL)uploading {
+    if (uploading == (self.uploadActivity != nil)) return;
+    if (@available(macOS 14.0, *)) {
+        self.webPreferences.inactiveSchedulingPolicy = uploading ? WKInactiveSchedulingPolicyNone : self.idlePolicy;
+    }
+    if (uploading) {
+        self.uploadActivity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated
+            reason:@"正在上传审片原片"];
+    } else {
+        [NSProcessInfo.processInfo endActivity:self.uploadActivity];
+        self.uploadActivity = nil;
+    }
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    [self setReviewUploading:NO];
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    [self setReviewUploading:NO];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self setReviewUploading:NO];
     [self.serverTask terminate];
 }
 
@@ -291,7 +404,7 @@
         "h3{margin:0 0 8px;font-size:16px}p{margin:0 0 14px;color:#666;font-size:13px;line-height:1.5}"
         "button{padding:8px 18px;border-radius:8px;border:0;background:#111;color:#fff;font-size:13px;cursor:pointer}"
         "</style></head><body><div class='box'><h3>暂时无法连接工作台</h3><p>%@<br><small style='color:#999'>%@</small></p>"
-        "<p style='font-size:12px;color:#888'>如果开启了全局代理，请尝试切换为规则模式或将 118.196.95.140 加入直连。</p>"
+        "<p style='font-size:12px;color:#888'>请检查网络，确保应用可以连接团队服务器。</p>"
         "<button onclick=\"location.href='%@'\">重新连接</button></div></body></html>",
         msg, urlStr, urlStr];
     [self.webView loadHTMLString:html baseURL:nil];
@@ -374,6 +487,21 @@
     });
 }
 
+- (NSString *)resolveCliBinary:(BOOL)isAgy {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *home = NSHomeDirectory();
+    NSString *name = isAgy ? @"agy" : @"codex";
+    NSArray<NSString *> *candidates = @[
+        [home stringByAppendingPathComponent:[NSString stringWithFormat:@".local/bin/%@", name]],
+        [NSString stringWithFormat:@"/opt/homebrew/bin/%@", name],
+        [NSString stringWithFormat:@"/usr/local/bin/%@", name],
+    ];
+    for (NSString *path in candidates) {
+        if ([fm isExecutableFileAtPath:path]) return path;
+    }
+    return candidates.firstObject;
+}
+
 - (void)handleLocalCliMessage:(NSDictionary *)req {
     NSString *reqId = [req[@"id"] isKindOfClass:[NSString class]] ? req[@"id"] : @"";
     NSString *op = [req[@"op"] isKindOfClass:[NSString class]] ? req[@"op"] : @"chat";
@@ -385,9 +513,8 @@
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *home = NSHomeDirectory();
         BOOL isAgy = [provider isEqualToString:@"antigravity-cli"] || [provider isEqualToString:@"gemini-cli"];
-        NSString *binPath = [home stringByAppendingPathComponent:(isAgy ? @".local/bin/agy" : @".local/bin/codex")];
+        NSString *binPath = [self resolveCliBinary:isAgy];
         if (![fm isExecutableFileAtPath:binPath]) {
             [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"本机未安装 %@，请先在终端安装", isAgy ? @"Antigravity CLI (agy)" : @"Codex CLI (codex)"] }];
             return;
@@ -396,20 +523,47 @@
         if ([op isEqualToString:@"check"]) {
             NSTask *t = [[NSTask alloc] init];
             t.executableURL = [NSURL fileURLWithPath:binPath];
-            t.arguments = @[@"--version"];
+            t.arguments = isAgy ? @[@"login", @"--status"] : @[@"login", @"status"];
             t.environment = env;
             NSPipe *outPipe = [NSPipe pipe];
             t.standardOutput = outPipe;
-            t.standardError = [NSPipe pipe];
+            t.standardError = outPipe;
             NSError *err = nil;
             if (![t launchAndReturnError:&err]) {
                 [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": err.localizedDescription ?: @"无法启动本机 CLI" }];
                 return;
             }
-            [t waitUntilExit];
             NSData *d = [[outPipe fileHandleForReading] readDataToEndOfFile];
-            NSString *ver = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"ok";
-            [self resolveLocalCliId:reqId payload:@{ @"ok": @YES, @"detail": [NSString stringWithFormat:@"本机 %@ CLI 已就绪（%@）", isAgy ? @"Antigravity" : @"Codex", ver] }];
+            [t waitUntilExit];
+            NSString *statusOut = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+            if (t.terminationStatus != 0) {
+                NSString *errMsg = isAgy
+                    ? (statusOut.length ? [NSString stringWithFormat:@"Antigravity CLI 未登录（%@），请在终端运行 agy login", statusOut] : @"Antigravity CLI 未登录，请在终端运行 agy login")
+                    : @"Codex 登录检查失败，请在终端运行 codex login status";
+                [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": errMsg }];
+                return;
+            }
+            if (!isAgy) {
+                [self resolveLocalCliId:reqId payload:@{ @"ok": @YES, @"detail": @"本机 Codex CLI 已登录" }];
+                return;
+            }
+            NSString *ver = @"";
+            NSTask *vt = [[NSTask alloc] init];
+            vt.executableURL = [NSURL fileURLWithPath:binPath];
+            vt.arguments = @[@"--version"];
+            vt.environment = env;
+            NSPipe *vp = [NSPipe pipe];
+            vt.standardOutput = vp;
+            if ([vt launchAndReturnError:nil]) {
+                NSData *vd = [[vp fileHandleForReading] readDataToEndOfFile];
+                [vt waitUntilExit];
+                ver = [[[NSString alloc] initWithData:vd encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+            }
+            NSString *detail = [NSString stringWithFormat:@"本机 Antigravity CLI 已就绪（%@%@%@）",
+                ver.length ? [NSString stringWithFormat:@"v%@", ver] : @"已登录",
+                (ver.length && statusOut.length) ? @" · " : @"",
+                statusOut];
+            [self resolveLocalCliId:reqId payload:@{ @"ok": @YES, @"detail": detail }];
             return;
         }
 
@@ -430,10 +584,25 @@
         t.standardOutput = outPipe;
         t.standardError = errPipe;
 
+        NSData *stdinPayload = nil;
         if (isAgy) {
-            [args addObjectsFromArray:@[@"-p", fullPrompt, @"--output-format", @"text", @"--mode", @"plan", @"--disable-slash-commands"]];
+            [args addObjectsFromArray:@[
+                @"--input-format", @"stream-json",
+                @"--output-format", @"stream-json",
+                @"--disable-slash-commands",
+                @"--sandbox",
+                @"--settings", @"{\"agentMode\":\"auto\"}",
+                @"--print-timeout", @"140s"
+            ]];
             if (model.length && ![model isEqualToString:@"default"]) {
                 [args addObjectsFromArray:@[@"--model", model]];
+            }
+            NSDictionary *userEvent = @{ @"event": @"user", @"message": @{ @"content": fullPrompt ?: @"" } };
+            NSData *jsonLine = [NSJSONSerialization dataWithJSONObject:userEvent options:0 error:nil];
+            if (jsonLine) {
+                NSMutableData *buf = [jsonLine mutableCopy];
+                [buf appendBytes:"\n" length:1];
+                stdinPayload = buf;
             }
         } else {
             [args addObjectsFromArray:@[@"exec", @"--skip-git-repo-check", @"--ephemeral", @"-s", @"read-only", @"-c", @"approval_policy=\"never\""]];
@@ -441,6 +610,7 @@
                 [args addObjectsFromArray:@[@"-m", model]];
             }
             [args addObjectsFromArray:@[@"-o", outFile, @"-"]];
+            stdinPayload = [fullPrompt dataUsingEncoding:NSUTF8StringEncoding];
         }
         t.arguments = args;
 
@@ -450,17 +620,48 @@
             [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": launchErr.localizedDescription ?: @"启动本机 CLI 失败" }];
             return;
         }
-        if (!isAgy) {
-            NSData *inData = [fullPrompt dataUsingEncoding:NSUTF8StringEncoding];
-            if (inData) [[inPipe fileHandleForWriting] writeData:inData];
+        // 输入和两路输出同时处理，避免长日志或大响应导致任一管道写满阻塞。
+        dispatch_group_t streams = dispatch_group_create();
+        __block NSData *stdoutData, *stderrData;
+        dispatch_queue_t ioQueue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        dispatch_group_async(streams, ioQueue, ^{
+            stdoutData = [outPipe.fileHandleForReading readDataToEndOfFile];
+        });
+        dispatch_group_async(streams, ioQueue, ^{
+            stderrData = [errPipe.fileHandleForReading readDataToEndOfFile];
+        });
+        if (stdinPayload.length) {
+            [inPipe.fileHandleForWriting writeData:stdinPayload error:nil];
         }
         [[inPipe fileHandleForWriting] closeFile];
-        NSData *stdoutData = [[outPipe fileHandleForReading] readDataToEndOfFile];
-        NSData *stderrData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+        dispatch_group_wait(streams, DISPATCH_TIME_FOREVER);
         [t waitUntilExit];
 
         NSString *reply = @"";
-        if (!isAgy && [fm fileExistsAtPath:outFile]) {
+        NSString *agyStreamError = @"";
+        if (isAgy) {
+            NSString *rawOut = [[NSString alloc] initWithData:stdoutData encoding:NSUTF8StringEncoding] ?: @"";
+            NSMutableString *deltaText = [NSMutableString string];
+            for (NSString *rawLine in [rawOut componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (![line hasPrefix:@"{"]) continue;
+                NSDictionary *evt = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                if (![evt isKindOfClass:[NSDictionary class]]) continue;
+                NSString *type = evt[@"event"];
+                if ([type isEqualToString:@"step_update"] && [evt[@"step_update"] isKindOfClass:[NSDictionary class]]) {
+                    NSString *delta = evt[@"step_update"][@"text_delta"];
+                    if ([delta isKindOfClass:[NSString class]]) [deltaText appendString:delta];
+                } else if ([type isEqualToString:@"result"] && [evt[@"result"] isKindOfClass:[NSDictionary class]]) {
+                    NSDictionary *resObj = evt[@"result"];
+                    NSString *resp = resObj[@"response"];
+                    if ([resp isKindOfClass:[NSString class]] && resp.length) reply = resp;
+                    NSString *errStr = resObj[@"error"];
+                    if ([errStr isKindOfClass:[NSString class]] && errStr.length) agyStreamError = errStr;
+                }
+            }
+            if (!reply.length && deltaText.length) reply = deltaText;
+            reply = [reply stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        } else if ([fm fileExistsAtPath:outFile]) {
             reply = [[NSString stringWithContentsOfFile:outFile encoding:NSUTF8StringEncoding error:nil] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
         } else {
             reply = [[[NSString alloc] initWithData:stdoutData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
@@ -468,17 +669,80 @@
         NSString *errText = [[[NSString alloc] initWithData:stderrData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
         [fm removeItemAtPath:tmpDir error:nil];
 
-        if (t.terminationStatus == 0 && reply.length) {
+        if (t.terminationStatus == 0 && reply.length && !agyStreamError.length) {
             [self resolveLocalCliId:reqId payload:@{ @"ok": @YES, @"reply": reply }];
         } else {
-            NSString *msg = errText.length ? errText : (reply.length ? reply : @"本机 CLI 未返回有效内容，请检查代理或登录态");
-            if (msg.length > 300) msg = [msg substringFromIndex:msg.length - 300];
+            NSString *msg = agyStreamError.length ? agyStreamError : (errText.length ? errText : (reply.length ? reply : @"本机 CLI 未返回有效内容，请检查代理或登录态"));
+            if (msg.length > 320) msg = [msg substringFromIndex:msg.length - 320];
             [self resolveLocalCliId:reqId payload:@{ @"ok": @NO, @"error": msg }];
         }
     });
 }
 
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message
+                 replyHandler:(void (^)(id, NSString *))reply {
+    WKSecurityOrigin *origin = message.frameInfo.securityOrigin;
+    NSDictionary *req = message.body;
+    if (!message.frameInfo.isMainFrame || ![origin.protocol isEqual:self.targetURL.scheme] ||
+        ![origin.host isEqual:self.targetURL.host] || origin.port != self.targetURL.port.integerValue ||
+        ![req isKindOfClass:NSDictionary.class] || ![req[@"prompt"] isKindOfClass:NSString.class] ||
+        ![req[@"prompt"] length] || [req[@"prompt"] length] > 32000 ||
+        ![req[@"face"] isKindOfClass:NSString.class] || [req[@"face"] length] > 17*1024*1024 ||
+        ([req[@"face"] length] && ![req[@"face"] hasPrefix:@"data:image/"])) {
+        reply(coverError(@"blocked"), nil);
+        return;
+    }
+    if ([req[@"op"] isEqual:@"export"]) {
+        NSString *image = req[@"face"];
+        BOOL png = [image hasPrefix:@"data:image/png;base64,"];
+        if (!png && ![image hasPrefix:@"data:image/jpeg;base64,"]) { reply(coverError(@"invalid"), nil); return; }
+        NSString *encoded = [image substringFromIndex:[image rangeOfString:@","].location+1];
+        NSData *bytes = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+        if (!bytes.length || ![NSBitmapImageRep imageRepWithData:bytes]) { reply(coverError(@"invalid"), nil); return; }
+        NSSavePanel *panel = NSSavePanel.savePanel;
+        panel.nameFieldStringValue = png ? @"封面.png" : @"封面.jpg";
+        [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse answer) {
+            if (answer != NSModalResponseOK) { reply(coverError(@"cancel"), nil); return; }
+            reply([bytes writeToURL:panel.URL options:NSDataWritingAtomic error:NULL] ? @{@"ok":@YES} : coverError(@"write"), nil);
+        }];
+        return;
+    }
+    if (self.coverBusy) { reply(coverError(@"busy"), nil); return; }
+    self.coverBusy = YES;
+    NSAlert *alert = NSAlert.new;
+    alert.messageText = @"用本机 Codex 生成 1 张封面？";
+    alert.informativeText = [NSString stringWithFormat:@"将本次设计要求%@交给 Codex，使用当前登录账号额度。生成的图片会保存到团队工作台。", [req[@"face"] length] ? @"和所选参考图" : @""];
+    [alert addButtonWithTitle:@"生成 1 张"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse answer) {
+        if (answer != NSAlertFirstButtonReturn) { self.coverBusy = NO; reply(coverError(@"cancel"), nil); return; }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            NSString *binary = [self resolveCliBinary:NO];
+            NSDictionary *result = runCoverCodex(binary, [self localCliEnvironment], req);
+            // Only startup can be retried. Once turn/start was attempted, never re-submit.
+            if ([result[@"code"] isEqual:@"startup"]) {
+                NSMutableDictionary *next = [runCoverCodex(binary, [self localCliEnvironment], req) mutableCopy];
+                next[@"restarted"] = @YES;
+                result = next;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.coverBusy = NO;
+                reply(result, nil);
+            });
+        });
+    }];
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([message.name isEqual:@"reviewUpload"]) {
+        NSURL *url = message.webView.URL;
+        if (message.frameInfo.isMainFrame && [url.scheme isEqual:self.targetURL.scheme] &&
+            [url.host isEqual:self.targetURL.host] && url.port.integerValue == self.targetURL.port.integerValue &&
+            [message.body isKindOfClass:NSNumber.class]) {
+            [self setReviewUploading:[message.body boolValue]];
+        }
+        return;
+    }
     if ([message.name isEqualToString:@"localCli"]) {
         if ([message.body isKindOfClass:[NSDictionary class]]) {
             [self handleLocalCliMessage:(NSDictionary *)message.body];

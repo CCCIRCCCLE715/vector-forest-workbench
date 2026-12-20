@@ -2,7 +2,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { fail, readJson, writeJson } from './storage.mjs'
 import { categories, projectStates, reviewKinds, stageStates, todayDate } from './src/model.js'
 import { readTopics, addTopic } from './topics.mjs'
-import { readComments, updateComments } from './review.mjs'
+import { sourceLabel, topicCategoryLabel } from './src/topic-week.js'
+import { readComments } from './review.mjs'
 import { readProjectDocument } from './content-sources.mjs'
 import { checkLocalCli, runAntigravityCli, runCodexCli } from './local-cli.mjs'
 
@@ -23,6 +24,20 @@ function defaultAgentFor() {
     id: 'codex-cli-default',
     name: 'Codex CLI（ChatGPT 会员）',
     provider: 'codex-cli',
+    model: 'default',
+    baseUrl: '',
+    apiKey: '',
+    systemPrompt: '你是向量森林视频团队的 Personal Agent。回答简洁务实，专注视频策划、脚本、审片与封面文案。',
+    enabled: true,
+    createdAt: new Date().toISOString(),
+  }
+}
+
+function antigravityAgentFor() {
+  return {
+    id: 'antigravity-cli-default',
+    name: 'Antigravity CLI（反重力）',
+    provider: 'antigravity-cli',
     model: 'default',
     baseUrl: '',
     apiKey: '',
@@ -109,12 +124,12 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'add_topic',
-    description: '将一条视频链接和推荐理由入库到团队选题中台。',
+    description: '按成员提供的视频链接和推荐理由收录选题。只有链接或分享口令时，先询问为什么适合账号，不代填理由。',
     parameters: {
       type: 'object',
       properties: {
         url: { type: 'string', description: '视频链接（http/https）' },
-        reason: { type: 'string', description: '推荐理由或拆解要点' },
+        reason: { type: 'string', description: '成员提供的推荐理由，说明与账号内容的关联或可借鉴的拍法' },
         category: { type: 'string', description: '分类：参考 或 选题，默认 参考' },
       },
       required: ['url', 'reason'],
@@ -157,7 +172,14 @@ async function readUserAgents(actorId, forWrite = false) {
   const users = loaded.data.users || {}
   if (!users[actorId]) {
     const preset = defaultAgentFor()
-    users[actorId] = { defaultId: preset.id, items: [preset] }
+    const agyPreset = antigravityAgentFor()
+    users[actorId] = { defaultId: preset.id, seededAntigravity: true, items: [preset, agyPreset] }
+  } else if (!users[actorId].seededAntigravity) {
+    users[actorId].seededAntigravity = true
+    if (!Array.isArray(users[actorId].items)) users[actorId].items = [defaultAgentFor()]
+    if (!users[actorId].items.some(item => item.provider === 'antigravity-cli')) {
+      users[actorId].items.push(antigravityAgentFor())
+    }
   }
   return { ...loaded, data: { users }, bucket: users[actorId] }
 }
@@ -194,6 +216,7 @@ export async function getAgentState(actor) {
     agents: bucket.items.map(sanitizeAgent),
     runs: items.slice(-40),
     tools: workbenchToolSpecs.map(({ name, description }) => ({ name, description })),
+    toolSpecs: workbenchToolSpecs,
     serverCli,
   }
 }
@@ -326,7 +349,7 @@ async function remoteFetch(url, options = {}) {
   }
 }
 
-export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData }) {
+export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments }) {
   if (name === 'list_projects') {
     const { data } = await loadData()
     const month = clean(args.month, 20)
@@ -385,7 +408,7 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
     const stage = data.stages.find(item => item.id === args.stageId)
     if (!stage) fail('找不到指定的项目阶段', 404)
     const status = stageStates.includes(args.status) ? args.status : stage.status
-    await mutateData({
+    const updated = await mutateData({
       action: 'stage.save',
       id: stage.id,
       input: {
@@ -402,7 +425,8 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
         reviewUrl: stage.reviewUrl || '',
       },
     })
-    return { result: { ok: true, stageId: stage.id, kind: stage.kind, status }, dataChanged: true }
+    const saved = updated.stages.find(item => item.id === stage.id)
+    return { result: { ok: true, stageId: saved.id, kind: saved.kind, status: saved.status }, dataChanged: true }
   }
 
   if (name === 'list_review_comments') {
@@ -416,7 +440,7 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
     const stageId = clean(args.stageId, 80)
     const videoId = clean(args.videoId, 80)
     const current = await readComments(data, stageId, videoId)
-    const updated = await updateComments(data, {
+    const updated = await saveReviewComments({
       stageId,
       videoId,
       revision: current.revision,
@@ -430,17 +454,19 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
 
   if (name === 'list_topics') {
     const result = await readTopics()
+    const items = result.items.filter(item => !item.deletedAt)
     const limit = Math.min(50, Math.max(1, Number(args.limit) || 20))
-    return { result: { total: result.items.length, items: result.items.slice(0, limit) }, dataChanged: false }
+    return { result: { total: items.length, items: items.slice(0, limit) }, dataChanged: false }
   }
 
   if (name === 'add_topic') {
     const added = await addTopic({
-      url: clean(args.url, 2000),
-      reason: clean(args.reason, 1000),
+      url: args.url,
+      recommendation: args.reason,
       category: args.category === '选题' ? '选题' : '参考',
     }, actor)
-    return { result: { ok: true, id: added.item?.id, url: added.item?.url }, dataChanged: true }
+    const item = added.items.find(row => row.id === added.collectedId)
+    return { result: { ok: true, id: item.id, url: item.url, duplicate: added.duplicate }, dataChanged: true }
   }
 
   if (name === 'read_feishu_doc') {
@@ -625,12 +651,13 @@ async function buildWorkbenchSnapshot(loadData) {
       name: p.name, month: p.month, category: p.category, status: p.status, owner: memberName(p.ownerId),
       stages: (data.stages || []).filter(s => s.projectId === p.id).map(s => `${s.kind}:${s.status}(视频${s.videos?.length || 0}版)`),
     }))
-    const recentTopics = (topics.items || []).filter(t => !t.deletedAt).slice(0, 20).map(t => ({
-      title: t.title, kind: t.kind === 'topic' ? '选题' : '参考视频', platform: t.platform,
-      author: t.author, likes: t.likes, url: t.url,
-      reasons: (t.recommendations || []).map(r => `${r.author}:${r.reason}`).slice(0, 2),
+    const activeTopics = (topics.items || []).filter(t => !t.deletedAt)
+    const recentTopics = activeTopics.slice(0, 20).map(t => ({
+      title: t.title, kind: topicCategoryLabel(t.category), platform: sourceLabel(t.url),
+      author: t.owner?.name || t.recommendations?.[0]?.author, likes: t.likes, url: t.url,
+      reasons: (t.recommendations || []).slice(0, 2).map(r => `${r.author}:${r.text}`),
     }))
-    return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n选题中台（共 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
+    return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n选题中台（共 ${activeTopics.length} 条，展示最近 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
   } catch {
     return ''
   }
@@ -703,7 +730,7 @@ export async function testAgentConnection(actor, id) {
   return { ok: true, detail: `端点可达（HTTP ${response.status}）` }
 }
 
-export async function chatWithAgent({ actor, input, origin, loadData, mutateData }) {
+export async function chatWithAgent({ actor, input, origin, loadData, mutateData, saveReviewComments }) {
   const message = clean(input.message, 4000)
   if (!message) fail('请输入要交给 Agent 处理的内容')
   const [{ bucket }, { items: history }] = await Promise.all([
@@ -712,7 +739,7 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   ])
   const agent = bucket.items.find(item => item.id === (input.agentId || bucket.defaultId)) || bucket.items[0]
   if (!agent) fail('请先配置一个外接 Agent')
-  const toolRunner = (name, args) => executeWorkbenchTool(name, args, { actor, loadData, mutateData })
+  const toolRunner = (name, args) => executeWorkbenchTool(name, args, { actor, loadData, mutateData, saveReviewComments })
   let outcome
   if (['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(agent.provider)) {
     outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor, loadData })
@@ -757,8 +784,14 @@ export async function recordLocalAgentRun(actor, input) {
     prompt,
     contextSummary: clean(input.contextSummary, 200),
     reply,
-    toolCalls: [],
-    dataChanged: false,
+    toolCalls: Array.isArray(input.toolCalls)
+      ? input.toolCalls.slice(0, 12).map(c => ({
+          name: clean(c?.name, 60),
+          ok: Boolean(c?.ok),
+          ...(c?.error ? { error: clean(c.error, 200) } : {}),
+        })).filter(c => c.name)
+      : [],
+    dataChanged: Boolean(input.dataChanged),
     createdAt: new Date().toISOString(),
   }
   const saveRun = queue.then(async () => {

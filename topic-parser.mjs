@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { cloud, directory, fail } from './storage.mjs'
+import { favoriteKey } from './src/favorite-rules.js'
 import { shanghaiDate } from './src/topic-week.js'
 
 const runFile = promisify(execFile)
@@ -51,6 +52,19 @@ async function resolveRedirect(url) {
   }
 }
 
+// 只读当前笔记的作者，避免命中评论、相关推荐或登录用户。
+function noteAuthor(html, url) {
+  const id = favoriteKey({ url }).split(':')[1]
+  const state = html.match(/window\.__INITIAL_STATE__\s*=\s*({[\s\S]*?})\s*;?\s*<\/script>/)?.[1]
+  if (!id || !state) return {}
+  try {
+    const note = JSON.parse(state.replace(/:\s*undefined(?=[,}])/g, ':null')).note?.noteDetailMap?.[id]?.note
+    return note?.user || {}
+  } catch {
+    return {}
+  }
+}
+
 async function parseXiaohongshuHtml(url) {
   try {
     const res = await fetch(url, {
@@ -58,12 +72,15 @@ async function parseXiaohongshuHtml(url) {
       signal: AbortSignal.timeout(10000),
     })
     const html = await res.text()
+    const author = noteAuthor(html, url)
     const likesRaw = html.match(/"likedCount"\s*:\s*"?([^",}\\]+)"?/)?.[1] || ''
     const timeRaw = html.match(/"time"\s*:\s*(\d{10,13})/)?.[1] || html.match(/"lastUpdateTime"\s*:\s*(\d{10,13})/)?.[1]
     const titleRaw = html.match(/"title"\s*:\s*"([^"\\]{2,200})"/)?.[1] || ''
     const videoKey = html.match(/"originVideoKey"\s*:\s*"([^"]+)"/)?.[1]
     const masterUrl = html.match(/"masterUrl"\s*:\s*"(https?:[^"]+)"/)?.[1]?.replace(/\\u002F/g, '/')
     return {
+      sourceAuthor: author.nickname || author.nickName,
+      authorId: author.userId,
       likes: parseLikesNumber(likesRaw),
       likesLabel: likesRaw,
       publishedAt: formatTimestamp(timeRaw),
@@ -133,6 +150,7 @@ async function runYtDlp(url) {
     return {
       title: typeof info.title === 'string' ? info.title.trim() : '',
       sourceAuthor: typeof (info.uploader || info.channel) === 'string' ? (info.uploader || info.channel).trim() : '',
+      authorId: info.uploader_id || info.channel_id,
       likes: Number.isFinite(info.like_count) ? Math.floor(info.like_count) : null,
       publishedAt: formatUploadDate(info.upload_date) || formatTimestamp(info.timestamp),
       duration: Number.isFinite(info.duration) ? Math.round(info.duration) : null,
@@ -144,19 +162,21 @@ async function runYtDlp(url) {
   }
 }
 
-export async function parseTopicMetadata(rawUrl) {
+export async function parseTopicMetadata(rawUrl, skipUrl) {
   let finalUrl = rawUrl
   if (/xhslink\.com|v\.douyin\.com|b23\.tv|youtu\.be/i.test(rawUrl)) {
     finalUrl = await resolveRedirect(rawUrl)
   }
   const host = (() => { try { return new URL(finalUrl).hostname.toLowerCase() } catch { return '' } })()
   const result = { resolvedUrl: finalUrl }
+  if (skipUrl?.(finalUrl)) return result
 
   if (host.includes('xiaohongshu.com')) {
     const [xhs, ytdlp] = await Promise.all([parseXiaohongshuHtml(finalUrl), runYtDlp(finalUrl)])
     Object.assign(result, {
       title: ytdlp.title || xhs.title || '',
-      sourceAuthor: ytdlp.sourceAuthor || '',
+      sourceAuthor: xhs.sourceAuthor || ytdlp.sourceAuthor || '',
+      authorId: xhs.authorId || ytdlp.authorId,
       likes: xhs.likes ?? ytdlp.likes ?? null,
       likesLabel: xhs.likesLabel || '',
       publishedAt: xhs.publishedAt || ytdlp.publishedAt || '',
@@ -191,6 +211,44 @@ export async function parseTopicMetadata(rawUrl) {
 }
 
 const thumbFile = id => join(directory, 'topic-thumbs', `${id}.jpg`)
+
+// 收藏卡片有时给出 HTTP 地址。只从平台图片域名走 HTTPS，不跟随跳转。
+export function favoriteCoverURL(value) {
+  if (typeof value !== 'string' || value.length > 2048 ||
+      !/^https?:\/\/[a-z\d-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com)\//i.test(value)) return ''
+  return value.replace(/^http:/i, 'https:')
+}
+
+export function imageType(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes[0] === 0x89 && bytes.toString('ascii', 1, 4) === 'PNG') return 'image/png'
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  if (['ftypavif','ftypavis'].includes(bytes.toString('ascii', 4, 12))) return 'image/avif'
+}
+
+export async function fetchFavoriteCover(value) {
+  const url = favoriteCoverURL(value)
+  if (!url) fail('收藏封面地址无效')
+  const headers = { 'User-Agent': DESKTOP_UA, Referer: new URL(url).hostname.endsWith('.xhscdn.com')
+    ? 'https://www.xiaohongshu.com/' : 'https://www.douyin.com/' }
+  const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(8000) })
+  if (!res.ok) fail('封面下载失败', res.status)
+  const chunks = []
+  let size = 0
+  for await (const chunk of res.body) {
+    size += chunk.length
+    if (size > 5 * 1024 * 1024) fail('封面超过 5 MB')
+    chunks.push(chunk)
+  }
+  const bytes = Buffer.concat(chunks)
+  if (size < 512 || !imageType(bytes)) fail('无效的收藏封面')
+  return bytes
+}
+
+export async function saveFavoriteCover(id, bytes) {
+  await mkdir(join(directory, 'topic-thumbs'), { recursive: true, mode: 0o700 })
+  await writeFile(thumbFile(id), bytes, { mode: 0o600 })
+}
 
 export async function captureTopicThumbnail(id, { thumbnail, videoUrl }) {
   if (cloud || !id) return Boolean(thumbnail)
@@ -244,12 +302,18 @@ export async function sendTopicThumb(item, response) {
   if (!cloud && item?.id) {
     try {
       const buf = await readFile(thumbFile(item.id))
-      response.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' })
+      response.writeHead(200, { 'Content-Type': imageType(buf) || 'image/jpeg', 'Cache-Control': 'private, max-age=3600' })
       response.end(buf)
       return
     } catch {}
   }
   if (item?.thumbnail && /^https?:\/\//i.test(item.thumbnail)) {
+    if (item.favoriteTheme && favoriteCoverURL(item.thumbnail)) {
+      const bytes = await fetchFavoriteCover(item.thumbnail)
+      if (!cloud) await saveFavoriteCover(item.id, bytes)
+      response.writeHead(200, { 'Content-Type': imageType(bytes), 'Cache-Control': 'private, max-age=3600' })
+      return response.end(bytes)
+    }
     try {
       const res = await fetch(item.thumbnail, { headers: { 'User-Agent': DESKTOP_UA }, signal: AbortSignal.timeout(10000) })
       if (res.ok) {

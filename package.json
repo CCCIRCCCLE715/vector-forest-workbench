@@ -14,6 +14,8 @@
     "ai": "^7.0.187",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "fflate": "0.8.2",
+    "hash-wasm": "4.12.0",
     "lucide-react": "^1.86.0",
     "radix-ui": "^1.8.1",
     "react": "^19.3.1",

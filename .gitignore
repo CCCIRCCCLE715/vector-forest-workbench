@@ -14,8 +14,12 @@ macos-app/release/
 installers/
 public/downloads/*.apk
 public/downloads/*.dmg
+public/downloads/workbench-macos-*.zip
+public/downloads/workbench-macos.xml
 mobile-app/android/build/
 mobile-app/android/*.apk
 mobile-app/android/*.keystore
 mobile-app/android/res/
 mobile-app/android/icon-*.png
+artifacts/
+skills/huangbai-writing-style.md

@@ -1,12 +1,19 @@
+import { pageResult } from './page-data.js'
+import { fileDrop, singleFile } from './FileDrop.jsx'
+import { createPortal } from 'react-dom'
+import { copyPlainText } from './clipboard.js'
+import { usePageState } from './Account.jsx'
+import { watchRefresh } from './background-refresh.js'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpRight, Check, Clock, Copy, Download, FileText, ImagePlus, Receipt, Trash2, Upload, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { todayDate } from './model.js'
+import { attendanceInterval } from '../team-ops-time.mjs'
 import './team-ops.css'
 
-const COMPANY_NAME = '杭州向量森林科技有限公司'
-const TAX_ID = '91330108MAKE6X4C23'
+const COMPANY_NAME = import.meta.env.VITE_INVOICE_NAME
+const TAX_ID = import.meta.env.VITE_INVOICE_TAX_ID
 const REPORT_TYPES = [
   '工作日加班',
   '周末加班',
@@ -27,47 +34,53 @@ function readAsDataUrl(file) {
   })
 }
 
-function calcHours(startDate, startTime, endDate, endTime) {
-  if (!startDate || !startTime || !endDate || !endTime) return ''
-  const s = Date.parse(`${startDate}T${startTime}:00`)
-  const e = Date.parse(`${endDate}T${endTime}:00`)
-  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return ''
-  return String(Math.round(((e - s) / 3600000) * 100) / 100)
-}
+const submissionDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+})
 
 function useOpsData(refreshAuth) {
-  const [data, setData] = useState({ expenses: [], attendance: [] })
-  const [loading, setLoading] = useState(true)
+  const [records, setRecords, refreshOnShow] = usePageState('ops', null)
+  const data = records ?? { expenses: [], attendance: [] }
+  const [loading, setLoading] = useState(!records)
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const readVersion = useRef(0)
+
+  function setData(records) {
+    // 保存成功后，忽略尚未返回的旧轮询结果。
+    readVersion.current++
+    setRecords(records)
+    setLoading(false)
+    setLoadError('')
+    setError('')
+  }
 
   async function load() {
+    const version = ++readVersion.current
     try {
       const res = await fetch('/api/workbench?ops=1')
       const json = await res.json().catch(() => ({}))
+      if (version !== readVersion.current) return
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '无法读取记录')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
-      setError('')
+      setRecords(pageResult('ops', json))
+      setLoadError('')
     } catch (err) {
-      setError(err.message)
+      if (version === readVersion.current) setLoadError(err.message)
     } finally {
-      setLoading(false)
+      if (version === readVersion.current) setLoading(false)
     }
   }
 
   useEffect(() => {
-    const sync = () => { if (!document.hidden) load() }
-    load()
-    const timer = setInterval(sync, 12000)
-    addEventListener('focus', sync)
-    document.addEventListener('visibilitychange', sync)
+    refreshOnShow(load)
+    const stop = watchRefresh(load, 12000)
     return () => {
-      clearInterval(timer)
-      removeEventListener('focus', sync)
-      document.removeEventListener('visibilitychange', sync)
+      readVersion.current++
+      stop()
     }
   }, [])
-  return { data, setData, loading, error, setError, reload: load }
+  return { data, setData, loading, error: error || loadError, setError }
 }
 
 export function ExpensesWorkspace({ members = [], refreshAuth }) {
@@ -102,6 +115,10 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       setError(mode === 'invoice' ? '发票仅支持 PDF、JPG、PNG 或 WebP 格式' : '交易截图仅支持 JPG、PNG 或 WebP 格式')
       return
     }
+    if (!f.size) {
+      setError('附件为空，请重新上传')
+      return
+    }
     if (f.size > 10 * 1024 * 1024) {
       setError('附件大小不能超过 10 MB')
       return
@@ -112,17 +129,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
 
   async function copyText(key, text) {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text)
-      } else {
-        const ta = document.createElement('textarea')
-        ta.value = text
-        ta.style.cssText = 'position:fixed;left:-9999px;top:0'
-        document.body.appendChild(ta)
-        ta.select()
-        if (!document.execCommand('copy')) throw new Error('copy failed')
-        document.body.removeChild(ta)
-      }
+      await copyPlainText(text)
       setCopiedKey(key)
       setTimeout(() => setCopiedKey(k => k === key ? '' : k), 1600)
     } catch {
@@ -148,7 +155,9 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '提交报销失败')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
+      setData(pageResult('ops', json))
+      setStatusFilter('all')
+      setMemberFilter('')
       setItem('')
       setPurpose('')
       setAmount('')
@@ -169,7 +178,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json.error || '更新状态失败')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
+      setData(pageResult('ops', json))
     } catch (err) { setError(err.message) }
   }
 
@@ -183,42 +192,41 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json.error || '删除失败')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
+      setData(pageResult('ops', json))
     } catch (err) { setError(err.message) }
   }
 
-  const filtered = useMemo(() => (data.expenses || []).filter(entry =>
-    (statusFilter === 'all' || entry.status === statusFilter) &&
-    (!memberFilter || entry.submitter?.name === memberFilter)
-  ), [data.expenses, statusFilter, memberFilter])
+  const memberRecords = useMemo(() => (data.expenses || []).filter(entry =>
+    !memberFilter || entry.submitter?.name === memberFilter
+  ), [data.expenses, memberFilter])
+  const filtered = statusFilter === 'all' ? memberRecords : memberRecords.filter(entry => entry.status === statusFilter)
 
-  const pendingTotal = useMemo(() => filtered.filter(e => e.status === '待报销').reduce((s, e) => s + (Number(e.amount) || 0), 0), [filtered])
-  const doneTotal = useMemo(() => filtered.filter(e => e.status === '已报销').reduce((s, e) => s + (Number(e.amount) || 0), 0), [filtered])
+  const pendingTotal = useMemo(() => memberRecords.filter(e => e.status === '待报销').reduce((s, e) => s + (Number(e.amount) || 0), 0), [memberRecords])
+  const doneTotal = useMemo(() => memberRecords.filter(e => e.status === '已报销').reduce((s, e) => s + (Number(e.amount) || 0), 0), [memberRecords])
 
   return <div className="ops-layout">
     <Card className="panel ops-form-panel">
       <div className="panel-head">
-        <div><h2>提交报销</h2><p>支持有发票和无发票两种报销方式</p></div>
-        <Button type="button" size="xs" variant="outline" onClick={() => copyText('all', `企业名称：${COMPANY_NAME}\n纳税人识别号：${TAX_ID}`)}>
+        <h2>新建报销单</h2>
+        {COMPANY_NAME && TAX_ID && <Button type="button" size="xs" variant="outline" onClick={() => copyText('all', `企业名称：${COMPANY_NAME}\n纳税人识别号：${TAX_ID}`)}>
           {copiedKey === 'all' ? <Check size={13}/> : <Copy size={13}/>}
-          {copiedKey === 'all' ? '已复制发票抬头' : '一键复制发票抬头'}
-        </Button>
+          {copiedKey === 'all' ? '已复制发票抬头' : '复制发票抬头'}
+        </Button>}
       </div>
       <form className="ops-form" onSubmit={submitExpense}>
         <div className="tabs ops-mode-tabs" role="tablist" aria-label="报销类型">
-          <button type="button" className={mode === 'invoice' ? 'active' : ''} aria-pressed={mode === 'invoice'} onClick={() => { setMode('invoice'); setFile(null); setError('') }}>有发票</button>
-          <button type="button" className={mode === 'no-invoice' ? 'active' : ''} aria-pressed={mode === 'no-invoice'} onClick={() => { setMode('no-invoice'); setFile(null); setError('') }}>没发票</button>
+          <button type="button" className={mode === 'invoice' ? 'active' : ''} aria-pressed={mode === 'invoice'} onClick={() => { if (mode === 'invoice') return; setMode('invoice'); setFile(null); setError('') }}>有发票</button>
+          <button type="button" className={mode === 'no-invoice' ? 'active' : ''} aria-pressed={mode === 'no-invoice'} onClick={() => { if (mode === 'no-invoice') return; setMode('no-invoice'); setFile(null); setError('') }}>无发票</button>
         </div>
 
         <div className="ops-upload-field">
           <span className="ops-label">{mode === 'invoice' ? '上传发票（PDF 或图片）*' : '上传交易截图 *'}</span>
-          <input ref={fileInput} type="file" className="sr-only"
+          <input ref={fileInput} disabled={submitting} type="file" className="sr-only"
             accept={mode === 'invoice' ? 'application/pdf,image/jpeg,image/png,image/webp' : 'image/jpeg,image/png,image/webp'}
             onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) pickFile(f) }}/>
           <div className={'ops-dropzone' + (file ? ' has-file' : '')}
             onClick={() => fileInput.current?.click()}
-            onDragOver={e => e.preventDefault()}
-            onDrop={e => { e.preventDefault(); const f = e.dataTransfer?.files?.[0]; if (f) pickFile(f) }}>
+            {...fileDrop(singleFile(pickFile, setError), submitting)}>
             {file ? <div className="ops-file-preview" onClick={e => e.stopPropagation()}>
               {preview ? <img src={preview} alt="附件预览"/> : <span className="ops-pdf-icon"><FileText size={24}/></span>}
               <div className="ops-file-meta">
@@ -247,7 +255,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
         <div className="ops-row-2">
           <label className="ops-field">
             <span>报销金额（元，选填）</span>
-            <input type="number" step="0.01" min="0" value={amount} placeholder="0.00" onChange={e => setAmount(e.target.value)}/>
+            <input type="number" step="0.01" min="0" max="10000000" value={amount} placeholder="0.00" onChange={e => setAmount(e.target.value)}/>
           </label>
           <label className="ops-field">
             <span>消费日期</span>
@@ -264,13 +272,13 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       <div className="panel-head">
         <div>
           <h2>报销记录 <span className="count-tag">{filtered.length}</span></h2>
-          <p>待报销 ¥{pendingTotal.toFixed(2)} · 已报销 ¥{doneTotal.toFixed(2)}</p>
+          <p className="ops-summary"><span>待报销 <b>¥{pendingTotal.toFixed(2)}</b></span><span>已报销 <b>¥{doneTotal.toFixed(2)}</b></span></p>
         </div>
       </div>
       <div className="ops-filters">
         <div className="tabs">
-          {[['all', '全部'], ['待报销', '待报销'], ['已报销', '已报销']].map(([k, label]) => (
-            <button key={k} type="button" className={statusFilter === k ? 'active' : ''} onClick={() => setStatusFilter(k)}>{label}</button>
+          {[['all', '全部'], ['待报销', '待报销'], ['已报销', '已报销'], ['已驳回', '已驳回']].map(([k, label]) => (
+            <button key={k} type="button" aria-pressed={statusFilter === k} className={statusFilter === k ? 'active' : ''} onClick={() => setStatusFilter(k)}>{label}</button>
           ))}
         </div>
         <select aria-label="按成员筛选" value={memberFilter} onChange={e => setMemberFilter(e.target.value)}>
@@ -284,7 +292,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
             <div className="ops-item-top">
               <div className="ops-item-who">
                 <span className="avatar">{(entry.submitter?.name || '成员').slice(-2)}</span>
-                <span className="ops-tag">{entry.mode === 'invoice' ? '有发票' : '没发票'}</span>
+                <span className="ops-tag">{entry.mode === 'invoice' ? '有发票' : '无发票'}</span>
                 <span className={'ops-status ' + (entry.status === '已报销' ? 'ok' : entry.status === '已驳回' ? 'err' : '')}>{entry.status}</span>
                 <small>{entry.date}</small>
               </div>
@@ -305,7 +313,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
                 <button type="button" onClick={() => changeStatus(entry.id, entry.status === '已报销' ? '待报销' : '已报销')}>
                   <Check size={13}/>{entry.status === '已报销' ? '改为待报销' : '标记已报销'}
                 </button>
-                <button type="button" className="danger" onClick={() => removeExpense(entry.id)} title="删除"><Trash2 size={13}/></button>
+                <button type="button" className="danger" onClick={() => removeExpense(entry.id)} aria-label={`删除报销记录 · ${entry.item}`} title="删除"><Trash2 size={13}/></button>
               </div>
             </div>
           </div>
@@ -313,7 +321,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       </div>
     </Card>
 
-    {previewModal && <div className="ops-modal" onClick={() => setPreviewModal(null)}>
+    {previewModal && createPortal(<div className="ops-modal" onClick={() => setPreviewModal(null)}>
       <div className="ops-modal-box" onClick={e => e.stopPropagation()}>
         <div className="ops-modal-head">
           <strong>{previewModal.name}</strong>
@@ -327,7 +335,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
           ? <iframe className="ops-pdf-frame" src={previewModal.url} title={previewModal.name}/>
           : <img src={previewModal.url} alt={previewModal.name}/>}
       </div>
-    </div>}
+    </div>, document.body)}
   </div>
 }
 
@@ -339,31 +347,24 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
   const [endDate, setEndDate] = useState(() => todayDate())
   const [crossDay, setCrossDay] = useState(false)
   const [endTime, setEndTime] = useState('21:00')
-  const [hours, setHours] = useState('2')
-  const [hoursTouched, setHoursTouched] = useState(false)
+  const [manualHours, setManualHours] = useState(null)
   const [note, setNote] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [kindFilter, setKindFilter] = useState('all')
   const [memberFilter, setMemberFilter] = useState('')
 
-  useEffect(() => {
-    if (!crossDay) setEndDate(startDate)
-  }, [startDate, crossDay])
-
-  useEffect(() => {
-    if (hoursTouched) return
-    const auto = calcHours(startDate, startTime, crossDay ? endDate : startDate, endTime)
-    if (auto) setHours(auto)
-  }, [startDate, startTime, endDate, endTime, crossDay, hoursTouched])
+  const effectiveEndDate = crossDay ? endDate : startDate
+  const interval = attendanceInterval(startDate, startTime, effectiveEndDate, endTime)
+  const hours = manualHours ?? interval.hours ?? ''
 
   async function submitAttendance(e) {
     e.preventDefault()
     if (submitting) return
     setError('')
-    const effectiveEndDate = crossDay ? endDate : startDate
     if (!reportType) { setError('请选择上报项目'); return }
-    if (!startDate || !startTime || !endTime) { setError('请完整填写开始和结束时间'); return }
+    if (interval.error) { setError(interval.error); return }
     if (!hours || Number(hours) <= 0) { setError('请填写大于 0 的实际时长（小时）'); return }
+    if (Number(hours) > interval.hours) { setError('实际时长不能超过起止时间的间隔'); return }
     setSubmitting(true)
     try {
       const res = await fetch('/api/workbench', {
@@ -377,10 +378,12 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '提交失败')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
+      setData(pageResult('ops', json))
+      setKindFilter('all')
+      setMemberFilter('')
       setReportType('')
       setNote('')
-      setHoursTouched(false)
+      setManualHours(null)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -397,7 +400,7 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json.error || '更新失败')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
+      setData(pageResult('ops', json))
     } catch (err) { setError(err.message) }
   }
 
@@ -411,31 +414,31 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json.error || '删除失败')
-      setData({ expenses: json.expenses || [], attendance: json.attendance || [] })
+      setData(pageResult('ops', json))
     } catch (err) { setError(err.message) }
   }
 
-  const filtered = useMemo(() => (data.attendance || []).filter(entry =>
-    (kindFilter === 'all' || entry.kind === kindFilter) &&
-    (!memberFilter || entry.submitter?.name === memberFilter)
-  ), [data.attendance, kindFilter, memberFilter])
+  const memberRecords = useMemo(() => (data.attendance || []).filter(entry =>
+    !memberFilter || entry.submitter?.name === memberFilter
+  ), [data.attendance, memberFilter])
+  const filtered = kindFilter === 'all' ? memberRecords : memberRecords.filter(entry => entry.kind === kindFilter)
 
-  const overtimeHours = useMemo(() => filtered.filter(e => e.kind === '加班').reduce((s, e) => s + (Number(e.hours) || 0), 0), [filtered])
-  const leaveHours = useMemo(() => filtered.filter(e => e.kind === '休假').reduce((s, e) => s + (Number(e.hours) || 0), 0), [filtered])
+  const overtimeHours = useMemo(() => memberRecords.filter(e => e.kind === '加班').reduce((s, e) => s + (Number(e.hours) || 0), 0), [memberRecords])
+  const leaveHours = useMemo(() => memberRecords.filter(e => e.kind === '休假').reduce((s, e) => s + (Number(e.hours) || 0), 0), [memberRecords])
 
   return <div className="ops-layout">
     <Card className="panel ops-form-panel">
       <div className="panel-head">
         <div>
-          <h2>加班休假上报</h2>
-          <p>每次填写一段加班或休假，按实际发生时间填报。时长按小时填写，跨月请分两次提交。</p>
+          <h2>填报工时</h2>
+          <p>每次填写一段加班或休假。跨月请分开提交。</p>
         </div>
       </div>
       <form className="ops-form" onSubmit={submitAttendance}>
         <label className="ops-field">
-          <span>上报项目 *</span>
+          <span>填报类型 *</span>
           <select value={reportType} onChange={e => setReportType(e.target.value)} required>
-            <option value="">请选择选项</option>
+            <option value="">选择加班或休假类型</option>
             {REPORT_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         </label>
@@ -443,8 +446,8 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
         <div className="ops-field">
           <span>开始时间 *</span>
           <div className="ops-row-2">
-            <input type="date" aria-label="开始日期" value={startDate} onChange={e => setStartDate(e.target.value)} required/>
-            <input type="time" aria-label="开始时分" value={startTime} onChange={e => { setStartTime(e.target.value); setHoursTouched(false) }} required/>
+            <input type="date" aria-label="开始日期" value={startDate} onChange={e => { setStartDate(e.target.value); setManualHours(null) }} required/>
+            <input type="time" aria-label="开始时分" value={startTime} onChange={e => { setStartTime(e.target.value); setManualHours(null) }} required/>
           </div>
         </div>
 
@@ -452,25 +455,25 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
           <div className="ops-field-head">
             <span>结束时间 *</span>
             <label className="ops-inline-check">
-              <input type="checkbox" checked={crossDay} onChange={e => setCrossDay(e.target.checked)}/>
+              <input type="checkbox" checked={crossDay} onChange={e => { setCrossDay(e.target.checked); setEndDate(startDate); setManualHours(null) }}/>
               <span>跨天</span>
             </label>
           </div>
           <div className="ops-row-2">
             {crossDay ? (
-              <input type="date" aria-label="结束日期" value={endDate} min={startDate} onChange={e => setEndDate(e.target.value)} required/>
+              <input type="date" aria-label="结束日期" value={endDate} min={startDate} onChange={e => { setEndDate(e.target.value); setManualHours(null) }} required/>
             ) : (
               <input type="text" aria-label="结束日期（默认同开始日期）" value={startDate} readOnly className="ops-readonly-date" title="默认与开始时间同一天，勾选「跨天」可修改"/>
             )}
-            <input type="time" aria-label="结束时分" value={endTime} onChange={e => { setEndTime(e.target.value); setHoursTouched(false) }} required/>
+            <input type="time" aria-label="结束时分" value={endTime} onChange={e => { setEndTime(e.target.value); setManualHours(null) }} required/>
           </div>
         </div>
 
         <label className="ops-field">
           <span>实际时长（小时）*</span>
           <small className="ops-hint">填写扣除休息后的实际小时数，例如 1 小时 30 分钟填 1.5。</small>
-          <input type="number" step="0.25" min="0.25" max="744" value={hours} placeholder="0.00"
-            onChange={e => { setHours(e.target.value); setHoursTouched(true) }} required/>
+          <input type="number" step="0.01" min="0.01" max="744" value={hours} placeholder="0.00"
+            onChange={e => setManualHours(e.target.value)} required={!interval.error}/>
         </label>
 
         <label className="ops-field">
@@ -486,14 +489,14 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
     <Card className="panel ops-list-panel">
       <div className="panel-head">
         <div>
-          <h2>上报记录 <span className="count-tag">{filtered.length}</span></h2>
-          <p>加班合计 {Math.round(overtimeHours * 100) / 100} 小时 · 休假合计 {Math.round(leaveHours * 100) / 100} 小时</p>
+          <h2>工时记录 <span className="count-tag">{filtered.length}</span></h2>
+          <p className="ops-summary"><span>填报加班 <b>{Math.round(overtimeHours * 100) / 100}</b> 小时</span><span>填报休假 <b>{Math.round(leaveHours * 100) / 100}</b> 小时</span></p>
         </div>
       </div>
       <div className="ops-filters">
         <div className="tabs">
           {[['all', '全部'], ['加班', '加班'], ['休假', '休假']].map(([k, label]) => (
-            <button key={k} type="button" className={kindFilter === k ? 'active' : ''} onClick={() => setKindFilter(k)}>{label}</button>
+            <button key={k} type="button" aria-pressed={kindFilter === k} className={kindFilter === k ? 'active' : ''} onClick={() => setKindFilter(k)}>{label}</button>
           ))}
         </div>
         <select aria-label="按成员筛选" value={memberFilter} onChange={e => setMemberFilter(e.target.value)}>
@@ -519,12 +522,12 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
               {entry.note && <p>{entry.note}</p>}
             </div>
             <div className="ops-item-foot">
-              <small>{entry.createdAt?.slice(0, 10)}</small>
+              <small>{entry.createdAt && Number.isFinite(Date.parse(entry.createdAt)) ? submissionDate.format(new Date(entry.createdAt)) : ''}</small>
               <div className="ops-item-actions">
                 <button type="button" onClick={() => changeStatus(entry.id, entry.status === '已通过' ? '待确认' : '已通过')}>
                   <Check size={13}/>{entry.status === '已通过' ? '取消通过' : '确认通过'}
                 </button>
-                <button type="button" className="danger" onClick={() => removeAttendance(entry.id)} title="删除"><Trash2 size={13}/></button>
+                <button type="button" className="danger" onClick={() => removeAttendance(entry.id)} aria-label={`删除工时记录 · ${entry.reportType}`} title="删除"><Trash2 size={13}/></button>
               </div>
             </div>
           </div>

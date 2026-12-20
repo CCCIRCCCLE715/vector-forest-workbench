@@ -1,8 +1,11 @@
+import { pageResult } from './page-data.js'
 import React, { useEffect, useMemo, useState } from 'react'
+import { usePageState } from './Account.jsx'
 import { ArrowDown, ArrowDownUp, ArrowUp, ArrowUpRight, BarChart3, CalendarDays, ChevronRight, CircleHelp, Eye, FileVideo, Heart, Radio, RefreshCw, Search, Users } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import { accountValues, addSeparate, contentEngagement, dailyPoints, dateWithin, emptySnapshot, exactNumber, formatDay, makeRange, makeSample, metricNumber, metrics, metricSummary, platforms, sourceState } from './analytics-data.js'
+import { projectWorks, workKey } from './studio-links.js'
 import './analytics.css'
 
 const tabs=[['overview','总览'],['accounts','账号数据'],['contents','内容数据']]
@@ -123,7 +126,7 @@ function PlatformTotals({ snapshot, accounts, range, platform, onPlatform, sampl
 function SourceCard({ snapshot, reload, refreshing }) {
   return <Card className="panel analytics-panel">
     <div className="panel-head"><div><h2>平台数据来源</h2></div>
-      <Button size="sm" variant="outline" onClick={reload} disabled={refreshing}><RefreshCw size={14}/>{refreshing?'读取中…':'重新读取快照'}</Button>
+      <Button size="sm" variant="outline" onClick={() => reload()} disabled={refreshing}><RefreshCw size={14}/>{refreshing?'读取中…':'重新读取快照'}</Button>
     </div>
     <div className="analytics-sources">
       {platforms.map(platform=>{
@@ -143,7 +146,32 @@ const contentColumns=[
 ]
 const contentValue=(item,id)=>id==='engagement'?contentEngagement(item):item[id]
 
-function Contents({ rows, accounts, compact=false, open }) {
+function WorkAssociation({ item, projects, owners, save }) {
+  const [error,setError]=useState('')
+  const [busy,setBusy]=useState(false)
+  const owner=owners.get(workKey(item))
+  const project=projects.find(row=>row.id===owner)
+  const automatic=item.projectId || (project && !project.workflow?.workKeys?.includes(workKey(item)))
+  async function change(next) {
+    setBusy(true)
+    setError('')
+    try { await save('workflow.work',next || owner,{accountId:item.accountId,contentId:item.id,detach:!next}) }
+    catch (error) { setError(error.message) }
+    finally { setBusy(false) }
+  }
+  return <div className="studio-association">
+    <span>关联项目</span>
+    {automatic ? <span>{project?.name || '来源项目不可用'} · 自动关联</span> :
+      <select aria-label="作品关联项目" value={owner || ''} disabled={busy} onChange={e=>change(e.target.value)}>
+        <option value="">{owner ? '解除项目关联' : '选择项目'}</option>
+        {projects.filter(row=>!owner || row.id===owner).map(row=><option key={row.id} value={row.id}>{row.name} · {row.month}</option>)}
+      </select>}
+    {project && <a href={'#studio/'+owner+'/retrospective'}>查看项目复盘 ↗</a>}
+    {error && <span role="alert" className="form-error">{error}</span>}
+  </div>
+}
+
+function Contents({ rows, accounts, compact=false, open, association }) {
   const [query,setQuery]=useState('')
   const [sort,setSort]=useState('views')
   const [direction,setDirection]=useState(-1)
@@ -172,12 +200,14 @@ function Contents({ rows, accounts, compact=false, open }) {
         {contentColumns.map(item=><th key={item.id} aria-sort={sort===item.id?(direction===-1?'descending':'ascending'):'none'}><button onClick={()=>sortBy(item.id)}>{item.label} {sort===item.id?(direction<0?<ArrowDown size={12}/>:<ArrowUp size={12}/>):<ArrowDownUp size={12}/>}</button></th>)}<th><span className="sr-only">操作</span></th></tr></thead>
       <tbody>{list.slice(0,compact?5:list.length).map(item=>{
         const account=accountMap[item.accountId]
-        return <React.Fragment key={item.id}>
+        return <React.Fragment key={workKey(item)}>
           <tr><td><strong>{item.title}</strong><small><PlatformName id={account?.platform}/> {account?.name||''}{item.type?' · '+item.type:''}</small></td>
             <td className="analytics-numeric">{publishedLabel(item)}</td>
             {contentColumns.map(track=><td className="analytics-numeric" key={track.id}>{exactNumber(contentValue(item,track.id))}</td>)}
-            <td><button className="text-button" aria-expanded={expanded===item.id} onClick={()=>setExpanded(expanded===item.id?null:item.id)}>{expanded===item.id?'收起':'详情'}<ChevronRight size={13}/></button></td></tr>
-          {expanded===item.id&&<tr><td className="analytics-content-details" colSpan={7}><dl>{detailFields.map(([label,key,suffix])=><div key={key}><dt>{label}</dt><dd>{Number.isFinite(item[key])?exactNumber(item[key])+(suffix||''):'—'}</dd></div>)}</dl></td></tr>}
+            <td><button className="text-button" aria-expanded={expanded===workKey(item)} onClick={()=>setExpanded(expanded===workKey(item)?null:workKey(item))}>{expanded===workKey(item)?'收起':'详情'}<ChevronRight size={13}/></button></td></tr>
+          {expanded===workKey(item)&&<tr><td className="analytics-content-details" colSpan={7}><dl>{detailFields.map(([label,key,suffix])=><div key={key}><dt>{label}</dt><dd>{Number.isFinite(item[key])?exactNumber(item[key])+(suffix||''):'—'}</dd></div>)}</dl>
+            {association && item.id && <WorkAssociation item={item} {...association}/>}
+          </td></tr>}
         </React.Fragment>
       })}</tbody>
     </table></div> : <Empty>{query?'没有匹配的作品':'当前范围没有作品记录'}</Empty>}
@@ -210,9 +240,9 @@ function AccountInsights({ data, account, range }) {
   </Card>
 }
 
-export default function Analytics() {
-  const [snapshot,setSnapshot]=useState(null)
-  const [mode,setMode]=useState(null)
+export default function Analytics({ projects = [], stages, save }) {
+  const [snapshot,setSnapshot, refreshOnShow]=usePageState('analytics',null)
+  const [mode,setMode]=usePageState('analytics.mode',null)
   const [loading,setLoading]=useState(false)
   const [loadProblem,setLoadProblem]=useState('')
   const [tab,setTab]=useState('overview')
@@ -222,14 +252,14 @@ export default function Analytics() {
   const [metric,setMetric]=useState('views')
   const demo=useMemo(()=>makeSample(snapshot?.end||undefined),[snapshot?.end])
 
-  async function refresh() {
-    setLoading(true)
+  async function refresh(silent = false) {
+    if (!silent) setLoading(true)
     setLoadProblem('')
     try {
       const response=await fetch('/api/workbench?analytics=1')
       if (!response.ok) throw new Error('暂时无法读取本地快照')
       const data=await response.json()
-      const value=data?.kind==='backend'&&Array.isArray(data.accounts)&&data.end ? data : emptySnapshot
+      const value=pageResult('analytics', data)
       setSnapshot(value)
       setMode(previous=>previous||(value.kind==='backend'?'backend':'sample'))
     } catch (error) {
@@ -239,10 +269,13 @@ export default function Analytics() {
     } finally { setLoading(false) }
   }
 
-  useEffect(()=>{refresh()},[])
+  useEffect(()=>{refreshOnShow(()=>refresh(true))},[])
   if (!mode) return <Card className="panel analytics-panel"><Empty>正在读取数据来源…</Empty></Card>
   const sample=mode==='sample'
   const data=sample?demo:snapshot||emptySnapshot
+  const association=data.kind==='backend' && projects.length ? {
+    projects, save, owners:new Map(projectWorks({projects,stages},data).map(row=>[workKey(row.item),row.owner])),
+  } : null
   const range=makeRange(period,data.end||demo.end)
   const platformAccounts=data.accounts.filter(item=>!platform||item.platform===platform)
   const accounts=platformAccounts.filter(item=>!account||item.id===account)
@@ -282,7 +315,7 @@ export default function Analytics() {
         <Trend points={dailyPoints(data,accounts,range,metric)} metric={metric} change={setMetric}/>
         <PlatformTotals snapshot={data} accounts={accounts} range={range} platform={platform} onPlatform={switchPlatform} sample={sample}/>
       </div>
-      <Contents rows={contents} accounts={accounts} compact open={()=>setTab('contents')}/>
+      <Contents association={association} rows={contents} accounts={accounts} compact open={()=>setTab('contents')}/>
       <SourceCard snapshot={snapshot||emptySnapshot} reload={refresh} refreshing={loading}/>
     </>}
     {tab==='accounts'&&<>
@@ -290,6 +323,6 @@ export default function Analytics() {
       {activeAccount&&<AccountInsights data={data} account={activeAccount} range={range}/>}
       <SourceCard snapshot={snapshot||emptySnapshot} reload={refresh} refreshing={loading}/>
     </>}
-    {tab==='contents'&&<Contents rows={contents} accounts={accounts}/>}
+    {tab==='contents'&&<Contents association={association} rows={contents} accounts={accounts}/>}
   </div>
 }

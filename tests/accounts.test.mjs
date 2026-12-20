@@ -1,3 +1,4 @@
+import './team-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -9,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 test('个人登录、操作归属与服务端权限', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'workbench-accounts-'))
   process.env.WORKBENCH_DATA = directory
-  const { api } = await import('../server.mjs')
+  const { api, runMediaCleanup } = await import('../server.mjs')
   const { writeJson } = await import('../storage.mjs')
   const server = createServer(api)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -23,15 +24,15 @@ test('个人登录、操作归属与服务端权限', async t => {
     const response = await fetch(endpoint+query,{headers:{cookie}})
     return {status:response.status,data:await response.json()}
   }
-  const credentials = {email:'creator@example.com',name:'黄白',password:'correct-horse-2026'}
-  let cookie, user, secondCookie, secondUser, project, stage, video
+  const credentials = {email:'creator@example.com',name:'成员甲',password:'correct-horse-2026'}
+  let teamCookie, cookie, user, secondCookie, secondUser, project, stage, video
 
   await t.test('访客不能读取团队数据或直接调用修改与上传接口', async () => {
     assert.equal((await get('')).status,401)
     assert.equal((await get('?topics=1')).status,401)
     assert.equal((await get('?activity=1')).status,401)
     assert.deepEqual((await get('?account=1')).data,{user:null})
-    for (const action of ['topics.add','project.save','stage.save','comments.update','review.submit','content.assist','video.begin']) assert.equal((await post(action)).status,401)
+    for (const action of ['topics.add','project.save','project.delete','stage.save','comments.update','review.submit','content.assist','video.begin']) assert.equal((await post(action)).status,401)
     const upload=await fetch(endpoint+'?upload=1',{method:'PUT',body:'video'})
     assert.equal(upload.status,401)
     const cover=await fetch(endpoint+'?cover=1',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
@@ -39,30 +40,31 @@ test('个人登录、操作归属与服务端权限', async t => {
   })
   await t.test('四位成员直接用邮箱和默认密码登录，重复登录不重建账号', async () => {
     const members = [
-      ['huang987358947@gmail.com','黄白'], ['yilingwang076@gmail.com','奕伶'],
-      ['lzy15217557446@gmail.com','正源'], ['yaozu2002@163.com','豹朴'],
+      ['member1@example.org','成员甲'], ['member2@example.org','成员乙'],
+      ['member3@example.org','成员丙'], ['member4@example.org','成员丁'],
     ]
     for (const [email,name] of members) {
-      const result = await post('account.signIn',{email,password:'12345678',name:'伪造姓名'})
+      const result = await post('account.signIn',{email,password:'member-test-pass',name:'伪造姓名'})
       assert.equal(result.status,200)
       assert.equal(result.data.user.name,name)
       assert.equal(result.data.user.username,email)
       assert.equal((await get('',result.cookie)).status,200)
     }
     const before=JSON.parse(await readFile(join(directory,'accounts.json'),'utf8'))
-    const again=await post('account.signIn',{email:' HUANG987358947@GMAIL.COM ',password:'12345678'})
+    const again=await post('account.signIn',{email:' MEMBER1@EXAMPLE.ORG ',password:'member-test-pass'})
     assert.equal(again.status,200)
+    teamCookie = again.cookie
     const after=JSON.parse(await readFile(join(directory,'accounts.json'),'utf8'))
     assert.deepEqual(after.users,before.users)
-    assert.ok(!JSON.stringify(after).includes('12345678'))
+    assert.ok(!JSON.stringify(after).includes('member-test-pass'))
     assert.equal((await post('account.signIn',{email:members[0][0],password:'wrong-password'})).status,401)
-    assert.equal((await post('account.register',{email:'invalid',name:'新成员',password:'12345678'})).status,400)
+    assert.equal((await post('account.register',{email:'invalid',name:'新成员',password:'member-test-pass'})).status,400)
   })
   await t.test('注册后建立会话和团队成员，密码与令牌不以明文保存', async () => {
     const result=await post('account.register',credentials)
     assert.equal(result.status,200)
     cookie=result.cookie; user=result.data.user
-    assert.equal(user.name,'黄白')
+    assert.equal(user.name,'成员甲')
     assert.match(result.headers.get('set-cookie'),/HttpOnly/)
     assert.match(result.headers.get('set-cookie'),/SameSite=Strict/)
     assert.deepEqual(Object.keys(user).sort(),['id','name','username'])
@@ -92,7 +94,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     const edit=await post('stage.save',{...stage,status:'进行中'},secondCookie,{body:{id:stage.id,revision:result.data.revision}})
     assert.equal(edit.status,200)
     const records=(await get('?activity=1',cookie)).data.items
-    assert.ok(records.some(item=>item.action==='project.save'&&item.accountId===user.id&&item.name==='黄白'&&item.username==='creator@example.com'))
+    assert.ok(records.some(item=>item.action==='project.save'&&item.accountId===user.id&&item.name==='成员甲'&&item.username==='creator@example.com'))
     assert.ok(records.some(item=>item.action==='stage.save'&&item.accountId===secondUser.id))
     const saved=await readFile(join(directory,'activity.json'),'utf8')
     assert.ok(!saved.includes(credentials.password))
@@ -102,6 +104,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     const data=(await get('',cookie)).data
     video={id:randomUUID(),name:'video.mp4',extension:'mp4',size:1,createdAt:new Date().toISOString()}
     data.stages.find(item=>item.id===stage.id).videos=[video]
+    delete data.projects[0].canDelete
     delete data.currentAccount
     await writeJson('workbench.json',data)
     const id=randomUUID()
@@ -127,6 +130,52 @@ test('个人登录、操作归属与服务端权限', async t => {
     assert.equal(decided.status,200)
     review=decided.data.stages.find(item=>item.id===stage.id).videos[0].review
     assert.equal(review.decidedBy.id,secondUser.id)
+  })
+  await t.test('只有创建人可删除新项目，变更负责人不转移权限，项目与节点一同归档', async () => {
+    const before = (await get('', cookie)).data
+    const edit = await post('project.save', { ...project, ownerId:secondUser.id, createdById:secondUser.id }, secondCookie,
+      { body:{ id:project.id, revision:before.revision } })
+    assert.equal(edit.data.projects[0].createdById, user.id)
+    assert.equal(edit.data.projects[0].canDelete, false)
+    const input = { name:project.name, createdById:secondUser.id, canDelete:true }
+    const body = { id:project.id, revision:edit.data.revision }
+    for (const other of [secondCookie, teamCookie]) {
+      assert.equal((await post('project.delete', input, other, {body})).status, 403)
+    }
+    assert.equal((await post('project.delete', input, cookie, {body:{ ...body, revision:before.revision }})).status, 409)
+    assert.equal((await post('project.delete', {name:'另一个项目'}, cookie, {body})).status, 409)
+    const removed = await post('project.delete', input, cookie, {body})
+    assert.equal(removed.status, 200)
+    assert.equal(removed.data.revision, body.revision + 1)
+    assert.deepEqual(removed.data.projects, [])
+    assert.deepEqual(removed.data.stages, [])
+    assert.ok(!('deletedProjects' in removed.data))
+    assert.ok(!('deletedProjects' in (await get('', teamCookie)).data))
+    const saved = JSON.parse(await readFile(join(directory,'workbench.json'),'utf8'))
+    const archive = saved.deletedProjects[0]
+    assert.equal(archive.deletedById, user.id)
+    assert.equal(archive.project.id, project.id)
+    assert.deepEqual(archive.stages, before.stages)
+    const due = Date.parse(archive.stages.find(item => item.id === stage.id).videos[0].cleanupAt)
+    assert.equal((await runMediaCleanup(due - 1)).reviewCleaned, 0)
+    assert.equal((await runMediaCleanup(due)).reviewCleaned, 1)
+    assert.ok((await get('?activity=1',cookie)).data.items.some(row =>
+      row.label === '删除项目' && row.target === project.name && row.accountId === user.id))
+    assert.equal((await post('project.delete', input, cookie, {body:{...body, revision:(await get('', cookie)).data.revision}})).status, 404)
+  })
+  await t.test('旧项目仅预设团队账号可删，不影响其他项目及排期', async () => {
+    const data = JSON.parse(await readFile(join(directory,'workbench.json'),'utf8'))
+    data.projects.push({ id:'old', name:'旧项目', ownerId:user.id }, {id:'other', name:'其他项目'})
+    data.stages.push({ id:'step', projectId:'other' })
+    await writeJson('workbench.json', data)
+    const body = {id:'old', revision:data.revision}
+    const input = {name:'旧项目'}
+    assert.equal((await post('project.delete', input, cookie, {body})).status, 403)
+    assert.equal((await get('', teamCookie)).data.projects[0].canDelete, true)
+    const removed = await post('project.delete', input, teamCookie, {body})
+    assert.equal(removed.status, 200)
+    assert.deepEqual(removed.data.projects.map(p => p.id), ['other'])
+    assert.deepEqual(removed.data.stages, data.stages)
   })
   await t.test('错误密码被拒绝，登录持久化，退出后旧令牌立即失效', async () => {
     assert.equal((await post('account.signIn',{...credentials,password:'wrong-password'})).status,401)

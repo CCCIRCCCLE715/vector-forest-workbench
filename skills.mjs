@@ -292,7 +292,7 @@ async function analyzeSkillPurpose({ skillMarkdown, files, name, actorId }) {
         completeWorkbenchText({
           actorId,
           maxOutputTokens: 280,
-          system: '你是团队 AI Skill 知识库管理员。请阅读用户上传的 SKILL.md 与文件列表，用 1—2 句清晰、务实的中文概括该 Skill 的核心用途与适用场景（50—140 字）。只输出纯文字说明本身，不要加标题、引号、序号或“该 Skill 用于”之外的多余寒暄。',
+          system: '请用一句简短的中文说明这个 Skill 能完成什么任务。直接从动作写起，建议 12 到 26 字。只输出用途，不重复名称，不列技术参数、文件或链接。',
           prompt: `Skill 名称：${name}\n包含文件（共 ${files.length} 个）：${files.slice(0, 25).join(', ')}\n\nSKILL.md 内容：\n${skillMarkdown.slice(0, 9000)}`,
         }),
         new Promise((_, reject) => {

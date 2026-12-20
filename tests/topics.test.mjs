@@ -82,6 +82,15 @@ test('选题通过共享接口持久保存，重复链接追加推荐', async t 
     const data = await getTopics()
     assert.equal(data.revision, 4)
   })
+  await t.test('参考和选题都要独立填写理由，重复推荐也不能只粘贴分享口令', async () => {
+    const url = '【一盏灯拍人像】 https://example.com/video?id=12'
+    for (const category of ['参考', '选题']) {
+      for (const recommendation of [undefined, '\u200b', '   ', '。', 'https://example.com/video?id=12', url, '一盏灯拍人像']) {
+        assert.equal((await post({ url, category, recommendation })).status, 400)
+      }
+    }
+    assert.equal((await getTopics()).revision, 4)
+  })
   await t.test('支持切换参考视频/选题、星标收藏、团队评论与删除恢复', async () => {
     const before = await getTopics()
     const id = before.items[0].id

@@ -9,13 +9,15 @@ const cookieName = 'workbench_account'
 const lifetime = 30 * 24 * 60 * 60
 const renewThresholdMs = 15 * 24 * 60 * 60 * 1000
 const maxSessionsPerAccount = 24
-const teamAccounts = [
-  ['huang987358947@gmail.com', '黄白', '12345678'],
-  ['yilingwang076@gmail.com', '奕伶', '12345678'],
-  ['lzy15217557446@gmail.com', '正源', '12345678'],
-  ['yaozu2002@163.com', '豹朴', '12345678'],
-  ['543386025@qq.com', '绍泰', 'hst666888'],
-]
+// Configure only on the server. Existing accounts keep their stored password hashes.
+const teamAccounts = JSON.parse(process.env.WORKBENCH_TEAM_ACCOUNTS || '[]').map(([email, name, password]) => {
+  if (!email?.trim() || !name?.trim() || typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    throw new Error('请检查 WORKBENCH_TEAM_ACCOUNTS 中的邮箱、姓名和初始密码')
+  }
+  return [email.trim().toLowerCase(), name.trim(), password]
+})
+export const isTeamAccount = user => teamAccounts.some(([email]) => email === user.username)
+
 let writes = Promise.resolve()
 const digest = value => createHash('sha256').update(value).digest('hex')
 const identity = user => ({ id: user.id, username: user.username, name: user.name })
@@ -71,7 +73,7 @@ export async function signInAccount(input, response, register = false) {
   if (register && (!name || name.length > 40)) fail('请填写 40 字以内的姓名')
   const token = randomBytes(32).toString('hex')
   const user = await change(async data => {
-    for (const [seedEmail, seedName, seedPassword = '12345678'] of teamAccounts) {
+    for (const [seedEmail, seedName, seedPassword] of teamAccounts) {
       if (!data.users.some(item => item.username === seedEmail)) data.users.push(await createAccount(seedEmail, seedName, seedPassword))
     }
     let account = data.users.find(item => item.username === username)

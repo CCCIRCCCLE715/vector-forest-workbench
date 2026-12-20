@@ -4,23 +4,29 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  adaptHorizontalCovers, cleanupExpiredCoverHistory, finalizeCover,
-  generateCover, listCoverHistory, normalizeDocKey, sendCoverFace, sendCoverImage,
+  saveCodexCover, cleanupExpiredCoverHistory, finalizeCover,
+  listCoverHistory, normalizeDocKey, sendCoverFace, sendCoverImage,
 } from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
-  prepareLocalPlayback, readComments, sendVideo, syncVideoCompletion, updateComments,
+  prepareLocalPlayback, readComments, removeVideoFiles, sendVideo, syncVideoCompletion, updateComments,
 } from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
 import { assistProjectStep, generateVideoPackaging, readProjectDocument } from './content-sources.mjs'
 import { findStudioProject, saveStudioCover, saveStudioStep, studioSources } from './studio.mjs'
+import { finishLocalPlan, planForChange, readPlans, runPlan } from './project-plans.mjs'
+import { importWriting, syncWriting, writePrompt } from './studio-writing.mjs'
+import { checkedFiles, downloadStudioFile, uploadStudioFile } from './studio-files.mjs'
+import { linkWork, readSnapshot, studioProgress, studioMetrics, studioTopics } from './studio-progress.mjs'
+import { topicSearch } from './studio-topics.mjs'
+import { materialKind } from './src/project-material.js'
 import { categories, projectStates, stageStates, kinds, release, halfNumber } from './src/model.js'
-import { linkedStepKey } from './src/studio-model.js'
-import { addTopic, addTopicComment, enrichTopic, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
+import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
+import { importFavorites, addTopic, addTopicComment, enrichTopic, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
 import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
-import { currentAccount, signInAccount, signOutAccount } from './accounts.mjs'
+import { currentAccount, isTeamAccount, signInAccount, signOutAccount } from './accounts.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
   addAttendance, addExpense, deleteAttendance, deleteExpense,
@@ -42,6 +48,26 @@ const blobPath = storagePrefix + 'workbench.json'
 const emptyData = () => ({ revision: 0, members: [], projects: [], stages: [] })
 const loadData = (forWrite = false) => readJson(blobPath,emptyData,forWrite)
 const persist = (data, etag) => writeJson(blobPath,data,etag)
+
+// Serialize comments with video deletion and retention for both the UI and Agent.
+function saveReviewComments(input, actor) {
+  const op = writes.then(async () => {
+    const { data, etag } = await loadData(true)
+    const stage = data.stages.find(item => item.id === input.stageId)
+    const comments = await updateComments(data, input, actor)
+    const video = stage.videos.find(item => item.id === input.videoId)
+    const hasComments = comments.items.length > 0
+    const completed = hasComments && comments.items.every(item => item.resolved)
+    if (syncVideoCompletion(stage, input.videoId, completed) || video.hasComments !== hasComments) {
+      video.hasComments = hasComments
+      data.revision++
+      await persist(data, etag)
+    }
+    return comments
+  })
+  writes = op.catch(() => {})
+  return op
+}
 
 function equal(value, expected) {
   if (typeof value !== 'string' || typeof expected !== 'string' || !expected) return false
@@ -123,12 +149,34 @@ function normalizeProject(input, data) {
   }
 }
 
-function changeData(data, { action, id, input, revision }) {
+function canDeleteProject(project, actor) {
+  return project.createdById ? project.createdById === actor.id : isTeamAccount(actor)
+}
+
+function workspaceView({ deletedProjects, projects, ...active }, actor) {
+  return { ...active, projects: projects.map(project => ({ ...project, canDelete: canDeleteProject(project, actor) })) }
+}
+
+function changeData(data, { action, id, input, revision }, actor, source) {
   if (revision !== data.revision) fail('数据已更新，已刷新，请确认后再保存', 409)
   if (action === 'workflow.step') {
-    saveStudioStep(data, findStudioProject(data, id), input, checkedLink)
-  } else if (action === 'workflow.cover') {
-    saveStudioCover(findStudioProject(data, id), input)
+    saveStudioStep(data, findStudioProject(data, id), input, checkedLink, source, actor.name)
+  } else if (action === 'workflow.sync') {
+    if (!['brief', 'script', 'start'].includes(input.key)) fail('请指定要同步的项目资料')
+    findStudioProject(data, id)
+  } else if (action === 'workflow.cover' || action === 'workflow.copyDraft') {
+    saveStudioCover(findStudioProject(data, id), input, action === 'workflow.copyDraft', actor.name)
+  } else if (action === 'workflow.work') {
+    linkWork(data, findStudioProject(data, id), source, input)
+  } else if (action === 'project.delete') {
+    const project = findStudioProject(data, id)
+    if (!canDeleteProject(project, actor)) fail('你没有权限删除这个项目', 403)
+    if (input.name !== project.name) fail('项目名称已变更，请重新打开项目后确认', 409)
+    const stages = data.stages.filter(stage => stage.projectId === id)
+    data.deletedProjects ??= []
+    data.deletedProjects.push({ project, stages, deletedById: actor.id, deletedAt: new Date().toISOString() })
+    data.projects = data.projects.filter(item => item.id !== id)
+    data.stages = data.stages.filter(stage => stage.projectId !== id)
   } else if (action === 'project.save') {
     const project = normalizeProject(input, data)
     const existing = data.projects.find(record => record.id === id)
@@ -136,11 +184,15 @@ function changeData(data, { action, id, input, revision }) {
     if (existing) Object.assign(existing, project)
     else {
       const projectId = randomUUID()
-      data.projects.push({ id: projectId, ...project })
+      data.projects.push({ id: projectId, createdById: actor.id, ...project })
       data.stages.push(...kinds.map(kind => ({
         id: randomUUID(), projectId, kind, name: kind, status: '未开始',
         start: '', end: '', ownerId: '', link: '', reviewUrl: '',
       })))
+      if (input.materialText || (project.link && ['brief', 'script'].includes(input.materialType))) {
+        const key = ['brief', 'script'].includes(input.materialType) ? input.materialType : materialKind(input.materialName, input.materialText)
+        saveStudioStep(data, data.projects.at(-1), { key, text: input.materialText, link: input.materialText ? '' : project.link }, checkedLink)
+      }
     }
   } else if (action === 'stage.save') {
     const existing = data.stages.find(record => record.id === id)
@@ -149,7 +201,8 @@ function changeData(data, { action, id, input, revision }) {
     const project = data.projects.find(record => record.id === projectId)
     if (!project) fail('请先选择一个项目')
     const kind = existing?.kind === release ? release : string(input.kind, 45)
-    if (existing?.videos?.length && kind !== existing.kind) fail('已有审片视频的节点不能更换类型')
+    const { kindLocked, statusLocked } = stageReviewLocks(existing)
+    if (kindLocked && kind !== existing.kind) fail('已有审片视频或保留审核结果的节点不能更换类型')
     const name = string(input.name || kind)
     if (!kind || !name || !stageStates.includes(input.status)) fail('请填写阶段名称和状态')
     const dates = dateFields(input)
@@ -164,7 +217,7 @@ function changeData(data, { action, id, input, revision }) {
       dates.end = ''
     }
     const managed = project.workflow?.steps?.[linkedStepKey(kind)]
-    const statusManaged = managed || existing?.videos?.some(video => video.review)
+    const statusManaged = (managed && !['topic','publish'].includes(linkedStepKey(kind))) || statusLocked
     const stage = { projectId, kind, name, ...dates, status: statusManaged && existing ? existing.status : input.status,
       ownerId: ownerId(data, input.ownerId), link: checkedLink(input.link), reviewUrl: checkedLink(input.reviewUrl) }
     if (managed) managed.ownerId = stage.ownerId
@@ -200,7 +253,7 @@ export async function api(request, response) {
       await recordActivity(actor, activityAction, activityTarget)
       return json(response, status, value)
     }
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload') || query.has('studioFile')))) {
       if (query.has('account')) return json(response, 200, { user: await currentAccount(request, false) })
       if (query.has('agent_tools')) {
         const scoped = resolveScopedToken(request)
@@ -234,13 +287,28 @@ export async function api(request, response) {
       if (query.has('coverFace')) return await sendCoverFace(response, request.method)
       if (query.has('coverImage')) return await sendCoverImage(response,query.get('coverImage'),request.method)
       if (query.has('analytics')) {
-        const { data: snapshot } = await readJson(storagePrefix + 'analytics-snapshot.json', () => null)
-        return json(response,200,snapshot)
+        return json(response,200,await readSnapshot())
       }
       const { data } = await loadData()
+      if (query.has('studioFile')) return await downloadStudioFile(response, findStudioProject(data, query.get('projectId')), query.get('studioFile'), request, query.get('preview'))
+      if (query.has('studioProgress')) return json(response, 200, await studioProgress(data, findStudioProject(data, query.get('studioProgress'))))
+      if (query.has('projectPlans')) return json(response, 200, await readPlans(findStudioProject(data, query.get('projectPlans'))))
       if (query.has('media')) return await sendVideo(data,request,response,query)
       if (query.has('comments')) return json(response,200,await readComments(data,query.get('stage'),query.get('video')))
-      return json(response, 200, { ...data, currentAccount: actor })
+      // 旧版上传的审片没有评论标记。只读回填，不修改历史记录。
+      for (const stage of data.stages) {
+        for (const video of stage.videos || []) {
+          if (video.hasComments === undefined) video.hasComments = (await readComments(data, stage.id, video.id)).items.length > 0
+        }
+      }
+      return json(response, 200, { ...workspaceView(data, actor), currentAccount: actor })
+    }
+    if (request.method === 'PUT' && query.has('studioFile')) {
+      actor = await currentAccount(request)
+      const project = findStudioProject((await loadData()).data, query.get('projectId'))
+      activityAction = 'studio.upload'
+      activityTarget = project.name
+      return await success(await uploadStudioFile(request, project, query, actor), 201)
     }
     if (request.method === 'PUT' && query.has('skillPackage')) {
       actor = await currentAccount(request)
@@ -254,14 +322,17 @@ export async function api(request, response) {
       const { data } = await loadData()
       const stage = data.stages.find(item => item.id === query.get('stage'))
       activityTarget = [data.projects.find(item => item.id === stage?.projectId)?.name, stage?.kind].filter(Boolean).join(' / ')
-      await acceptLocalVideo(data,request,query)
+      const complete = await acceptLocalVideo(data,request,query,actor)
+      if (!complete) return json(response, 200, { complete: false })
       return await success({ ok:true }, 201)
     }
     if (request.method !== 'POST') return json(response, 405, { error: '请求方式不支持' })
     if (query.has('cover')) {
       actor = await currentAccount(request)
-      activityAction = 'cover.generate'
-      return await success(await generateCover(await bodyJson(request,3*1024*1024), actor.id, actor))
+      if (query.get('cover') !== 'codex') fail('请更新至 Mac 工作台 0.4.7 或以上并刷新，使用本机 Codex 生图', 409)
+      const input = await bodyJson(request, 17*1024*1024)
+      activityAction = input.ratio === '3:4' ? 'cover.generate' : 'cover.adaptHorizontal'
+      return await success(await saveCodexCover(input, actor))
     }
     if (query.has('opsExpense')) {
       actor = await currentAccount(request)
@@ -295,7 +366,7 @@ export async function api(request, response) {
     const mutateData = async change => {
       const op = writes.then(async () => {
         const { data, etag } = await loadData(true)
-        const updated = changeData(data, { ...change, revision: data.revision })
+        const updated = changeData(data, { ...change, revision: data.revision }, actor)
         await persist(updated, etag)
         return updated
       })
@@ -307,7 +378,7 @@ export async function api(request, response) {
       actor = scoped?.actor || await currentAccount(request)
       activityAction = 'agent.tool'
       activityTarget = typeof body.input.name === 'string' ? body.input.name : ''
-      return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, { actor, loadData, mutateData }))
+      return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, { actor, loadData, mutateData, saveReviewComments }))
     }
     actor = await currentAccount(request)
     activityAction = body.action
@@ -319,9 +390,12 @@ export async function api(request, response) {
     if (body.action === 'agent.test') return await success(await testAgentConnection(actor, body.input.id))
     if (body.action === 'agent.chat') {
       const origin = process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
-      return await success(await chatWithAgent({ actor, input: body.input, origin, loadData, mutateData }))
+      return await success(await chatWithAgent({ actor, input: body.input, origin, loadData, mutateData, saveReviewComments }))
     }
-    if (body.action === 'agent.recordRun') return await success(await recordLocalAgentRun(actor, body.input))
+    if (body.action === 'agent.recordRun') {
+      if (body.input.actorId && body.input.actorId !== actor.id) fail('登录账号已变更', 409)
+      return await success(await recordLocalAgentRun(actor, body.input))
+    }
     if (body.action === 'account.signOut') {
       await signOutAccount(request, response)
       return await success({ ok: true })
@@ -345,32 +419,63 @@ export async function api(request, response) {
       activityTarget = body.input.name || body.input.id || ''
       return await success(await deleteSkill(body.input))
     }
+    if (['topics.add','topics.update'].includes(body.action) && body.input.projectId) {
+      findStudioProject((await loadData()).data, body.input.projectId)
+    }
+    if (body.action === 'topics.importFavorites') {
+      const result = await importFavorites(body.input, actor)
+      activityTarget = '新增 ' + result.added + ' 条'
+      return await success(result)
+    }
     if (body.action === 'topics.add') return await success(await addTopic(body.input, actor))
     if (body.action === 'topics.enrich') return await success(await enrichTopic(body.input))
     if (body.action === 'topics.update') return await success(await updateTopic(body.input, actor))
     if (body.action === 'topics.favorite') return await success(await toggleTopicFavorite(body.input, actor))
     if (body.action === 'topics.comment') return await success(await addTopicComment(body.input, actor))
     if (body.action === 'topics.delete') return await success(await setTopicDeleted(body.input, actor))
+    if (['studio.search','studio.import','studio.draft','studio.sync'].includes(body.action)) {
+      const { data } = await loadData()
+      const project = findStudioProject(data, body.input.projectId)
+      if (body.action === 'studio.search') return await success(await topicSearch(project, body.input))
+      if (!['outline','script'].includes(body.input.key)) fail('请选择大纲或脚本')
+      if (body.action === 'studio.import') return await success(await importWriting(project, body.input.key))
+      if (body.action === 'studio.sync') {
+        if (!isTeamAccount(actor)) fail('仅团队账号可以写入飞书项目文档', 403)
+        return await success(await syncWriting(project, body.input))
+      }
+      const topics = body.input.key === 'outline' ? studioTopics(project, (await readTopics()).items) : []
+      return await success(await writePrompt(project, data.stages.filter(s => s.projectId === project.id), body.input, topics))
+    }
     if (body.action === 'content.read' || body.action === 'content.assist' || body.action === 'content.package') {
       const { input } = body
       if (body.action === 'content.package') {
         return await success(await generateVideoPackaging({ script: input.script, actorId: actor.id }))
       }
-      const project = input.projectId || body.action === 'content.assist' ? findStudioProject((await loadData()).data, input.projectId) : null
+      const data = input.projectId || body.action === 'content.assist' ? (await loadData()).data : null
+      const project = data && findStudioProject(data, input.projectId)
       if (body.action === 'content.read') return await success(await readProjectDocument(input.url || project?.link))
-      return await success(await assistProjectStep({ key: input.key, projectName: project.name,
-        sources: studioSources(project, input.key, input.text), instruction: input.instruction }))
+      const sources = studioSources(project, input.key, input.text)
+      if (input.key === 'retrospective') {
+        const metrics = studioMetrics(data, project, await readSnapshot())
+        if (metrics.rows.length) sources.unshift({ label: '数据看板 · 关联作品累计表现，缺失数值不可当作零', text: JSON.stringify(metrics) })
+      }
+      return await success(await assistProjectStep({ key: input.key, projectName: project.name, sources, instruction: input.instruction }))
+    }
+    if (body.action === 'plan.local' || body.action === 'plan.complete') {
+      const project = findStudioProject((await loadData()).data, body.input.projectId)
+      const result = body.action === 'plan.local' ? await runPlan(project, body.input, actor.id, true)
+        : await finishLocalPlan(project, body.input, actor.id)
+      return json(response, 200, result)
     }
     if (body.action === 'cover.finalize') {
       const items = await finalizeCover(body.input)
       return await success({ items })
     }
     if (body.action === 'cover.adaptHorizontal') {
-      const adapted = await adaptHorizontalCovers(body.input, actor.id)
-      return await success(adapted)
+      fail('请更新至 Mac 工作台 0.4.7 或以上并刷新，使用本机 Codex 生图', 409)
     }
     if (body.action === 'video.begin') {
-      const result = await beginVideo((await loadData()).data, body.input)
+      const result = await beginVideo((await loadData()).data, body.input, actor)
       activityTarget = body.input.name
       return await success(result)
     }
@@ -379,20 +484,10 @@ export async function api(request, response) {
       const { data } = await loadData()
       const stage = data.stages.find(item => item.id === body.input.stageId)
       activityTarget = [data.projects.find(item => item.id === stage?.projectId)?.name, stage?.kind].filter(Boolean).join(' / ')
-      const comments = await updateComments(data, body.input, actor)
-      const allResolved = comments.items.length > 0 && comments.items.every(item => item.resolved)
-      const syncOp = writes.then(async () => {
-        const latest = await loadData(true)
-        const latestStage = latest.data.stages.find(item => item.id === body.input.stageId)
-        if (syncVideoCompletion(latestStage, body.input.videoId, allResolved)) {
-          latest.data.revision++
-          await persist(latest.data, latest.etag)
-        }
-      })
-      writes = syncOp.catch(() => {})
-      await syncOp
+      const comments = await saveReviewComments(body.input, actor)
       return await success(comments)
     }
+    let task
     const operation = writes.then(async () => {
       const { data, etag } = await loadData(true)
       const stage = data.stages.find(item => item.id === (body.input.stageId || body.id))
@@ -418,11 +513,13 @@ export async function api(request, response) {
         return data
       }
       if (body.action === 'video.commit') {
-        if (await commitVideo(data,body.input)) {
+        const change = await commitVideo(data, body.input, actor)
+        if (change) {
           const committed = stage.videos.find(item => item.id === body.input.videoId)
           committed.uploadedBy = actor
           data.revision++
           await persist(data,etag)
+          if (change.replaced) await removeVideoFiles(stage.id, change.replaced)
           if (!cloud) {
             const targetStageId = stage.id
             const targetVideo = { ...committed }
@@ -451,12 +548,36 @@ export async function api(request, response) {
         await persist(data, etag)
         return data
       }
-      const updated = changeData(data, body)
+      const sourceChanged = body.action === 'project.save' &&
+        (!project || (project.link || '') !== string(body.input.link, 3000) || (project.note || '') !== string(body.input.note, 6000))
+      if (body.action === 'workflow.step' && body.input.files) {
+        body.input.files = await checkedFiles(findStudioProject(data, body.id), body.input.key, body.input.files, actor)
+      }
+      let source
+      if (body.action === 'workflow.work') source = await readSnapshot()
+      if (body.action === 'workflow.step' && body.input.confirm && ['topic','cover','publish'].includes(body.input.key)) {
+        source = await studioProgress(data, findStudioProject(data, body.id))
+      }
+      const updated = changeData(data, body, actor, source)
+      if (body.action === 'project.delete') activityTarget = body.input.name
+      if (body.action === 'workflow.sync' || (body.action === 'workflow.step' && !body.input.fromWriting && ['script','brief'].includes(body.input.key))) {
+        task = planForChange(findStudioProject(updated, body.id), body.input.key, actor.id, body.action === 'workflow.sync')
+      } else if (sourceChanged) {
+        const saved = body.id ? findStudioProject(updated, body.id) : updated.projects.at(-1)
+        const steps = saved.workflow?.steps
+        const key = !body.id && steps?.script ? 'script' : !body.id && steps?.brief ? 'brief' : 'start'
+        if (!body.id || (!steps?.script && !steps?.brief)) task = planForChange(saved, key, actor.id)
+      }
       await persist(updated,etag)
       return updated
     })
     writes = operation.catch(() => {})
     const updated = await operation
+    if (task) {
+      if (body.localPlan === true) return await success({ ...workspaceView(updated, actor), localPlan: task })
+      void runPlan(findStudioProject(updated, task.projectId), task, actor.id, false)
+        .catch(error => console.error('Project plan', error.name, error.status))
+    }
     if (['review.submit', 'review.decide', 'review.sync'].includes(body.action)) {
       const delivery = writes.then(() => deliverReviewEvents({ loadData, persist, input: body.input }))
       writes = delivery.catch(() => {})
@@ -467,13 +588,17 @@ export async function api(request, response) {
         console.error('飞书同步结果待确认', error.status || error.name)
         result = (await loadData()).data
       }
-      return await success(result)
+      return await success(workspaceView(result, actor))
     }
-    return await success(updated)
+    return await success(workspaceView(updated, actor))
   } catch (error) {
     if (!error.status) console.error(error.name, error.message)
     if (response.headersSent) { response.destroy(); return }
-    return json(response, error.status || 500, { error: error.status ? error.message : '暂时无法保存，请稍后重试', ...(error.code && { code: error.code }) })
+    return json(response, error.status || 500, {
+      error: error.status ? error.message : '暂时无法保存，请稍后重试',
+      ...(error.code && { code: error.code }),
+      ...(error.code === 'VIDEO_REPLACEMENT_REQUIRED' && { replaceVideoId: error.replaceVideoId }),
+    })
   }
 }
 
@@ -497,7 +622,9 @@ const mime = {
 export async function runMediaCleanup(now = Date.now()) {
   const reviewOp = writes.then(async () => {
     const { data, etag } = await loadData(true)
-    const { cleanedCount } = await cleanupExpiredReviewVideos(data, now)
+    // 归档不改变审片文件已有的清理期限。
+    const archivedStages = (data.deletedProjects || []).flatMap(entry => entry.stages)
+    const { cleanedCount } = await cleanupExpiredReviewVideos({ stages: [...data.stages, ...archivedStages] }, now)
     if (cleanedCount > 0) {
       data.revision++
       await persist(data, etag)

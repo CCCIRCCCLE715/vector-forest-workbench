@@ -8,7 +8,7 @@
 .analytics-dates { display:flex; align-items:center; gap:6px; color:var(--muted-foreground); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .analytics-date-source { margin-left:auto; color:var(--muted-foreground); }
 .analytics-mode-label { border:1px solid var(--border); background:var(--sidebar); color:var(--muted-foreground); border-radius:5px; padding:2px 7px; font-size:11px; white-space:nowrap; }
-.analytics-mode-label.sample { color:#785725; background:#fff7e7; border-color:#f2e0b9; }
+.analytics-mode-label.sample { color:var(--foreground); background:var(--muted); border-color:var(--input); }
 .analytics-select,.analytics-content-search { min-height:34px; padding:4px 8px; border:1px solid var(--input); border-radius:7px; background:var(--background); font-size:12px; color:var(--foreground); }
 .analytics-content-search { display:flex; gap:6px; align-items:center; color:var(--muted-foreground); }
 .analytics-content-search input { width:130px; min-width:0; color:var(--foreground); outline:none; }
@@ -20,8 +20,8 @@
 .analytics-kpi strong { font-size:clamp(19px,2.3vw,28px); font-weight:650; line-height:1.15; letter-spacing:-.025em; font-variant-numeric:tabular-nums; }
 .analytics-kpi small { min-height:17px; color:var(--muted-foreground); font-size:10px; font-variant-numeric:tabular-nums; }
 .analytics-up,.analytics-down { display:inline-flex; align-items:center; gap:2px; font-size:11px; font-weight:620; }
-.analytics-up { color:#226952; }
-.analytics-down { color:#a6475c; }
+.analytics-up { color:var(--foreground); }
+.analytics-down { color:var(--muted-foreground); }
 .analytics-muted { color:var(--muted-foreground); }
 .analytics-charts { display:grid; grid-template-columns:minmax(0,1.8fr) minmax(245px,1fr); gap:12px; }
 .analytics-panel > .panel-head { padding-bottom:10px; }
@@ -30,10 +30,10 @@
 .analytics-trend text { font-size:9px; fill:var(--muted-foreground); font-variant-numeric:tabular-nums; }
 .analytics-tooltip { margin:0 0 1px 15px; min-height:18px; font-size:11px; color:var(--muted-foreground); font-variant-numeric:tabular-nums; }
 .analytics-gridline,.analytics-crosshair { stroke:var(--border); stroke-width:1px; vector-effect:non-scaling-stroke; }
-.analytics-crosshair { stroke:#899ab7; stroke-dasharray:3 2; }
-.analytics-area { fill:#e9f0fc; }
-.analytics-trend-line { fill:none; stroke:#326aba; stroke-width:2px; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
-.analytics-trend-dot { fill:#326aba; stroke:white; stroke-width:1.5px; vector-effect:non-scaling-stroke; }
+.analytics-crosshair { stroke:var(--chart-2); stroke-dasharray:3 2; }
+.analytics-area { fill:var(--secondary); }
+.analytics-trend-line { fill:none; stroke:var(--primary); stroke-width:2px; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
+.analytics-trend-dot { fill:var(--primary); stroke:white; stroke-width:1.5px; vector-effect:non-scaling-stroke; }
 .analytics-platform { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
 .analytics-platform i { display:inline-block; width:6px; height:6px; border-radius:50%; flex-shrink:0; }
 .analytics-platform-list { display:grid; gap:2px; padding:0 13px 4px; }
@@ -60,8 +60,8 @@
 .analytics-sources { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:2px 17px 14px; gap:8px; }
 .analytics-sources > div { display:flex; gap:5px; flex-wrap:wrap; justify-content:space-between; align-content:flex-start; padding:7px; border:1px solid var(--border); border-radius:6px; font-size:12px; min-height:35px; }
 .analytics-source-state { color:var(--muted-foreground); font-size:10px; }
-.analytics-source-state.ready { color:#246950; }
-.analytics-sources a { display:inline-flex; align-items:center; gap:2px; width:100%; color:#315d97; font-size:11px; }
+.analytics-source-state.ready { color:var(--foreground); }
+.analytics-sources a { display:inline-flex; align-items:center; gap:2px; width:100%; color:var(--subtle-foreground); text-decoration:underline; text-underline-offset:2px; font-size:11px; }
 .analytics-sources a:hover { text-decoration:underline; }
 @media(max-width:1000px) { .analytics-kpis { grid-template-columns:repeat(3,minmax(0,1fr)); } }
 @media(max-width:755px) { .analytics-charts { grid-template-columns:1fr; } .analytics-sources { grid-template-columns:repeat(2,minmax(0,1fr)); } }

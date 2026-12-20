@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useState } from 'react'
+import React, { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { createPageStore } from './page-data.js'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, ChevronUp, History, LogIn, LogOut, UserRound, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
@@ -6,6 +7,20 @@ import './account.css'
 
 const AccountContext = createContext(null)
 export const useAccount = () => useContext(AccountContext)
+
+// 只在当前登录会话中保留上次显示的内容，离开栏目后不保留它的轮询或事件监听。
+export function usePageState(key, initial) {
+  const { pages } = useAccount()
+  const entry = pages(key, initial)
+  const value = useSyncExternalStore(entry.subscribe, entry.read)
+  // The first visit already fetched this snapshot before switching panes.
+  function refreshOnShow(load) {
+    if (!entry.prepared) load()
+    entry.prepared = false
+  }
+  return [value, entry.write, refreshOnShow]
+}
+
 const timestamp = value => new Date(value).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' })
 
 async function accountAction(action, input = {}) {
@@ -17,10 +32,11 @@ async function accountAction(action, input = {}) {
 
 export function AccountProvider({ children }) {
   const [user, setUser] = useState(undefined)
+  const pages = useMemo(createPageStore, [user?.id])
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState('login')
   function openAccount() { setMode(user ? 'profile' : 'login'); setOpen(true) }
-  return <AccountContext.Provider value={{user, setUser, openAccount}}>
+  return <AccountContext.Provider value={{user, setUser, openAccount, pages}}>
     {children}
     <Dialog.Root open={open} onOpenChange={setOpen}><Dialog.Portal><Dialog.Overlay className="dialog-overlay account-overlay"/><Dialog.Content className={'dialog-content account-dialog'+(mode==='activity'?' account-activity-dialog':'')}>
       <div className="dialog-head"><Dialog.Title>{mode==='activity'?'操作记录':user?'我的账号':mode==='register'?'创建账号':'登录工作台'}</Dialog.Title><Dialog.Description>{mode==='activity'?'查看团队成员的操作与时间。':user?'所有修改都会记录当前账号。':'使用自己的账号参与团队协作。'}</Dialog.Description></div>

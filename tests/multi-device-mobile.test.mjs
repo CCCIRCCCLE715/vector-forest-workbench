@@ -1,3 +1,4 @@
+import './team-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -68,7 +69,7 @@ test('同一账号手机端与桌面端同时在线、数据实时双向同步�
   // 1. 桌面端登录
   const desktopLogin = await requestApi('/api/workbench', {
     method: 'POST',
-    body: { action: 'account.signIn', input: { email: 'huang987358947@gmail.com', password: '12345678' } },
+    body: { action: 'account.signIn', input: { email: 'member1@example.org', password: 'member-test-pass' } },
   })
   assert.equal(desktopLogin.status, 200)
   assert.match(desktopLogin.headers.get('set-cookie') || '', /Max-Age=2592000/)
@@ -78,7 +79,7 @@ test('同一账号手机端与桌面端同时在线、数据实时双向同步�
   // 2. 手机端同时登录同一账号
   const mobileLogin = await requestApi('/api/workbench', {
     method: 'POST',
-    body: { action: 'account.signIn', input: { email: 'huang987358947@gmail.com', password: '12345678' } },
+    body: { action: 'account.signIn', input: { email: 'member1@example.org', password: 'member-test-pass' } },
   })
   assert.equal(mobileLogin.status, 200)
   const mobileCookie = mobileLogin.cookie
@@ -183,13 +184,13 @@ test('同一账号手机端与桌面端同时在线、数据实时双向同步�
 
   const dAfter = await requestApi('/api/workbench', { cookie: desktopCookie })
   assert.equal(dAfter.status, 200)
-  assert.equal(dAfter.json.currentAccount.name, '黄白')
+  assert.equal(dAfter.json.currentAccount.name, '成员甲')
 
-  // 6. 校验绍泰默认密码 hst666888 可正常登录
-  const shaotaiLogin = await requestApi('/api/workbench', {
+  // 6. 校验不同初始密码的成员也可正常登录
+  const lastMemberLogin = await requestApi('/api/workbench', {
     method: 'POST',
-    body: { action: 'account.signIn', input: { email: '543386025@qq.com', password: 'hst666888' } },
+    body: { action: 'account.signIn', input: { email: 'member5@example.org', password: 'other-test-pass' } },
   })
-  assert.equal(shaotaiLogin.status, 200)
-  assert.equal(shaotaiLogin.json.user.name, '绍泰')
+  assert.equal(lastMemberLogin.status, 200)
+  assert.equal(lastMemberLogin.json.user.name, '成员戊')
 })
