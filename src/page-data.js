@@ -25,7 +25,7 @@ export function createPageStore() {
   }
 }
 
-const resources = { topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops' }
+const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops' }
 
 export function coldResource(store, page) {
   const key = resources[page]

@@ -116,10 +116,30 @@ export default function Timeline({ data, projects, month, owner, editProject, ed
           fields.start = project.start
           fields.startPeriod = project.startPeriod
         }
-        await save('project.save', project.id, {
+        const payload = {
           ...project, ...fields,
           status: mode === 'new' && project.status === '未排期' ? '已排期' : project.status,
-        })
+          checkScheduleImpact: true,
+        }
+        try {
+          await save('project.save', project.id, payload)
+        } catch (err) {
+          if (err.scheduleImpact) {
+            const imp = err.scheduleImpact
+            const lines = [
+              `将发布日期从 ${imp.previousRelease} 改为 ${imp.nextRelease}：`,
+              imp.outOfRangeStages?.length ? `• 越界阶段：${imp.outOfRangeStages.map(s => `${s.name}（${s.ownerName} · ${s.date}）`).join('、')}` : '',
+              imp.ownerConflicts?.length ? `• 人员时间冲突：${imp.ownerConflicts.map(c => `${c.ownerName} 同时段有「${c.projectName} · ${c.stageKind}」`).join('；')}` : '',
+              imp.affectedStages?.length ? `• 受影响待办：${imp.affectedStages.map(s => `${s.name}（${s.ownerName}）`).join('、')}` : '',
+              '确认继续调整发布日期吗？',
+            ].filter(Boolean).join('\n')
+            if (confirm(lines)) {
+              await save('project.save', project.id, { ...payload, confirmScheduleImpact: true })
+            }
+          } else {
+            throw err
+          }
+        }
       }
     } catch (error) {
       notify(error.message, true)

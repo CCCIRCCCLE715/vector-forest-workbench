@@ -138,3 +138,70 @@ export function syncedOwner(project, stages, members, key, progress) {
 export function workflowBlockers(project, stages, key, progress) {
   return (workflowSteps[key]?.deps || []).filter(dep => workflowStatus(project, stages, dep, progress) !== 'done')
 }
+
+export function releaseDeliverables(project, stages, progress) {
+  const fineDone = workflowStatus(project, stages, 'fine', progress) === 'done'
+  const shareStep = project?.workflow?.steps?.share
+  const shareDone = Boolean(shareStep?.status === 'done' || shareStep?.text?.trim() || shareStep?.link?.trim())
+  const coverDone = Boolean(progress?.cover?.final || project?.workflow?.artifacts?.coverImageUrl)
+  const copyDone = Boolean(progress?.cover?.finalWithCopy || project?.workflow?.artifacts?.post || project?.workflow?.artifacts?.titles?.length)
+  return [
+    { key: 'fine', label: '已通过精剪成片', ready: fineDone },
+    { key: 'share', label: '分享文档', ready: shareDone },
+    { key: 'copy', label: '标题与发布文案', ready: copyDone },
+    { key: 'cover', label: '定稿封面', ready: coverDone },
+  ]
+}
+
+export function nextHandoverActions(project, stages, members, progress) {
+  if (!project) return []
+  const memberName = id => members.find(item => item.id === id)?.name
+  const actions = []
+  const allItems = workflowGroups.flatMap(group => group.items)
+
+  for (const item of allItems) {
+    const state = workflowStatus(project, stages, item.key, progress)
+    if (state === 'done') continue
+    const blockers = workflowBlockers(project, stages, item.key, progress)
+    if (blockers.length > 0) continue
+    if (item.key === 'demo' && workflowStatus(project, stages, 'topic', progress) !== 'done') continue
+    if (item.key === 'comments' && workflowStatus(project, stages, 'publish', progress) !== 'done') continue
+
+    const activeVideo = item.video ? latestStageVideo(stages, item.key) : null
+    const matchedStage = activeVideo?.stage || linkedStage(stages, item.key) || stages.find(s => stageTypesFor(item.key).includes(s.kind))
+    const dueDate = item.key === 'publish' ? project.end : (matchedStage?.end || matchedStage?.start || '')
+    const duePeriod = item.key === 'publish' ? (project.endPeriod || 'pm') : (matchedStage?.end ? (matchedStage.endPeriod || 'pm') : (matchedStage?.startPeriod || 'am'))
+
+    if (item.video && activeVideo?.video?.review?.status === 'submitted') {
+      const reviewer = memberName(matchedStage?.reviewerId || project.reviewerId || project.ownerId) || '审核负责人'
+      actions.push({
+        stepKey: item.key,
+        kind: 'review',
+        who: reviewer,
+        what: `审核「${item.label}」最新视频`,
+        when: dueDate ? `${dueDate} ${duePeriod === 'am' ? '上午' : '下午'}` : '待排期',
+      })
+      continue
+    }
+    if (item.video && activeVideo?.video?.review?.status === 'changes_requested') {
+      const rework = activeVideo.video.review.rework
+      const reworkWho = memberName(rework?.ownerId) || syncedOwner(project, stages, members, item.key, progress)
+      actions.push({
+        stepKey: item.key,
+        kind: 'rework',
+        who: reworkWho,
+        what: `按退回意见修改「${item.label}」并重传`,
+        when: rework?.dueDate ? `${rework.dueDate} ${rework.duePeriod === 'am' ? '上午' : '下午'}` : (dueDate ? `${dueDate} ${duePeriod === 'am' ? '上午' : '下午'}` : '尽快'),
+      })
+      continue
+    }
+    actions.push({
+      stepKey: item.key,
+      kind: 'work',
+      who: syncedOwner(project, stages, members, item.key, progress),
+      what: `交付「${item.label}」`,
+      when: dueDate ? `${dueDate} ${duePeriod === 'am' ? '上午' : '下午'}` : '待排期',
+    })
+  }
+  return actions
+}

@@ -20,7 +20,7 @@ export function ExternalLink({ href, children }) {
 }
 
 export const projectFieldLabels = {
-  name:'项目名称', category:'项目类型', ownerId:'负责人', date:'项目排期',
+  name:'项目名称', category:'项目类型', ownerId:'负责人', reviewerId:'审核人', date:'项目排期',
   platforms:'分发平台', status:'排期状态', link:'项目文档链接', note:'备注',
 }
 
@@ -31,16 +31,17 @@ export function Editor({ editor, data, close, save, onUploaded }) {
   const showField = key => !field || field === key
   const formRef = useRef(null)
   const [form, setForm] = useState(() => editingProject ? {
-    name: '', month: editor.month, ownerId: '', category: 'AIGC 类', status: '未排期',
+    name: '', month: editor.month, ownerId: '', reviewerId: '', category: 'AIGC 类', status: '未排期',
     start: '', end: '', startPeriod: 'am', endPeriod: 'pm', link: '', note: '', platforms: [],
     ...editor.record,
   } : {
     kind: editor.kind || kinds[0], name: '', start: editor.date || '', end: editor.date || '', startPeriod: editor.period || 'am', endPeriod: editor.period || 'pm',
-    projectId: project.id, status: '未开始', ownerId: '', link: '', reviewUrl: '',
+    projectId: project.id, status: '未开始', ownerId: '', reviewerId: '', link: '', reviewUrl: '',
     ...editor.record,
     ...(editor.record?.kind === release ? { start: '', end: project.end, endPeriod: project.endPeriod || 'pm' } : {}),
   })
   const [error, setError] = useState('')
+  const [scheduleImpact, setScheduleImpact] = useState(null)
   const [pending, setPending] = useState('')
   const busy = Boolean(pending)
   const [uploading,setUploading] = useState(false)
@@ -93,10 +94,10 @@ export function Editor({ editor, data, close, save, onUploaded }) {
       setPending('')
     }
   }
-  const submit = async event => {
-    event.preventDefault()
+  const submit = async (event, confirmImpact = false) => {
+    event?.preventDefault?.()
     if (uploading) return
-    const fields = Object.fromEntries(new FormData(event.currentTarget))
+    const fields = formRef.current ? Object.fromEntries(new FormData(formRef.current)) : {}
     setPending('save')
     setError('')
     try {
@@ -108,10 +109,19 @@ export function Editor({ editor, data, close, save, onUploaded }) {
         const keys = field === 'date' ? ['start','end','startPeriod','endPeriod'] : [field]
         payload = { ...latest, ...Object.fromEntries(keys.map(key => [key,edited[key]])) }
       }
+      if (editor.record && (editingProject || isRelease)) {
+        payload = { ...payload, checkScheduleImpact: true, ...(confirmImpact ? { confirmScheduleImpact: true } : {}) }
+      }
       await save(editingProject ? 'project.save' : 'stage.save', editor.record?.id, payload)
+      setScheduleImpact(null)
       close()
     } catch (failure) {
-      setError(failure.message)
+      if (failure.scheduleImpact) {
+        setScheduleImpact(failure.scheduleImpact)
+        setError('')
+      } else {
+        setError(failure.message)
+      }
     } finally {
       setPending('')
     }
@@ -134,6 +144,7 @@ export function Editor({ editor, data, close, save, onUploaded }) {
             {!field && <label>归属月份{input('month', {type: 'month', required: true})}</label>}
             {showField('category') && <label className={field?'span-2':undefined}>项目类型{select('category', options(categories))}</label>}
             {showField('ownerId') && <label className={field?'span-2':undefined}>负责人{select('ownerId', <OwnerOptions members={data.members}/>)}</label>}
+            {!field && <label>审核人{select('reviewerId', <OwnerOptions members={data.members} empty="项目负责人兼任"/>)}</label>}
             {showField('status') && <label className={field?'span-2':undefined}>排期状态{select('status', options(projectStates))}</label>}
             {showField('date') && <>{dateField('start','项目开始')}{dateField('end','项目结束')}</>}
             {showField('platforms') && <fieldset className="span-2"><legend>分发平台</legend><div className="checks">
@@ -171,6 +182,7 @@ export function Editor({ editor, data, close, save, onUploaded }) {
             {!isRelease && !kindLocked && !availableKinds.includes(form.kind) && <label>自定义类型{input('kind', {required:true})}</label>}
             <label>阶段状态{managedStatus ? <input value={videoStage?.status || form.status} readOnly title="由项目协作或视频审核更新"/> : select('status', options(stageStates))}</label>
             <label>执行人{select('ownerId', <OwnerOptions members={data.members} empty="沿用项目负责人"/>)}</label>
+            <label>审核人{select('reviewerId', <OwnerOptions members={data.members} empty="沿用项目审核人"/>)}</label>
             {isRelease ? dateField('end','发布日期', { min:effectiveStart || undefined }) : <>
               {dateField('start','开始日期')}
               {dateField('end','节点日期')}
@@ -180,6 +192,16 @@ export function Editor({ editor, data, close, save, onUploaded }) {
             <label className="span-2">阶段资料{input('link', {type:'url', placeholder:'https://'})}</label>
             <label className="span-2">审片链接{input('reviewUrl', {type:'url', placeholder:'https://'})}</label>
           </>}
+          {scheduleImpact && <div role="alert" className="release-hint span-2" style={{ border: '1px solid var(--border)', padding: '10px 12px', borderRadius: '8px' }}>
+            <strong>发布日期变更影响确认（{scheduleImpact.previousRelease} → {scheduleImpact.nextRelease}）</strong>
+            {scheduleImpact.outOfRangeStages?.length > 0 && <p style={{ marginTop: '4px' }}>越出新发布日的阶段：{scheduleImpact.outOfRangeStages.map(s => `${s.name}（${s.ownerName} · ${s.date}）`).join('、')}</p>}
+            {scheduleImpact.ownerConflicts?.length > 0 && <p style={{ marginTop: '4px' }}>负责人跨项目撞期：{scheduleImpact.ownerConflicts.map(c => `${c.ownerName} 在「${c.projectName} · ${c.stageKind}」同一时段已有排期`).join('；')}</p>}
+            {scheduleImpact.affectedStages?.length > 0 && <p style={{ marginTop: '4px' }}>涉及未完成节点：{scheduleImpact.affectedStages.map(s => `${s.name}（${s.ownerName}）`).join('、')}</p>}
+            <div style={{ display: 'flex', gap: '8px', marginTop: '8px', justifyContent: 'flex-end' }}>
+              <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => setScheduleImpact(null)}>返回调整</Button>
+              <Button type="button" size="xs" disabled={busy} onClick={() => submit(null, true)}>确认影响并调整排期</Button>
+            </div>
+          </div>}
           {error && <p role="alert" className="form-error span-2">{error}</p>}
           <div className="form-actions span-2">
             {editingProject && !field && editor.record?.canDelete &&

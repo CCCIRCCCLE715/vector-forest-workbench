@@ -14,9 +14,11 @@ import { useAccount, usePageState } from './Account.jsx'
 import { watchRefresh } from './background-refresh.js'
 import { topicReferenced, topicReferences } from './studio-links.js'
 import { TopicPlan } from './ProjectPlans.jsx'
+import { categories, topicDecisions } from './model.js'
+import { OwnerOptions, options } from './editors.jsx'
 import {
   extractVideoShare, formatLikes, isTopicOwner, itemCollectedDate, itemMonth, itemWeekStart,
-  matchesTopicMember, matchesTopicScope, orderedMemberNames, sourceLabel,
+  matchesTopicMember, matchesTopicScope, normalizeTopicTags, orderedMemberNames, sourceLabel,
   topicCategoryLabel, topicEditChanges, topicEditDraft,
   topicWeekLabel, topicWeekStart, topicReasonIssue,
 } from './topic-week.js'
@@ -28,7 +30,7 @@ const isPlainEnter = event =>
 
 const primaryOwner = item => item.owner?.name || item.recommendations?.[0]?.author || '未知成员'
 
-export default function TopicLibrary({ onPanel, members = [], refreshAuth, project, projects = [], onProjectChange }) {
+export default function TopicLibrary({ onPanel, members = [], refreshAuth, project, projects = [], onProjectChange, onWorkspaceUpdated }) {
   const { user } = useAccount()
   const currentWeek = topicWeekStart()
   const [library, setLibrary, refreshOnShow] = usePageState('topics', null)
@@ -49,9 +51,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const reasonInput = React.useRef(null)
   const [url, setUrl] = useState('')
   const [title, setTitle] = useState('')
+  const [tagsInput, setTagsInput] = useState('')
+  const [angleInput, setAngleInput] = useState('')
   const [reason, setReason] = useState('')
   const reasonIssue = topicReasonIssue(reason, url, title)
   const [draftCategory, setDraftCategory] = useState('参考')
+  const [promoteDraft, setPromoteDraft] = useState(null)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState('')
   const [notice, setNotice] = useState('')
@@ -146,9 +151,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     finally { setBusy(false) }
   }
 
+  const canSubmitCollect = Boolean(url.trim() || (draftCategory === '选题' && title.trim()))
   async function collect(event) {
     event.preventDefault()
-    if (busy || !collectOpen || !url.trim() || reasonIssue) return
+    if (busy || !collectOpen || !canSubmitCollect || reasonIssue) return
     setBusy(true)
     setProblem('')
     setNotice('')
@@ -156,6 +162,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       const result = await postAction('topics.add', {
         url,
         title,
+        tags: normalizeTopicTags(tagsInput),
+        angle: angleInput,
         recommendation: reason.trim(),
         category: draftCategory,
         projectId: project?.id,
@@ -163,6 +171,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       setCollectOpen(false)
       setUrl('')
       setTitle('')
+      setTagsInput('')
+      setAngleInput('')
       setReason('')
       setQuery('')
       setKindFilter('')
@@ -283,6 +293,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         item.sourceAuthor,
         item.sourceDescription,
         item.url,
+        item.angle || '',
+        item.meetingDecision || '',
+        item.meetingNote || '',
+        ...(item.tags || []),
         sourceLabel(item.url),
         primaryOwner(item),
         ...(item.recommendations || []).flatMap(entry => [entry.text, entry.author]),
@@ -327,7 +341,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     <Card className="topic-collector panel">
       <form onSubmit={collect} className="topic-collect-form" aria-label="收集一个好想法">
         <div className="topic-quick-add">
-          <label className="topic-url-field"><Link2 size={16}/><input ref={urlInput} type="text" aria-label="视频链接或分享口令" placeholder="粘贴视频链接或分享口令" maxLength={4000} required disabled={busy} value={url}
+          <label className="topic-url-field"><Link2 size={16}/><input ref={urlInput} type="text" aria-label="视频链接或分享口令" placeholder={draftCategory === '选题' ? '粘贴参考链接，或留空并在下方填写原创选题标题' : '粘贴视频链接或分享口令'} maxLength={4000} required={draftCategory !== '选题'} disabled={busy} value={url}
             onFocus={() => setCollectOpen(true)} onKeyDown={focusReason} onChange={event => {
               const val = event.target.value
               if (!title || title === extractVideoShare(url).title) setTitle(extractVideoShare(val).title || '')
@@ -344,6 +358,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           }}>
             {collectOpen ? '收起' : <><Pencil size={15}/>{url || title || reason ? '继续填写' : '写推荐理由'}</>}
           </Button>
+            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setDraftCategory('选题'); setCollectOpen(true) }}>＋原创选题</Button>
           <FavoriteSync user={user} library={library} refresh={refresh} showWeek={() => {
             setAgentResult(null)
             setPeriodMode('week')
@@ -356,7 +371,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         </div>
         <fieldset id="topic-entry" className="topic-entry" hidden={!collectOpen} disabled={!collectOpen || busy}>
           <div className="topic-input-top">
-            <input className="topic-title-input" aria-label="视频标题（可选）" placeholder="标题（可选）" maxLength={300} value={title} onKeyDown={focusReason} onChange={event => setTitle(event.target.value)}/>
+            <input className="topic-title-input" aria-label="视频标题（可选）" placeholder={draftCategory === '选题' && !url.trim() ? '原创选题标题（必填）' : '标题（可选）'} required={draftCategory === '选题' && !url.trim()} maxLength={300} value={title} onKeyDown={focusReason} onChange={event => setTitle(event.target.value)}/>
+            <input className="topic-title-input" aria-label="标签（可选）" placeholder="标签（用顿号或逗号分隔，如：实测、对比）" maxLength={200} value={tagsInput} onChange={event => setTagsInput(event.target.value)}/>
             <label className="topic-category-select">
               <select aria-label="选题分类" value={draftCategory} onChange={event => setDraftCategory(event.target.value)}>
                 <option value="参考">参考视频</option>
@@ -365,16 +381,19 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <ChevronDown size={14}/>
             </label>
           </div>
+          {draftCategory === '选题' && <div className="topic-input-top">
+            <input className="topic-title-input" aria-label="切入角度（可选）" placeholder="切入角度（可选，例如：直接拿真实工作流对比踩坑）" maxLength={300} value={angleInput} onChange={event => setAngleInput(event.target.value)}/>
+          </div>}
           <div className="topic-reason-row">
             <label className="topic-reason-field">
-              <span>推荐理由<small>必填</small></span>
+              <span>推荐理由 / 内容描述<small>必填</small></span>
               <textarea ref={reasonInput} aria-label="推荐理由" rows={2} maxLength={2000} required
                 aria-describedby={reason && reasonIssue ? 'topic-reason-issue' : undefined}
-                placeholder={draftCategory === '选题' ? '为什么适合我们的账号？准备从什么角度拍？' : '这个视频哪一点值得借鉴？怎么用到我们的内容里？'}
+                placeholder={draftCategory === '选题' ? '为什么适合我们的账号？准备拍哪些核心内容？' : '这个视频哪一点值得借鉴？怎么用到我们的内容里？'}
                 value={reason} onChange={event => setReason(event.target.value)}/>
               {reason && reasonIssue && <small id="topic-reason-issue" role="status">{reasonIssue}</small>}
             </label>
-            <Button type="submit" disabled={busy || Boolean(reasonIssue) || !url.trim()}><Plus size={16}/>{busy ? '正在收集…' : '添加到团队'}</Button>
+            <Button type="submit" disabled={busy || Boolean(reasonIssue) || !canSubmitCollect}><Plus size={16}/>{busy ? '正在收集…' : '添加到团队'}</Button>
           </div>
         </fieldset>
         {(notice || externalLibrary?.startsWith('https://')) && <div className="topic-collect-foot">
@@ -465,18 +484,19 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             const likesText = item.likesLabel || formatLikes(item.likes)
             const hasPreview = Boolean(item.hasThumb || item.thumbnail)
             const durationText = item.duration ? `${Math.floor(item.duration / 60)}:${String(item.duration % 60).padStart(2, '0')}` : ''
-            return <Card key={item.id} className="topic-row panel" onClick={() => setPlayingId(item.id)}>
-              <button type="button" className="topic-row-thumb" aria-label={`播放视频「${item.title || sourceLabel(item.url)}」`}>
+            return <Card key={item.id} id={'topic-' + item.id} className="topic-row panel" onClick={() => item.url ? setPlayingId(item.id) : setSelectedId(item.id)}>
+              <button type="button" className="topic-row-thumb" aria-label={`查看「${item.title || sourceLabel(item.url)}」`}>
                 {hasPreview
                   ? <img src={'/api/workbench?topicThumb=1&id=' + encodeURIComponent(item.id) + '&r=' + (library?.revision || 0)} alt={item.title || '视频封面'} loading="lazy"/>
-                  : <span className="topic-thumb-placeholder">{item.parseStatus === 'parsing' ? <RefreshCw size={18} className="spin"/> : <Film size={22}/>}</span>}
-                <span className="topic-thumb-play"><Play size={14} fill="currentColor"/></span>
+                  : <span className="topic-thumb-placeholder">{item.parseStatus === 'parsing' ? <RefreshCw size={18} className="spin"/> : isTopic && !item.url ? <Lightbulb size={22}/> : <Film size={22}/>}</span>}
+                {item.url && <span className="topic-thumb-play"><Play size={14} fill="currentColor"/></span>}
                 {durationText && <span className="topic-thumb-duration">{durationText}</span>}
               </button>
               <div className="topic-row-main">
                 <div className="topic-row-meta">
                   <span className="topic-owner-chip" title={owner}><span className="topic-avatar">{owner.slice(-2)}</span>{owner.length > 2 && owner}</span>
                   <span className="topic-platform-chip">{sourceLabel(item.url)}</span>
+                  {item.meetingDecision && <span className="topic-multi-chip">会议：{item.meetingDecision}</span>}
                   {item.sourceAuthor && <span className="topic-author-chip">@{item.sourceAuthor}</span>}
                   {likesText && <span className="topic-stat-chip"><Heart size={12}/>{likesText}</span>}
                   {item.publishedAt && <span className="topic-stat-chip">发布 {item.publishedAt}</span>}
@@ -488,19 +508,23 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   {(item.recommendations?.length || 0) > 1 && <span className="topic-multi-chip">{item.recommendations.length} 条推荐</span>}
                 </div>
                 {item.title && <h3 className="topic-row-title">{item.title}</h3>}
+                {item.angle && <p style={{ fontSize: '12px', color: 'var(--muted-foreground)', margin: '2px 0' }}>角度：{item.angle}</p>}
                 <p className="topic-row-reason">{firstRec?.text || '暂无推荐理由'}</p>
+                {(item.tags?.length > 0) && <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', margin: '4px 0' }} onClick={e => e.stopPropagation()}>
+                  {item.tags.map(tag => <button key={tag} type="button" className="topic-platform-chip" style={{ cursor: 'pointer', border: 'none' }} onClick={() => setQuery(tag)}>#{tag}</button>)}
+                </div>}
                 <div className="topic-row-foot">
                   <OriginalTopicLink className="topic-row-link" item={item}>
-                    <Link2 size={13}/><span>{item.url.split('?xsec_token=')[0]}</span><ArrowUpRight size={13}/>
+                    <Link2 size={13}/><span>{(item.url || '').split('?xsec_token=')[0]}</span><ArrowUpRight size={13}/>
                   </OriginalTopicLink>
                   <div className="topic-row-actions" onClick={e => e.stopPropagation()}>
                     {!item.deletedAt && <>
                       <button type="button" className="topic-icon-btn" aria-label="详情与评论" onClick={() => setSelectedId(item.id)}>
                         <MessageSquare size={13}/><span>{item.comments?.length || 0}</span>
                       </button>
-                      <button type="button" className="topic-icon-btn" title="重新读取封面、点赞与发布时间" disabled={enrichingId === item.id} onClick={() => enrichItem(item)}>
+                      {item.url && <button type="button" className="topic-icon-btn" title="重新读取封面、点赞与发布时间" disabled={enrichingId === item.id} onClick={() => enrichItem(item)}>
                         <RefreshCw size={12} className={enrichingId === item.id ? 'spin' : ''}/>
-                      </button>
+                      </button>}
                       <button type="button" className="topic-icon-btn" onClick={() => setEditItem(topicEditDraft(item, user))}>
                         <Pencil size={13}/><span>编辑</span>
                       </button>
@@ -567,13 +591,35 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <Dialog.Description>{primaryOwner(selected)} · {topicCategoryLabel(selected.category)} · {sourceLabel(selected.url)} · {itemCollectedDate(selected)}</Dialog.Description>
           </div>
           <Dialog.Close className="icon-button dialog-close" aria-label="关闭选题详情"><X size={18}/></Dialog.Close>
-          <OriginalTopicLink className="topic-detail-source" item={selected}><Link2 size={16}/><span>{selected.url.split('?xsec_token=')[0]}</span><ArrowUpRight size={16}/></OriginalTopicLink>
-          {project && !selected.deletedAt && <div className="studio-association">
-            {topicReferenced(topicReferences(project), selected) ? <span>项目选题已引用此链接</span> :
-              <Button type="button" size="sm" disabled={busy} variant="outline" onClick={linkTopic}>{linked ? '解除项目关联' : '加入项目'}</Button>}
-            <span>{project.name}</span>
-            {linkError && <p role="alert" className="form-error">{linkError}</p>}
+          <OriginalTopicLink className="topic-detail-source" item={selected}><Link2 size={16}/><span>{(selected.url || '原创无外链选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={16}/>}</OriginalTopicLink>
+          {(selected.tags?.length > 0 || selected.angle || selected.meetingDecision || selected.meetingNote) && <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
+            {selected.meetingDecision && <strong>选题会结论：{selected.meetingDecision}</strong>}
+            {selected.angle && <span>切入角度：{selected.angle}</span>}
+            {selected.tags?.map(t => <span key={t} className="topic-platform-chip">#{t}</span>)}
+            {selected.meetingNote && <p style={{ width: '100%', margin: 0, fontSize: '13px' }}>会议备注：{selected.meetingNote}</p>}
           </div>}
+          {!selected.deletedAt && (() => {
+            const promotedProj = projects.find(p => p.sourceTopicId === selected.id || p.id === selected.promotedProjectId)
+            return <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
+              {promotedProj ? <>
+                <span>已定题立项：<strong>{promotedProj.name}</strong></span>
+                <a href={'#studio/' + promotedProj.id} onClick={() => setSelectedId(null)}>打开立项项目 ↗</a>
+              </> : <Button type="button" size="sm" disabled={busy} onClick={() => setPromoteDraft({
+                topicId: selected.id,
+                existingProjectId: '',
+                name: selected.title || selected.recommendations?.[0]?.text?.slice(0, 32) || '新定题项目',
+                category: categories[0],
+                ownerId: user?.id || '',
+                reviewerId: '',
+                end: '',
+                endPeriod: 'pm',
+                meetingNote: selected.meetingNote || '',
+              })}>定题立项进入排期</Button>}
+              {project && (topicReferenced(topicReferences(project), selected) ? <span>项目选题已引用此链接</span> :
+                <Button type="button" size="sm" disabled={busy} variant="outline" onClick={linkTopic}>{linked ? '解除当前项目关联' : `加入「${project.name}」`}</Button>)}
+              {linkError && <p role="alert" className="form-error">{linkError}</p>}
+            </div>
+          })()}
           <h3>推荐理由 / 选题建议</h3>
           {(selected.recommendations || []).map(entry => <article className="topic-recommendation" key={entry.id}>
             <div><span className="topic-avatar" title={entry.author}>{entry.author.slice(-2)}</span>{entry.author.length > 2 && <strong>{entry.author}</strong>}<time>{itemCollectedDate({ createdAt: entry.createdAt })}</time></div>
@@ -611,6 +657,21 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           <label>标题（可选）
             <input value={editItem.title} maxLength={300} onChange={e => setEditItem(prev => ({ ...prev, title: e.target.value }))}/>
           </label>
+          <label>标签（顿号或逗号分隔）
+            <input value={editItem.tagsText || ''} maxLength={200} placeholder="例如：实测、对比、AI编程" onChange={e => setEditItem(prev => ({ ...prev, tagsText: e.target.value }))}/>
+          </label>
+          <label>切入角度（可选）
+            <input value={editItem.angle || ''} maxLength={300} onChange={e => setEditItem(prev => ({ ...prev, angle: e.target.value }))}/>
+          </label>
+          <label>选题会决定
+            <select value={editItem.meetingDecision || ''} onChange={e => setEditItem(prev => ({ ...prev, meetingDecision: e.target.value }))}>
+              <option value="">待上会</option>
+              {options(topicDecisions)}
+            </select>
+          </label>
+          <label>会议结论与决定理由（可选）
+            <textarea rows={2} maxLength={2000} value={editItem.meetingNote || ''} onChange={e => setEditItem(prev => ({ ...prev, meetingNote: e.target.value }))} placeholder="记录为什么定题、暂缓或放弃"/>
+          </label>
           {editItem.recommendation !== undefined && <label>我的推荐理由（必填）
             <textarea rows={3} required maxLength={2000} value={editItem.recommendation} onChange={e => setEditItem(prev => ({ ...prev, recommendation: e.target.value }))}/>
           </label>}
@@ -618,6 +679,59 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           <div className="topic-edit-actions">
             <Button type="button" variant="ghost" size="sm" onClick={() => setEditItem(null)}>取消</Button>
             <Button type="submit" size="sm" disabled={editBusy || Boolean(editReasonIssue)}><Check size={14}/>{editBusy ? '保存中…' : '保存'}</Button>
+          </div>
+        </form>}
+      </Dialog.Content></Dialog.Portal>
+    </Dialog.Root>
+
+    <Dialog.Root open={Boolean(promoteDraft)} onOpenChange={open => { if (!open && !busy) setPromoteDraft(null) }}>
+      <Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="dialog-content">
+        {promoteDraft && <form className="edit-form" onSubmit={async event => {
+          event.preventDefault()
+          if (busy) return
+          setBusy(true); setProblem('')
+          try {
+            const response = await fetch('/api/workbench', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'topic.promote', input: promoteDraft }),
+            })
+            const res = await response.json()
+            if (!response.ok) throw new Error(res.error || '定题立项失败')
+            if (res.topics) setLibrary(res.topics)
+            if (res.workspace) onWorkspaceUpdated?.(res.workspace)
+            setPromoteDraft(null)
+            setSelectedId(null)
+            setNotice(res.created ? `已定题立项「${res.project.name}」并同步排期` : `已关联现有项目「${res.project.name}」`)
+          } catch (err) { setProblem(err.message) }
+          finally { setBusy(false) }
+        }}>
+          <div className="dialog-head"><Dialog.Title>选题会定题立项</Dialog.Title><Dialog.Description>带入定题理由、负责人、审核人和发布日。重复点击只会返回同一个项目。</Dialog.Description></div>
+          <Dialog.Close className="icon-button dialog-close" aria-label="关闭"><X size={18}/></Dialog.Close>
+          <label className="span-2">立项方式
+            <select value={promoteDraft.existingProjectId} onChange={e => setPromoteDraft(cur => ({ ...cur, existingProjectId: e.target.value }))}>
+              <option value="">＋ 新建立项并生成排期阶段</option>
+              {projects.map(p => <option key={p.id} value={p.id}>关联已有项目：{p.name}（{p.month}）</option>)}
+            </select>
+          </label>
+          {!promoteDraft.existingProjectId && <>
+            <label className="span-2">项目名称<input required value={promoteDraft.name} onChange={e => setPromoteDraft(cur => ({ ...cur, name: e.target.value }))}/></label>
+            <label>项目类型<select value={promoteDraft.category} onChange={e => setPromoteDraft(cur => ({ ...cur, category: e.target.value }))}>{options(categories)}</select></label>
+            <label>项目负责人<select value={promoteDraft.ownerId} onChange={e => setPromoteDraft(cur => ({ ...cur, ownerId: e.target.value }))}><OwnerOptions members={members}/></select></label>
+            <label>审核人<select value={promoteDraft.reviewerId} onChange={e => setPromoteDraft(cur => ({ ...cur, reviewerId: e.target.value }))}><OwnerOptions members={members} empty="项目负责人兼任"/></select></label>
+            <div className="date-field">
+              <label htmlFor="promote-topic-end">计划发布日</label>
+              <div>
+                <input id="promote-topic-end" type="date" value={promoteDraft.end} onChange={e => setPromoteDraft(cur => ({ ...cur, end: e.target.value }))}/>
+                <select value={promoteDraft.endPeriod} onChange={e => setPromoteDraft(cur => ({ ...cur, endPeriod: e.target.value }))}>
+                  <option value="am">上午</option><option value="pm">下午</option>
+                </select>
+              </div>
+            </div>
+          </>}
+          <label className="span-2">定题理由 / 会议结论<textarea rows={2} value={promoteDraft.meetingNote} onChange={e => setPromoteDraft(cur => ({ ...cur, meetingNote: e.target.value }))} placeholder="记录会上拍板的核心方向和注意事项"/></label>
+          <div className="form-actions span-2">
+            <Button type="button" variant="outline" disabled={busy} onClick={() => setPromoteDraft(null)}>取消</Button>
+            <Button disabled={busy}>{busy ? '处理中…' : '确认定题立项'}</Button>
           </div>
         </form>}
       </Dialog.Content></Dialog.Portal>

@@ -3,6 +3,8 @@ import { roughKind, fineKinds } from './studio-model.js'
 export const categories = ['AIGC 类', '设计类', 'Coding 类', '办公类', '其他']
 export const projectStates = ['未排期', '暂定', '已排期', '已完成', '已取消']
 export const stageStates = ['未开始', '进行中', '已完成', '已停滞']
+export const dealStates = ['待提案', '已发提案', '客户反馈中', '已定题', '已交付', '已终止']
+export const topicDecisions = ['候选', '已定题', '暂缓', '放弃']
 export const platforms = ['抖音', '小红书', 'B 站', '视频号', '全平台', '其他']
 export const kinds = ['选题', '大纲审核', '脚本审核', roughKind, ...fineKinds, '发布／发稿']
 export const release = kinds.at(-1)
@@ -40,6 +42,90 @@ export const stagePeriod = (stage, project, atStart) => {
   if (stage.kind === release) return project.endPeriod
   if (atStart) return stage.start ? stage.startPeriod : stage.endPeriod
   return stage.end ? stage.endPeriod : stage.startPeriod
+}
+
+export function analyzeScheduleImpact(data, projectId, nextEnd, nextEndPeriod = 'pm', nextOwnerId) {
+  const project = (data?.projects || []).find(item => item.id === projectId)
+  if (!project || !nextEnd) {
+    return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
+  }
+  const prevEnd = project.end || ''
+  const prevPeriod = project.endPeriod || 'pm'
+  const releaseChanged = Boolean(prevEnd) && (prevEnd !== nextEnd || prevPeriod !== nextEndPeriod)
+  if (!releaseChanged) {
+    return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
+  }
+  const memberName = id => (data?.members || []).find(m => m.id === id)?.name || '待分配'
+  const effectiveProjectOwner = nextOwnerId !== undefined ? nextOwnerId : project.ownerId
+  const nextEndSlot = halfNumber(nextEnd, nextEndPeriod)
+  const projectStages = (data?.stages || []).filter(stage => stage.projectId === projectId)
+
+  const affectedStages = projectStages
+    .filter(stage => stage.status !== '已完成')
+    .map(stage => {
+      const assignedId = stage.ownerId || effectiveProjectOwner || ''
+      return {
+        id: stage.id,
+        kind: stage.kind,
+        name: stage.name || stage.kind,
+        status: stage.status,
+        ownerId: assignedId,
+        ownerName: memberName(assignedId),
+        end: stage.kind === release ? nextEnd : (stage.end || stage.start || ''),
+        endPeriod: stage.kind === release ? nextEndPeriod : (stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am')),
+      }
+    })
+
+  const outOfRangeStages = projectStages
+    .filter(stage => stage.kind !== release && (stage.end || stage.start))
+    .map(stage => {
+      const slot = stagePoint(stage, project)
+      return { stage, slot }
+    })
+    .filter(({ slot }) => slot !== null && nextEndSlot !== null && slot > nextEndSlot)
+    .map(({ stage }) => ({
+      id: stage.id,
+      kind: stage.kind,
+      name: stage.name || stage.kind,
+      date: stage.end || stage.start,
+      period: stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am'),
+      ownerName: memberName(stage.ownerId || effectiveProjectOwner),
+    }))
+
+  const involvedOwnerIds = new Set(affectedStages.map(item => item.ownerId).filter(Boolean))
+  if (effectiveProjectOwner) involvedOwnerIds.add(effectiveProjectOwner)
+
+  const ownerConflicts = []
+  for (const otherProject of (data?.projects || [])) {
+    if (otherProject.id === projectId || ['已完成', '已取消'].includes(otherProject.status)) continue
+    const otherStages = (data?.stages || []).filter(s => s.projectId === otherProject.id && s.status !== '已完成')
+    for (const st of otherStages) {
+      const stOwner = st.ownerId || otherProject.ownerId || ''
+      if (!stOwner || !involvedOwnerIds.has(stOwner)) continue
+      const slot = stagePoint(st, otherProject)
+      if (slot !== null && slot === nextEndSlot) {
+        ownerConflicts.push({
+          projectId: otherProject.id,
+          projectName: otherProject.name,
+          stageKind: st.kind,
+          ownerId: stOwner,
+          ownerName: memberName(stOwner),
+          date: nextEnd,
+          period: nextEndPeriod,
+        })
+      }
+    }
+  }
+
+  return {
+    releaseChanged: true,
+    previousRelease: `${prevEnd} ${periodName(prevPeriod)}`,
+    nextRelease: `${nextEnd} ${periodName(nextEndPeriod)}`,
+    affectedStages,
+    outOfRangeStages,
+    ownerConflicts,
+    requiresConfirm: outOfRangeStages.length > 0 || ownerConflicts.length > 0 || affectedStages.some(s => s.kind !== release && s.end),
+  }
 }
 
 export const reviewKinds = [roughKind, ...fineKinds]

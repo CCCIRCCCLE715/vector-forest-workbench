@@ -14,6 +14,9 @@ async function read(item, open = false) {
 
 export function OriginalTopicLink({item, children, ...props}) {
   const [busy,setBusy] = useState(false)
+  if (!item.url && !item.resolvedUrl) {
+    return <span {...props}>原创选题</span>
+  }
   const post = playbackPost(item.resolvedUrl || item.url)
   const red = post?.platform === 'xiaohongshu'
   const search = red && !post.hasToken && item.title

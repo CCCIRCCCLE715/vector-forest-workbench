@@ -1,6 +1,5 @@
 const dayMs = 86400000
 
-
 export function shanghaiDate(at = new Date()) {
   const value = new Date(at)
   if (!Number.isFinite(value.getTime())) throw new Error('日期无效')
@@ -52,9 +51,28 @@ export function ownRecommendation(item, user) {
   return item.recommendations?.find(rec => matchesAccount(rec.accountId, rec.author, user))
 }
 
+export function normalizeTopicTags(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[,，、;#\n]+/)
+      : []
+  const cleaned = list
+    .map(tag => typeof tag === 'string' ? tag.trim().replace(/^#+/, '').slice(0, 24) : '')
+    .filter(Boolean)
+  return [...new Set(cleaned)].slice(0, 12)
+}
+
 export function topicEditDraft(item, user) {
   const own = ownRecommendation(item, user)
-  const original = { category: item.category, title: item.title || '' }
+  const original = {
+    category: item.category,
+    title: item.title || '',
+    tagsText: (item.tags || []).join('、'),
+    angle: item.angle || '',
+    meetingDecision: item.meetingDecision || '',
+    meetingNote: item.meetingNote || '',
+  }
   if (own) original.recommendation = own.text
   return { id: item.id, ...original, original }
 }
@@ -62,7 +80,10 @@ export function topicEditDraft(item, user) {
 export function topicEditChanges({ id, original, ...values }) {
   const input = { id }
   for (const key of Object.keys(original)) {
-    if (values[key] !== original[key]) input[key] = values[key]
+    if (values[key] !== original[key]) {
+      if (key === 'tagsText') input.tags = normalizeTopicTags(values.tagsText)
+      else input[key] = values[key]
+    }
   }
   return input
 }
@@ -88,6 +109,7 @@ export function topicCategoryLabel(category) {
 }
 
 export function sourceLabel(link) {
+  if (!link) return '原创选题'
   try {
     const host = new URL(link).hostname.replace(/^www\./, '').toLowerCase()
     if (/(^|\.)douyin\.com$/.test(host)) return '抖音'

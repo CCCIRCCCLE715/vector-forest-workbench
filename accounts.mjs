@@ -9,24 +9,60 @@ const cookieName = 'workbench_account'
 const lifetime = 30 * 24 * 60 * 60
 const renewThresholdMs = 15 * 24 * 60 * 60 * 1000
 const maxSessionsPerAccount = 24
-// Configure only on the server. Existing accounts keep their stored password hashes.
-const teamAccounts = JSON.parse(process.env.WORKBENCH_TEAM_ACCOUNTS || '[]').map(([email, name, password]) => {
-  if (!email?.trim() || !name?.trim() || typeof password !== 'string' || password.length < 8 || password.length > 128) {
-    throw new Error('请检查 WORKBENCH_TEAM_ACCOUNTS 中的邮箱、姓名和初始密码')
+
+function parseTeamAccounts() {
+  return JSON.parse(process.env.WORKBENCH_TEAM_ACCOUNTS || '[]').map(([email, name, password, role]) => {
+    if (!email?.trim() || !name?.trim() || typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      throw new Error('请检查 WORKBENCH_TEAM_ACCOUNTS 中的邮箱、姓名和初始密码')
+    }
+    return [email.trim().toLowerCase(), name.trim(), password, role || '']
+  })
+}
+
+export const isTeamAccount = user => Boolean(user?.username && parseTeamAccounts().some(([email]) => email === user.username))
+
+export function isInviteOnly() {
+  return process.env.WORKBENCH_INVITE_ONLY === '1' || Boolean(process.env.WORKBENCH_INVITE_CODE?.trim())
+}
+
+export function getAccountPolicy() {
+  const inviteOnly = isInviteOnly()
+  return {
+    inviteOnly,
+    allowRegister: !inviteOnly || true, // 邀请模式下凭邀请码入组
+    inviteRequired: inviteOnly,
   }
-  return [email.trim().toLowerCase(), name.trim(), password]
-})
-export const isTeamAccount = user => teamAccounts.some(([email]) => email === user.username)
+}
 
 let writes = Promise.resolve()
+const revokeListeners = new Set()
+export function onSessionRevoked(listener) {
+  revokeListeners.add(listener)
+  return () => revokeListeners.delete(listener)
+}
+function notifyRevoked(info) {
+  for (const listener of revokeListeners) {
+    try { listener(info) } catch {}
+  }
+}
+
 const digest = value => createHash('sha256').update(value).digest('hex')
 const identity = user => ({ id: user.id, username: user.username, name: user.name })
-const tokenFrom = request => (request.headers.cookie || '').split(';').map(value => value.trim()).find(value => value.startsWith(cookieName + '='))?.slice(cookieName.length + 1)
+export const tokenFromRequest = request => (request?.headers?.cookie || '')
+  .split(';')
+  .map(value => value.trim())
+  .find(value => value.startsWith(cookieName + '='))
+  ?.slice(cookieName.length + 1) || ''
+
+export function tokenHashFromRequest(request) {
+  const token = tokenFromRequest(request)
+  return token && /^[a-f0-9]{64}$/.test(token) ? digest(token) : ''
+}
 
 function change(operation) {
   const update = async () => {
     const { data, etag } = await readJson(path, empty, true)
-    data.sessions = data.sessions.filter(session => session.expiresAt > Date.now())
+    data.sessions = (data.sessions || []).filter(session => session.expiresAt > Date.now())
     const result = await operation(data)
     await writeJson(path, data, etag)
     return result
@@ -37,53 +73,117 @@ function change(operation) {
   return result
 }
 
+function assertAccountActive(user, required = true) {
+  if (!user) {
+    if (required) throw Object.assign(new Error('请先登录账号'), { status: 401, code: 'ACCOUNT_REQUIRED' })
+    return null
+  }
+  if (user.disabled) {
+    if (required) throw Object.assign(new Error('你的团队访问权限已被撤销，请联系管理员'), { status: 403, code: 'ACCOUNT_REVOKED' })
+    return null
+  }
+  if (process.env.WORKBENCH_STRICT_TEAM_ONLY === '1' && parseTeamAccounts().length > 0 && !isTeamAccount(user) && !user.invitedBy) {
+    if (required) throw Object.assign(new Error('该账号不在当前授权团队名单中'), { status: 403, code: 'ACCOUNT_NOT_IN_TEAM' })
+    return null
+  }
+  return identity(user)
+}
+
 export async function currentAccount(request, required = true) {
-  const token = tokenFrom(request)
-  if (token && /^[a-f0-9]{64}$/.test(token)) {
-    const tokenHash = digest(token)
+  const tokenHash = tokenHashFromRequest(request)
+  if (tokenHash) {
     const { data } = await readJson(path, empty)
     const now = Date.now()
-    const session = data.sessions.find(item => item.tokenHash === tokenHash && item.expiresAt > now)
-    const user = session && data.users.find(item => item.id === session.accountId)
+    const session = (data.sessions || []).find(item => item.tokenHash === tokenHash && item.expiresAt > now)
+    const user = session && (data.users || []).find(item => item.id === session.accountId)
     if (user) {
+      const active = assertAccountActive(user, required)
+      if (!active) return null
       if (session.expiresAt - now < renewThresholdMs) {
         void change(latest => {
           const target = latest.sessions.find(item => item.tokenHash === tokenHash)
           if (target) target.expiresAt = Date.now() + lifetime * 1000
         }).catch(() => {})
       }
-      return identity(user)
+      return active
     }
   }
   if (required) throw Object.assign(new Error('请先登录账号'), { status: 401, code: 'ACCOUNT_REQUIRED' })
   return null
 }
 
-function setCookie(response, token, seconds = lifetime) {
-  response.setHeader('Set-Cookie', cookieName + '=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=' + seconds + (cloud ? '; Secure' : ''))
+export async function verifyActiveSession(accountId, sessionTokenHash) {
+  if (!accountId) fail('任务凭证缺少关联账号', 401)
+  const { data } = await readJson(path, empty)
+  const now = Date.now()
+  const user = (data.users || []).find(item => item.id === accountId)
+  const active = assertAccountActive(user, true)
+  if (sessionTokenHash) {
+    const session = (data.sessions || []).find(item => item.accountId === accountId && item.tokenHash === sessionTokenHash && item.expiresAt > now)
+    if (!session) throw Object.assign(new Error('原登录会话已退出或过期，请重新在工作台发起任务'), { status: 401, code: 'SESSION_EXPIRED' })
+  }
+  return active
 }
 
-export async function signInAccount(input, response, register = false) {
+function isSecureRequest(request) {
+  if (cloud) return true
+  if (request?.headers?.['x-forwarded-proto']?.split(',')[0]?.trim() === 'https') return true
+  if (process.env.WORKBENCH_ORIGIN?.trim().startsWith('https://')) return true
+  return false
+}
+
+function setCookie(response, token, seconds = lifetime, request = null) {
+  const secure = isSecureRequest(request) ? '; Secure' : ''
+  response.setHeader('Set-Cookie', cookieName + '=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=' + seconds + secure)
+}
+
+function matchEnvInvite(code) {
+  const expected = process.env.WORKBENCH_INVITE_CODE?.trim()
+  if (!expected || typeof code !== 'string' || !code.trim()) return false
+  const left = Buffer.from(code.trim())
+  const right = Buffer.from(expected)
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+export async function signInAccount(input, response, register = false, request = null) {
   const email = input.email ?? input.username
   const username = typeof email === 'string' ? email.trim().toLowerCase() : ''
   const password = input.password
-  if (username.length > 254 || !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(username)) fail('请填写有效的邮箱地址')
+  if (username.length > 254 || !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])+)+$/.test(username)) fail('请填写有效的邮箱地址')
   if (typeof password !== 'string' || password.length < 8 || password.length > 128) fail('密码需为 8—128 位')
   const name = typeof input.name === 'string' ? input.name.trim() : ''
   if (register && (!name || name.length > 40)) fail('请填写 40 字以内的姓名')
+  const inviteCode = typeof input.inviteCode === 'string' ? input.inviteCode.trim() : ''
   const token = randomBytes(32).toString('hex')
+  const teamAccounts = parseTeamAccounts()
   const user = await change(async data => {
-    for (const [seedEmail, seedName, seedPassword] of teamAccounts) {
-      if (!data.users.some(item => item.username === seedEmail)) data.users.push(await createAccount(seedEmail, seedName, seedPassword))
+    for (const [seedEmail, seedName, seedPassword, seedRole] of teamAccounts) {
+      if (!data.users.some(item => item.username === seedEmail)) {
+        data.users.push(await createAccount(seedEmail, seedName, seedPassword, seedRole ? { role: seedRole } : {}))
+      }
     }
     let account = data.users.find(item => item.username === username)
     if (register) {
       if (account) fail('这个账号已注册，请直接登录', 409)
-      account = await createAccount(username, name, password)
+      let invitedBy = ''
+      if (isInviteOnly()) {
+        if (!inviteCode) fail('当前工作台仅限受邀成员加入，请填写团队邀请码', 403)
+        if (matchEnvInvite(inviteCode)) {
+          invitedBy = 'env-invite'
+        } else {
+          const invite = (data.invites || []).find(item => !item.usedAt && !item.revokedAt && item.code === inviteCode && (!item.expiresAt || Date.parse(item.expiresAt) > Date.now()) && (!item.email || item.email === username))
+          if (!invite) fail('邀请码无效或已过期，请联系团队管理员', 403)
+          invite.usedAt = new Date().toISOString()
+          invite.usedBy = username
+          invitedBy = invite.createdBy || 'team-invite'
+        }
+      }
+      account = await createAccount(username, name, password, invitedBy ? { invitedBy } : {})
       data.users.push(account)
     } else {
       const hash = await derive(password, account?.salt || 'workbench-sign-in', 64)
       if (!account || !timingSafeEqual(hash, Buffer.from(account.passwordHash, 'hex'))) fail('邮箱或密码不正确', 401)
+      assertAccountActive(account, true)
     }
     const otherSessions = data.sessions.filter(item => item.accountId !== account.id)
     const ownSessions = data.sessions.filter(item => item.accountId === account.id).slice(-(maxSessionsPerAccount - 1))
@@ -94,18 +194,113 @@ export async function signInAccount(input, response, register = false) {
     ]
     return identity(account)
   })
-  setCookie(response, token)
+  setCookie(response, token, lifetime, request)
   return user
 }
 
-async function createAccount(username, name, password) {
+function canManageTeam(actor, users = []) {
+  if (!actor) return false
+  if (actor.role === 'admin') return true
+  if (isTeamAccount(actor)) return true
+  const first = users[0]
+  return Boolean(first && first.id === actor.id)
+}
+
+export async function createInviteCode(actor, input = {}) {
+  const targetEmail = typeof input.email === 'string' && input.email.trim() ? input.email.trim().toLowerCase() : ''
+  const ttlHours = Math.min(24 * 14, Math.max(1, Number(input.ttlHours) || 72))
+  return change(async data => {
+    const me = data.users.find(item => item.id === actor?.id)
+    if (!canManageTeam({ ...actor, role: me?.role || actor?.role }, data.users)) fail('仅团队管理员可创建邀请码', 403)
+    const code = 'vf-inv-' + randomBytes(9).toString('base64url')
+    const invite = {
+      id: randomUUID(),
+      code,
+      ...(targetEmail ? { email: targetEmail } : {}),
+      createdBy: actor.id,
+      createdByName: actor.name,
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000).toISOString(),
+    }
+    data.invites ??= []
+    data.invites.push(invite)
+    return { invite }
+  })
+}
+
+export async function setMemberAccess(actor, input = {}) {
+  const targetId = typeof input.accountId === 'string' ? input.accountId.trim() : ''
+  const targetEmail = typeof input.email === 'string' ? input.email.trim().toLowerCase() : ''
+  if (!targetId && !targetEmail) fail('请指定要变更权限的团队成员')
+  const result = await change(async data => {
+    const me = data.users.find(item => item.id === actor?.id)
+    if (!canManageTeam({ ...actor, role: me?.role || actor?.role }, data.users)) fail('仅团队管理员可变更成员权限', 403)
+    const target = data.users.find(item => (targetId && item.id === targetId) || (targetEmail && item.username === targetEmail))
+    if (!target) fail('找不到该成员账号', 404)
+    if (target.id === actor.id && input.disabled === true) fail('不能撤销当前登录管理员自己的权限', 400)
+    if (typeof input.disabled === 'boolean') {
+      target.disabled = input.disabled
+      if (input.disabled) {
+        target.revokedAt = new Date().toISOString()
+        target.revokedBy = actor.id
+        data.sessions = data.sessions.filter(session => session.accountId !== target.id)
+      } else {
+        delete target.revokedAt
+        delete target.revokedBy
+      }
+    }
+    if (input.role && ['admin', 'reviewer', 'member'].includes(input.role)) {
+      target.role = input.role
+    }
+    return {
+      member: {
+        id: target.id,
+        username: target.username,
+        name: target.name,
+        role: target.role || 'member',
+        disabled: Boolean(target.disabled),
+      },
+      revokedAccountId: input.disabled === true ? target.id : '',
+    }
+  })
+  if (result.revokedAccountId) notifyRevoked({ accountId: result.revokedAccountId })
+  return { member: result.member }
+}
+
+export async function listTeamAccess(actor) {
+  const { data } = await readJson(path, empty)
+  const me = (data.users || []).find(item => item.id === actor?.id)
+  const isAdmin = canManageTeam({ ...actor, role: me?.role || actor?.role }, data.users || [])
+  return {
+    policy: getAccountPolicy(),
+    canManage: isAdmin,
+    users: (data.users || []).map(item => ({
+      id: item.id,
+      username: item.username,
+      name: item.name,
+      role: item.role || 'member',
+      disabled: Boolean(item.disabled),
+    })),
+    ...(isAdmin ? {
+      invites: (data.invites || []).filter(item => !item.usedAt && !item.revokedAt).slice(-20),
+    } : {}),
+  }
+}
+
+async function createAccount(username, name, password, extra = {}) {
   const salt = randomBytes(16).toString('hex')
   const passwordHash = (await derive(password, salt, 64)).toString('hex')
-  return { id: randomUUID(), username, name, salt, passwordHash, createdAt: new Date().toISOString() }
+  return { id: randomUUID(), username, name, salt, passwordHash, createdAt: new Date().toISOString(), ...extra }
 }
 
 export async function signOutAccount(request, response) {
-  const tokenHash = digest(tokenFrom(request) || '')
-  await change(data => { data.sessions = data.sessions.filter(session => session.tokenHash !== tokenHash) })
-  setCookie(response, '', 0)
+  const tokenHash = tokenHashFromRequest(request)
+  let signedOutAccountId = ''
+  await change(data => {
+    const found = (data.sessions || []).find(session => session.tokenHash === tokenHash)
+    if (found) signedOutAccountId = found.accountId
+    data.sessions = (data.sessions || []).filter(session => session.tokenHash !== tokenHash)
+  })
+  if (tokenHash) notifyRevoked({ sessionTokenHash: tokenHash, accountId: signedOutAccountId })
+  setCookie(response, '', 0, request)
 }

@@ -22,11 +22,13 @@ import { checkedFiles, downloadStudioFile, uploadStudioFile } from './studio-fil
 import { linkWork, readSnapshot, studioProgress, studioMetrics, studioTopics } from './studio-progress.mjs'
 import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
-import { categories, projectStates, stageStates, kinds, release, halfNumber } from './src/model.js'
+import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
-import { importFavorites, addTopic, addTopicComment, enrichTopic, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
+import { importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
 import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
-import { currentAccount, isTeamAccount, signInAccount, signOutAccount } from './accounts.mjs'
+import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
+import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
+import { decideReviewProposal, issueReviewTaskToken, listReviewProposals, proposeScopedComment, readScopedReview, verifyReviewTaskToken } from './orca-review.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
   addAttendance, addExpense, deleteAttendance, deleteExpense,
@@ -143,7 +145,11 @@ function normalizeProject(input, data) {
   if (!Array.isArray(input.platforms)) fail('请选择分发平台')
   return {
     name, month: input.month, category: input.category, status: input.status,
-    ownerId: ownerId(data, input.ownerId), ...dateFields(input),
+    ownerId: ownerId(data, input.ownerId),
+    ...(input.reviewerId !== undefined ? { reviewerId: ownerId(data, input.reviewerId) } : {}),
+    ...(input.sourceTopicId !== undefined ? { sourceTopicId: string(input.sourceTopicId, 80) } : {}),
+    ...(input.dealId !== undefined ? { dealId: string(input.dealId, 80) } : {}),
+    ...dateFields(input),
     platforms: [...new Set(input.platforms.map(platform => string(platform, 45)).filter(Boolean))],
     link: checkedLink(input.link), note: string(input.note, 6000),
   }
@@ -181,8 +187,19 @@ function changeData(data, { action, id, input, revision }, actor, source) {
     const project = normalizeProject(input, data)
     const existing = data.projects.find(record => record.id === id)
     if (id && !existing) fail('项目已找不到', 404)
-    if (existing) Object.assign(existing, project)
-    else {
+    if (existing) {
+      if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
+        const impact = analyzeScheduleImpact(data, existing.id, project.end, project.endPeriod, project.ownerId)
+        if (impact.requiresConfirm) {
+          throw Object.assign(new Error('修改发布日期会影响现有阶段或产生负责人时间冲突，请核对后再确认保存'), {
+            status: 409,
+            code: 'SCHEDULE_IMPACT_CONFIRM_REQUIRED',
+            scheduleImpact: impact,
+          })
+        }
+      }
+      Object.assign(existing, project)
+    } else {
       const projectId = randomUUID()
       data.projects.push({ id: projectId, createdById: actor.id, ...project })
       data.stages.push(...kinds.map(kind => ({
@@ -211,6 +228,16 @@ function changeData(data, { action, id, input, revision }, actor, source) {
       const end = dates.end || dates.start
       const endPeriod = dates.end ? dates.endPeriod : dates.startPeriod
       if (project.start && end && halfNumber(project.start,project.startPeriod || 'am') > halfNumber(end,endPeriod)) fail('发布时间应在项目开始时间之后')
+      if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
+        const impact = analyzeScheduleImpact(data, project.id, end || '', endPeriod)
+        if (impact.requiresConfirm) {
+          throw Object.assign(new Error('修改发布节点日期会影响现有阶段或产生负责人时间冲突，请核对后再确认保存'), {
+            status: 409,
+            code: 'SCHEDULE_IMPACT_CONFIRM_REQUIRED',
+            scheduleImpact: impact,
+          })
+        }
+      }
       project.end = end || ''
       project.endPeriod = endPeriod
       dates.start = ''
@@ -218,8 +245,12 @@ function changeData(data, { action, id, input, revision }, actor, source) {
     }
     const managed = project.workflow?.steps?.[linkedStepKey(kind)]
     const statusManaged = (managed && !['topic','publish'].includes(linkedStepKey(kind))) || statusLocked
-    const stage = { projectId, kind, name, ...dates, status: statusManaged && existing ? existing.status : input.status,
-      ownerId: ownerId(data, input.ownerId), link: checkedLink(input.link), reviewUrl: checkedLink(input.reviewUrl) }
+    const stage = {
+      projectId, kind, name, ...dates, status: statusManaged && existing ? existing.status : input.status,
+      ownerId: ownerId(data, input.ownerId),
+      ...(input.reviewerId !== undefined ? { reviewerId: ownerId(data, input.reviewerId) } : {}),
+      link: checkedLink(input.link), reviewUrl: checkedLink(input.reviewUrl),
+    }
     if (managed) managed.ownerId = stage.ownerId
     if (existing) Object.assign(existing, stage)
     else data.stages.push({ id: randomUUID(), ...stage })
@@ -254,13 +285,18 @@ export async function api(request, response) {
       return json(response, status, value)
     }
     if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload') || query.has('studioFile')))) {
-      if (query.has('account')) return json(response, 200, { user: await currentAccount(request, false) })
+      if (query.has('account')) {
+        const user = await currentAccount(request, false)
+        return json(response, 200, query.has('policy') ? { user, policy: getAccountPolicy() } : { user })
+      }
       if (query.has('agent_tools')) {
         const scoped = resolveScopedToken(request)
         if (!scoped) await currentAccount(request)
         return json(response, 200, { tools: workbenchToolSpecs })
       }
       actor = await currentAccount(request)
+      if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
+      if (query.has('deals')) return json(response, 200, await readDeals())
       if (query.has('agents')) return json(response, 200, await getAgentState(actor))
       if (query.has('activity')) return json(response, 200, await readActivity(query, actor))
       if (query.has('skills')) return json(response, 200, await readSkills())
@@ -294,6 +330,7 @@ export async function api(request, response) {
       if (query.has('studioProgress')) return json(response, 200, await studioProgress(data, findStudioProject(data, query.get('studioProgress'))))
       if (query.has('projectPlans')) return json(response, 200, await readPlans(findStudioProject(data, query.get('projectPlans'))))
       if (query.has('media')) return await sendVideo(data,request,response,query)
+      if (query.has('proposals')) return json(response, 200, await listReviewProposals(data, query.get('stage'), query.get('video')))
       if (query.has('comments')) return json(response,200,await readComments(data,query.get('stage'),query.get('video')))
       // 旧版上传的审片没有评论标记。只读回填，不修改历史记录。
       for (const stage of data.stages) {
@@ -349,11 +386,11 @@ export async function api(request, response) {
     }
     if (!body || typeof body.input !== 'object' || !body.input) fail('缺少需保存的数据')
     if (body.action === 'account.register' || body.action === 'account.signIn') {
-      actor = await signInAccount(body.input, response, body.action === 'account.register')
+      actor = await signInAccount(body.input, response, body.action === 'account.register', request)
       const registration = writes.then(async () => {
         const { data, etag } = await loadData(true)
         if (!data.members.some(member => member.id === actor.id)) {
-          data.members.push({ ...actor, accountId: actor.id })
+          data.members.push({ id: actor.id, username: actor.username, name: actor.name, accountId: actor.id })
           data.revision++
           await persist(data, etag)
         }
@@ -362,6 +399,18 @@ export async function api(request, response) {
       await registration
       activityAction = body.action
       return await success({ user: actor })
+    }
+    const requestOrigin = () => process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
+    if (body.action === 'orca.readReview' || body.action === 'orca.proposeComment') {
+      const tokenEntry = await verifyReviewTaskToken(request)
+      actor = tokenEntry.actor
+      activityAction = body.action
+      const { data } = await loadData()
+      const result = body.action === 'orca.readReview'
+        ? await readScopedReview({ data, tokenEntry, input: body.input })
+        : await proposeScopedComment({ data, tokenEntry, input: body.input, origin: requestOrigin() })
+      activityTarget = [result.project?.name || result.proposal?.projectName, result.stage?.kind || result.proposal?.stageKind].filter(Boolean).join(' / ')
+      return await success(result)
     }
     const mutateData = async change => {
       const op = writes.then(async () => {
@@ -399,6 +448,218 @@ export async function api(request, response) {
     if (body.action === 'account.signOut') {
       await signOutAccount(request, response)
       return await success({ ok: true })
+    }
+    if (body.action === 'account.createInvite') {
+      return await success(await createInviteCode(actor, body.input))
+    }
+    if (body.action === 'account.setAccess') {
+      activityTarget = body.input.email || body.input.accountId || ''
+      return await success(await setMemberAccess(actor, body.input))
+    }
+    if (body.action === 'orca.issueReviewToken') {
+      const { data } = await loadData()
+      const issued = await issueReviewTaskToken({
+        data,
+        actor,
+        sessionTokenHash: tokenHashFromRequest(request),
+        input: body.input,
+        origin: requestOrigin(),
+      })
+      activityTarget = `${issued.bundle.project.name} / ${issued.bundle.stage.kind} / 第${issued.bundle.video.version}版`
+      return await success(issued)
+    }
+    if (body.action === 'orca.decideProposal') {
+      const { data } = await loadData()
+      const decided = await decideReviewProposal({ data, actor, input: body.input, saveReviewComments })
+      const st = data.stages.find(item => item.id === body.input.stageId)
+      const proj = data.projects.find(item => item.id === st?.projectId)
+      activityTarget = [proj?.name, st?.kind].filter(Boolean).join(' / ')
+      return await success(decided)
+    }
+    if (body.action === 'deals.save') {
+      const { data } = await loadData()
+      const result = await saveDeal(body.input, actor, data.members)
+      activityTarget = result.deal?.client || ''
+      return await success(result)
+    }
+    if (body.action === 'deals.delete') {
+      const result = await deleteDeal(body.input, actor)
+      return await success(result)
+    }
+    if (body.action === 'topic.promote') {
+      const topic = await findTopicById(body.input.topicId)
+      if (!topic) fail('找不到这条选题', 404)
+      let created = false
+      let targetProject = null
+      const promoteOp = writes.then(async () => {
+        const { data, etag } = await loadData(true)
+        const existingId = string(body.input.existingProjectId, 80)
+        const existing = existingId
+          ? findStudioProject(data, existingId)
+          : data.projects.find(p => p.sourceTopicId === topic.id || (topic.promotedProjectId && p.id === topic.promotedProjectId))
+        if (existing) {
+          targetProject = existing
+          if (!existing.sourceTopicId) existing.sourceTopicId = topic.id
+          if (body.input.dealId && !existing.dealId) existing.dealId = string(body.input.dealId, 80)
+        } else {
+          created = true
+          const end = validDate(body.input.end)
+          const endPeriod = checkedPeriod(body.input.endPeriod, 'pm')
+          const start = validDate(body.input.start)
+          const startPeriod = checkedPeriod(body.input.startPeriod, 'am')
+          if (start && end && halfNumber(start, startPeriod) > halfNumber(end, endPeriod)) fail('结束时间应在开始时间之后')
+          const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.input.month) ? body.input.month : (end || todayDate()).slice(0, 7)
+          const category = categories.includes(body.input.category) ? body.input.category : categories[0]
+          const projectName = string(body.input.name) || string(topic.title) || string(topic.recommendations?.[0]?.text, 60) || '新立项视频'
+          const projectId = randomUUID()
+          const reasonSummary = [
+            topic.title ? `定题来源：${topic.title}` : '',
+            topic.url ? `参考链接：${topic.url}` : '',
+            topic.angle ? `切入角度：${topic.angle}` : '',
+            body.input.meetingNote || topic.meetingNote ? `定题结论：${body.input.meetingNote || topic.meetingNote}` : '',
+            topic.recommendations?.[0]?.text ? `推荐理由：${topic.recommendations[0].text}` : '',
+          ].filter(Boolean).join('\n')
+          targetProject = {
+            id: projectId,
+            createdById: actor.id,
+            name: projectName,
+            month,
+            category,
+            status: end ? '已排期' : '未排期',
+            ownerId: ownerId(data, body.input.ownerId) || actor.id,
+            reviewerId: ownerId(data, body.input.reviewerId),
+            sourceTopicId: topic.id,
+            ...(body.input.dealId ? { dealId: string(body.input.dealId, 80) } : {}),
+            start,
+            end,
+            startPeriod,
+            endPeriod,
+            platforms: Array.isArray(body.input.platforms) ? [...new Set(body.input.platforms.map(p => string(p, 45)).filter(Boolean))] : [],
+            link: checkedLink(body.input.link),
+            note: string(body.input.note, 6000),
+          }
+          data.projects.push(targetProject)
+          data.stages.push(...kinds.map(kind => ({
+            id: randomUUID(), projectId, kind, name: kind,
+            status: kind === '选题' ? '已完成' : '未开始',
+            start: '', end: '', ownerId: targetProject.ownerId, reviewerId: targetProject.reviewerId || '', link: '', reviewUrl: '',
+          })))
+          saveStudioStep(data, targetProject, {
+            key: 'topic',
+            ownerId: targetProject.ownerId,
+            text: reasonSummary,
+            link: topic.url || '',
+            adopted: true,
+            confirm: true,
+          }, checkedLink, { topics: [topic] }, actor.name)
+        }
+        data.revision++
+        await persist(data, etag)
+        return data
+      })
+      writes = promoteOp.catch(() => {})
+      const updatedData = await promoteOp
+      const updatedTopics = await markTopicPromoted(topic.id, targetProject.id, body.input.meetingNote || '', actor)
+      if (body.input.dealId) await linkDealToProject(body.input.dealId, targetProject.id, actor)
+      activityTarget = targetProject.name
+      return await success({
+        created,
+        projectId: targetProject.id,
+        project: targetProject,
+        workspace: workspaceView(updatedData, actor),
+        topics: updatedTopics,
+      })
+    }
+    if (body.action === 'deals.promote') {
+      const deal = await findDealById(body.input.dealId)
+      if (!deal) fail('找不到这条商单', 404)
+      let created = false
+      let targetProject = null
+      const dealPromoteOp = writes.then(async () => {
+        const { data, etag } = await loadData(true)
+        const existingId = string(body.input.existingProjectId, 80)
+        const existing = existingId
+          ? findStudioProject(data, existingId)
+          : data.projects.find(p => p.dealId === deal.id || (deal.projectId && p.id === deal.projectId))
+        if (existing) {
+          targetProject = existing
+          existing.dealId = deal.id
+          if (deal.brief || deal.briefLink) {
+            saveStudioStep(data, existing, {
+              key: 'brief',
+              ownerId: existing.ownerId || deal.ownerId,
+              text: [
+                `客户：${deal.client}`,
+                deal.brief ? `需求与卖点：${deal.brief}` : '',
+                deal.proposal ? `提案结论：${deal.proposal}` : '',
+                deal.feedback ? `客户反馈：${deal.feedback}` : '',
+              ].filter(Boolean).join('\n'),
+              link: deal.briefLink || '',
+            }, checkedLink, null, actor.name)
+          }
+        } else {
+          created = true
+          const end = validDate(body.input.end || deal.deliveryDate)
+          const endPeriod = checkedPeriod(body.input.endPeriod || deal.deliveryPeriod, 'pm')
+          const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.input.month) ? body.input.month : (end || todayDate()).slice(0, 7)
+          const category = categories.includes(body.input.category) ? body.input.category : categories[0]
+          const projectName = string(body.input.name) || deal.title || `${deal.client}商单项目`
+          const projectId = randomUUID()
+          const sourceTopicId = string(body.input.topicId || deal.topicIds?.[0] || '', 80)
+          targetProject = {
+            id: projectId,
+            createdById: actor.id,
+            name: projectName,
+            month,
+            category,
+            status: end ? '已排期' : '未排期',
+            ownerId: ownerId(data, body.input.ownerId || deal.ownerId) || actor.id,
+            reviewerId: ownerId(data, body.input.reviewerId),
+            dealId: deal.id,
+            ...(sourceTopicId ? { sourceTopicId } : {}),
+            start: '',
+            end,
+            startPeriod: 'am',
+            endPeriod,
+            platforms: Array.isArray(body.input.platforms) ? [...new Set(body.input.platforms.map(p => string(p, 45)).filter(Boolean))] : [],
+            link: checkedLink(body.input.link || deal.briefLink),
+            note: string(body.input.note || `客户：${deal.client}${deal.contact ? ' · 对接人：' + deal.contact : ''}`, 6000),
+          }
+          data.projects.push(targetProject)
+          data.stages.push(...kinds.map(kind => ({
+            id: randomUUID(), projectId, kind, name: kind, status: '未开始',
+            start: '', end: '', ownerId: targetProject.ownerId, reviewerId: targetProject.reviewerId || '', link: '', reviewUrl: '',
+          })))
+          saveStudioStep(data, targetProject, {
+            key: 'brief',
+            ownerId: targetProject.ownerId,
+            text: [
+              `客户：${deal.client}`,
+              deal.brief ? `需求与卖点：${deal.brief}` : '',
+              deal.proposal ? `提案结论：${deal.proposal}` : '',
+              deal.feedback ? `客户反馈：${deal.feedback}` : '',
+            ].filter(Boolean).join('\n'),
+            link: deal.briefLink || '',
+          }, checkedLink, null, actor.name)
+        }
+        data.revision++
+        await persist(data, etag)
+        return data
+      })
+      writes = dealPromoteOp.catch(() => {})
+      const updatedData = await dealPromoteOp
+      const updatedDeals = await linkDealToProject(deal.id, targetProject.id, actor)
+      if (targetProject.sourceTopicId) {
+        await markTopicPromoted(targetProject.sourceTopicId, targetProject.id, deal.proposal || '', actor).catch(() => {})
+      }
+      activityTarget = `${deal.client} → ${targetProject.name}`
+      return await success({
+        created,
+        projectId: targetProject.id,
+        project: targetProject,
+        workspace: workspaceView(updatedData, actor),
+        deals: updatedDeals,
+      })
     }
     if (body.action === 'activity.visit') {
       activityTarget = visitTarget(body.input.route)
@@ -496,7 +757,7 @@ export async function api(request, response) {
       if (['review.submit', 'review.decide', 'review.sync', 'review.withdraw'].includes(body.action)) {
         const { input, action } = body
         input.submitter = actor.name
-        const review = updateReview(data, action, input, validDate)
+        const review = updateReview(data, action, input, validDate, new Date(), actor)
         if (review.changed) {
           const video = stage.videos.find(item => item.id === input.videoId)
           if (video.review) {
@@ -598,6 +859,8 @@ export async function api(request, response) {
       error: error.status ? error.message : '暂时无法保存，请稍后重试',
       ...(error.code && { code: error.code }),
       ...(error.code === 'VIDEO_REPLACEMENT_REQUIRED' && { replaceVideoId: error.replaceVideoId }),
+      ...(error.code === 'SCHEDULE_IMPACT_CONFIRM_REQUIRED' && { scheduleImpact: error.scheduleImpact }),
+      ...(error.code === 'PROPOSAL_REVISION_CHANGED' && { commentsRevision: error.commentsRevision }),
     })
   }
 }

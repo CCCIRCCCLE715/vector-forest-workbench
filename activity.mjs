@@ -6,7 +6,12 @@ const empty = () => ({ items: [] })
 let writes = Promise.resolve()
 const labels = {
   'account.register': '创建账号', 'account.signIn': '登录账号', 'account.signOut': '退出账号',
+  'account.createInvite': '生成团队邀请码', 'account.setAccess': '变更成员访问权限',
   'project.save': '保存项目', 'project.delete': '删除项目', 'stage.save': '保存阶段与排期',
+  'deals.save': '保存商务合作', 'deals.delete': '删除商务合作', 'deals.promote': '商单立项关联',
+  'topic.promote': '选题定题立项',
+  'orca.issueReviewToken': '签发审片助手凭证', 'orca.readReview': '读取审片待改批注',
+  'orca.proposeComment': '提交待确认批注草稿', 'orca.decideProposal': '确认或取消助手批注',
   'studio.upload': '上传项目附件', 'studio.search': '查找项目选题', 'studio.import': '读入飞书稿件',
   'studio.draft': '黄白写稿', 'studio.sync': '同步稿件到飞书',
   'workflow.work': '关联看板作品', 'workflow.copyDraft': '同步标题和文案候选',
@@ -27,7 +32,7 @@ const labels = {
   'ops.attendance.add': '提交加班休假', 'ops.attendance.status': '更新加班休假状态', 'ops.attendance.delete': '删除加班休假',
   'skills.package': '上传 Skill 文件', 'skills.save': '上传 Skill', 'skills.update': '更新 Skill', 'skills.delete': '删除 Skill',
 }
-const pageNames = { studio: '项目协作', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班' }
+const pageNames = { studio: '项目协作', deals: '商务排期', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班' }
 
 export function recordActivity(actor, action, target = '') {
   const pageLabel = pageNames[target.split('/')[0]]

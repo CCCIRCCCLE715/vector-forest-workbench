@@ -4,12 +4,20 @@ import { categories, projectStates, reviewKinds, stageStates, todayDate } from '
 import { readTopics, addTopic } from './topics.mjs'
 import { sourceLabel, topicCategoryLabel } from './src/topic-week.js'
 import { readComments } from './review.mjs'
+import { annotateCommentConflicts } from './orca-review.mjs'
+import { onSessionRevoked } from './accounts.mjs'
 import { readProjectDocument } from './content-sources.mjs'
 import { checkLocalCli, runAntigravityCli, runCodexCli } from './local-cli.mjs'
 
 const agentsPath = 'agents.json'
 const runsPath = 'agent-runs.json'
 const scopedTokens = new Map()
+onSessionRevoked(({ accountId }) => {
+  if (!accountId) return
+  for (const [token, entry] of scopedTokens) {
+    if (entry.actor?.id === accountId) scopedTokens.delete(token)
+  }
+})
 let queue = Promise.resolve()
 
 const clean = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : ''
@@ -431,8 +439,22 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
 
   if (name === 'list_review_comments') {
     const { data } = await loadData()
-    const comments = await readComments(data, clean(args.stageId, 80), clean(args.videoId, 80))
-    return { result: { count: comments.items.length, items: comments.items }, dataChanged: false }
+    const stageId = clean(args.stageId, 80)
+    const videoId = clean(args.videoId, 80)
+    const comments = await readComments(data, stageId, videoId)
+    const allItems = comments.items || []
+    const openItems = allItems.filter(item => !item.resolved)
+    const items = args.onlyOpen ? annotateCommentConflicts(openItems) : allItems
+    return {
+      result: {
+        count: items.length,
+        totalCount: allItems.length,
+        openCount: openItems.length,
+        revision: comments.revision || 0,
+        items,
+      },
+      dataChanged: false,
+    }
   }
 
   if (name === 'add_review_comment') {

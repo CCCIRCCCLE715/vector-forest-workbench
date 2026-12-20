@@ -2,7 +2,7 @@ import { hasFiles } from './FileDrop.jsx'
 import { copyPlainText } from './clipboard.js'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { watchRefresh } from './background-refresh.js'
-import { ArrowLeft, Check, ChevronDown, ChevronUp, CircleHelp, Clapperboard, Clock3, Copy, Download, Maximize, MessageSquare, Pause, Play, Upload, Volume2, VolumeX } from 'lucide-react'
+import { ArrowLeft, Bot, Check, ChevronDown, ChevronUp, CircleHelp, Clapperboard, Clock3, Copy, Download, Maximize, MessageSquare, Pause, Play, Upload, Volume2, VolumeX, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import { maxVideosPerStage, videoLimit, videoReplacementPrompt, videoReviewLink, videoTypes } from './model.js'
@@ -32,7 +32,7 @@ const timecode = seconds => {
 async function parse(response) {
   const result = await response.json().catch(() => ({}))
   if (!response.ok) throw Object.assign(new Error(result.error || '暂时无法完成，请重试'), {
-    status: response.status, code: result.code, replaceVideoId: result.replaceVideoId,
+    status: response.status, code: result.code, replaceVideoId: result.replaceVideoId, commentsRevision: result.commentsRevision,
   })
   return result
 }
@@ -213,6 +213,10 @@ export default function VideoReview({ stage, project, video, localFile, reworkOw
   const [pinned,setPinned]=useState(null)
   const [collapsed,setCollapsed]=useState(false)
   const [comments,setComments]=useState(null)
+  const [proposals,setProposals]=useState([])
+  const [proposalDrafts,setProposalDrafts]=useState({})
+  const [orcaBundle,setOrcaBundle]=useState(null)
+  const [orcaBusy,setOrcaBusy]=useState(false)
   const [filter,setFilter]=useState('all')
   const [text,setText]=useState(()=>localStorage.getItem(draftKey)||'')
   const author=user.name
@@ -255,13 +259,73 @@ export default function VideoReview({ stage, project, video, localFile, reworkOw
 
   async function refreshComments(signal) {
     try {
-      const result=await fetch(api+'?comments=1&'+q,{ signal }).then(parse)
+      const [result, propRes]=await Promise.all([
+        fetch(api+'?comments=1&'+q,{ signal }).then(parse),
+        fetch(api+'?proposals=1&'+q,{ signal }).then(parse).catch(()=>({ items: [] })),
+      ])
       setComments(current=>current && current.revision >= result.revision ? current : result)
+      setProposals(Array.isArray(propRes?.items) ? propRes.items : [])
       return result
     } catch (error) {
       if (error.name === 'AbortError') return
       if (error.status === 401) await refreshAuth()
       else setProblem(error.message)
+    }
+  }
+
+  async function issueOrcaTask() {
+    if (orcaBusy) return
+    setOrcaBusy(true)
+    setProblem('')
+    try {
+      const { bundle } = await post('orca.issueReviewToken', { stageId: stage.id, videoId: video.id })
+      setOrcaBundle(bundle)
+      const payload = JSON.stringify(bundle)
+      await copyPlainText(payload).catch(() => {})
+      clearTimeout(noticeTimer.current)
+      setNotice(`已生成并复制当前版本（${project.name} · 第 ${version} 版）的任务口令，可在 ORCA 右侧面板粘贴绑定`)
+      noticeTimer.current = setTimeout(() => setNotice(''), 4200)
+    } catch (error) {
+      if (error.status === 401) await refreshAuth()
+      else setProblem(error.message)
+    } finally {
+      setOrcaBusy(false)
+    }
+  }
+
+  async function handleProposalDecision(proposal, decision) {
+    if (busy) return
+    setBusy(true)
+    setProblem('')
+    const editedText = proposalDrafts[proposal.id] ?? proposal.text
+    try {
+      const res = await post('orca.decideProposal', {
+        stageId: stage.id,
+        videoId: video.id,
+        proposalId: proposal.id,
+        decision,
+        ...(decision === 'confirm' ? {
+          text: editedText,
+          time: proposal.time,
+          expectedRevision: comments?.revision ?? proposal.baseRevision,
+        } : {}),
+      })
+      if (res.comments) setComments(res.comments)
+      if (Array.isArray(res.proposals)) setProposals(res.proposals)
+      setProposalDrafts(cur => { const { [proposal.id]: _, ...rest } = cur; return rest })
+      clearTimeout(noticeTimer.current)
+      setNotice(decision === 'confirm' ? `已确认写入批注（提交人：${user.name}）` : '已取消该条待确认意见，未写入团队记录')
+      noticeTimer.current = setTimeout(() => setNotice(''), 3200)
+    } catch (error) {
+      if (error.status === 401) await refreshAuth()
+      else if (error.code === 'PROPOSAL_REVISION_CHANGED') {
+        await refreshComments()
+        setProblem(error.message)
+      } else {
+        setProblem(error.message)
+      }
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -504,11 +568,19 @@ export default function VideoReview({ stage, project, video, localFile, reworkOw
       <div className="footage-link">
         <input ref={linkInput} aria-label="当前审片链接" readOnly value={reviewUrl} onFocus={event => event.target.select()}/>
         <Button type="button" size="sm" variant="ghost" onClick={copyReviewLink}><Copy size={14}/>复制审片链接</Button>
+        <Button type="button" size="sm" variant="outline" disabled={orcaBusy} onClick={issueOrcaTask} title="签发仅限当前视频版本的短期任务凭证，交给 ORCA 右侧助手整理修改清单"><Bot size={14}/>{orcaBusy ? '连接中…' : '交给助手'}</Button>
       </div>
       {!embedded && user && <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={`账号：${user.name}`}>
         <span className="mobile-account-avatar">{user.name.slice(-2)}</span>
       </button>}
     </header>
+    {orcaBundle && orcaBundle.video?.id === video.id && <div className="footage-notice" role="region" aria-label="ORCA 任务绑定凭证" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+      <span><strong>已绑定当前版本：</strong>{orcaBundle.project.name} / {orcaBundle.stage.kind} / 第 {orcaBundle.video.version} 版（短期单版本有效，切页或退出登录自动隔离）</span>
+      <span style={{ display: 'inline-flex', gap: '6px' }}>
+        <Button type="button" size="xs" variant="outline" onClick={() => copyPlainText(JSON.stringify(orcaBundle)).then(() => setNotice('已再次复制任务绑定口令'))}><Copy size={12}/>复制绑定口令</Button>
+        <Button type="button" size="xs" variant="ghost" onClick={() => setOrcaBundle(null)} aria-label="关闭绑定提示"><X size={13}/></Button>
+      </span>
+    </div>}
     {notice && <p className="footage-notice" role="status">{notice}</p>}
     <div className="footage-layout">
       <section className="footage-left">
@@ -561,6 +633,22 @@ export default function VideoReview({ stage, project, video, localFile, reworkOw
         <div className="footage-filters" aria-label="批注状态">
           {[['all','全部',items.length],['open','待修改',items.length-complete],['resolved','已修改',complete]].map(([key,label,count])=><button key={key} aria-pressed={filter===key} onClick={()=>setFilter(key)}>{label} <span>{count}</span></button>)}
         </div>
+        {proposals.length > 0 && <section className="footage-proposals" aria-label="待确认助手补充意见" style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)', background: 'var(--muted)' }}>
+          <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '6px' }}>待确认新增意见（{proposals.length} 条 · 确认后才会写入当前第 {version} 版）</div>
+          {proposals.map(prop => <article key={prop.id} style={{ background: 'var(--card)', border: '1px solid var(--border)', borderRadius: '8px', padding: '8px 10px', marginBottom: '6px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
+              <button type="button" className="review-seek" onClick={() => seek(prop.time)}><Clock3 size={12}/> {prop.timecode || timecode(prop.time)}（点此核对画面）</button>
+              <span>来自：{prop.proposedBy?.name || '助手草稿'}</span>
+            </div>
+            <textarea rows={2} maxLength={4000} aria-label="编辑待确认补充意见" style={{ width: '100%', fontSize: '13px', marginBottom: '6px' }}
+              value={proposalDrafts[prop.id] ?? prop.text}
+              onChange={e => setProposalDrafts(cur => ({ ...cur, [prop.id]: e.target.value }))}/>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
+              <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => handleProposalDecision(prop, 'cancel')}>取消</Button>
+              <Button type="button" size="xs" disabled={busy || !(proposalDrafts[prop.id] ?? prop.text).trim()} onClick={() => handleProposalDecision(prop, 'confirm')}><Check size={12}/>确认写入批注</Button>
+            </div>
+          </article>)}
+        </section>}
         <div className="footage-comment-list" aria-live="polite">
           {!comments ? <div className="footage-empty">{problem?'暂时无法读取批注':'正在读取批注…'}{problem&&<Button size="sm" variant="outline" onClick={()=>refreshComments()}>重试</Button>}</div>
             : shown.length===0 ? <div className="footage-empty"><MessageSquare size={25}/><strong>{items.length?'此状态暂无批注':'停在这里，说说怎么改'}</strong>{!items.length&&<span>播放到需要修改的位置，在下方写下意见。</span>}</div>

@@ -3,7 +3,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUpRight, CalendarDays, Check, ChevronRight, Clapperboard, FileText, FolderKanban, Link2, Sparkles, UserRound } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { dateRange, monthLabel, periodName, videoReviewLink } from './model.js'
-import { extras, mergedSteps, latestStageVideo, linkedStage, syncedOwner, stageTypesFor, workflowBlockers, workflowGroups, workflowStatus, workflowSteps } from './studio-model.js'
+import { extras, mergedSteps, latestStageVideo, linkedStage, nextHandoverActions, releaseDeliverables, syncedOwner, stageTypesFor, workflowBlockers, workflowGroups, workflowStatus, workflowSteps } from './studio-model.js'
 import { ReviewBadge } from './ReviewWorkflow.jsx'
 import { acceptMaterials, readMaterial } from './project-material.js'
 import { ProjectLinks } from './ProjectPlans.jsx'
@@ -202,10 +202,24 @@ export default function ProjectStudio({ project, projects, stages, members, step
       </div>
       <h2>{project.name}</h2>
       <div className="studio-project-meta"><span><UserRound size={14}/>{owner?.name || '负责人待分配'}</span>
+        {project.reviewerId && <span>审核：{members.find(m => m.id === project.reviewerId)?.name || '已指定'}</span>}
         <span><CalendarDays size={14}/>{dateRange(project.start, project.end, project.startPeriod, project.endPeriod)}</span>
         {project.platforms?.length > 0 && <span>{project.platforms.join(' · ')}</span>}
+        {project.sourceTopicId && <a href={'#topics/' + project.id}><Link2 size={14}/>来源选题<ArrowUpRight size={12}/></a>}
+        {project.dealId && <a href="#deals"><Link2 size={14}/>关联商单<ArrowUpRight size={12}/></a>}
         {project.link && <a href={project.link} target="_blank" rel="noreferrer"><Link2 size={14}/>飞书或项目文档<ArrowUpRight size={12}/></a>}
       </div>
+      {(() => {
+        const handovers = nextHandoverActions(project, projectStages, members, progress)
+        return handovers.length > 0 && <div className="studio-sources" aria-label="当前接棒任务" style={{ marginTop: '8px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', fontSize: '13px' }}>
+            <strong>当前轮到：</strong>
+            {handovers.map(h => <button key={h.stepKey} type="button" className="text-button" onClick={() => onStep(h.stepKey)} style={{ padding: '2px 8px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--card)' }}>
+              <strong>{h.who}</strong> · {h.what}（{h.when}）
+            </button>)}
+          </div>
+        </div>
+      })()}
       <ProjectLinks key={project.id} project={project} drafts={inputs} syncSource={syncSource} progress={progress}/>
       <div className="studio-track" aria-label="项目进度">
         {['aroll','fine','retrospective'].map(key => <button key={key} type="button" onClick={() => onStep(key)}>
@@ -242,6 +256,16 @@ export default function ProjectStudio({ project, projects, stages, members, step
         {step.key === 'cover' && <div className="studio-related">
           <a href={'#cover/' + project.id}>打开封面与文案<ArrowUpRight size={14}/></a>
           {progress && !progress.cover && !artifacts && <small>生成后在这里查看封面、标题与文案。</small>}
+        </div>}
+        {step.key === 'publish' && <div className="studio-sources" aria-label="发布前四项定稿清单">
+          <div style={{ fontSize: '13px' }}>
+            <strong>发布前四项定稿检查：</strong>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginTop: '6px' }}>
+              {releaseDeliverables(project, projectStages, progress).map(d => <span key={d.key} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: d.ready ? 'var(--foreground)' : 'var(--muted-foreground)' }}>
+                {d.ready ? <Check size={14}/> : '○'} {d.label}
+              </span>)}
+            </div>
+          </div>
         </div>}
         {Object.keys(mergedSteps).filter(key => !extras[key] && mergedSteps[key] === step.key && project.workflow?.steps?.[key]).map(key => {
           const old = project.workflow.steps[key]

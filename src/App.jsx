@@ -9,7 +9,7 @@ import { coldResource, preparePage } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
-import { BarChart3, Bell, Blocks, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
+import { BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, Search, Share, Smartphone, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
@@ -27,9 +27,11 @@ import { hasNativeCliBridge, setPreferredLocalCli } from './local-cli-bridge.js'
 import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
+import DealsBoard from './DealsBoard.jsx'
 
 const pages = [
   ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
+  ['deals', '商务排期', Briefcase, '记录客户需求、交付日期、提案与反馈，定题后关联项目。'],
   ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
   ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
@@ -531,7 +533,7 @@ function App() {
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ action,id,input,revision:currentRevision,localPlan }),
       })
       let next = await response.json()
-      if (response.status === 409) {
+      if (response.status === 409 && next.code !== 'SCHEDULE_IMPACT_CONFIRM_REQUIRED') {
         const latest = await refresh()
         if (!id && latest && Number.isFinite(latest.revision)) {
           response = await fetch('/api/workbench', {
@@ -542,7 +544,7 @@ function App() {
       } else if (response.status === 401) {
         await refresh()
       }
-      if (!response.ok) throw new Error(next.error || '暂时无法保存')
+      if (!response.ok) throw Object.assign(new Error(next.error || '暂时无法保存'), { code: next.code, scheduleImpact: next.scheduleImpact })
       if (next.localPlan) {
         const task = next.localPlan
         delete next.localPlan
@@ -602,7 +604,7 @@ function App() {
   const pendingReviewCount = useMemo(() => (data?.stages || []).reduce((sum, st) =>
     sum + (st.videos || []).filter(v => v.review?.status === 'submitted').length, 0), [data?.stages])
   const isSecondaryMobilePage = !mobilePrimaryTabs.some(([key]) => key === page)
-  const sections = [['协作', ['studio', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
+  const sections = [['协作', ['studio', 'deals', 'overview', 'timeline', 'tasks', 'review']], ['内容工具', ['topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
   function selectProject(id, tab) {
     setStudioProjectId(id)
     navigate(tab + (id ? '/' + id : tab === 'cover' ? '/~' : ''))
@@ -658,33 +660,45 @@ function App() {
 
   // A shared video link takes over the screen, but Back must keep the workspace drafts.
   let standaloneReview = null
+  let standaloneReviewInfo = null
   if (page === 'review' && reviewStageId && data && user) {
     const stage=data.stages.find(item=>item.id===reviewStageId)
     const video=stage?.videos?.find(item=>item.id===reviewVideoId)
     const project=stage && data.projects.find(item=>item.id===stage.projectId)
+    if (stage && video && project) {
+      standaloneReviewInfo = {
+        projectId: project.id,
+        projectName: project.name,
+        stageId: stage.id,
+        stageKind: stage.kind,
+        videoId: video.id,
+        videoName: video.name,
+      }
+    }
     standaloneReview = stage && video && project
       ? <><VideoReview key={video.id} stage={stage} project={project} video={video}
       reworkOwner={owner(video.review?.rework?.ownerId)?.name} refreshAuth={refresh} onReviewUpdated={updateData}/><AccountControl floating/></>
       : <div className="sign-in"><Card className="sign-in-card"><h1>找不到这版视频</h1><Button asChild><a href="#review">返回审片中台</a></Button></Card></div>
   }
 
+  const activeReviewCtx = standaloneReviewInfo || reviewContext
   const agentContext = {
     page,
     pageTitle: activePage[1],
-    projectId: page === 'review' ? (reviewContext?.projectId || '') : (selectedStudio?.id || ''),
-    projectName: page === 'review' ? (reviewContext?.projectName || '') : (selectedStudio?.name || ''),
-    ...(page === 'review' && reviewContext ? {
-      stageId: reviewContext.stageId,
-      stageKind: reviewContext.stageKind,
-      videoId: reviewContext.videoId,
-      videoName: reviewContext.videoName,
+    projectId: page === 'review' ? (activeReviewCtx?.projectId || '') : (selectedStudio?.id || ''),
+    projectName: page === 'review' ? (activeReviewCtx?.projectName || '') : (selectedStudio?.name || ''),
+    ...(page === 'review' && activeReviewCtx ? {
+      stageId: activeReviewCtx.stageId,
+      stageKind: activeReviewCtx.stageKind,
+      videoId: activeReviewCtx.videoId,
+      videoName: activeReviewCtx.videoName,
     } : {}),
     summary: [
       activePage[1],
       page === 'studio' && selectedStudio?.name ? `项目「${selectedStudio.name}」` : '',
-      page === 'review' && reviewContext?.projectName ? `项目「${reviewContext.projectName}」` : '',
-      page === 'review' && reviewContext?.videoName ? `视频「${reviewContext.videoName}」` : '',
-      month && !['studio', 'review', 'topics', 'cover', 'skills', 'analytics', 'expenses', 'attendance'].includes(page) ? `月份 ${month}` : '',
+      page === 'review' && activeReviewCtx?.projectName ? `项目「${activeReviewCtx.projectName}」` : '',
+      page === 'review' && activeReviewCtx?.videoName ? `视频「${activeReviewCtx.videoName}」` : '',
+      month && !['studio', 'deals', 'review', 'topics', 'cover', 'skills', 'analytics', 'expenses', 'attendance'].includes(page) ? `月份 ${month}` : '',
     ].filter(Boolean).join(' · '),
   }
 
@@ -749,8 +763,11 @@ function App() {
               stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={selectStudioStep}
               editProject={editProject} request={request} save={save} newProject={() => editProject()}/>
           </WorkspacePage>
+          <WorkspacePage active={page === 'deals'}>
+            <DealsBoard projects={data.projects} members={data.members} onWorkspaceUpdated={updateData} refreshAuth={refresh}/>
+          </WorkspacePage>
           <WorkspacePage active={page === 'topics'}>
-            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} onProjectChange={id => selectProject(id, 'topics')} project={data.projects.find(item => item.id === reviewStageId)} members={data.members} refreshAuth={refresh}/>
+            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} onProjectChange={id => selectProject(id, 'topics')} project={data.projects.find(item => item.id === reviewStageId)} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'cover'}>
             <CoverWorkspace projects={data.projects} refreshAuth={refresh}
