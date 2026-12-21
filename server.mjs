@@ -10,6 +10,8 @@ import {
   switchHorizontalVariant, verifyProjectCoverArtifact,
 } from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { createDatabaseBackupSnapshot } from './db.mjs'
+import { tosStorageAdapter } from './volc-tos.mjs'
 import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
   enqueueLocalPlayback, exportCommentsCsv, getReviewStorageStats, isVideoEligibleForApprovalCleanup,
@@ -32,8 +34,12 @@ import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, analyzeStageImpact, categories, defaultStageKinds, projectOwnerIds, projectStates, shiftStageSlots, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
-import { cleanupTopicMedia, importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
-import { proxyTopicMedia, sendCachedTopicThumbById, sendTopicThumb } from './topic-parser.mjs'
+import {
+  cleanupTopicMedia, importFavorites, addTopic, addTopicComment, enrichTopic,
+  findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex, markTopicPromoted,
+  readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
+} from './topics.mjs'
+import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal, syncDealFromProject, unlinkProjectFromDeals } from './deals.mjs'
 import {
@@ -90,6 +96,7 @@ function persistPlaybackResult(targetStageId, targetVideoId, result) {
     const vid = st?.videos?.find(v => v.id === targetVideoId)
     if (!vid) return
     vid.playbackState = result.playbackState
+    if (result.smoothKey) vid.smoothKey = result.smoothKey
     if (result.codec) vid.codec = result.codec
     if (result.width && result.height) { vid.width = result.width; vid.height = result.height }
     if (result.duration) vid.duration = result.duration
@@ -411,15 +418,44 @@ function json(response, status, value) {
   response.end(JSON.stringify(value))
 }
 
+async function authenticateTopicsAgentRequest(request) {
+  const scoped = resolveScopedToken(request)
+  if (scoped?.actor) return scoped.actor
+  const bearer = String(request.headers.authorization || '').startsWith('Bearer ')
+    ? String(request.headers.authorization).slice(7).trim()
+    : ''
+  const headerKey = String(request.headers['x-workbench-api-key'] || bearer || '').trim()
+  const configuredKeys = [
+    process.env.WORKBENCH_AGENT_API_KEY?.trim(),
+    process.env.WORKBENCH_ANALYTICS_KEY?.trim(),
+    process.env.WORKBENCH_IMPORT_KEY?.trim(),
+  ].filter(Boolean)
+  if (headerKey && configuredKeys.some(expected => equal(headerKey, expected))) {
+    return { id: 'agent-api-key', name: 'AI 助手', username: 'agent@workbench' }
+  }
+  return await currentAccount(request)
+}
+
 export async function api(request, response) {
   try {
     const url = new URL(request.url,'http://localhost')
+    const computeOrigin = () => process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
     if (request.method === 'GET' && url.pathname === '/api/app-release') {
       return json(response, 200, {
         version: process.env.WORKBENCH_APP_VERSION?.trim() || '0.3.0',
         downloadUrl: process.env.WORKBENCH_APP_DOWNLOAD_URL?.trim() || '',
         notes: process.env.WORKBENCH_APP_NOTES?.trim() || '优化审片、选题与封面生成体验',
       })
+    }
+    if (request.method === 'GET' && url.pathname === '/api/topics/agent-index') {
+      await authenticateTopicsAgentRequest(request)
+      return json(response, 200, getTopicsAgentIndex(url.searchParams))
+    }
+    const topicMediaMatch = request.method === 'GET' && /^\/api\/topics\/([^/]+)\/media-url$/.exec(url.pathname)
+    if (topicMediaMatch) {
+      await authenticateTopicsAgentRequest(request)
+      const topicId = decodeURIComponent(topicMediaMatch[1])
+      return json(response, 200, await getTopicMediaUrlPayload(topicId, computeOrigin()))
     }
     if (url.pathname !== '/api/workbench') return json(response, 404, { error: '找不到该地址' })
     const query = url.searchParams
@@ -476,7 +512,9 @@ export async function api(request, response) {
       if (query.has('topicMedia')) {
         const topics = await readTopics()
         const item = topics.items.find(row => row.id === query.get('id') && !row.deletedAt)
-        if (!item?.videoUrl) fail('该视频暂未获取到直链，请刷新后重试', 404)
+        if (!item) fail('找不到这条选题视频', 404)
+        if (await sendCachedTopicVideo(item, request, response)) return
+        if (!item.videoUrl) fail('该视频暂未获取到直链，请刷新或拖入本地视频补档', 404)
         return await proxyTopicMedia(item.videoUrl, request, response)
       }
       if (query.has('topicThumb')) {
@@ -549,6 +587,13 @@ export async function api(request, response) {
         }
       }
       return json(response, 200, { ...workspaceView(data, actor), currentAccount: actor })
+    }
+    if (request.method === 'PUT' && query.has('topicVideo')) {
+      actor = await currentAccount(request)
+      const uploaded = await uploadTopicLocalVideo(request, query, actor)
+      activityAction = 'topics.uploadVideo'
+      activityTarget = uploaded.topic?.title || query.get('id') || ''
+      return await success(uploaded, 201)
     }
     if (request.method === 'PUT' && query.has('studioFile')) {
       actor = await currentAccount(request)
@@ -1470,6 +1515,15 @@ export async function runMediaCleanup(now = Date.now()) {
   return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0, studioCleaned: studioRes.cleanedCount || 0, topicThumbsCleaned }
 }
 
+export async function runDatabaseBackup(date = new Date()) {
+  if (cloud) return null
+  return createDatabaseBackupSnapshot({
+    date,
+    keepCount: 14,
+    storageAdapter: tosStorageAdapter,
+  })
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const dist = join(root, 'dist')
   createServer(async (request, response) => {
@@ -1507,7 +1561,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   }).listen(Number(process.env.PORT || 4173), process.env.HOST || '127.0.0.1', () => {
     console.log('项目工作台已启动')
     void runMediaCleanup()
+    void runDatabaseBackup().catch(err => console.error('数据库快照备份待重试', err?.message || err))
     void loadData().then(({ data }) => recoverPendingPlaybacks(data, persistPlaybackResult)).catch(() => {})
     setInterval(() => void runMediaCleanup(), 30 * 60 * 1000).unref()
+    setInterval(() => void runDatabaseBackup().catch(() => {}), 24 * 60 * 60 * 1000).unref()
   })
 }

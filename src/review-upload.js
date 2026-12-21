@@ -64,6 +64,64 @@ export async function uploadVideoParts(transfer, send, onProgress) {
   }
 }
 
+// Direct upload to Volcengine Shanghai TOS via S3 V4 presigned single or multipart URLs.
+export async function uploadTosDirect(transfer, putDirect, onProgress) {
+  const { file, target } = transfer
+  if (target.uploadMode === 'single') {
+    await putDirect(target.uploadUrl, file, target.type, loaded => {
+      onProgress(Math.min(99, Math.floor(loaded * 100 / file.size)), loaded)
+    })
+    transfer.offset = file.size
+    return { parts: [] }
+  }
+
+  const partSize = target.partSize || (8 * 1024 * 1024)
+  const totalParts = target.totalParts || Math.ceil(file.size / partSize)
+  const completed = new Map()
+  for (const p of target.uploadedParts || []) {
+    if (p?.partNumber && p?.etag) completed.set(Number(p.partNumber), String(p.etag))
+  }
+  for (const p of transfer.completedParts || []) {
+    if (p?.partNumber && p?.etag) completed.set(Number(p.partNumber), String(p.etag))
+  }
+
+  let uploadedBytes = 0
+  for (let pn = 1; pn <= totalParts; pn++) {
+    if (completed.has(pn)) {
+      const start = (pn - 1) * partSize
+      const end = Math.min(file.size, pn * partSize)
+      uploadedBytes += (end - start)
+    }
+  }
+  transfer.offset = uploadedBytes
+  onProgress(Math.min(99, Math.floor(uploadedBytes * 100 / file.size)), uploadedBytes)
+
+  for (let pn = 1; pn <= totalParts; pn++) {
+    const start = (pn - 1) * partSize
+    const end = Math.min(file.size, pn * partSize)
+    if (completed.has(pn)) continue
+    const url = target.partUrls?.[pn]
+    if (!url) throw new Error(`缺少第 ${pn} 分片预签名上传地址`)
+    const res = await putDirect(url, file.slice(start, end), target.type, loaded => {
+      const totalLoaded = uploadedBytes + loaded
+      onProgress(Math.min(99, Math.floor(totalLoaded * 100 / file.size)), totalLoaded)
+    })
+    if (res?.etag) {
+      completed.set(pn, res.etag)
+    }
+    uploadedBytes += (end - start)
+    transfer.offset = uploadedBytes
+    transfer.completedParts = [...completed.entries()].map(([partNumber, etag]) => ({ partNumber, etag }))
+  }
+
+  return {
+    uploadId: target.uploadId,
+    parts: [...completed.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([partNumber, etag]) => ({ partNumber, etag })),
+  }
+}
+
 // Retry a metadata conflict without re-uploading the media. Never apply an
 // earlier confirmation to a different video when two editors upload together.
 export async function finishVideoUpload(uploaded, commit, confirmReplacement) {

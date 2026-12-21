@@ -266,7 +266,12 @@ export default function ReviewWorkspace({
     [teamVideos, project?.id]
   )
 
-  const isDiskLow = storageStats?.mode === 'local' && Number.isFinite(storageStats.freeBytes) && storageStats.freeBytes < 20 * (1024 ** 3)
+  const isTosMode = storageStats?.mode === 'volc-tos' || Boolean(storageStats?.tosEnabled)
+  const isDiskLow = Number.isFinite(storageStats?.freeBytes) && (
+    isTosMode
+      ? storageStats.freeBytes < 5 * (1024 ** 3)
+      : (storageStats?.mode === 'local' && storageStats.freeBytes < 20 * (1024 ** 3))
+  )
   const visibleMissingNotice = missingNotice && missingNotice !== dismissedNotice ? missingNotice : ''
 
   return <section className="review-workspace">
@@ -318,15 +323,19 @@ export default function ReviewWorkspace({
         )}
       </div>
 
-      {storageStats?.mode === 'local' && (
+      {(isTosMode || storageStats?.mode === 'local') && (
         <div
           className={'review-storage-pill' + (isDiskLow ? ' is-low' : '')}
-          title={isDiskLow ? '服务器剩余磁盘不足 20 GB，建议清理大文件或切换火山云 TOS 对象存储' : '当前服务器审片视频目录占用与所在磁盘剩余可用容量'}
+          title={
+            isTosMode
+              ? `火山云上海存储桶（${storageStats.bucket || '已启用'}）审片占用 ${formatStorageBytes(storageStats.tosReviewBytes ?? storageStats.reviewBytes)}，全桶累计纳管 ${formatStorageBytes(storageStats.tosTotalBytes || 0)}`
+              : (isDiskLow ? '服务器剩余磁盘不足 20 GB，建议清理大文件或切换火山云 TOS 对象存储' : '当前服务器审片视频目录占用与所在磁盘剩余可用容量')
+          }
           role="status"
         >
           <HardDrive size={13}/>
-          <span>审片占用 {formatStorageBytes(storageStats.reviewBytes)}</span>
-          {Number.isFinite(storageStats.freeBytes) && <span>· 磁盘剩余 {formatStorageBytes(storageStats.freeBytes)}</span>}
+          <span>{isTosMode ? `火山云桶审片 ${formatStorageBytes(storageStats.tosReviewBytes ?? storageStats.reviewBytes)}` : `审片占用 ${formatStorageBytes(storageStats.reviewBytes)}`}</span>
+          {Number.isFinite(storageStats.freeBytes) && <span>· {isTosMode ? '服务器盘剩余' : '磁盘剩余'} {formatStorageBytes(storageStats.freeBytes)}</span>}
         </div>
       )}
     </div>

@@ -7,7 +7,8 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { del, get, put } from '@vercel/blob'
 import { generateImage } from 'ai'
-import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, directory, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { getDb, removeMediaObjects, upsertMediaObject } from './db.mjs'
 import {
   cleanHuangbaiWording, completeWorkbenchTextWithMeta, coverScriptLimit,
   extractJsonObject, resolveGeminiFallback, stripEmoji,
@@ -15,7 +16,15 @@ import {
 import { coverCreative, coverStyleOptions } from './cover-creative.mjs'
 import { checkLocalCli } from './local-cli.mjs'
 import { getLibtvStatus, renderCoverWithLibtv } from './libtv.mjs'
-import { isOssEnabled, ossDelete, ossGet, ossHead, ossPut } from './oss.mjs'
+import {
+  copyObject,
+  deleteObjects,
+  getObjectBuffer,
+  getObjectStream,
+  headObject,
+  isTosEnabled,
+  putObject,
+} from './volc-tos.mjs'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const bundledSkillDir = join(rootDir, 'skills', 'huangbai-cover')
@@ -51,7 +60,47 @@ const mime = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp' }
 const imagePattern = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
 const sizeLimit = 12 * 1024 * 1024
 const imagePath = id => storagePrefix + 'cover-images/' + id
+const draftCoverKey = id => `${storagePrefix}covers/drafts/${id}`
+export function coverFinalFolder(projectId = '', docKey = '') {
+  const safe = raw => String(raw || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 72) || 'general'
+  if (projectId && projectId !== 'general') return safe(projectId)
+  if (typeof docKey === 'string' && docKey.startsWith('project:')) return safe(docKey.slice('project:'.length))
+  if (typeof docKey === 'string' && docKey.startsWith('user:')) return 'user-' + safe(docKey.slice('user:'.length))
+  return 'general'
+}
+export const finalCoverKey = (id, projectId = '', docKey = '') =>
+  `${storagePrefix}covers/final/${coverFinalFolder(projectId, docKey)}/${id}`
 const coverHistoryPath = () => storagePrefix + 'cover-history.json'
+
+function findTrackedCoverKeys(id) {
+  try {
+    const db = getDb()
+    const rows = db.prepare(`
+      SELECT object_key, category, size_bytes
+      FROM media_objects
+      WHERE status = 'active'
+        AND category IN ('cover-final', 'cover-draft')
+        AND (object_key = ? OR object_key LIKE ?)
+      ORDER BY CASE WHEN category = 'cover-final' THEN 0 ELSE 1 END, updated_at DESC
+    `).all(draftCoverKey(id), `%/${id}`)
+    return rows.map(r => ({ key: r.object_key, category: r.category, sizeBytes: Number(r.size_bytes) || 0 }))
+  } catch {
+    return []
+  }
+}
+
+async function resolveTosCoverObjectKey(id) {
+  const tracked = findTrackedCoverKeys(id)
+  for (const entry of tracked) {
+    const meta = await headObject(entry.key).catch(() => null)
+    if (meta) return { key: entry.key, meta }
+  }
+  for (const fallback of [draftCoverKey(id), finalCoverKey(id, 'general'), imagePath(id)]) {
+    const meta = await headObject(fallback).catch(() => null)
+    if (meta) return { key: fallback, meta }
+  }
+  return null
+}
 const emptyHistory = () => ({ items: [] })
 let historyWrites = Promise.resolve()
 let lastAutoCleanupAt = 0
@@ -94,19 +143,24 @@ export function imageIdFromUrl(url) {
 async function removeCoverImageUrl(url) {
   const id = imageIdFromUrl(url)
   if (!id) return true
-  const path = imagePath(id)
+  const legacyPath = imagePath(id)
   try {
     if (cloud) {
-      await del([path])
+      await del([legacyPath])
       return true
     }
-    if (isOssEnabled()) {
-      await ossDelete([path])
+    const trackedKeys = findTrackedCoverKeys(id).map(r => r.key)
+    if (isTosEnabled()) {
+      const keysToDelete = [...new Set([...trackedKeys, draftCoverKey(id), legacyPath])]
+      await deleteObjects(keysToDelete)
+      removeMediaObjects(keysToDelete)
       return true
     }
-    await unlink(join(directory, path)).catch(err => {
+    const dataDir = getDataDirectory()
+    await unlink(join(dataDir, legacyPath)).catch(err => {
       if (err?.code !== 'ENOENT') throw err
     })
+    removeMediaObjects([...trackedKeys, draftCoverKey(id), legacyPath])
     return true
   } catch (error) {
     console.error('Cover image delete failed:', id, error?.message || error)
@@ -198,21 +252,22 @@ async function readPublishedCoverImage(url, notFoundLabel = '找不到封面原�
   const id = imageIdFromUrl(url)
   if (!id) fail(notFoundLabel, 404)
   const extension = id.split('.').at(-1)
-  const path = imagePath(id)
+  const legacyPath = imagePath(id)
   if (cloud) {
-    const result = await get(path, { access: 'private' })
+    const result = await get(legacyPath, { access: 'private' })
     if (!result?.stream) fail(notFoundLabel, 404)
     const bytes = Buffer.from(await new Response(result.stream).arrayBuffer())
     return { bytes, type: mime[extension] || 'image/png' }
   }
-  if (isOssEnabled()) {
-    const result = await ossGet(path)
-    if (!result?.stream) fail(notFoundLabel, 404)
-    const bytes = Buffer.from(await new Response(result.stream).arrayBuffer())
+  if (isTosEnabled()) {
+    const found = await resolveTosCoverObjectKey(id)
+    if (!found) fail(notFoundLabel, 404)
+    const bytes = await getObjectBuffer(found.key)
+    if (!bytes) fail(notFoundLabel, 404)
     return { bytes, type: mime[extension] || 'image/png' }
   }
   try {
-    const bytes = await readFile(join(directory, path))
+    const bytes = await readFile(join(getDataDirectory(), legacyPath))
     return { bytes, type: mime[extension] || 'image/png' }
   } catch (error) {
     if (error?.code === 'ENOENT') fail(notFoundLabel, 404)
@@ -333,6 +388,74 @@ export async function verifyProjectCoverArtifact(projectId, coverImageUrl) {
   return true
 }
 
+async function promoteRecordImagesToFinal(item, projectId = '', docKey = '') {
+  if (cloud) return
+  const urls = [...new Set([...collectRecordUrls(item), item.faceImageUrl].filter(Boolean))]
+  const tosActive = isTosEnabled()
+  for (const url of urls) {
+    const imgId = imageIdFromUrl(url)
+    if (!imgId) continue
+    const destKey = finalCoverKey(imgId, projectId || item.projectId, docKey || item.docKey)
+    let sizeBytes = 0
+    if (tosActive) {
+      const found = await resolveTosCoverObjectKey(imgId)
+      if (found) {
+        sizeBytes = found.meta?.size || 0
+        if (found.key !== destKey) {
+          await copyObject(found.key, destKey, { deleteSource: true })
+          removeMediaObjects([found.key], { hardDelete: true })
+        }
+      }
+    } else {
+      const tracked = findTrackedCoverKeys(imgId)
+      sizeBytes = tracked[0]?.sizeBytes || 0
+      const oldKeys = tracked.map(t => t.key).filter(k => k !== destKey)
+      if (oldKeys.length) removeMediaObjects(oldKeys, { hardDelete: true })
+    }
+    upsertMediaObject({
+      objectKey: destKey,
+      category: 'cover-final',
+      ownerId: item.createdBy?.id || '',
+      sizeBytes,
+      expireAfterAt: '',
+    })
+  }
+}
+
+async function demoteRecordImagesToDraft(item, expiresAt, protectedUrls = new Set()) {
+  if (cloud) return
+  const urls = [...new Set([...collectRecordUrls(item), item.faceImageUrl].filter(u => u && !protectedUrls.has(u)))]
+  const tosActive = isTosEnabled()
+  for (const url of urls) {
+    const imgId = imageIdFromUrl(url)
+    if (!imgId) continue
+    const destKey = draftCoverKey(imgId)
+    let sizeBytes = 0
+    if (tosActive) {
+      const found = await resolveTosCoverObjectKey(imgId)
+      if (found) {
+        sizeBytes = found.meta?.size || 0
+        if (found.key !== destKey) {
+          await copyObject(found.key, destKey, { deleteSource: true })
+          removeMediaObjects([found.key], { hardDelete: true })
+        }
+      }
+    } else {
+      const tracked = findTrackedCoverKeys(imgId)
+      sizeBytes = tracked[0]?.sizeBytes || 0
+      const oldKeys = tracked.map(t => t.key).filter(k => k !== destKey)
+      if (oldKeys.length) removeMediaObjects(oldKeys, { hardDelete: true })
+    }
+    upsertMediaObject({
+      objectKey: destKey,
+      category: 'cover-draft',
+      ownerId: item.createdBy?.id || '',
+      sizeBytes,
+      expireAfterAt: expiresAt,
+    })
+  }
+}
+
 export async function finalizeCover({ id, docKey, projectId = '' }) {
   if (!id) fail('缺少封面 ID')
   return queueHistoryWrite(async () => {
@@ -350,6 +473,7 @@ export async function finalizeCover({ id, docKey, projectId = '' }) {
     const now = Date.now()
     const finalizedAt = new Date(now).toISOString()
     const expiresAt = new Date(now + coverCleanupMs()).toISOString()
+    const demoted = []
     for (const item of items) {
       if (!matchesProjectGroup(item, groupKey, effectivePid)) continue
       if (item.id === id) {
@@ -360,7 +484,17 @@ export async function finalizeCover({ id, docKey, projectId = '' }) {
       } else {
         item.isFinal = false
         item.expiresAt = expiresAt
+        demoted.push(item)
       }
+    }
+    await promoteRecordImagesToFinal(target, effectivePid, groupKey)
+    const protectedUrls = new Set(
+      items
+        .filter(i => i.isFinal)
+        .flatMap(i => [...collectRecordUrls(i), i.faceImageUrl].filter(Boolean)),
+    )
+    for (const other of demoted) {
+      await demoteRecordImagesToDraft(other, expiresAt, protectedUrls)
     }
     await writeJson(historyFile, { items }, etag)
     return items.filter(item => matchesProjectGroup(item, groupKey, effectivePid))
@@ -397,20 +531,36 @@ function decodeImage(data, maximum) {
   return bytes.length && bytes.length <= maximum ? { bytes, extension: ext } : null
 }
 
-async function publishImage(data) {
+async function publishImage(data, { isFinal = false, projectId = '', docKey = '', ownerId = '', expireAfterAt = '' } = {}) {
   const decoded = decodeImage(data, sizeLimit)
   if (decoded) {
     const info = await inspectImageBytes(decoded.bytes)
     const ext = info?.format || decoded.extension
     const id = randomUUID() + '.' + ext
-    const path = imagePath(id)
+    const legacyPath = imagePath(id)
+    const tierKey = isFinal ? finalCoverKey(id, projectId, docKey) : draftCoverKey(id)
     if (cloud) {
-      await put(path, decoded.bytes, { access: 'private', contentType: mime[ext], addRandomSuffix: false })
-    } else if (isOssEnabled()) {
-      await ossPut(path, decoded.bytes, mime[ext])
+      await put(legacyPath, decoded.bytes, { access: 'private', contentType: mime[ext], addRandomSuffix: false })
+    } else if (isTosEnabled()) {
+      await putObject(tierKey, decoded.bytes, mime[ext])
+      upsertMediaObject({
+        objectKey: tierKey,
+        category: isFinal ? 'cover-final' : 'cover-draft',
+        ownerId,
+        sizeBytes: decoded.bytes.length,
+        expireAfterAt: isFinal ? '' : expireAfterAt,
+      })
     } else {
-      await mkdir(join(directory, 'cover-images'), { recursive: true, mode: 0o700 })
-      await writeFile(join(directory, path), decoded.bytes, { mode: 0o600 })
+      const dataDir = getDataDirectory()
+      await mkdir(join(dataDir, storagePrefix + 'cover-images'), { recursive: true, mode: 0o700 })
+      await writeFile(join(dataDir, legacyPath), decoded.bytes, { mode: 0o600 })
+      upsertMediaObject({
+        objectKey: tierKey,
+        category: isFinal ? 'cover-final' : 'cover-draft',
+        ownerId,
+        sizeBytes: decoded.bytes.length,
+        expireAfterAt: isFinal ? '' : expireAfterAt,
+      })
     }
     return '/api/workbench?coverImage=' + id
   }
@@ -1012,7 +1162,12 @@ export async function adaptHorizontalCovers({ id, docKey, ratios }, actorId = ''
         const info = decoded && await inspectImageBytes(decoded.bytes)
         if (info) validateCoverAspectRatio(info, ratio)
       }
-      const imageUrl = await publishImage(rendered.imageDataUrl)
+      const imageUrl = await publishImage(rendered.imageDataUrl, {
+        isFinal: true,
+        projectId: target.projectId,
+        docKey: target.docKey,
+        ownerId: actorId,
+      })
       if (!imageUrl) fail(`生图服务未返回有效的 ${ratio} 封面，原有版本已保留`, 502)
       variants[ratio] = {
         imageUrl,
@@ -1079,7 +1234,10 @@ export async function generateCover(input, actorId = '', actor = null) {
     }
     face = await readFace(input)
     if (input?.faceMode === 'custom' && face?.rawDataUrl && !persistedFaceUrl) {
-      persistedFaceUrl = await publishImage(face.rawDataUrl)
+      persistedFaceUrl = await publishImage(face.rawDataUrl, {
+        ownerId: actorId || actor?.id || '',
+        expireAfterAt: new Date(Date.now() + coverDraftRetentionMs()).toISOString(),
+      })
     }
     prepared = await prepareCoverPrompt({ ...input, mode: 'create' }, actorId)
   }
@@ -1102,7 +1260,10 @@ export async function generateCover(input, actorId = '', actor = null) {
       const info = decoded && await inspectImageBytes(decoded.bytes)
       if (info) validateCoverAspectRatio(info, '3:4')
     }
-    imageUrl = await publishImage(rendered.imageDataUrl)
+    imageUrl = await publishImage(rendered.imageDataUrl, {
+      ownerId: actorId || actor?.id || '',
+      expireAfterAt: new Date(Date.now() + coverDraftRetentionMs()).toISOString(),
+    })
     canvasUrl = rendered.canvasUrl || ''
     engine = rendered.engine || ''
     notice = rendered.notice || ''
@@ -1196,7 +1357,13 @@ export async function saveCodexCover(input, actor) {
       }
     }
 
-    const imageUrl = await publishImage(image)
+    const imageUrl = await publishImage(image, {
+      isFinal: Boolean(variant && target?.isFinal),
+      projectId: variant ? (target?.projectId || '') : (value(input.projectId, 72) === 'general' ? '' : value(input.projectId, 72)),
+      docKey: variant ? (target?.docKey || '') : normalizeDocKey(value(input.docUrl, 2048), value(input.projectId, 72), actor.id),
+      ownerId: actor.id,
+      expireAfterAt: variant ? '' : new Date(Date.now() + coverDraftRetentionMs()).toISOString(),
+    })
     const entry = {
       imageUrl,
       jobId,
@@ -1283,7 +1450,13 @@ export async function saveLayoutCover(input, actor) {
       const decoded = decodeImage(dataUrl, sizeLimit)
       const info = decoded && await inspectImageBytes(decoded.bytes)
       validateCoverAspectRatio(info, r)
-      const url = await publishImage(dataUrl)
+      const url = await publishImage(dataUrl, {
+        isFinal: finalize,
+        projectId,
+        docKey,
+        ownerId: actor.id,
+        expireAfterAt: finalize ? '' : new Date(Date.now() + coverDraftRetentionMs()).toISOString(),
+      })
       if (!url) fail(`保存 ${r} 排版封面失败`, 422)
       published[r] = url
       dimensions[r] = info
@@ -1320,6 +1493,7 @@ export async function saveLayoutCover(input, actor) {
         }
         if (finalize && target.imageUrl) {
           const expiresAt = new Date(now + coverCleanupMs()).toISOString()
+          const demoted = []
           for (const entry of items) {
             if (!matchesProjectGroup(entry, docKey, projectId)) continue
             if (entry.id === target.id) {
@@ -1330,8 +1504,18 @@ export async function saveLayoutCover(input, actor) {
             } else {
               entry.isFinal = false
               entry.expiresAt = expiresAt
+              demoted.push(entry)
             }
           }
+          await promoteRecordImagesToFinal(target, projectId, docKey)
+          const protectedUrls = new Set(
+            items.filter(i => i.isFinal).flatMap(i => [...collectRecordUrls(i), i.faceImageUrl].filter(Boolean)),
+          )
+          for (const other of demoted) {
+            await demoteRecordImagesToDraft(other, expiresAt, protectedUrls)
+          }
+        } else if (target.isFinal) {
+          await promoteRecordImagesToFinal(target, projectId || target.projectId, docKey || target.docKey)
         }
         await writeJson(historyFile, { items }, etag)
         return {
@@ -1384,13 +1568,24 @@ export async function saveLayoutCover(input, actor) {
 
       if (finalize) {
         const expiresAt = new Date(now + coverCleanupMs()).toISOString()
+        const demoted = []
         for (const entry of items) {
           if (!matchesProjectGroup(entry, docKey, projectId)) continue
           entry.isFinal = false
           entry.expiresAt = expiresAt
+          demoted.push(entry)
         }
+        items.unshift(record)
+        await promoteRecordImagesToFinal(record, projectId, docKey)
+        const protectedUrls = new Set(
+          items.filter(i => i.isFinal).flatMap(i => [...collectRecordUrls(i), i.faceImageUrl].filter(Boolean)),
+        )
+        for (const other of demoted) {
+          await demoteRecordImagesToDraft(other, expiresAt, protectedUrls)
+        }
+      } else {
+        items.unshift(record)
       }
-      items.unshift(record)
       await writeJson(historyFile, { items }, etag)
       return {
         item: record,
@@ -1406,25 +1601,25 @@ export async function saveLayoutCover(input, actor) {
 export async function sendCoverImage(response, id, method) {
   if (!/^[a-f0-9-]{36}\.(png|jpeg|webp)$/.test(id)) fail('找不到封面图片', 404)
   const extension = id.split('.').at(-1)
-  const path = imagePath(id)
+  const legacyPath = imagePath(id)
   let stream
   let size
   if (cloud) {
-    const result = await get(path, { access: 'private' })
+    const result = await get(legacyPath, { access: 'private' })
     if (!result?.stream) fail('找不到封面图片', 404)
     stream = Readable.fromWeb(result.stream)
     size = result.blob.size
-  } else if (isOssEnabled()) {
-    const meta = await ossHead(path)
-    if (!meta) fail('找不到封面图片', 404)
-    size = meta.size
+  } else if (isTosEnabled()) {
+    const found = await resolveTosCoverObjectKey(id)
+    if (!found) fail('找不到封面图片', 404)
+    size = found.meta.size
     if (method !== 'HEAD') {
-      const result = await ossGet(path)
+      const result = await getObjectStream(found.key)
       if (!result?.stream) fail('找不到封面图片', 404)
-      stream = Readable.fromWeb(result.stream)
+      stream = result.stream
     }
   } else {
-    const file = join(directory, path)
+    const file = join(getDataDirectory(), legacyPath)
     try { size = (await stat(file)).size }
     catch (error) { if (error.code === 'ENOENT') fail('找不到封面图片', 404); throw error }
     stream = createReadStream(file)

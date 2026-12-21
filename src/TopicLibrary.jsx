@@ -3,12 +3,12 @@ import * as Dialog from '@radix-ui/react-dialog'
 import {
   ArrowRight, ArrowUpRight, Bookmark, CalendarDays, Check, ChevronDown, EyeOff, Film,
   FolderPlus, Heart, Image as ImageIcon, Layers, Lightbulb, Link2, MessageSquare,
-  Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, Sparkles, Star, Trash2, Users, X,
+  Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, Sparkles, Star, Trash2, Upload, Users, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import './topics.css'
-import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
+import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
 import { instagramCode } from './favorite-rules.js'
 import { useAccount, usePageState } from './Account.jsx'
@@ -285,6 +285,28 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [editItem, setEditItem] = useState(null)
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState('')
+  const [supplementBusyId, setSupplementBusyId] = useState('')
+  const [supplementPct, setSupplementPct] = useState(0)
+  const [supplementErr, setSupplementErr] = useState('')
+  const detailVideoInputRef = useRef(null)
+
+  async function handleDetailVideoSupplement(targetItem, file) {
+    if (!targetItem?.id || !file || supplementBusyId) return
+    setSupplementBusyId(targetItem.id)
+    setSupplementPct(0)
+    setSupplementErr('')
+    try {
+      const res = await uploadTopicSupplementVideo(targetItem.id, file, setSupplementPct)
+      if (res?.items && Number.isFinite(res.revision)) {
+        setLibrary(cur => cur && cur.revision > res.revision ? cur : { revision: res.revision, items: res.items })
+      }
+      setNotice('已补档视频并存入云存储桶，现在支持站内秒播与 AI 助手极速拉片')
+    } catch (err) {
+      setSupplementErr(err.message || '视频补档失败')
+    } finally {
+      setSupplementBusyId('')
+    }
+  }
 
   const [mobilePeriodOpen, setMobilePeriodOpen] = useState(false)
   const [agentResult, setAgentResult] = useState(null)
@@ -1388,7 +1410,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   key={playingItem.id}
                   item={playingItem}
                   cache={mediaCache}
-                  onRefreshMedia={target => enrichItem(target, { force: true, silent: true })}/>
+                  onRefreshMedia={target => enrichItem(target, { force: true, silent: true })}
+                  onMediaUploaded={res => {
+                    if (res?.items && Number.isFinite(res.revision)) {
+                      setLibrary(cur => cur && cur.revision > res.revision ? cur : { revision: res.revision, items: res.items })
+                    }
+                  }}/>
               </div>
               <aside className="topic-player-sidebar">
                 <div className="topic-player-side-head">
@@ -1444,15 +1471,27 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     </Dialog.Root>
 
     {/* 选题详情弹窗 */}
-    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setLinkError('') } }}>
+    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setLinkError(''); setSupplementErr('') } }}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay"/>
-        <Dialog.Content className="dialog-content topic-detail">
+        <Dialog.Content
+          className="dialog-content topic-detail"
+          onDragOver={e => { if (selected && !selected.deletedAt && selected.mediaType !== 'image') e.preventDefault() }}
+          onDrop={e => {
+            if (!selected || selected.deletedAt || selected.mediaType === 'image') return
+            const f = e.dataTransfer?.files?.[0]
+            if (f) {
+              e.preventDefault()
+              void handleDetailVideoSupplement(selected, f)
+            }
+          }}
+        >
           {selected && <>
             <div className="dialog-head">
               <Dialog.Title>{selected.title || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
               <Dialog.Description>
                 {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : '参考视频库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
+                {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
               </Dialog.Description>
             </div>
             <Dialog.Close className="icon-button dialog-close" aria-label="关闭选题详情"><X size={18}/></Dialog.Close>
@@ -1461,10 +1500,39 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <OriginalTopicLink className="topic-detail-source" item={selected}>
                 <Link2 size={15}/><span>{(selected.url || '无外链原创选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={15}/>}
               </OriginalTopicLink>
-              {isPlayableTopicMedia(selected) && (
+              {(isPlayableTopicMedia(selected) || selected.mediaStatus === 'ready' || Boolean(selected.mediaKey)) && (
                 <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; setSelectedId(null); setPlayingId(id) }}>
                   <Play size={13}/>播放视频
                 </Button>
+              )}
+              {!selected.deletedAt && selected.mediaType !== 'image' && (
+                <>
+                  <input
+                    ref={detailVideoInputRef}
+                    type="file"
+                    accept="video/*,.mp4,.mov,.m4v,.webm"
+                    className="sr-only"
+                    tabIndex={-1}
+                    onChange={e => {
+                      const f = e.target.files?.[0]
+                      e.target.value = ''
+                      if (f) void handleDetailVideoSupplement(selected, f)
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={supplementBusyId === selected.id}
+                    title="遇到需登录态无法自动抓取的原帖，可直接拖入或选择本地视频补档"
+                    onClick={() => detailVideoInputRef.current?.click()}
+                  >
+                    <Upload size={13}/>
+                    {supplementBusyId === selected.id
+                      ? `补档中 ${supplementPct}%`
+                      : (selected.mediaStatus === 'ready' ? '替换补档视频' : '本地视频补档')}
+                  </Button>
+                </>
               )}
               {!selected.deletedAt && (
                 <Button type="button" size="sm" variant="outline" onClick={() => { setEditError(''); setEditItem(topicEditDraft(selected, user)) }}>
@@ -1472,6 +1540,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 </Button>
               )}
             </div>
+            {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}
 
             {selected.description && (
               <div className="topic-detail-box">

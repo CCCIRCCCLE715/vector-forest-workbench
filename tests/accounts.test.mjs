@@ -12,6 +12,7 @@ test('个人登录、操作归属与服务端权限', async t => {
   process.env.WORKBENCH_DATA = directory
   const { api, runMediaCleanup } = await import('../server.mjs')
   const { writeJson } = await import('../storage.mjs')
+  const { kvReadRaw } = await import('../db.mjs')
   const server = createServer(api)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(async () => { await new Promise(resolve => server.close(resolve)); await rm(directory, {recursive:true,force:true}) })
@@ -50,11 +51,11 @@ test('个人登录、操作归属与服务端权限', async t => {
       assert.equal(result.data.user.username,email)
       assert.equal((await get('',result.cookie)).status,200)
     }
-    const before=JSON.parse(await readFile(join(directory,'accounts.json'),'utf8'))
+    const before=JSON.parse(kvReadRaw('accounts.json', directory).payload)
     const again=await post('account.signIn',{email:' MEMBER1@EXAMPLE.ORG ',password:'member-test-pass'})
     assert.equal(again.status,200)
     teamCookie = again.cookie
-    const after=JSON.parse(await readFile(join(directory,'accounts.json'),'utf8'))
+    const after=JSON.parse(kvReadRaw('accounts.json', directory).payload)
     assert.deepEqual(after.users,before.users)
     assert.ok(!JSON.stringify(after).includes('member-test-pass'))
     assert.equal((await post('account.signIn',{email:members[0][0],password:'wrong-password'})).status,401)
@@ -68,7 +69,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     assert.match(result.headers.get('set-cookie'),/HttpOnly/)
     assert.match(result.headers.get('set-cookie'),/SameSite=Strict/)
     assert.deepEqual(Object.keys(user).sort(),['id','name','username'])
-    const saved=await readFile(join(directory,'accounts.json'),'utf8')
+    const saved=kvReadRaw('accounts.json', directory).payload + (await readFile(join(directory,'workbench.sqlite'),'utf8').catch(()=>''))
     assert.ok(!saved.includes(credentials.password))
     assert.ok(!saved.includes(cookie.split('=')[1]))
     assert.equal((await get('?account=1',cookie)).data.user.id,user.id)
@@ -96,7 +97,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     const records=(await get('?activity=1',cookie)).data.items
     assert.ok(records.some(item=>item.action==='project.save'&&item.accountId===user.id&&item.name==='成员甲'&&item.username==='creator@example.com'))
     assert.ok(records.some(item=>item.action==='stage.save'&&item.accountId===secondUser.id))
-    const saved=await readFile(join(directory,'activity.json'),'utf8')
+    const saved=kvReadRaw('activity.json', directory).payload
     assert.ok(!saved.includes(credentials.password))
     assert.ok(!saved.includes('passwordHash'))
   })
@@ -151,7 +152,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     assert.deepEqual(removed.data.stages, [])
     assert.ok(!('deletedProjects' in removed.data))
     assert.ok(!('deletedProjects' in (await get('', teamCookie)).data))
-    const saved = JSON.parse(await readFile(join(directory,'workbench.json'),'utf8'))
+    const saved = JSON.parse(kvReadRaw('workbench.json', directory).payload)
     const archive = saved.deletedProjects[0]
     assert.equal(archive.deletedById, user.id)
     assert.equal(archive.project.id, project.id)
@@ -164,7 +165,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     assert.equal((await post('project.delete', input, cookie, {body:{...body, revision:(await get('', cookie)).data.revision}})).status, 404)
   })
   await t.test('旧项目仅预设团队账号可删，不影响其他项目及排期', async () => {
-    const data = JSON.parse(await readFile(join(directory,'workbench.json'),'utf8'))
+    const data = JSON.parse(kvReadRaw('workbench.json', directory).payload)
     data.projects.push({ id:'old', name:'旧项目', ownerId:user.id }, {id:'other', name:'其他项目'})
     data.stages.push({ id:'step', projectId:'other' })
     await writeJson('workbench.json', data)

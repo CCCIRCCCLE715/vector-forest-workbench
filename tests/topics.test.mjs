@@ -42,6 +42,7 @@ test('选题双库规则、手动转选题必填描述、平级协作与一条�
   const directory = await mkdtemp(join(tmpdir(), 'workbench-topics-'))
   process.env.WORKBENCH_DATA = directory
   const { api } = await import('../server.mjs')
+  const { kvReadRaw } = await import('../db.mjs')
   const server = createServer(api)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(async () => {
@@ -71,7 +72,7 @@ test('选题双库规则、手动转选题必填描述、平级协作与一条�
     assert.equal(result.data.items[0].url, 'https://example.com/video?id=12')
     const data = await getTopics()
     assert.equal(data.items[0].recommendations[0].text, input.recommendation)
-    const saved = JSON.parse(await readFile(join(directory, 'topics.json'), 'utf8'))
+    const saved = JSON.parse(kvReadRaw('topics.json', directory).payload)
     assert.deepEqual(saved, { revision: data.revision, items: data.items })
   })
 

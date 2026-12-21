@@ -1,0 +1,791 @@
+import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs'
+import { mkdir, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
+
+const root = fileURLToPath(new URL('.', import.meta.url))
+const instances = new Map()
+
+const skipMigrationDirs = new Set([
+  'backups',
+  'cover-images',
+  'covers',
+  'ops-files',
+  'review-uploads',
+  'review-videos',
+  'skill-packages',
+  'skills',
+  'studio-previews',
+  'studio-temp',
+  'topic-media',
+  'topic-thumbs',
+])
+
+export function resolveDataDirectory(customDir) {
+  if (customDir) return resolve(customDir)
+  if (process.env.WORKBENCH_DATA) return resolve(process.env.WORKBENCH_DATA)
+  return join(root, 'data')
+}
+
+export function inferTopicPlatform(item = {}) {
+  const fromKey = typeof item.sourcePostId === 'string' && item.sourcePostId.includes(':')
+    ? item.sourcePostId.split(':')[0].toLowerCase()
+    : ''
+  if (fromKey) return fromKey
+  const raw = item.resolvedUrl || item.url || ''
+  if (!raw) return 'original'
+  try {
+    const host = new URL(raw).hostname.toLowerCase()
+    if (host.includes('xiaohongshu') || host.includes('xhslink')) return 'xiaohongshu'
+    if (host.includes('douyin') || host.includes('iesdouyin')) return 'douyin'
+    if (host.includes('bilibili') || host.includes('b23.tv')) return 'bilibili'
+    if (host.includes('youtube') || host.includes('youtu.be')) return 'youtube'
+    if (host.includes('instagram')) return 'instagram'
+    if (host.includes('tiktok')) return 'tiktok'
+    if (host === 'x.com' || host.endsWith('.x.com') || host.includes('twitter.com')) return 'x'
+  } catch {}
+  return 'web'
+}
+
+function deriveTopicMediaStatus(item = {}) {
+  if (item.mediaStatus) return String(item.mediaStatus)
+  if (item.mediaKey) return 'ready'
+  if (!item.url || item.mediaType === 'image') return 'none'
+  if (item.videoUrl || item.embedUrl) return 'link_only'
+  return 'pending'
+}
+
+function extractProjectTopicMap(workbenchData) {
+  const map = new Map()
+  for (const project of workbenchData?.projects || []) {
+    if (!project?.id) continue
+    const topicIds = new Set([
+      project.sourceTopicId,
+      ...(Array.isArray(project.sourceTopicIds) ? project.sourceTopicIds : []),
+    ].filter(Boolean))
+    for (const tid of topicIds) {
+      let set = map.get(tid)
+      if (!set) {
+        set = new Set()
+        map.set(tid, set)
+      }
+      set.add(project.id)
+    }
+  }
+  return map
+}
+
+function syncTopicsIndexInTx(db, topicsData, nowIso = new Date().toISOString(), extraProjectLinks = null) {
+  const items = Array.isArray(topicsData?.items) ? topicsData.items : []
+  let reverseMap = extraProjectLinks
+  if (!reverseMap) {
+    const wbRow = db.prepare("SELECT payload FROM kv_documents WHERE key IN ('workbench.json', 'preview-review/workbench.json') LIMIT 1").get()
+    if (wbRow?.payload) {
+      try {
+        reverseMap = extractProjectTopicMap(JSON.parse(wbRow.payload))
+      } catch {
+        reverseMap = new Map()
+      }
+    } else {
+      reverseMap = new Map()
+    }
+  }
+
+  db.prepare('DELETE FROM topics_index').run()
+  const insert = db.prepare(`
+    INSERT INTO topics_index (
+      id, library_kind, platform, source_post_id, title, source_author,
+      source_description, topic_description, reasons_text, tags_json,
+      likes, published_at, collected_on, owner_id, owner_name, month, week_start,
+      url, resolved_url, media_type, media_key, thumb_key, media_status,
+      linked_project_ids, is_deleted, updated_at
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?
+    )
+  `)
+
+  for (const item of items) {
+    if (!item?.id) continue
+    const libraryKind = item.category === '选题' ? 'topic' : 'reference'
+    const platform = inferTopicPlatform(item)
+    const reasons = Array.isArray(item.recommendations)
+      ? item.recommendations
+          .map(rec => rec?.text ? (rec.author ? `${rec.author}：${rec.text}` : rec.text) : '')
+          .filter(Boolean)
+          .join('\n')
+      : ''
+    const tags = Array.isArray(item.tags) ? item.tags : []
+    const likes = Number.isFinite(item.likes) ? Math.floor(item.likes) : null
+    const collectedOn = item.collectedOn || (typeof item.createdAt === 'string' ? item.createdAt.slice(0, 10) : '')
+    const month = item.month || (collectedOn ? collectedOn.slice(0, 7) : '')
+    const ownerId = item.owner?.id || item.recommendations?.[0]?.accountId || ''
+    const ownerName = item.owner?.name || item.recommendations?.[0]?.author || ''
+    const mediaType = item.mediaType || (item.url ? 'video' : 'original')
+    const mediaKey = item.mediaKey || ''
+    const thumbKey = item.thumbKey || (item.hasThumb ? `topic-media/thumbs/${item.id}.jpg` : '')
+    const mediaStatus = deriveTopicMediaStatus(item)
+    const reverseIds = reverseMap?.get(item.id) ? [...reverseMap.get(item.id)] : []
+    const linkedIds = [...new Set([
+      ...(Array.isArray(item.promotedProjectIds) ? item.promotedProjectIds : []),
+      item.promotedProjectId,
+      ...(Array.isArray(item.projectIds) ? item.projectIds : []),
+      ...reverseIds,
+    ].filter(Boolean))]
+
+    insert.run(
+      String(item.id),
+      libraryKind,
+      platform,
+      String(item.sourcePostId || ''),
+      String(item.title || ''),
+      String(item.sourceAuthor || ''),
+      String(item.sourceDescription || ''),
+      String(item.description || ''),
+      reasons,
+      JSON.stringify(tags),
+      likes,
+      String(item.publishedAt || ''),
+      String(collectedOn || ''),
+      String(ownerId || ''),
+      String(ownerName || ''),
+      String(month || ''),
+      String(item.weekStart || ''),
+      String(item.url || ''),
+      String(item.resolvedUrl || ''),
+      String(mediaType),
+      String(mediaKey),
+      String(thumbKey),
+      String(mediaStatus),
+      JSON.stringify(linkedIds),
+      item.deletedAt ? 1 : 0,
+      String(item.updatedAt || item.createdAt || nowIso),
+    )
+  }
+}
+
+function syncProjectLinksToTopicsIndexInTx(db, workbenchData) {
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM topics_index').get()
+  if (!countRow?.cnt) return
+  const topicsRow = db.prepare("SELECT payload FROM kv_documents WHERE key IN ('topics.json', 'preview-review/topics.json') LIMIT 1").get()
+  if (!topicsRow?.payload) return
+  try {
+    const topicsData = JSON.parse(topicsRow.payload)
+    syncTopicsIndexInTx(db, topicsData, new Date().toISOString(), extractProjectTopicMap(workbenchData))
+  } catch {}
+}
+
+function collectLegacyJsonFiles(baseDir, currentDir = baseDir, depth = 0, list = []) {
+  if (depth > 3 || !existsSync(currentDir)) return list
+  let entries
+  try {
+    entries = readdirSync(currentDir, { withFileTypes: true })
+  } catch {
+    return list
+  }
+  for (const entry of entries) {
+    const fullPath = join(currentDir, entry.name)
+    if (entry.isDirectory()) {
+      if (skipMigrationDirs.has(entry.name)) continue
+      collectLegacyJsonFiles(baseDir, fullPath, depth + 1, list)
+    } else if (entry.isFile() && entry.name.endsWith('.json')) {
+      const relKey = relative(baseDir, fullPath).split('\\').join('/')
+      list.push({ key: relKey, fullPath })
+    }
+  }
+  return list
+}
+
+function migrateLegacyJsonIfNeeded(db, dataDir) {
+  const existingCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM kv_documents').get()?.cnt || 0)
+  if (existingCount > 0) return { migrated: 0 }
+
+  const files = collectLegacyJsonFiles(dataDir)
+  if (!files.length) return { migrated: 0 }
+
+  const parsedRecords = files.map(({ key, fullPath }) => {
+    const raw = readFileSync(fullPath, 'utf8')
+    const data = JSON.parse(raw)
+    const revision = Number.isInteger(data?.revision) && data.revision >= 0 ? data.revision : 1
+    return { key, fullPath, payload: JSON.stringify(data), data, revision }
+  })
+
+  const nowIso = new Date().toISOString()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `)
+    let topicsPayload = null
+    let workbenchPayload = null
+    for (const rec of parsedRecords) {
+      stmt.run(rec.key, rec.payload, rec.revision, randomUUID(), nowIso)
+      if (rec.key === 'topics.json' || rec.key.endsWith('/topics.json')) topicsPayload = rec.data
+      if (rec.key === 'workbench.json' || rec.key.endsWith('/workbench.json')) workbenchPayload = rec.data
+    }
+    const insertedCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM kv_documents').get()?.cnt || 0)
+    if (insertedCount !== parsedRecords.length) {
+      throw new Error(`JSON 迁移条数校验不一致：预期 ${parsedRecords.length}，实际 ${insertedCount}`)
+    }
+    if (topicsPayload) {
+      syncTopicsIndexInTx(
+        db,
+        topicsPayload,
+        nowIso,
+        workbenchPayload ? extractProjectTopicMap(workbenchPayload) : null,
+      )
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch {}
+    throw error
+  }
+
+  for (const rec of parsedRecords) {
+    renameSync(rec.fullPath, `${rec.fullPath}.migrated-bak`)
+  }
+  return { migrated: parsedRecords.length }
+}
+
+function initDatabase(dataDir) {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  const dbPath = join(dataDir, 'workbench.sqlite')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS kv_documents (
+      key TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1,
+      etag TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS topics_index (
+      id TEXT PRIMARY KEY,
+      library_kind TEXT NOT NULL,
+      platform TEXT NOT NULL DEFAULT '',
+      source_post_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      source_author TEXT NOT NULL DEFAULT '',
+      source_description TEXT NOT NULL DEFAULT '',
+      topic_description TEXT NOT NULL DEFAULT '',
+      reasons_text TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      likes INTEGER,
+      published_at TEXT NOT NULL DEFAULT '',
+      collected_on TEXT NOT NULL DEFAULT '',
+      owner_id TEXT NOT NULL DEFAULT '',
+      owner_name TEXT NOT NULL DEFAULT '',
+      month TEXT NOT NULL DEFAULT '',
+      week_start TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
+      resolved_url TEXT NOT NULL DEFAULT '',
+      media_type TEXT NOT NULL DEFAULT 'video',
+      media_key TEXT NOT NULL DEFAULT '',
+      thumb_key TEXT NOT NULL DEFAULT '',
+      media_status TEXT NOT NULL DEFAULT 'none',
+      linked_project_ids TEXT NOT NULL DEFAULT '[]',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_topics_library_kind ON topics_index(is_deleted, library_kind, collected_on DESC);
+    CREATE INDEX IF NOT EXISTS idx_topics_month ON topics_index(is_deleted, month);
+    CREATE INDEX IF NOT EXISTS idx_topics_post_id ON topics_index(source_post_id);
+
+    CREATE TABLE IF NOT EXISTS media_objects (
+      object_key TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      owner_id TEXT NOT NULL DEFAULT '',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      expire_after_at TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_category_status ON media_objects(category, status);
+    CREATE INDEX IF NOT EXISTS idx_media_owner ON media_objects(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_media_expire ON media_objects(status, expire_after_at);
+  `)
+
+  const migration = migrateLegacyJsonIfNeeded(db, dataDir)
+  return { db, dbPath, dataDir, migratedCount: migration.migrated }
+}
+
+export function getDbInstance(customDir) {
+  const dataDir = resolveDataDirectory(customDir)
+  const dbPath = join(dataDir, 'workbench.sqlite')
+  const cached = instances.get(dataDir)
+  if (cached) {
+    if (existsSync(dbPath)) return cached
+    try { cached.db.close() } catch {}
+    instances.delete(dataDir)
+  }
+  const created = initDatabase(dataDir)
+  instances.set(dataDir, created)
+  return created
+}
+
+export function getDb(customDir) {
+  return getDbInstance(customDir).db
+}
+
+export function closeDatabase(customDir) {
+  if (!customDir && !process.env.WORKBENCH_DATA) {
+    for (const [key, entry] of instances) {
+      try { entry.db.close() } catch {}
+      instances.delete(key)
+    }
+    return
+  }
+  const dataDir = resolveDataDirectory(customDir)
+  const cached = instances.get(dataDir)
+  if (cached) {
+    try { cached.db.close() } catch {}
+    instances.delete(dataDir)
+  }
+}
+
+process.on('exit', () => {
+  for (const [, entry] of instances) {
+    try { entry.db.close() } catch {}
+  }
+  instances.clear()
+})
+
+function hasDatabaseOrLegacyJson(dataDir) {
+  if (instances.has(dataDir)) return true
+  if (existsSync(join(dataDir, 'workbench.sqlite'))) return true
+  return collectLegacyJsonFiles(dataDir).length > 0
+}
+
+export function kvRead(key, { forWrite = false, customDir } = {}) {
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) {
+    return {
+      exists: false,
+      data: undefined,
+      etag: forWrite ? null : undefined,
+      revision: 0,
+    }
+  }
+  const db = getDb(dataDir)
+  const row = db.prepare('SELECT payload, revision, etag, updated_at FROM kv_documents WHERE key = ?').get(key)
+  if (!row) {
+    return {
+      exists: false,
+      data: undefined,
+      etag: forWrite ? null : undefined,
+      revision: 0,
+    }
+  }
+  const data = JSON.parse(row.payload)
+  return {
+    exists: true,
+    data,
+    ...(forWrite ? { etag: row.etag } : {}),
+    revision: Number(row.revision) || 0,
+    updatedAt: row.updated_at,
+  }
+}
+
+export function kvReadRaw(key, customDir) {
+  const db = getDb(customDir)
+  const row = db.prepare('SELECT key, payload, revision, etag, updated_at FROM kv_documents WHERE key = ?').get(key)
+  return row ? { ...row } : null
+}
+
+export function kvWriteRawPayload(key, rawPayload, customDir) {
+  const db = getDb(customDir)
+  const nowIso = new Date().toISOString()
+  db.prepare(`
+    INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
+    VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      payload = excluded.payload,
+      revision = kv_documents.revision + 1,
+      etag = excluded.etag,
+      updated_at = excluded.updated_at
+  `).run(key, String(rawPayload), randomUUID(), nowIso)
+}
+
+export function kvWrite(key, data, etag, customDir) {
+  const db = getDb(customDir)
+  const payload = JSON.stringify(data)
+  const nextEtag = randomUUID()
+  const nowIso = new Date().toISOString()
+  const explicitRevision = Number.isInteger(data?.revision) && data.revision >= 0 ? data.revision : null
+
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    if (etag === null) {
+      const existing = db.prepare('SELECT 1 FROM kv_documents WHERE key = ?').get(key)
+      if (existing) {
+        db.exec('ROLLBACK')
+        return { conflict: true }
+      }
+      db.prepare(`
+        INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(key, payload, explicitRevision ?? 1, nextEtag, nowIso)
+    } else if (typeof etag === 'string') {
+      const current = db.prepare('SELECT revision, etag FROM kv_documents WHERE key = ?').get(key)
+      if (!current || current.etag !== etag) {
+        db.exec('ROLLBACK')
+        return { conflict: true }
+      }
+      const nextRev = explicitRevision ?? ((Number(current.revision) || 0) + 1)
+      const res = db.prepare(`
+        UPDATE kv_documents
+        SET payload = ?, revision = ?, etag = ?, updated_at = ?
+        WHERE key = ? AND etag = ?
+      `).run(payload, nextRev, nextEtag, nowIso, key, etag)
+      if (!res.changes) {
+        db.exec('ROLLBACK')
+        return { conflict: true }
+      }
+    } else {
+      const current = db.prepare('SELECT revision FROM kv_documents WHERE key = ?').get(key)
+      const nextRev = explicitRevision ?? (current ? (Number(current.revision) || 0) + 1 : 1)
+      db.prepare(`
+        INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          payload = excluded.payload,
+          revision = excluded.revision,
+          etag = excluded.etag,
+          updated_at = excluded.updated_at
+      `).run(key, payload, nextRev, nextEtag, nowIso)
+    }
+
+    if (key === 'topics.json' || key.endsWith('/topics.json')) {
+      syncTopicsIndexInTx(db, data, nowIso)
+    } else if (key === 'workbench.json' || key.endsWith('/workbench.json')) {
+      syncProjectLinksToTopicsIndexInTx(db, data)
+    }
+
+    db.exec('COMMIT')
+    return { conflict: false, etag: nextEtag }
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch {}
+    throw error
+  }
+}
+
+export function kvDelete(key, customDir) {
+  const db = getDb(customDir)
+  const keys = Array.isArray(key) ? key.filter(Boolean) : [key].filter(Boolean)
+  if (!keys.length) return 0
+  const stmt = db.prepare('DELETE FROM kv_documents WHERE key = ?')
+  let removed = 0
+  for (const k of keys) {
+    removed += Number(stmt.run(k).changes || 0)
+  }
+  return removed
+}
+
+export function kvListKeys(prefix = '', customDir) {
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) return []
+  const db = getDb(dataDir)
+  if (!prefix) {
+    return db.prepare('SELECT key FROM kv_documents ORDER BY key ASC').all().map(r => r.key)
+  }
+  const escaped = prefix.replace(/[\\%_]/g, '\\$&')
+  return db
+    .prepare("SELECT key FROM kv_documents WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC")
+    .all(`${escaped}%`)
+    .map(r => r.key)
+}
+
+export function queryTopicsIndex({
+  libraryKind = '',
+  month = '',
+  member = '',
+  platform = '',
+  q = '',
+  hasCachedVideo,
+  limit = 5000,
+  includeDeleted = false,
+  customDir,
+} = {}) {
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) return []
+  const db = getDb(dataDir)
+  const clauses = []
+  const params = []
+
+  if (!includeDeleted) {
+    clauses.push('is_deleted = 0')
+  }
+  if (libraryKind) {
+    const normalized = libraryKind === '选题' || libraryKind === 'topic'
+      ? 'topic'
+      : (libraryKind === '参考' || libraryKind === '参考视频' || libraryKind === 'reference' ? 'reference' : libraryKind)
+    if (normalized === 'topic' || normalized === 'reference') {
+      clauses.push('library_kind = ?')
+      params.push(normalized)
+    }
+  }
+  if (month && month !== 'all') {
+    clauses.push('month = ?')
+    params.push(month)
+  }
+  if (platform) {
+    clauses.push('platform = ?')
+    params.push(platform.toLowerCase())
+  }
+  if (member && member !== 'all') {
+    clauses.push('(owner_id = ? OR owner_name = ? OR reasons_text LIKE ?)')
+    params.push(member, member, `%${member}：%`)
+  }
+  if (typeof hasCachedVideo === 'boolean') {
+    clauses.push(hasCachedVideo ? "media_status = 'ready' AND media_key != ''" : "(media_status != 'ready' OR media_key = '')")
+  }
+  if (q && q.trim()) {
+    const terms = q.trim().split(/\s+/).filter(Boolean).slice(0, 8)
+    for (const term of terms) {
+      const like = `%${term}%`
+      clauses.push('(title LIKE ? OR source_author LIKE ? OR source_description LIKE ? OR topic_description LIKE ? OR reasons_text LIKE ? OR tags_json LIKE ?)')
+      params.push(like, like, like, like, like, like)
+    }
+  }
+
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 5000, 20000))
+  const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+  const rows = db.prepare(`
+    SELECT
+      id, library_kind, platform, source_post_id, title, source_author,
+      source_description, topic_description, reasons_text, tags_json,
+      likes, published_at, collected_on, owner_id, owner_name, month, week_start,
+      url, resolved_url, media_type, media_key, thumb_key, media_status,
+      linked_project_ids, is_deleted, updated_at
+    FROM topics_index
+    ${whereSql}
+    ORDER BY collected_on DESC, published_at DESC, rowid ASC
+    LIMIT ?
+  `).all(...params, safeLimit)
+
+  return rows.map(row => {
+    let tags = []
+    let linkedProjectIds = []
+    try { tags = JSON.parse(row.tags_json || '[]') } catch {}
+    try { linkedProjectIds = JSON.parse(row.linked_project_ids || '[]') } catch {}
+    const reasons = row.reasons_text ? row.reasons_text.split('\n').filter(Boolean) : []
+    return {
+      id: row.id,
+      libraryKind: row.library_kind,
+      category: row.library_kind === 'topic' ? '选题' : '参考',
+      title: row.title,
+      platform: row.platform,
+      sourcePostId: row.source_post_id,
+      author: row.source_author,
+      likes: row.likes,
+      publishedAt: row.published_at,
+      collectedOn: row.collected_on,
+      month: row.month,
+      owner: row.owner_name || row.owner_id ? { id: row.owner_id, name: row.owner_name } : null,
+      url: row.resolved_url || row.url,
+      mediaType: row.media_type,
+      sourceDescription: row.source_description,
+      topicDescription: row.topic_description,
+      reasons,
+      tags,
+      linkedProjectIds,
+      mediaKey: row.media_key,
+      thumbKey: row.thumb_key,
+      mediaStatus: row.media_status,
+      hasCachedVideo: row.media_status === 'ready' && Boolean(row.media_key),
+      updatedAt: row.updated_at,
+    }
+  })
+}
+
+export function upsertMediaObject({
+  objectKey,
+  category,
+  ownerId = '',
+  sizeBytes = 0,
+  status = 'active',
+  expireAfterAt = '',
+  createdAt,
+}, customDir) {
+  if (!objectKey || !category) return null
+  const db = getDb(customDir)
+  const nowIso = new Date().toISOString()
+  const created = createdAt || nowIso
+  const safeSize = Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) >= 0 ? Math.floor(Number(sizeBytes)) : 0
+  db.prepare(`
+    INSERT INTO media_objects (object_key, category, owner_id, size_bytes, status, expire_after_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(object_key) DO UPDATE SET
+      category = excluded.category,
+      owner_id = CASE WHEN excluded.owner_id != '' THEN excluded.owner_id ELSE media_objects.owner_id END,
+      size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE media_objects.size_bytes END,
+      status = excluded.status,
+      expire_after_at = excluded.expire_after_at,
+      updated_at = excluded.updated_at
+  `).run(String(objectKey), String(category), String(ownerId || ''), safeSize, String(status), String(expireAfterAt || ''), created, nowIso)
+  return getMediaObject(objectKey, customDir)
+}
+
+export function getMediaObject(objectKey, customDir) {
+  if (!objectKey) return null
+  const db = getDb(customDir)
+  const row = db.prepare('SELECT * FROM media_objects WHERE object_key = ?').get(String(objectKey))
+  return row ? { ...row } : null
+}
+
+export function removeMediaObjects(objectKeys, { hardDelete = false, customDir } = {}) {
+  const keys = (Array.isArray(objectKeys) ? objectKeys : [objectKeys]).filter(Boolean)
+  if (!keys.length) return 0
+  const db = getDb(customDir)
+  const nowIso = new Date().toISOString()
+  const stmt = hardDelete
+    ? db.prepare('DELETE FROM media_objects WHERE object_key = ?')
+    : db.prepare("UPDATE media_objects SET status = 'deleted', updated_at = ? WHERE object_key = ?")
+  let changed = 0
+  for (const key of keys) {
+    const res = hardDelete ? stmt.run(String(key)) : stmt.run(nowIso, String(key))
+    changed += Number(res.changes || 0)
+  }
+  return changed
+}
+
+export function listMediaObjects({ category = '', ownerId = '', status = 'active', expiredBefore = '', customDir } = {}) {
+  const db = getDb(customDir)
+  const clauses = []
+  const params = []
+  if (category) {
+    clauses.push('category = ?')
+    params.push(category)
+  }
+  if (ownerId) {
+    clauses.push('owner_id = ?')
+    params.push(ownerId)
+  }
+  if (status) {
+    clauses.push('status = ?')
+    params.push(status)
+  }
+  if (expiredBefore) {
+    clauses.push("expire_after_at != '' AND expire_after_at <= ?")
+    params.push(expiredBefore)
+  }
+  const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+  return db
+    .prepare(`SELECT * FROM media_objects ${whereSql} ORDER BY created_at DESC`)
+    .all(...params)
+    .map(r => ({ ...r }))
+}
+
+export function getMediaUsageSummary(customDir) {
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) return { totalBytes: 0, totalFiles: 0, byCategory: {} }
+  const db = getDb(dataDir)
+  const rows = db.prepare(`
+    SELECT category, COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes
+    FROM media_objects
+    WHERE status = 'active'
+    GROUP BY category
+  `).all()
+  const byCategory = {}
+  let totalBytes = 0
+  let totalFiles = 0
+  for (const row of rows) {
+    const bytes = Number(row.total_bytes) || 0
+    const count = Number(row.file_count) || 0
+    byCategory[row.category] = { bytes, files: count }
+    totalBytes += bytes
+    totalFiles += count
+  }
+  return { totalBytes, totalFiles, byCategory }
+}
+
+function shanghaiDayString(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput)
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d)
+}
+
+export async function createDatabaseBackupSnapshot({
+  date = new Date(),
+  keepCount = 14,
+  storageAdapter = null,
+  customDir,
+} = {}) {
+  const { db, dataDir } = getDbInstance(customDir)
+  const day = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : shanghaiDayString(date)
+  const objectKey = `backups/db/workbench-${day}.sqlite.gz`
+  const tempSqlite = join(tmpdir(), `workbench-backup-${day}-${randomUUID()}.sqlite`)
+
+  try {
+    db.prepare('VACUUM INTO ?').run(tempSqlite)
+    const rawBuffer = readFileSync(tempSqlite)
+    const compressed = gzipSync(rawBuffer, { level: 6 })
+
+    let removedKeys = []
+    if (storageAdapter?.isEnabled?.()) {
+      await storageAdapter.putObject(objectKey, compressed, 'application/gzip')
+      const existing = await storageAdapter.listObjects('backups/db/workbench-')
+      const sorted = existing
+        .map(entry => (typeof entry === 'string' ? entry : entry.key))
+        .filter(k => /^backups\/db\/workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(k))
+        .sort()
+      if (sorted.length > keepCount) {
+        removedKeys = sorted.slice(0, sorted.length - keepCount)
+        await storageAdapter.deleteObjects(removedKeys)
+      }
+    } else {
+      const localBackupDir = join(dataDir, 'backups', 'db')
+      await mkdir(localBackupDir, { recursive: true, mode: 0o700 })
+      const targetFile = join(dataDir, objectKey)
+      await writeFile(targetFile, compressed, { mode: 0o600 })
+      const names = (await readdir(localBackupDir).catch(() => []))
+        .filter(n => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(n))
+        .sort()
+      if (names.length > keepCount) {
+        const toDrop = names.slice(0, names.length - keepCount)
+        removedKeys = toDrop.map(n => `backups/db/${n}`)
+        await Promise.all(toDrop.map(n => unlink(join(localBackupDir, n)).catch(() => {})))
+      }
+    }
+
+    upsertMediaObject({
+      objectKey,
+      category: 'db-backup',
+      sizeBytes: compressed.length,
+      status: 'active',
+    }, customDir)
+    if (removedKeys.length) {
+      removeMediaObjects(removedKeys, { hardDelete: true, customDir })
+    }
+
+    return {
+      objectKey,
+      sizeBytes: compressed.length,
+      rawBytes: rawBuffer.length,
+      removedKeys,
+    }
+  } finally {
+    await rm(tempSqlite, { force: true }).catch(() => {})
+  }
+}

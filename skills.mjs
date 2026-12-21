@@ -6,7 +6,14 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { isOssEnabled, ossDelete, ossGet, ossHead, ossPut } from './oss.mjs'
+import {
+  deleteObjects as ossDelete,
+  getObjectBuffer,
+  getObjectStream,
+  headObject as ossHead,
+  isTosEnabled as isOssEnabled,
+  putObject as ossPut,
+} from './volc-tos.mjs'
 import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
@@ -908,9 +915,7 @@ async function writePackageAtomic(id, zipBuffer) {
 async function readPackageBuffer(id) {
   if (cloud) {
     if (!isOssEnabled()) return null
-    const obj = await ossGet(ossPkgKey(id))
-    if (!obj?.stream) return null
-    return Buffer.from(await new Response(obj.stream).arrayBuffer())
+    return await getObjectBuffer(ossPkgKey(id))
   }
   try {
     return await readFile(join(packagesDir(), `${id}.zip`))
@@ -1050,15 +1055,13 @@ async function readStagedPackage(token, actor) {
   try {
     if (cloud) {
       assertBinaryStorageSupported()
-      const [zipObj, metaObj] = await Promise.all([
-        ossGet(ossStageZipKey(token)),
-        ossGet(ossStageMetaKey(token)),
+      const [zipBuf, metaBuf] = await Promise.all([
+        getObjectBuffer(ossStageZipKey(token)),
+        getObjectBuffer(ossStageMetaKey(token)),
       ])
-      if (!zipObj?.stream || !metaObj?.stream) throw new Error('missing')
-      ;[zipBuffer, meta] = await Promise.all([
-        new Response(zipObj.stream).arrayBuffer().then(ab => Buffer.from(ab)),
-        new Response(metaObj.stream).json(),
-      ])
+      if (!zipBuf || !metaBuf) throw new Error('missing')
+      zipBuffer = zipBuf
+      meta = JSON.parse(metaBuf.toString('utf8'))
     } else {
       const zipPath = join(stagingDir(), `${token}.zip`)
       const metaPath = join(stagingDir(), `${token}.json`)
@@ -1694,9 +1697,9 @@ export async function sendSkillPackage(response, id, method) {
       response.end()
       return
     }
-    const obj = await ossGet(ossPkgKey(skill.id))
+    const obj = await getObjectStream(ossPkgKey(skill.id))
     if (!obj?.stream) fail('读取安装包失败', 502)
-    await pipeline(Readable.fromWeb(obj.stream), response)
+    await pipeline(obj.stream, response)
     return
   }
 

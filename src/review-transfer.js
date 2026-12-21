@@ -1,4 +1,4 @@
-import { findMatchingUpload, finishVideoUpload, uploadEstimate, uploadVideoParts } from './review-upload.js'
+import { findMatchingUpload, finishVideoUpload, uploadEstimate, uploadTosDirect, uploadVideoParts } from './review-upload.js'
 
 const api = '/api/workbench'
 const delays = [1000, 2000, 4000, 8000, 15000]
@@ -70,11 +70,75 @@ function waitForNetwork(signal, delay) {
 
 const megabytes = n => (n / 1000000).toFixed(1) + ' MB'
 
+function putPresignedChunk(signal, { url, body, type, progress, statusText }) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason)
+    const xhr = new XMLHttpRequest()
+    xhr.open('PUT', url)
+    if (type) xhr.setRequestHeader('Content-Type', type)
+    let timer, notice, sent = 0
+    const abort = () => xhr.abort()
+    function watch() {
+      clearTimeout(timer)
+      clearTimeout(notice)
+      if (progress) notice = setTimeout(() => statusText('正在等待对象存储响应，连续 20 秒无进度将自动重连…'), 6000)
+      timer = setTimeout(abort, 20000)
+    }
+    if (progress) xhr.upload.onprogress = event => {
+      if (event.loaded <= sent) return
+      sent = event.loaded
+      watch()
+      progress(sent)
+    }
+    xhr.onloadend = () => {
+      clearTimeout(timer)
+      clearTimeout(notice)
+      signal.removeEventListener('abort', abort)
+      window.removeEventListener('offline', abort)
+    }
+    xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(signal.aborted ? signal.reason : disconnected())
+    xhr.onload = () => {
+      if (xhr.status === 408 || xhr.status === 429 || xhr.status >= 500) return reject(disconnected())
+      if (xhr.status >= 400) return reject(new Error(`直传对象存储失败（HTTP ${xhr.status}）`))
+      const etag = xhr.getResponseHeader?.('ETag') || xhr.getResponseHeader?.('etag') || ''
+      resolve({ etag })
+    }
+    signal.addEventListener('abort', abort)
+    window.addEventListener('offline', abort)
+    watch()
+    xhr.send(body)
+  })
+}
+
 async function sendFile(job, signal, progress, status) {
   const { file, descriptor, transfer } = job
-  const checkpoint = transfer?.target.resumes && { id:descriptor.videoId, offset:transfer.offset }
+  const checkpoint = transfer?.target?.driver === 'volc-tos'
+    ? { id: descriptor.videoId, uploadId: transfer.target.uploadId, offset: transfer.offset }
+    : (transfer?.target.resumes && { id:descriptor.videoId, offset:transfer.offset })
   status('正在确认服务器进度…')
   const target = await request(signal, { action:'video.begin', input:{ ...descriptor, resumable:true, checkpoint } })
+  if (target.driver === 'volc-tos') {
+    descriptor.videoId = target.id
+    const prevParts = transfer?.target?.uploadId === target.uploadId ? (transfer.completedParts || []) : []
+    const reusedBytes = (target.uploadedParts || []).reduce((sum, p) => sum + (Number(p.size) || 0), 0)
+    job.transfer = { file, target, offset: reusedBytes, completedParts: prevParts }
+    const started = performance.now()
+    const saved = reusedBytes > 0 ? '已复用云端分片 ' + megabytes(reusedBytes) : ''
+    status(saved || '正在直传火山云上海存储桶…')
+    const uploadedMeta = await uploadTosDirect(
+      job.transfer,
+      (url, body, type, onChunkProgress) => putPresignedChunk(signal, { url, body, type, progress: onChunkProgress, statusText: status }),
+      (percent, sent) => {
+        progress(percent)
+        const rate = uploadEstimate(Math.max(0, sent - reusedBytes), file.size - sent, performance.now() - started)
+        const amount = megabytes(sent) + ' / ' + megabytes(file.size)
+        status([saved, amount, rate].filter(Boolean).join(' · '))
+      },
+    )
+    if (uploadedMeta.uploadId) descriptor.uploadId = uploadedMeta.uploadId
+    if (uploadedMeta.parts?.length) descriptor.parts = uploadedMeta.parts
+    return
+  }
   if (!target.local) {
     const { put } = await import('@vercel/blob/client')
     try {

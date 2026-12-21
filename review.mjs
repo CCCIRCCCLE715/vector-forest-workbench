@@ -1,6 +1,7 @@
 import { createReadStream, createWriteStream } from 'node:fs'
 import { execFile, spawn } from 'node:child_process'
-import { mkdir, readdir, rename, stat, statfs, unlink } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
@@ -8,7 +9,23 @@ import { Readable, Transform } from 'node:stream'
 import { createHash, randomUUID } from 'node:crypto'
 import { BlobNotFoundError, del, get, head } from '@vercel/blob'
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client'
-import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, deleteJson, directory, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { getMediaUsageSummary, removeMediaObjects, upsertMediaObject } from './db.mjs'
+import {
+  abortMultipartUpload,
+  completeMultipartUpload,
+  deleteObjects,
+  downloadObjectToFile,
+  headObject,
+  initiateMultipartUpload,
+  isTosEnabled,
+  listUploadedParts,
+  presignGetUrl,
+  presignPutUrl,
+  presignUploadPartUrl,
+  tosConfig,
+  uploadFileToObject,
+} from './volc-tos.mjs'
 import { reviewKinds, videoTypes, videoLimit, maxVideosPerStage, videoReplacementPrompt } from './src/model.js'
 import { removeVideoProposalsAndTokens } from './orca-review.mjs'
 
@@ -21,17 +38,36 @@ const mediaEnv = () => ({
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9-]{1,72}$/.test(value)
 const emptyComments = () => ({ revision: 0, items: [] })
 const partSize = 8 * 1024 * 1024
+const tosMultipartThreshold = 8 * 1024 * 1024
 const maxPartSize = 32 * 1024 * 1024
 const resumeLifetime = 24 * 60 * 60 * 1000
-const uploadDirectory = join(directory, 'review-uploads')
-const videosRootDirectory = () => join(directory, storagePrefix + 'review-videos')
+const uploadDirectory = () => join(getDataDirectory(), 'review-uploads')
+const videosRootDirectory = () => join(getDataDirectory(), storagePrefix + 'review-videos')
+const tosUploadsStoreKey = () => storagePrefix + 'review-tos-uploads.json'
 const activeParts = new Map()
 const activeTranscodes = new Map()
 const cancelledVideoIds = new Set()
 let transcodeQueue = Promise.resolve()
+let tosUploadStoreWrites = Promise.resolve()
 
 const partialVideo = (actor, stageId, id, extension, size) =>
-  join(uploadDirectory, [actor.id, stageId, id, extension, size, 'part'].join('.'))
+  join(uploadDirectory(), [actor.id, stageId, id, extension, size, 'part'].join('.'))
+
+export function tosRawVideoKey(stageId, videoId, extension) {
+  if (!validId(stageId) || !validId(videoId) || !Object.hasOwn(videoTypes, extension)) fail('视频标识无效')
+  return `${storagePrefix}review-videos/raw/${stageId}/${videoId}.${extension}`
+}
+
+export function tosSmoothVideoKey(stageId, videoId) {
+  if (!validId(stageId) || !validId(videoId)) fail('视频标识无效')
+  return `${storagePrefix}review-videos/smooth/${stageId}/${videoId}.mp4`
+}
+
+function runTosUploadStoreWrite(fn) {
+  const op = tosUploadStoreWrites.then(fn)
+  tosUploadStoreWrites = op.catch(() => {})
+  return op
+}
 
 // ============================================================================
 // 视频文件存储适配层（本地磁盘 / Vercel Blob，预留一键切换火山云 TOS 对象存储）
@@ -98,22 +134,40 @@ async function readDiskCapacity(targetDir) {
 }
 
 export const videoStorage = {
-  driver: cloud ? 'vercel-blob' : (process.env.VOLC_TOS_BUCKET?.trim() ? 'local-disk-tos-ready' : 'local-disk'),
+  get driver() {
+    if (cloud) return 'vercel-blob'
+    return isTosEnabled() ? 'volc-tos' : 'local-disk'
+  },
   isLocal: !cloud,
 
   async statMedia(relPath) {
     if (cloud) return head(relPath)
-    return stat(join(directory, relPath))
+    if (isTosEnabled() && (relPath.startsWith(storagePrefix + 'review-videos/raw/') || relPath.startsWith(storagePrefix + 'review-videos/smooth/'))) {
+      const info = await headObject(relPath)
+      if (!info) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return info
+    }
+    return stat(join(getDataDirectory(), relPath))
   },
 
-  async removeMedia(relPaths) {
-    const valid = relPaths.filter(Boolean)
-    if (!valid.length) return
+  async removeMedia(relPaths, { tosKeys = [] } = {}) {
+    const validLocal = (relPaths || []).filter(Boolean)
+    const validTos = (tosKeys || []).filter(Boolean)
     if (cloud) {
-      await del(valid).catch(() => {})
+      if (validLocal.length) await del(validLocal).catch(() => {})
       return
     }
-    await Promise.all(valid.map(rel => unlink(join(directory, rel)).catch(() => {})))
+    const tasks = []
+    if (validTos.length && isTosEnabled()) {
+      tasks.push(deleteObjects(validTos).catch(() => {}))
+    }
+    if (validLocal.length) {
+      const base = getDataDirectory()
+      tasks.push(Promise.all(validLocal.map(rel => unlink(join(base, rel)).catch(() => {}))))
+    }
+    if (tasks.length) await Promise.all(tasks)
+    const ledgerKeys = [...new Set([...validTos, ...validLocal])]
+    if (ledgerKeys.length) removeMediaObjects(ledgerKeys)
   },
 
   async openCloudStream(relPath, { start, end, hasRange, signal }) {
@@ -133,15 +187,44 @@ export const videoStorage = {
       return { mode: 'cloud', driver: 'vercel-blob', reviewBytes: null, tempBytes: null, fileCount: null, freeBytes: null, totalBytes: null }
     }
     const now = Date.now()
-    if (storageStatsCache.value && now - storageStatsCache.at < 5000) return storageStatsCache.value
+    const tosActive = isTosEnabled()
+    if (storageStatsCache.value && storageStatsCache.tosActive === tosActive && now - storageStatsCache.at < 5000) {
+      return storageStatsCache.value
+    }
+    const dataDir = getDataDirectory()
     const [videosUsage, tempUsage, disk] = await Promise.all([
       sumDirectoryBytes(videosRootDirectory()),
-      sumDirectoryBytes(uploadDirectory),
-      readDiskCapacity(directory),
+      sumDirectoryBytes(uploadDirectory()),
+      readDiskCapacity(dataDir),
     ])
+    if (tosActive) {
+      const summary = getMediaUsageSummary()
+      const rawCat = summary.byCategory['review-raw'] || { bytes: 0, files: 0 }
+      const smoothCat = summary.byCategory['review-smooth'] || { bytes: 0, files: 0 }
+      const tosReviewBytes = rawCat.bytes + smoothCat.bytes
+      const value = {
+        mode: 'volc-tos',
+        driver: 'volc-tos',
+        tosEnabled: true,
+        bucket: tosConfig()?.bucket || '',
+        reviewBytes: tosReviewBytes,
+        tosReviewBytes,
+        tosTotalBytes: summary.totalBytes,
+        tosByCategory: summary.byCategory,
+        savedVideoBytes: tosReviewBytes,
+        localReviewBytes: videosUsage.bytes + tempUsage.bytes,
+        tempBytes: tempUsage.bytes,
+        fileCount: rawCat.files + smoothCat.files,
+        freeBytes: disk.freeBytes,
+        totalBytes: disk.totalBytes,
+      }
+      storageStatsCache = { at: now, tosActive, value }
+      return value
+    }
     const value = {
       mode: 'local',
       driver: 'local-disk',
+      tosEnabled: false,
       reviewBytes: videosUsage.bytes + tempUsage.bytes,
       savedVideoBytes: videosUsage.bytes,
       tempBytes: tempUsage.bytes,
@@ -149,7 +232,7 @@ export const videoStorage = {
       freeBytes: disk.freeBytes,
       totalBytes: disk.totalBytes,
     }
-    storageStatsCache = { at: now, value }
+    storageStatsCache = { at: now, tosActive, value }
     return value
   },
 }
@@ -183,7 +266,7 @@ function assignNextStageVersion(stage) {
 
 async function partialFiles() {
   try {
-    return await readdir(uploadDirectory)
+    return await readdir(uploadDirectory())
   } catch (error) {
     if (error.code === 'ENOENT') return []
     throw error
@@ -192,9 +275,10 @@ async function partialFiles() {
 
 async function resumeCandidates(actor, stageId, file, checkpoint) {
   const matches = []
+  const upDir = uploadDirectory()
   for (const name of await partialFiles()) {
     const id = name.split('.')[2]
-    const path = join(uploadDirectory, name)
+    const path = join(upDir, name)
     if (!validId(id) || path !== partialVideo(actor, stageId, id, file.extension, file.size)) continue
     if (checkpoint && id !== checkpoint.id) continue
     try {
@@ -241,12 +325,16 @@ export async function removeVideoFiles(stageId, video, { removeComments = false 
   cancelPlaybackTranscode(video.id)
   const mediaPath = videoPath(stageId, video.id, video.extension)
   const playPath = playbackPath(stageId, video.id)
-  const targets = [mediaPath, playPath]
-  if (removeComments) targets.push(commentPath(video.id))
-  await Promise.all([
-    videoStorage.removeMedia(targets),
+  const tosKeys = [
+    video.rawKey || tosRawVideoKey(stageId, video.id, video.extension),
+    video.smoothKey || tosSmoothVideoKey(stageId, video.id),
+  ]
+  const tasks = [
+    videoStorage.removeMedia([mediaPath, playPath], { tosKeys }),
     removeVideoProposalsAndTokens(video.id).catch(() => {}),
-  ])
+  ]
+  if (removeComments) tasks.push(deleteJson(commentPath(video.id)).catch(() => {}))
+  await Promise.all(tasks)
   invalidateStorageStatsCache()
 }
 
@@ -295,98 +383,138 @@ function runFfmpegSpawn(videoId, args, env, timeoutMs = 1800000) {
 export async function prepareLocalPlayback(stageId, video) {
   if (cloud) return { playbackState: 'original' }
   if (cancelledVideoIds.has(video.id)) return { playbackState: 'cancelled' }
-  const src = join(directory, videoPath(stageId, video.id, video.extension))
-  const out = join(directory, playbackPath(stageId, video.id))
+
+  const useTos = isTosEnabled() && (video.storageDriver === 'volc-tos' || Boolean(video.rawKey))
+  const rawKey = video.rawKey || tosRawVideoKey(stageId, video.id, video.extension)
+  const smoothKey = video.smoothKey || tosSmoothVideoKey(stageId, video.id)
+  const dataDir = getDataDirectory()
+  const tempWorkDir = useTos ? join(tmpdir(), `vf-transcode-${video.id}-${randomUUID()}`) : ''
+  const src = useTos ? join(tempWorkDir, `raw.${video.extension}`) : join(dataDir, videoPath(stageId, video.id, video.extension))
+  const out = useTos ? join(tempWorkDir, 'smooth.mp4') : join(dataDir, playbackPath(stageId, video.id))
   const tmp = out + '.' + randomUUID() + '.tmp.mp4'
   const env = mediaEnv()
-  let probe
-  try {
-    const { stdout } = await runFile('ffprobe', [
-      '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height,bit_rate,time_base,avg_frame_rate,r_frame_rate:format=bit_rate,duration',
-      '-of', 'json', src,
-    ], { encoding: 'utf8', timeout: 10000, env })
-    probe = JSON.parse(stdout)
-  } catch (error) {
-    const noTool = error?.code === 'ENOENT'
-    return {
-      playbackState: 'original',
-      playbackWarning: noTool ? '' : '未能解析原片媒体头，当前直接加载原片（若画面异常请检查导出文件）',
-    }
-  }
-  const streams = Array.isArray(probe?.streams) ? probe.streams : []
-  const vStream = streams.find(s => s.codec_type === 'video')
-  const aStream = streams.find(s => s.codec_type === 'audio')
-  if (!vStream) {
-    return {
-      playbackState: 'original',
-      playbackWarning: '该文件中未检测到有效视频画面流，请核对导出的原片',
-    }
-  }
-
-  const width = Number(vStream.width) > 0 ? Number(vStream.width) : undefined
-  const height = Number(vStream.height) > 0 ? Number(vStream.height) : undefined
-  const rawDuration = Number(probe?.format?.duration)
-  const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration * 100) / 100 : undefined
-  const fps = parseFrameRate(vStream.avg_frame_rate) || parseFrameRate(vStream.r_frame_rate) || undefined
-  const meta = {
-    ...(width && height ? { width, height } : {}),
-    ...(duration ? { duration } : {}),
-    ...(fps ? { fps } : {}),
-  }
-
-  const isWebSafeVideo = vStream.codec_name === 'h264' && (vStream.pix_fmt === 'yuv420p' || vStream.pix_fmt === 'yuvj420p')
-  const keepAudio = aStream?.codec_name === 'aac' && Number(aStream.bit_rate) <= 192000
-  const keepVideo = isWebSafeVideo && Number(probe.format?.bit_rate) <= 1800000 &&
-    Math.max(vStream.width, vStream.height) <= 1080
-  const codec = [vStream.codec_name, aStream?.codec_name].filter(Boolean).join('/')
 
   try {
-    const args = [
-      '-nostdin', '-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
-      ...(keepVideo ? ['-c:v', 'copy'] : [
-        '-vf', "scale='min(1080,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
-        '-maxrate', '1550k', '-bufsize', '1550k', '-force_key_frames', 'expr:gte(t,n_forced*1)',
-        '-fps_mode', 'passthrough', ...(vStream.time_base ? ['-enc_time_base:v', vStream.time_base] : []), '-threads', '2',
-      ]),
-      ...(keepAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']),
-      '-movflags', '+faststart', tmp,
-    ]
-    await runFfmpegSpawn(video.id, args, env)
-    // 转码中途若该版本已被删除，立即清理临时文件，防止残留幽灵大文件
-    const srcStillExists = await stat(src).then(() => true).catch(() => false)
-    if (cancelledVideoIds.has(video.id) || !srcStillExists) {
-      await unlink(tmp).catch(() => {})
-      await unlink(out).catch(() => {})
-      return { playbackState: 'cancelled' }
+    if (useTos) {
+      await mkdir(tempWorkDir, { recursive: true, mode: 0o700 })
+      const ok = await downloadObjectToFile(rawKey, src)
+      if (!ok) return { playbackState: 'original', playbackWarning: '未能从对象存储拉取原片进行流畅版转码' }
     }
-    const info = await stat(tmp)
-    if (info.size > 0) {
-      await rename(tmp, out)
-      invalidateStorageStatsCache()
+
+    let probe
+    try {
+      const { stdout } = await runFile('ffprobe', [
+        '-v', 'error',
+        '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height,bit_rate,time_base,avg_frame_rate,r_frame_rate:format=bit_rate,duration',
+        '-of', 'json', src,
+      ], { encoding: 'utf8', timeout: 10000, env })
+      probe = JSON.parse(stdout)
+    } catch (error) {
+      const noTool = error?.code === 'ENOENT'
       return {
-        playbackState: 'ready',
-        codec,
-        transcoded: !keepVideo || Boolean(aStream && !keepAudio),
-        ...meta,
+        playbackState: 'original',
+        playbackWarning: noTool ? '' : '未能解析原片媒体头，当前直接加载原片（若画面异常请检查导出文件）',
       }
     }
-  } catch (error) {
-    await unlink(tmp).catch(() => {})
-    if (error?.code === 'ECANCELLED' || cancelledVideoIds.has(video.id)) {
-      await unlink(out).catch(() => {})
-      return { playbackState: 'cancelled' }
+    const streams = Array.isArray(probe?.streams) ? probe.streams : []
+    const vStream = streams.find(s => s.codec_type === 'video')
+    const aStream = streams.find(s => s.codec_type === 'audio')
+    if (!vStream) {
+      return {
+        playbackState: 'original',
+        playbackWarning: '该文件中未检测到有效视频画面流，请核对导出的原片',
+      }
     }
-    if (error?.code !== 'ENOENT') {
-      console.error('Review playback preparation failed', video.id, error.code || error.signal)
+
+    const width = Number(vStream.width) > 0 ? Number(vStream.width) : undefined
+    const height = Number(vStream.height) > 0 ? Number(vStream.height) : undefined
+    const rawDuration = Number(probe?.format?.duration)
+    const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration * 100) / 100 : undefined
+    const fps = parseFrameRate(vStream.avg_frame_rate) || parseFrameRate(vStream.r_frame_rate) || undefined
+    const meta = {
+      ...(width && height ? { width, height } : {}),
+      ...(duration ? { duration } : {}),
+      ...(fps ? { fps } : {}),
     }
-  }
-  return {
-    playbackState: 'original',
-    codec,
-    ...meta,
-    ...(isWebSafeVideo ? {} : { playbackWarning: '流畅版转码未完成，当前直接播放原片（若浏览器无画面，建议导出为 H.264 MP4）' }),
+
+    const isWebSafeVideo = vStream.codec_name === 'h264' && (vStream.pix_fmt === 'yuv420p' || vStream.pix_fmt === 'yuvj420p')
+    const keepAudio = aStream?.codec_name === 'aac' && Number(aStream.bit_rate) <= 192000
+    const keepVideo = isWebSafeVideo && Number(probe.format?.bit_rate) <= 1800000 &&
+      Math.max(vStream.width, vStream.height) <= 1080
+    const codec = [vStream.codec_name, aStream?.codec_name].filter(Boolean).join('/')
+
+    try {
+      const args = [
+        '-nostdin', '-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
+        ...(keepVideo ? ['-c:v', 'copy'] : [
+          '-vf', "scale='min(1080,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+          '-maxrate', '1550k', '-bufsize', '1550k', '-force_key_frames', 'expr:gte(t,n_forced*1)',
+          '-fps_mode', 'passthrough', ...(vStream.time_base ? ['-enc_time_base:v', vStream.time_base] : []), '-threads', '2',
+        ]),
+        ...(keepAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']),
+        '-movflags', '+faststart', tmp,
+      ]
+      await runFfmpegSpawn(video.id, args, env)
+      // 转码中途若该版本已被删除，立即清理临时文件，防止残留幽灵大文件
+      const srcStillExists = useTos
+        ? Boolean(await headObject(rawKey).catch(() => null))
+        : await stat(src).then(() => true).catch(() => false)
+      if (cancelledVideoIds.has(video.id) || !srcStillExists) {
+        await unlink(tmp).catch(() => {})
+        if (!useTos) await unlink(out).catch(() => {})
+        return { playbackState: 'cancelled' }
+      }
+      const info = await stat(tmp)
+      if (info.size > 0) {
+        if (useTos) {
+          await uploadFileToObject(smoothKey, tmp, 'video/mp4')
+          upsertMediaObject({
+            objectKey: smoothKey,
+            category: 'review-smooth',
+            ownerId: video.uploadedBy?.id || '',
+            sizeBytes: info.size,
+            expireAfterAt: video.cleanupAt || '',
+          })
+        } else {
+          await rename(tmp, out)
+          upsertMediaObject({
+            objectKey: playbackPath(stageId, video.id),
+            category: 'review-smooth',
+            ownerId: video.uploadedBy?.id || '',
+            sizeBytes: info.size,
+            expireAfterAt: video.cleanupAt || '',
+          })
+        }
+        invalidateStorageStatsCache()
+        return {
+          playbackState: 'ready',
+          codec,
+          transcoded: !keepVideo || Boolean(aStream && !keepAudio),
+          ...(useTos ? { smoothKey } : {}),
+          ...meta,
+        }
+      }
+    } catch (error) {
+      await unlink(tmp).catch(() => {})
+      if (error?.code === 'ECANCELLED' || cancelledVideoIds.has(video.id)) {
+        if (!useTos) await unlink(out).catch(() => {})
+        return { playbackState: 'cancelled' }
+      }
+      if (error?.code !== 'ENOENT') {
+        console.error('Review playback preparation failed', video.id, error.code || error.signal)
+      }
+    }
+    return {
+      playbackState: 'original',
+      codec,
+      ...meta,
+      ...(isWebSafeVideo ? {} : { playbackWarning: '流畅版转码未完成，当前直接播放原片（若浏览器无画面，建议导出为 H.264 MP4）' }),
+    }
+  } finally {
+    if (tempWorkDir) {
+      await rm(tempWorkDir, { recursive: true, force: true }).catch(() => {})
+    }
   }
 }
 
@@ -484,9 +612,102 @@ function descriptor(input) {
   return { name, type, extension, size }
 }
 
+async function loadActiveTosUploads(forWrite = false) {
+  const loaded = await readJson(tosUploadsStoreKey(), () => ({ items: [] }), forWrite)
+  const now = Date.now()
+  loaded.data.items = (loaded.data.items || []).filter(entry =>
+    entry && entry.createdAt && (now - Date.parse(entry.createdAt)) < resumeLifetime
+  )
+  return loaded
+}
+
 export async function beginVideo(data, input, actor) {
   const stage = getReviewStage(data, input.stageId)
   const video = descriptor(input)
+  if (!cloud && isTosEnabled()) {
+    if (input.accountId && input.accountId !== actor.id) fail('账号已切换，请用原上传账号继续', 403)
+    if (video.size <= tosMultipartThreshold) {
+      const id = randomUUID()
+      const rawKey = tosRawVideoKey(stage.id, id, video.extension)
+      return {
+        id,
+        pathname: rawKey,
+        rawKey,
+        type: video.type,
+        driver: 'volc-tos',
+        uploadMode: 'single',
+        uploadUrl: presignPutUrl(rawKey, { expiresIn: 3600 }),
+      }
+    }
+
+    // 大视频（> 8MB）走 S3 V4 分片直传 + 24 小时云端断点续传
+    let sessionEntry = null
+    let uploadedParts = []
+    const existingStore = (await loadActiveTosUploads(false)).data
+    const candidates = existingStore.items.filter(item =>
+      item.actorId === actor.id &&
+      item.stageId === stage.id &&
+      item.extension === video.extension &&
+      item.size === video.size &&
+      (input.checkpoint?.id ? item.id === input.checkpoint.id : item.name === video.name)
+    )
+    for (const candidate of candidates) {
+      const parts = await listUploadedParts(candidate.rawKey, candidate.uploadId).catch(() => [])
+      if (parts.length > 0 || input.checkpoint?.id === candidate.id) {
+        sessionEntry = candidate
+        uploadedParts = parts
+        break
+      }
+    }
+
+    if (!sessionEntry) {
+      const id = randomUUID()
+      const rawKey = tosRawVideoKey(stage.id, id, video.extension)
+      const { uploadId } = await initiateMultipartUpload(rawKey, video.type)
+      sessionEntry = {
+        id,
+        uploadId,
+        rawKey,
+        actorId: actor.id,
+        stageId: stage.id,
+        name: video.name,
+        extension: video.extension,
+        size: video.size,
+        partSize,
+        createdAt: new Date().toISOString(),
+      }
+      await runTosUploadStoreWrite(async () => {
+        const latest = await loadActiveTosUploads(true)
+        latest.data.items.push(sessionEntry)
+        await writeJson(tosUploadsStoreKey(), latest.data, latest.etag)
+      })
+    }
+
+    const totalParts = Math.ceil(video.size / partSize)
+    const partUrls = {}
+    for (let pn = 1; pn <= totalParts; pn++) {
+      partUrls[pn] = presignUploadPartUrl(sessionEntry.rawKey, {
+        uploadId: sessionEntry.uploadId,
+        partNumber: pn,
+        expiresIn: 3600,
+      })
+    }
+
+    return {
+      id: sessionEntry.id,
+      pathname: sessionEntry.rawKey,
+      rawKey: sessionEntry.rawKey,
+      type: video.type,
+      driver: 'volc-tos',
+      uploadMode: 'multipart',
+      uploadId: sessionEntry.uploadId,
+      partSize,
+      totalParts,
+      uploadedParts,
+      partUrls,
+    }
+  }
+
   const id = randomUUID()
   const pathname = videoPath(stage.id, id, video.extension)
   if (!cloud) {
@@ -515,14 +736,38 @@ export async function commitVideo(data, input, actor) {
   const stage = getReviewStage(data, input.stageId)
   if (stage.videos?.some(video => video.id === input.videoId)) return false
   const file = descriptor(input)
-  const pathname = videoPath(stage.id, input.videoId, file.extension)
-  const finalTarget = join(directory, pathname)
-  const partial = !cloud && input.resumable && partialVideo(actor, stage.id, input.videoId, file.extension, file.size)
+  const useTos = !cloud && isTosEnabled()
+  const rawKey = useTos ? tosRawVideoKey(stage.id, input.videoId, file.extension) : ''
+  const smoothKey = useTos ? tosSmoothVideoKey(stage.id, input.videoId) : ''
+  const pathname = useTos ? rawKey : videoPath(stage.id, input.videoId, file.extension)
+  const dataDir = getDataDirectory()
+  const finalTarget = join(dataDir, pathname)
+  const partial = !cloud && !useTos && input.resumable && partialVideo(actor, stage.id, input.videoId, file.extension, file.size)
   let uploaded
   let fromPartial = false
   try {
     if (cloud) {
       uploaded = await videoStorage.statMedia(pathname)
+    } else if (useTos) {
+      uploaded = await headObject(rawKey)
+      if (!uploaded) {
+        const storedSession = (await loadActiveTosUploads(false)).data.items.find(s => s.id === input.videoId)
+        const uploadId = input.uploadId || storedSession?.uploadId
+        if (uploadId) {
+          let parts = Array.isArray(input.parts) && input.parts.length && input.parts.every(p => p?.partNumber && p?.etag)
+            ? input.parts
+            : await listUploadedParts(rawKey, uploadId)
+          if (!parts.length) fail('视频分片还未上传完成，请重试')
+          await completeMultipartUpload(rawKey, uploadId, parts)
+          await runTosUploadStoreWrite(async () => {
+            const latest = await loadActiveTosUploads(true)
+            latest.data.items = latest.data.items.filter(s => s.id !== input.videoId)
+            await writeJson(tosUploadsStoreKey(), latest.data, latest.etag)
+          }).catch(() => {})
+          uploaded = await headObject(rawKey)
+        }
+      }
+      if (!uploaded) fail('视频还未上传完成，请重试')
     } else if (partial) {
       try {
         uploaded = await stat(partial)
@@ -536,6 +781,7 @@ export async function commitVideo(data, input, actor) {
       uploaded = await stat(finalTarget)
     }
   } catch (error) {
+    if (error.status) throw error
     if (error instanceof BlobNotFoundError || error.code === 'ENOENT') fail('视频还未上传完成，请重试')
     throw error
   }
@@ -550,6 +796,15 @@ export async function commitVideo(data, input, actor) {
   if (fromPartial) {
     await mkdir(dirname(finalTarget), { recursive: true, mode: 0o700 })
     await rename(partial, finalTarget)
+  }
+  if (!cloud) {
+    upsertMediaObject({
+      objectKey: useTos ? rawKey : pathname,
+      category: 'review-raw',
+      ownerId: actor?.id || '',
+      sizeBytes: file.size,
+      createdAt: new Date().toISOString(),
+    })
   }
 
   const nowIso = new Date().toISOString()
@@ -584,6 +839,7 @@ export async function commitVideo(data, input, actor) {
     createdAt: nowIso,
     sopVersion: 'team-sop-v1',
     hasComments: false,
+    ...(useTos ? { storageDriver: 'volc-tos', rawKey, smoothKey } : {}),
     ...(!cloud ? { playbackState: 'processing' } : {}),
   }]
   if (replaced) {
@@ -634,7 +890,8 @@ export async function acceptLocalVideo(data, request, query, actor) {
   if (stage.videos?.some(video => video.id === videoId)) fail('该版本已上传，请刷新查看', 409)
   const size = Number(request.headers['content-length'])
   if (request.headers['content-type'] !== videoTypes[extension] || !Number.isSafeInteger(size) || size < 1 || size > videoLimit) fail('视频格式或大小无效')
-  const target = join(directory, pathname)
+  const dataDir = getDataDirectory()
+  const target = join(dataDir, pathname)
   await mkdir(dirname(target), { recursive: true, mode: 0o700 })
   const range = request.headers['content-range']
   if (range !== undefined) {
@@ -644,7 +901,7 @@ export async function acceptLocalVideo(data, request, query, actor) {
     const resumable = query.get('resume') === '1'
     if (total > videoLimit || end >= total || end - start + 1 !== size || size > (resumable ? maxPartSize : partSize)) fail('视频分段大小无效')
     const partial = partialVideo(actor, stage.id, videoId, extension, total)
-    if (start === 0) await mkdir(uploadDirectory, { recursive: true, mode: 0o700 })
+    if (start === 0) await mkdir(uploadDirectory(), { recursive: true, mode: 0o700 })
     else {
       const saved = await stat(partial).catch(error => {
         if (error.code === 'ENOENT') fail('上传进度已失效，请重新选择视频', 409)
@@ -690,17 +947,41 @@ export async function acceptLocalVideo(data, request, query, actor) {
 export function syncVideoCompletion(stage, videoId, completed, now = Date.now()) {
   const video = stage?.videos?.find(entry => entry.id === videoId)
   if (!video) return false
+  const syncLedgerExpiry = expireAfterAt => {
+    if (cloud) return
+    const rawKey = video.rawKey || (stage?.id && video.extension ? videoPath(stage.id, video.id, video.extension) : '')
+    const smoothKey = video.smoothKey || (stage?.id ? playbackPath(stage.id, video.id) : '')
+    if (rawKey) {
+      upsertMediaObject({
+        objectKey: rawKey,
+        category: 'review-raw',
+        ownerId: video.uploadedBy?.id || '',
+        sizeBytes: video.size || 0,
+        expireAfterAt,
+      })
+    }
+    if (smoothKey && video.playbackState === 'ready') {
+      upsertMediaObject({
+        objectKey: smoothKey,
+        category: 'review-smooth',
+        ownerId: video.uploadedBy?.id || '',
+        expireAfterAt,
+      })
+    }
+  }
   if (completed) {
     const approval = video.review?.status === 'approved' ? video.review.decidedAt || '' : ''
     if (video.completedAt && video.cleanupAt && approval <= video.completedAt) return false
     const completedAt = new Date(now).toISOString()
     video.completedAt = completedAt
     video.cleanupAt = new Date(now + reviewCleanupMs()).toISOString()
+    syncLedgerExpiry(video.cleanupAt)
     return true
   }
   if (!video.completedAt && !video.cleanupAt) return false
   delete video.completedAt
   delete video.cleanupAt
+  syncLedgerExpiry('')
   return true
 }
 
@@ -750,9 +1031,10 @@ export function syncApprovedStageCleanups(data, stage, approvedVideo, now = Date
 
 export async function cleanupExpiredReviewVideos(data, now = Date.now(), { deferFileRemoval = false } = {}) {
   if (!cloud) {
+    const upDir = uploadDirectory()
     for (const name of await partialFiles()) {
       if (!name.endsWith('.part')) continue
-      const path = join(uploadDirectory, name)
+      const path = join(upDir, name)
       try {
         if (now - (await stat(path)).mtimeMs > resumeLifetime) {
           await unlink(path).catch(() => {})
@@ -761,6 +1043,22 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
       } catch (err) {
         if (err.code !== 'ENOENT') throw err
       }
+    }
+    if (isTosEnabled()) {
+      await runTosUploadStoreWrite(async () => {
+        const loaded = await readJson(tosUploadsStoreKey(), () => ({ items: [] }), true)
+        const expired = []
+        const active = []
+        for (const item of loaded.data.items || []) {
+          if (!item?.createdAt || (now - Date.parse(item.createdAt)) >= resumeLifetime) expired.push(item)
+          else active.push(item)
+        }
+        if (expired.length) {
+          await Promise.all(expired.map(s => abortMultipartUpload(s.rawKey, s.uploadId).catch(() => {})))
+          loaded.data.items = active
+          await writeJson(tosUploadsStoreKey(), loaded.data, loaded.etag)
+        }
+      }).catch(() => {})
     }
   }
   let cleanedCount = 0
@@ -823,12 +1121,56 @@ export function lookupVideoOrArchived(data, stageId, videoId) {
 
 export async function sendVideo(data, request, response, query) {
   const { stage, video } = lookupVideo(data, query.get('stage'), query.get('video'))
+  const wantOriginal = query.get('quality') === 'original'
+  const useTos = !cloud && isTosEnabled() && (video.storageDriver === 'volc-tos' || Boolean(video.rawKey))
+
+  if (useTos) {
+    const rawKey = video.rawKey || tosRawVideoKey(stage.id, video.id, video.extension)
+    const smoothKey = video.smoothKey || tosSmoothVideoKey(stage.id, video.id)
+    let chosenKey = rawKey
+    let chosenType = videoTypes[video.extension] || 'video/mp4'
+    if (!wantOriginal && video.playbackState === 'ready') {
+      const smoothExists = await headObject(smoothKey).catch(() => null)
+      if (smoothExists) {
+        chosenKey = smoothKey
+        chosenType = 'video/mp4'
+      }
+    }
+    if (chosenKey === rawKey) {
+      const rawExists = await headObject(rawKey).catch(() => null)
+      if (!rawExists) fail('视频文件未找到或已到期清理', 404)
+    }
+    const signedUrl = presignGetUrl(chosenKey, {
+      expiresIn: 3600,
+      responseContentType: chosenType,
+    })
+    if (query.get('urlOnly') === '1') {
+      const body = JSON.stringify({
+        url: signedUrl,
+        quality: chosenKey === smoothKey ? 'smooth' : 'original',
+        expiresIn: 3600,
+      })
+      response.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      })
+      return response.end(request.method === 'HEAD' ? undefined : body)
+    }
+    response.writeHead(302, {
+      Location: signedUrl,
+      'Cache-Control': 'private, no-store',
+      Vary: 'Cookie',
+    })
+    return response.end()
+  }
+
+  const dataDir = getDataDirectory()
   const rawPathname = videoPath(stage.id, video.id, video.extension)
-  let path = join(directory, rawPathname)
+  let path = join(dataDir, rawPathname)
   let contentType = videoTypes[video.extension] || 'video/mp4'
   let file
-  if (!cloud && query.get('quality') !== 'original') {
-    const preview = join(directory, playbackPath(stage.id, video.id))
+  if (!cloud && !wantOriginal) {
+    const preview = join(dataDir, playbackPath(stage.id, video.id))
     try {
       file = await stat(preview)
       path = preview

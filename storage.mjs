@@ -1,26 +1,29 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
-import { dirname, resolve, join } from 'node:path'
-import { BlobNotFoundError, BlobPreconditionFailedError, get, head, put } from '@vercel/blob'
+import { resolve, join } from 'node:path'
+import { BlobNotFoundError, BlobPreconditionFailedError, del, get, head, put } from '@vercel/blob'
 import { fileURLToPath } from 'node:url'
+import { kvDelete, kvListKeys, kvRead, kvWrite, resolveDataDirectory } from './db.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 export const cloud = process.env.VERCEL === '1'
 export const directory = process.env.WORKBENCH_DATA ? resolve(process.env.WORKBENCH_DATA) : join(root, 'data')
+export const getDataDirectory = () => resolveDataDirectory()
 export const storagePrefix = cloud && process.env.VERCEL_ENV === 'preview' ? 'preview-review/' : ''
 
 export function fail(message, status = 400) {
   throw Object.assign(new Error(message), { status })
 }
 
-export async function readJson(path, empty, forWrite = false) {
+export async function readJson(path, empty = () => null, forWrite = false) {
   if (!cloud) {
-    try {
-      return { data: JSON.parse(await readFile(join(directory, path), 'utf8')), exists: true }
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-      return { data: empty(), exists: false }
+    const res = kvRead(path, { forWrite })
+    if (!res.exists) {
+      return forWrite
+        ? { data: empty(), exists: false, etag: null }
+        : { data: empty(), exists: false }
     }
+    return forWrite
+      ? { data: res.data, exists: true, etag: res.etag }
+      : { data: res.data, exists: true }
   }
   let version
   if (forWrite) {
@@ -56,9 +59,22 @@ export async function writeJson(path, data, etag) {
     }
     return
   }
-  const file = join(directory, path)
-  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
-  const temporary = join(dirname(file), randomUUID() + '.tmp')
-  await writeFile(temporary, JSON.stringify(data, null, 2), { mode: 0o600 })
-  await rename(temporary, file)
+  const res = kvWrite(path, data, etag)
+  if (res.conflict) {
+    fail('数据已更新，请刷新后再保存', 409)
+  }
+}
+
+export async function deleteJson(path) {
+  if (cloud) {
+    const keys = (Array.isArray(path) ? path : [path]).filter(Boolean)
+    if (keys.length) await del(keys).catch(() => {})
+    return
+  }
+  kvDelete(path)
+}
+
+export async function listJsonKeys(prefix = '') {
+  if (cloud) return []
+  return kvListKeys(prefix)
 }

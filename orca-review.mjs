@@ -1,8 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { unlink } from 'node:fs/promises'
-import { join } from 'node:path'
-import { del } from '@vercel/blob'
-import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, deleteJson, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { lookupVideo, readComments, videoVersion } from './review.mjs'
 import { onSessionRevoked, verifyActiveSession } from './accounts.mjs'
 
@@ -85,11 +82,7 @@ onSessionRevoked(({ accountId, sessionTokenHash }) => {
 export async function removeVideoProposalsAndTokens(videoId) {
   if (!videoId) return
   const path = proposalPath(videoId)
-  if (cloud) {
-    await del([path]).catch(() => {})
-  } else {
-    await unlink(join(directory, path)).catch(() => {})
-  }
+  await deleteJson(path).catch(() => {})
   await runTokenWrite(store => {
     store.items = (store.items || []).filter(item => item.videoId !== videoId)
   }).catch(() => {})
