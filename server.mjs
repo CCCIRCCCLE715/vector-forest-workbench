@@ -10,7 +10,9 @@ import {
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
-  prepareLocalPlayback, readComments, removeVideoFiles, sendVideo, syncVideoCompletion, updateComments,
+  enqueueLocalPlayback, exportCommentsCsv, getReviewStorageStats, isVideoEligibleForApprovalCleanup,
+  readComments, recoverPendingPlaybacks, removeVideoFiles, sendVideo,
+  syncApprovedStageCleanups, syncVideoCompletion, updateComments,
 } from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
@@ -28,7 +30,11 @@ import { importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById,
 import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal, syncDealFromProject, unlinkProjectFromDeals } from './deals.mjs'
-import { decideReviewProposal, issueReviewTaskToken, listReviewProposals, proposeScopedComment, readScopedReview, verifyReviewTaskToken } from './orca-review.mjs'
+import {
+  decideReviewProposal, issueReviewTaskToken, listReviewProposals,
+  proposeAgentComment, proposeScopedComment, readScopedReview,
+  revokeReviewTaskToken, verifyReviewTaskToken,
+} from './orca-review.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
   addAttendance, addExpense, deleteAttendance, deleteExpense,
@@ -51,24 +57,64 @@ const emptyData = () => ({ revision: 0, members: [], projects: [], stages: [] })
 const loadData = (forWrite = false) => readJson(blobPath,emptyData,forWrite)
 const persist = (data, etag) => writeJson(blobPath,data,etag)
 
-// Serialize comments with video deletion and retention for both the UI and Agent.
+const persistWrite = fn => {
+  const op = writes.then(fn)
+  writes = op.catch(() => {})
+  return op
+}
+
+const csvDownloadTokens = new Map()
+function issueCsvToken(actorId, stageId, videoId) {
+  const now = Date.now()
+  for (const [k, v] of csvDownloadTokens) {
+    if (v.expiresAt <= now) csvDownloadTokens.delete(k)
+  }
+  const token = randomUUID()
+  csvDownloadTokens.set(token, { actorId, stageId, videoId, expiresAt: now + 60_000 })
+  return token
+}
+
+function persistPlaybackResult(targetStageId, targetVideoId, result) {
+  if (!result || result.playbackState === 'cancelled') return Promise.resolve()
+  return persistWrite(async () => {
+    const loaded = await loadData(true)
+    const st = loaded.data.stages.find(s => s.id === targetStageId)
+    const vid = st?.videos?.find(v => v.id === targetVideoId)
+    if (!vid) return
+    vid.playbackState = result.playbackState
+    if (result.codec) vid.codec = result.codec
+    if (result.width && result.height) { vid.width = result.width; vid.height = result.height }
+    if (result.duration) vid.duration = result.duration
+    if (result.fps) vid.fps = result.fps
+    if (result.playbackWarning) vid.playbackWarning = result.playbackWarning
+    else delete vid.playbackWarning
+    loaded.data.revision++
+    await persist(loaded.data, loaded.etag)
+  })
+}
+
+// Serialize comments with video deletion and retention for the UI.
 function saveReviewComments(input, actor) {
-  const op = writes.then(async () => {
+  return persistWrite(async () => {
     const { data, etag } = await loadData(true)
     const stage = data.stages.find(item => item.id === input.stageId)
     const comments = await updateComments(data, input, actor)
     const video = stage.videos.find(item => item.id === input.videoId)
     const hasComments = comments.items.length > 0
-    const completed = hasComments && comments.items.every(item => item.resolved)
-    if (syncVideoCompletion(stage, input.videoId, completed) || video.hasComments !== hasComments) {
+    const openCommentCount = comments.items.filter(item => !item.resolved).length
+    // C2：仅在审核通过后（本版或后续版本已通过）且无新增未解决批注时才启动/维持 3 天清理倒计时
+    const eligible = isVideoEligibleForApprovalCleanup(data, stage, video)
+    const completed = eligible && openCommentCount === 0
+    if (syncVideoCompletion(stage, input.videoId, completed) ||
+        video.hasComments !== hasComments ||
+        video.openCommentCount !== openCommentCount) {
       video.hasComments = hasComments
+      video.openCommentCount = openCommentCount
       data.revision++
       await persist(data, etag)
     }
     return comments
   })
-  writes = op.catch(() => {})
-  return op
 }
 
 function equal(value, expected) {
@@ -377,7 +423,7 @@ export async function api(request, response) {
       await recordActivity(actor, activityAction, activityTarget)
       return json(response, status, value)
     }
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload') || query.has('studioFile')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('commentsCsv') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload') || query.has('studioFile')))) {
       if (query.has('account')) {
         const user = await currentAccount(request, false)
         return json(response, 200, query.has('policy') ? { user, policy: getAccountPolicy() } : { user })
@@ -386,6 +432,21 @@ export async function api(request, response) {
         const scoped = resolveScopedToken(request)
         if (!scoped) await currentAccount(request)
         return json(response, 200, { tools: workbenchToolSpecs })
+      }
+      if (query.has('commentsCsv') && query.has('dlToken')) {
+        const dlEntry = csvDownloadTokens.get(query.get('dlToken'))
+        if (!dlEntry || dlEntry.expiresAt <= Date.now() || dlEntry.stageId !== query.get('stage') || dlEntry.videoId !== query.get('video')) {
+          fail('导出链接已过期，请重新点击导出批注', 401)
+        }
+        const { data } = await loadData()
+        const { body: csvBody, filename } = await exportCommentsCsv(data, dlEntry.stageId, dlEntry.videoId, query.get('filter') || 'all')
+        const encoded = encodeURIComponent(filename)
+        response.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="review-notes.csv"; filename*=UTF-8''${encoded}`,
+          'Cache-Control': 'no-store',
+        })
+        return response.end(request.method === 'HEAD' ? undefined : csvBody)
       }
       actor = await currentAccount(request)
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
@@ -418,17 +479,48 @@ export async function api(request, response) {
       if (query.has('analytics')) {
         return json(response,200,await readSnapshot())
       }
+      if (query.has('reviewStorage')) {
+        return json(response, 200, await getReviewStorageStats())
+      }
+      if (query.has('commentsCsv')) {
+        const { data } = await loadData()
+        const { body: csvBody, filename } = await exportCommentsCsv(data, query.get('stage'), query.get('video'), query.get('filter') || 'all')
+        const encoded = encodeURIComponent(filename)
+        response.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="review-notes.csv"; filename*=UTF-8''${encoded}`,
+          'Cache-Control': 'no-store',
+        })
+        return response.end(request.method === 'HEAD' ? undefined : csvBody)
+      }
       const { data } = await loadData()
       if (query.has('studioFile')) return await downloadStudioFile(response, findStudioProject(data, query.get('projectId')), query.get('studioFile'), request, query.get('preview'))
       if (query.has('studioProgress')) return json(response, 200, await studioProgress(data, findStudioProject(data, query.get('studioProgress'))))
       if (query.has('projectPlans')) return json(response, 200, await readPlans(findStudioProject(data, query.get('projectPlans'))))
       if (query.has('media')) return await sendVideo(data,request,response,query)
       if (query.has('proposals')) return json(response, 200, await listReviewProposals(data, query.get('stage'), query.get('video')))
-      if (query.has('comments')) return json(response,200,await readComments(data,query.get('stage'),query.get('video')))
+      if (query.has('comments')) {
+        const stageId = query.get('stage')
+        const videoId = query.get('video')
+        const comments = await readComments(data, stageId, videoId)
+        if (query.has('includeProposals')) {
+          const st = data.stages.find(s => s.id === stageId)
+          const isActive = Boolean(st?.videos?.some(v => v.id === videoId))
+          const proposals = isActive
+            ? await listReviewProposals(data, stageId, videoId, comments)
+            : { revision: 0, commentsRevision: comments.revision || 0, items: [] }
+          return json(response, 200, { ...comments, proposals })
+        }
+        return json(response, 200, comments)
+      }
       // 旧版上传的审片没有评论标记。只读回填，不修改历史记录。
       for (const stage of data.stages) {
         for (const video of stage.videos || []) {
-          if (video.hasComments === undefined) video.hasComments = (await readComments(data, stage.id, video.id)).items.length > 0
+          if (video.hasComments === undefined || (video.hasComments && video.openCommentCount === undefined)) {
+            const loadedNotes = await readComments(data, stage.id, video.id)
+            video.hasComments = loadedNotes.items.length > 0
+            video.openCommentCount = loadedNotes.items.filter(item => !item.resolved).length
+          }
         }
       }
       return json(response, 200, { ...workspaceView(data, actor), currentAccount: actor })
@@ -515,13 +607,23 @@ export async function api(request, response) {
       writes = op.catch(() => {})
       return op
     }
+    const agentSaveReviewComments = async (commentInput, agentActor) => {
+      const { data } = await loadData()
+      const res = await proposeAgentComment({
+        data,
+        actor: agentActor || actor,
+        input: commentInput,
+        origin: requestOrigin(),
+      })
+      return { items: res.pendingItems, proposal: res.proposal, pendingConfirmation: true }
+    }
     if (body.action === 'agent.tool') {
       const scoped = resolveScopedToken(request)
       actor = scoped?.actor || await currentAccount(request)
       activityAction = 'agent.tool'
       activityTarget = typeof body.input.name === 'string' ? body.input.name : ''
       return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, {
-        actor, loadData, mutateData, saveReviewComments,
+        actor, loadData, mutateData, saveReviewComments: agentSaveReviewComments,
         proposeOnly: Boolean(body.input.proposeOnly),
       }))
     }
@@ -535,7 +637,7 @@ export async function api(request, response) {
     if (body.action === 'agent.test') return await success(await testAgentConnection(actor, body.input.id))
     if (body.action === 'agent.chat') {
       const origin = process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
-      return await success(await chatWithAgent({ actor, input: body.input, origin, loadData, mutateData, saveReviewComments }))
+      return await success(await chatWithAgent({ actor, input: body.input, origin, loadData, mutateData, saveReviewComments: agentSaveReviewComments }))
     }
     if (body.action === 'agent.recordRun') {
       if (body.input.actorId && body.input.actorId !== actor.id) fail('登录账号已变更', 409)
@@ -604,6 +706,14 @@ export async function api(request, response) {
       })
       activityTarget = `${issued.bundle.project.name} / ${issued.bundle.stage.kind} / 第${issued.bundle.video.version}版`
       return await success(issued)
+    }
+    if (body.action === 'orca.revokeReviewToken') {
+      return await success(await revokeReviewTaskToken({ actor, input: body.input }))
+    }
+    if (body.action === 'review.issueCsvToken') {
+      const { data } = await loadData()
+      await exportCommentsCsv(data, body.input.stageId, body.input.videoId, body.input.filter || 'all')
+      return await success({ token: issueCsvToken(actor.id, body.input.stageId, body.input.videoId) })
     }
     if (body.action === 'orca.decideProposal') {
       const { data } = await loadData()
@@ -994,7 +1104,7 @@ export async function api(request, response) {
             if (action === 'review.submit') video.review.submittedBy = actor
             if (action === 'review.decide') {
               video.review.decidedBy = actor
-              if (input.decision === 'approved') syncVideoCompletion(stage, input.videoId, true)
+              if (input.decision === 'approved') syncApprovedStageCleanups(data, stage, video)
             }
           }
           data.revision++
@@ -1008,34 +1118,24 @@ export async function api(request, response) {
           const committed = stage.videos.find(item => item.id === body.input.videoId)
           committed.uploadedBy = actor
           data.revision++
-          await persist(data,etag)
+          await persist(data, etag)
           if (change.replaced) await removeVideoFiles(stage.id, change.replaced)
           if (!cloud) {
             const targetStageId = stage.id
             const targetVideo = { ...committed }
-            void prepareLocalPlayback(targetStageId, targetVideo).then(result => {
-              const mark = writes.then(async () => {
-                const loaded = await loadData(true)
-                const st = loaded.data.stages.find(s => s.id === targetStageId)
-                const vid = st?.videos?.find(v => v.id === targetVideo.id)
-                if (!vid) return
-                vid.playbackState = result.playbackState
-                if (result.codec) vid.codec = result.codec
-                loaded.data.revision++
-                await persist(loaded.data, loaded.etag)
-              })
-              writes = mark.catch(() => {})
-              return mark
-            }).catch(() => {})
+            void enqueueLocalPlayback(targetStageId, targetVideo, result =>
+              persistPlaybackResult(targetStageId, targetVideo.id, result)
+            ).catch(() => {})
           }
         }
         return data
       }
       if (body.action === 'video.delete') {
-        const removed = await deleteVideo(data, body.input, actor)
+        const removed = await deleteVideo(data, body.input, actor, { deferFileRemoval: true })
         activityTarget = [project?.name, stage?.kind, removed.name].filter(Boolean).join(' / ')
         data.revision++
         await persist(data, etag)
+        await removeVideoFiles(stage.id, removed)
         return data
       }
       const sourceChanged = body.action === 'project.save' &&
@@ -1090,16 +1190,22 @@ export async function api(request, response) {
         .catch(error => console.error('Project plan', error.name, error.status))
     }
     if (['review.submit', 'review.decide', 'review.sync'].includes(body.action)) {
-      const delivery = writes.then(() => deliverReviewEvents({ loadData, persist, input: body.input }))
-      writes = delivery.catch(() => {})
-      let result
-      try {
-        result = await delivery
-      } catch (error) {
-        console.error('飞书同步结果待确认', error.status || error.name)
-        result = (await loadData()).data
+      const fallbackOrigin = requestOrigin()
+      const runDelivery = () => deliverReviewEvents({
+        loadData, persist, persistWrite, input: body.input, fallbackOrigin,
+      })
+      if (body.action === 'review.sync') {
+        let result
+        try {
+          result = await runDelivery()
+        } catch (error) {
+          console.error('飞书同步结果待确认', error.status || error.name)
+          result = (await loadData()).data
+        }
+        return await success(workspaceView(result, actor))
       }
-      return await success(workspaceView(result, actor))
+      // C5：提审与审核决定立即响应站内，飞书通知改为后台异步投递，绝不阻塞工作台保存队列
+      void runDelivery().catch(error => console.error('飞书异步通知待确认', error.status || error.name))
     }
     return await success(workspaceView(updated, actor))
   } catch (error) {
@@ -1134,19 +1240,23 @@ const mime = {
 
 export async function runMediaCleanup(now = Date.now()) {
   let latestDataSnapshot = null
-  const reviewOp = writes.then(async () => {
+  const reviewOp = persistWrite(async () => {
     const { data, etag } = await loadData(true)
     latestDataSnapshot = data
-    // 归档不改变审片文件已有的清理期限。
+    // 归档不改变审片文件已有的清理期限；先落盘记录再删除物理视频文件，杜绝落盘失败丢数据
     const archivedStages = (data.deletedProjects || []).flatMap(entry => entry.stages)
-    const { cleanedCount } = await cleanupExpiredReviewVideos({ stages: [...data.stages, ...archivedStages] }, now)
+    const { cleanedCount, removeFilesNow } = await cleanupExpiredReviewVideos(
+      { stages: [...data.stages, ...archivedStages] },
+      now,
+      { deferFileRemoval: true }
+    )
     if (cleanedCount > 0) {
       data.revision++
       await persist(data, etag)
+      await removeFilesNow()
     }
     return cleanedCount
   })
-  writes = reviewOp.catch(() => {})
   const [reviewCleaned, coverRes] = await Promise.all([
     reviewOp.catch(() => 0),
     cleanupExpiredCoverHistory(now).catch(() => ({ cleanedCount: 0 })),
@@ -1192,6 +1302,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   }).listen(Number(process.env.PORT || 4173), process.env.HOST || '127.0.0.1', () => {
     console.log('项目工作台已启动')
     void runMediaCleanup()
+    void loadData().then(({ data }) => recoverPendingPlaybacks(data, persistPlaybackResult)).catch(() => {})
     setInterval(() => void runMediaCleanup(), 30 * 60 * 1000).unref()
   })
 }

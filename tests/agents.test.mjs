@@ -169,24 +169,36 @@ test('审片超出 3 版时必须确认当前最早版本，重复提交不删�
   assert.equal(stageAfterDelete.videos.length, 2)
   assert.equal(stageAfterDelete.archivedVideos.length, 2)
 
-  // Agent 与网页端共用批注完成状态。新增意见要取消旧的清理时间。
-  const target = { stageId: stage.id, videoId: ids[3] }
-  const addNote = () => call('/api/workbench', {
-    method: 'POST', body: { action:'agent.tool', input:{ name:'add_review_comment', args:{ ...target, time:4, text:'核对字幕' } } },
+  // G2 & C2：Agent 写批注统一先进入待确认草稿，人工确认后写入正式批注；仅在审核通过后才启动 3 天自动清理倒计时，新增未解决意见则暂停清理。
+  const latestVideo = stageAfterDelete.videos.at(-1)
+  const target = { stageId: stage.id, videoId: latestVideo.id }
+  const addNoteByAgent = text => call('/api/workbench', {
+    method: 'POST', body: { action: 'agent.tool', input: { name: 'add_review_comment', args: { ...target, time: 4, text } } },
   })
-  assert.equal((await addNote()).status, 200)
-  const notes = (await call('/api/workbench?comments=1&stage=' + stage.id + '&video=' + ids[3])).json
+  assert.equal((await addNoteByAgent('核对字幕')).status, 200)
+  // 确认前正式批注仍为空，草稿进入待确认列表
+  const beforeConfirm = (await call('/api/workbench?comments=1&includeProposals=1&stage=' + stage.id + '&video=' + latestVideo.id)).json
+  assert.equal(beforeConfirm.items.length, 0)
+  assert.equal(beforeConfirm.proposals.items.length, 1)
+  const confirmed = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'orca.decideProposal',
+      input: { ...target, proposalId: beforeConfirm.proposals.items[0].id, decision: 'confirm', expectedRevision: beforeConfirm.revision },
+    },
+  })
+  assert.equal(confirmed.status, 200)
+  const notes = (await call('/api/workbench?comments=1&stage=' + stage.id + '&video=' + latestVideo.id)).json
+  assert.equal(notes.items.length, 1)
   const resolve = await call('/api/workbench', {
-    method:'POST', body:{ action:'comments.update', input:{ ...target, operation:'status', revision:notes.revision, id:notes.items[0].id, resolved:true } },
+    method: 'POST', body: { action: 'comments.update', input: { ...target, operation: 'status', revision: notes.revision, id: notes.items[0].id, resolved: true } },
   })
   assert.equal(resolve.status, 200)
   const getLatest = async () => (await call('/api/workbench')).json.stages.find(s => s.id === stage.id).videos.at(-1)
-  assert.ok((await getLatest()).cleanupAt)
-  assert.equal((await addNote()).status, 200)
+  // 未审核通过前，即使批注全部标为已修改也不启动自动清理
   assert.equal((await getLatest()).cleanupAt, undefined)
 
-  // 一键提审（无需打勾自检清单）+ 撤回审核
-  const latestVideo = stageAfterDelete.videos.at(-1)
+  // 一键提审 + 撤回审核
   const submitted = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'review.submit', input: { stageId: stage.id, videoId: latestVideo.id } },
@@ -200,6 +212,19 @@ test('审片超出 3 版时必须确认当前最早版本，重复提交不删�
   })
   assert.equal(withdrawn.status, 200)
   assert.equal(withdrawn.json.stages.find(s => s.id === stage.id).videos.at(-1).review, undefined)
+
+  // 重新提审并通过审核后启动 3 天清理倒计时；若之后新增未解决批注则暂停清理
+  await call('/api/workbench', { method: 'POST', body: { action: 'review.submit', input: target } })
+  const approved = await call('/api/workbench', {
+    method: 'POST', body: { action: 'review.decide', input: { ...target, decision: 'approved' } },
+  })
+  assert.equal(approved.status, 200)
+  assert.ok((await getLatest()).cleanupAt)
+  const manualAdd = await call('/api/workbench', {
+    method: 'POST', body: { action: 'comments.update', input: { ...target, operation: 'add', id: 'late-open-note-1', time: 6, text: '补充核对片尾', revision: 0 } },
+  })
+  assert.equal(manualAdd.status, 200)
+  assert.equal((await getLatest()).cleanupAt, undefined)
 })
 
 test('Agent 可收集选题、追加推荐并返回正确记录，列表排除已删除项', async () => {

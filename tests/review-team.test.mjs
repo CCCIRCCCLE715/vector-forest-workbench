@@ -149,22 +149,24 @@ test('小于一个分段的原片也能在重开页面后续传，过期进度�
   await cleanupExpiredReviewVideos(data)
 })
 
-test('同一个项目的每版分别按评论标记，正式提审不代替评论，其他项目仍然显示', () => {
+test('团队下拉按真实审核状态标记并附带待改批注数，不再把普通批注误标为已提审', () => {
   const projects = [{ id: 'a', name: '可灵4.5' }, { id: 'b', name: '城市乐章' }]
   const stages = [
-    { id: 'draft', projectId:'a', kind:'视频初稿', videos:[
-      { id:'first', name:'日落.mp4', hasComments:true, uploadedBy:editor },
-      { id:'next', name:'日落二版.mp4', hasComments:false, review:{ status:'submitted' } },
+    { id: 'draft', projectId: 'a', kind: '视频初稿', videos: [
+      { id: 'first', name: '日落.mp4', hasComments: true, openCommentCount: 2, uploadedBy: editor },
+      { id: 'next', name: '日落二版.mp4', hasComments: false, review: { status: 'submitted' } },
+      { id: 'done', name: '日落终版.mp4', hasComments: true, openCommentCount: 0, review: { status: 'approved' } },
     ] },
-    { id:'edit', projectId:'b', kind:'视频修改', videos:[
-      { id:'last', name:'日落.mp4', hasComments:false, uploadedBy:reviewer },
+    { id: 'edit', projectId: 'b', kind: '视频修改', name: '客户二轮修改', videos: [
+      { id: 'last', name: '日落.mp4', hasComments: false, review: { status: 'changes_requested' }, uploadedBy: reviewer },
     ] },
   ]
   const rows = teamReviewVideos(projects, stages)
-  const labels = Object.fromEntries(rows.map(row=>[row.video.id, reviewVideoLabel(row, 'a')]))
-  assert.match(labels.first, /【已提审】日落.mp4 · 林青 · 可灵4.5（当前项目） · 视频初稿 V1/)
-  assert.match(labels.next, /【未提审】日落二版.mp4 · 可灵4.5（当前项目） · 视频初稿 V2/)
-  assert.match(labels.last, /【未提审】日落.mp4 · 陈晓 · 城市乐章 · 视频修改 V1/)
+  const labels = Object.fromEntries(rows.map(row => [row.video.id, reviewVideoLabel(row, 'a')]))
+  assert.match(labels.first, /【未提审】日落\.mp4 · 待改 2 条 · 林青 · 可灵4\.5（当前项目） · 视频初稿 V1/)
+  assert.match(labels.next, /【待审核】日落二版\.mp4 · 可灵4\.5（当前项目） · 视频初稿 V2/)
+  assert.match(labels.done, /【已通过】日落终版\.mp4 · 有批注 · 可灵4\.5（当前项目） · 视频初稿 V3/)
+  assert.match(labels.last, /【已退回】日落\.mp4 · 陈晓 · 城市乐章 · 视频修改（客户二轮修改） V1/)
   assert.doesNotMatch(labels.last, /当前项目/)
 })
 

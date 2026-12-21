@@ -1,5 +1,6 @@
 import { fail } from './storage.mjs'
 import { lookupVideo, reopenLinkedRework } from './review.mjs'
+import { projectOwnerIds } from './src/model.js'
 import { fineKinds, reviewChecks, roughKind, workflowStatus } from './src/studio-model.js'
 
 const pending = () => ({ state: 'pending' })
@@ -14,7 +15,13 @@ function verifiedChecks(keys, expected, message) {
 function reworkDeadline(input, stage, project, validDate, now) {
   const date = validDate(input.dueDate)
   if (input.duePeriod && !['am', 'pm'].includes(input.duePeriod)) fail('请选择上午或下午')
-  if (date) return { dueDate: date, duePeriod: input.duePeriod || 'pm' }
+  if (date) {
+    const duePeriod = input.duePeriod || 'pm'
+    if (dueTimestamp(date, duePeriod) < +now) {
+      fail('改稿截止时间不能早于当前时间，请调整日期或时段', 422)
+    }
+    return { dueDate: date, duePeriod }
+  }
 
   const candidates = [
     [stage.end, stage.endPeriod || 'pm'],
@@ -25,18 +32,26 @@ function reworkDeadline(input, stage, project, validDate, now) {
   return { dueDate: next?.[0] || '', duePeriod: next?.[1] || 'pm' }
 }
 
-function canActorDecideReview(project, stage, actor) {
-  if (!actor) return true
-  const designatedReviewer = stage.reviewerId || project.reviewerId || ''
-  if (!designatedReviewer) {
-    if (process.env.WORKBENCH_STRICT_REVIEW_ROLE === '1') {
-      return actor.role === 'admin' || actor.role === 'reviewer' || actor.id === project.ownerId
-    }
-    return true
+function resolveReworkOwner(data, project, stage, video, currentReview, input, actor) {
+  const members = Array.isArray(data.members) ? data.members : []
+  const candidates = [
+    input.reworkOwnerId,
+    stage.ownerId,
+    ...projectOwnerIds(project),
+    currentReview?.submittedBy?.id,
+    video?.uploadedBy?.id,
+    actor?.id,
+  ].filter(Boolean)
+
+  for (const id of candidates) {
+    const found = members.find(member => member.id === id)
+    if (found) return found
   }
-  return actor.id === designatedReviewer || actor.role === 'admin' || actor.id === project.ownerId
+  if (actor?.id) return { id: actor.id, name: actor.name || '团队成员' }
+  return members[0] || null
 }
 
+// G1：团队全员平级，不设管理员/指定审核人的 403 权限锁死；指定审核人仅用于提醒与分工展示。
 export function updateReview(data, action, input, validDate, now = new Date(), actor = null) {
   const { stage, video } = lookupVideo(data, input.stageId, input.videoId)
   const project = data.projects.find(item => item.id === stage.projectId)
@@ -52,9 +67,6 @@ export function updateReview(data, action, input, validDate, now = new Date(), a
   if (action === 'review.withdraw') {
     if (!current) return { changed: false }
     if (current.status !== 'submitted') fail('只能撤回待审核状态的提交', 409)
-    if (actor && current.submittedBy?.id && current.submittedBy.id !== actor.id && !canActorDecideReview(project, stage, actor)) {
-      fail('只有提审人本人或审核负责人可以撤回审核', 403)
-    }
     reopenLinkedRework(data, stage, video)
     delete video.review
     return { changed: true }
@@ -62,9 +74,12 @@ export function updateReview(data, action, input, validDate, now = new Date(), a
 
   if (action === 'review.submit') {
     if (current?.status === 'submitted') return { changed: false }
-    if (current) fail('此版本已经审核，请上传新版本后重新提审', 409)
+    if (current && current.status !== 'superseded') {
+      fail('此版本已经审核，请上传新版本后重新提审', 409)
+    }
     if (stage.videos.at(-1)?.id !== video.id) fail('请提交此节点中最新上传的视频', 409)
 
+    // C3：未上传过粗剪视频时允许直接提审精剪；传过粗剪但未通过时才拦截
     if (strictChecks && fineKinds.includes(stage.kind)) {
       const roughStages = data.stages.filter(item => item.projectId === project.id && item.kind === roughKind)
       const hasPendingRough = roughStages.some(item => (item.videos?.length || 0) > 0) &&
@@ -81,17 +96,25 @@ export function updateReview(data, action, input, validDate, now = new Date(), a
 
     const submitter = typeof input.submitter === 'string' ? input.submitter.trim().slice(0, 50) : ''
     video.review = {
-      status: 'submitted', submittedAt: now.toISOString(), submitter,
+      status: 'submitted',
+      submittedAt: now.toISOString(),
+      submitter,
       notifications: { submitted: pending() },
       ...(selfChecks ? { selfChecks } : {}),
     }
     stage.status = '进行中'
+
+    // 认领并归口本项目同阶段（或从视频初稿转入视频修改）此前所有未完结的退回待办
     const eligibleStages = data.stages.filter(item => item.projectId === project.id &&
       (item.id === stage.id || (stage.kind === '视频修改' && item.kind === '视频初稿')))
-    const earlierVideos = eligibleStages.flatMap(item => item.videos || [])
-    const returned = earlierVideos.filter(item => item.review?.rework?.state === 'open')
-      .sort((a, b) => b.review.decidedAt.localeCompare(a.review.decidedAt))[0]
-    if (returned) {
+    const openReturned = eligibleStages
+      .flatMap(item => item.videos || [])
+      .filter(item =>
+        item.id !== video.id &&
+        item.review?.rework?.state === 'open' &&
+        (!video.createdAt || !item.createdAt || video.createdAt >= item.createdAt)
+      )
+    for (const returned of openReturned) {
       returned.review.rework.state = 'resubmitted'
       returned.review.rework.resubmittedVideoId = video.id
     }
@@ -101,10 +124,10 @@ export function updateReview(data, action, input, validDate, now = new Date(), a
   const { decision } = input
   if (!['approved', 'changes_requested'].includes(decision)) fail('请选择通过或退回修改')
   if (current?.status === decision) return { changed: false }
-  if (current?.status !== 'submitted') fail('只能审核待审核的视频版本', 409)
-  if (!canActorDecideReview(project, stage, actor)) {
-    fail('当前项目或节点已指定审核负责人，你没有终审权限', 403)
+  if (current?.status === 'superseded') {
+    fail('此版本已被新上传的视频版本替代，请切换到最新版本进行审核', 409)
   }
+  if (current?.status !== 'submitted') fail('只能审核待审核的视频版本', 409)
 
   const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
   if (reason.length > 500) fail('审核意见不能超过 500 字')
@@ -118,13 +141,30 @@ export function updateReview(data, action, input, validDate, now = new Date(), a
 
   if (decision === 'changes_requested') {
     if (!reason) fail('请填写退回原因')
-    const owner = [stage.ownerId, project.ownerId].map(id => data.members.find(member => member.id === id)).find(Boolean)
+    const owner = resolveReworkOwner(data, project, stage, video, current, input, actor)
     if (!owner) fail('请先为节点或项目选择团队负责人', 422)
-    current.rework = { state: 'open', ownerId: owner.id, ...reworkDeadline(input, stage, project, validDate, now) }
+    current.rework = {
+      state: 'open',
+      ownerId: owner.id,
+      ...(owner.name ? { ownerName: owner.name } : {}),
+      ...reworkDeadline(input, stage, project, validDate, now),
+    }
     current.notifications.task = pending()
   }
+
   Object.assign(current, { status: decision, decidedAt: now.toISOString(), reason })
-  if (stage.videos.at(-1)?.id === video.id) stage.status = decision === 'approved' ? '已完成' : '进行中'
+  if (stage.videos.at(-1)?.id === video.id) {
+    stage.status = decision === 'approved' ? '已完成' : '进行中'
+    // 若在「视频修改」阶段审核通过，同步将此前退回后挂在「进行中」的「视频初稿」阶段标为已完成
+    if (decision === 'approved' && stage.kind === '视频修改') {
+      for (const draftStage of data.stages) {
+        if (draftStage.projectId === project.id && draftStage.kind === '视频初稿' && draftStage.status === '进行中') {
+          const hasPendingDraft = (draftStage.videos || []).some(v => v.review?.status === 'submitted')
+          if (!hasPendingDraft) draftStage.status = '已完成'
+        }
+      }
+    }
+  }
   current.notifications.decision = pending()
   return { changed: true }
 }
