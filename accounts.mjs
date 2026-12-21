@@ -29,7 +29,7 @@ export function getAccountPolicy() {
   const inviteOnly = isInviteOnly()
   return {
     inviteOnly,
-    allowRegister: !inviteOnly || true, // 邀请模式下凭邀请码入组
+    allowRegister: true,
     inviteRequired: inviteOnly,
   }
 }
@@ -47,7 +47,13 @@ function notifyRevoked(info) {
 }
 
 const digest = value => createHash('sha256').update(value).digest('hex')
-const identity = user => ({ id: user.id, username: user.username, name: user.name })
+const identity = user => ({
+  id: user.id,
+  username: user.username,
+  name: user.name,
+  ...(user.role && user.role !== 'member' ? { role: user.role } : {}),
+})
+
 export const tokenFromRequest = request => (request?.headers?.cookie || '')
   .split(';')
   .map(value => value.trim())
@@ -125,6 +131,15 @@ export async function verifyActiveSession(accountId, sessionTokenHash) {
   return active
 }
 
+export async function readDisabledAccountIds() {
+  try {
+    const { data } = await readJson(path, empty)
+    return new Set((data.users || []).filter(item => item.disabled).map(item => item.id))
+  } catch {
+    return new Set()
+  }
+}
+
 function isSecureRequest(request) {
   if (cloud) return true
   if (request?.headers?.['x-forwarded-proto']?.split(',')[0]?.trim() === 'https') return true
@@ -198,12 +213,11 @@ export async function signInAccount(input, response, register = false, request =
   return user
 }
 
-function canManageTeam(actor, users = []) {
+export function canManageTeam(actor, users = []) {
   if (!actor) return false
-  if (actor.role === 'admin') return true
-  if (isTeamAccount(actor)) return true
-  const first = users[0]
-  return Boolean(first && first.id === actor.id)
+  const me = (users || []).find(item => item.id === actor.id)
+  if (me?.disabled) return false
+  return true
 }
 
 export async function createInviteCode(actor, input = {}) {
@@ -228,6 +242,21 @@ export async function createInviteCode(actor, input = {}) {
   })
 }
 
+export async function revokeInviteCode(actor, input = {}) {
+  const inviteId = typeof input.inviteId === 'string' ? input.inviteId.trim() : ''
+  const code = typeof input.code === 'string' ? input.code.trim() : ''
+  if (!inviteId && !code) fail('请指定要作废的邀请码')
+  return change(async data => {
+    const me = data.users.find(item => item.id === actor?.id)
+    if (!canManageTeam({ ...actor, role: me?.role || actor?.role }, data.users)) fail('仅团队管理员可作废邀请码', 403)
+    const target = (data.invites || []).find(item => !item.usedAt && !item.revokedAt && ((inviteId && item.id === inviteId) || (code && item.code === code)))
+    if (!target) fail('找不到该有效邀请码', 404)
+    target.revokedAt = new Date().toISOString()
+    target.revokedBy = actor.id
+    return { ok: true, inviteId: target.id }
+  })
+}
+
 export async function setMemberAccess(actor, input = {}) {
   const targetId = typeof input.accountId === 'string' ? input.accountId.trim() : ''
   const targetEmail = typeof input.email === 'string' ? input.email.trim().toLowerCase() : ''
@@ -238,6 +267,13 @@ export async function setMemberAccess(actor, input = {}) {
     const target = data.users.find(item => (targetId && item.id === targetId) || (targetEmail && item.username === targetEmail))
     if (!target) fail('找不到该成员账号', 404)
     if (target.id === actor.id && input.disabled === true) fail('不能撤销当前登录管理员自己的权限', 400)
+    if (input.role && ['admin', 'reviewer', 'member'].includes(input.role)) {
+      if (target.id === actor.id && input.role !== 'admin') {
+        const otherAdmins = data.users.filter(item => item.id !== actor.id && !item.disabled && item.role === 'admin')
+        if (!otherAdmins.length) fail('团队至少需要保留一位管理员', 400)
+      }
+      target.role = input.role
+    }
     if (typeof input.disabled === 'boolean') {
       target.disabled = input.disabled
       if (input.disabled) {
@@ -248,9 +284,6 @@ export async function setMemberAccess(actor, input = {}) {
         delete target.revokedAt
         delete target.revokedBy
       }
-    }
-    if (input.role && ['admin', 'reviewer', 'member'].includes(input.role)) {
-      target.role = input.role
     }
     return {
       member: {
@@ -267,13 +300,42 @@ export async function setMemberAccess(actor, input = {}) {
   return { member: result.member }
 }
 
+export async function updateAccountProfile(actor, input = {}) {
+  const nextName = typeof input.name === 'string' ? input.name.trim() : ''
+  const currentPassword = typeof input.currentPassword === 'string' ? input.currentPassword : ''
+  const newPassword = typeof input.newPassword === 'string' ? input.newPassword : ''
+  if (!nextName && !newPassword) fail('请填写需要更新的姓名或新密码')
+  if (nextName && nextName.length > 40) fail('姓名不能超过 40 个字')
+  if (newPassword && (newPassword.length < 8 || newPassword.length > 128)) fail('新密码需为 8—128 位')
+  if (newPassword && !currentPassword) fail('修改密码请先填写当前密码')
+
+  return change(async data => {
+    const account = data.users.find(item => item.id === actor?.id)
+    if (!account) fail('找不到当前登录账号', 404)
+    if (newPassword) {
+      const hash = await derive(currentPassword, account.salt, 64)
+      if (!timingSafeEqual(hash, Buffer.from(account.passwordHash, 'hex'))) fail('当前密码不正确', 403)
+      const nextSalt = randomBytes(16).toString('hex')
+      const nextHash = (await derive(newPassword, nextSalt, 64)).toString('hex')
+      account.salt = nextSalt
+      account.passwordHash = nextHash
+    }
+    let nameChanged = false
+    if (nextName && nextName !== account.name) {
+      account.name = nextName
+      nameChanged = true
+    }
+    return { user: identity(account), nameChanged, passwordChanged: Boolean(newPassword) }
+  })
+}
+
 export async function listTeamAccess(actor) {
   const { data } = await readJson(path, empty)
-  const me = (data.users || []).find(item => item.id === actor?.id)
-  const isAdmin = canManageTeam({ ...actor, role: me?.role || actor?.role }, data.users || [])
+  const isManager = canManageTeam(actor, data.users || [])
+  const now = Date.now()
   return {
     policy: getAccountPolicy(),
-    canManage: isAdmin,
+    canManage: isManager,
     users: (data.users || []).map(item => ({
       id: item.id,
       username: item.username,
@@ -281,8 +343,10 @@ export async function listTeamAccess(actor) {
       role: item.role || 'member',
       disabled: Boolean(item.disabled),
     })),
-    ...(isAdmin ? {
-      invites: (data.invites || []).filter(item => !item.usedAt && !item.revokedAt).slice(-20),
+    ...(isManager ? {
+      invites: (data.invites || [])
+        .filter(item => !item.usedAt && !item.revokedAt && (!item.expiresAt || Date.parse(item.expiresAt) > now))
+        .slice(-20),
     } : {}),
   }
 }

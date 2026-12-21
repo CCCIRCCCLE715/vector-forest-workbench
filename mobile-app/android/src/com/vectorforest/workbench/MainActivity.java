@@ -37,9 +37,9 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
-    private static final String WORKBENCH_URL = "http://118.196.95.140:4173/";
-    private static final String WORKBENCH_HOST = "118.196.95.140";
-    private static final String PLANNED_HOST = "work.huangbai.online";
+    private static final String WORKBENCH_URL = "https://work.huangbai.online/";
+    private static final String WORKBENCH_HOST = "work.huangbai.online";
+    private static final String LEGACY_HOST = "118.196.95.140";
     private static final int FILE_CHOOSER_REQ = 1001;
 
     private FrameLayout rootLayout;
@@ -227,7 +227,7 @@ public class MainActivity extends Activity {
     private boolean isWorkbenchHost(Uri uri) {
         if (uri == null || uri.getHost() == null) return false;
         String host = uri.getHost().toLowerCase();
-        return WORKBENCH_HOST.equals(host) || PLANNED_HOST.equals(host);
+        return WORKBENCH_HOST.equals(host) || LEGACY_HOST.equals(host);
     }
 
     private void openExternal(Uri uri) {
@@ -258,7 +258,7 @@ public class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         settings.setTextZoom(100);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         settings.setUserAgentString(settings.getUserAgentString() + " VectorForestApp/0.4.0");
 
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { fail, readJson, writeJson } from './storage.mjs'
-import { categories, projectStates, reviewKinds, stageStates, todayDate } from './src/model.js'
+import { categories, dateRange, projectStates, release, stageEnd, stagePeriod, stageStart, stageStates, todayDate } from './src/model.js'
 import { readTopics, addTopic } from './topics.mjs'
 import { sourceLabel, topicCategoryLabel } from './src/topic-week.js'
 import { readComments } from './review.mjs'
@@ -20,6 +20,10 @@ onSessionRevoked(({ accountId }) => {
 })
 let queue = Promise.resolve()
 
+const LOCAL_CLI_PROVIDERS = new Set(['codex-cli', 'antigravity-cli', 'gemini-cli'])
+const CONFIRM_REQUIRED_TOOLS = new Set(['update_stage', 'add_review_comment'])
+export const agentScopeFor = provider => LOCAL_CLI_PROVIDERS.has(provider) ? 'local' : 'cloud'
+
 const clean = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : ''
 const maskSecret = value => {
   if (!value) return ''
@@ -35,7 +39,7 @@ function defaultAgentFor() {
     model: 'default',
     baseUrl: '',
     apiKey: '',
-    systemPrompt: '你是向量森林视频团队的 Personal Agent。回答简洁务实，专注视频策划、脚本、审片与封面文案。',
+    systemPrompt: '你是向量森林视频团队的 AI 助手。回答简洁务实，专注视频策划、脚本、审片与封面文案。',
     enabled: true,
     createdAt: new Date().toISOString(),
   }
@@ -49,7 +53,7 @@ function antigravityAgentFor() {
     model: 'default',
     baseUrl: '',
     apiKey: '',
-    systemPrompt: '你是向量森林视频团队的 Personal Agent。回答简洁务实，专注视频策划、脚本、审片与封面文案。',
+    systemPrompt: '你是向量森林视频团队的 AI 助手。回答简洁务实，专注视频策划、脚本、审片与封面文案。',
     enabled: true,
     createdAt: new Date().toISOString(),
   }
@@ -82,7 +86,7 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'update_stage',
-    description: '更新某个项目阶段的排期日期或状态（同步反映到甘特图和任务进展）。',
+    description: '更新某个项目阶段的排期日期或状态（会生成待确认修改卡片，由成员点击确认后同步到甘特图和任务进展）。',
     parameters: {
       type: 'object',
       properties: {
@@ -108,7 +112,7 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'add_review_comment',
-    description: '向指定审片视频版本添加一条带时间码的修改意见。',
+    description: '向指定审片视频版本生成一条带时间码的待确认修改意见草稿（由成员在界面确认后正式写入）。',
     parameters: {
       type: 'object',
       properties: {
@@ -164,6 +168,7 @@ function sanitizeAgent(agent) {
     id: agent.id,
     name: agent.name,
     provider: agent.provider,
+    scope: agentScopeFor(agent.provider),
     model: agent.model || '',
     baseUrl: agent.baseUrl || '',
     systemPrompt: agent.systemPrompt || '',
@@ -173,6 +178,10 @@ function sanitizeAgent(agent) {
     maskedKey: maskSecret(agent.apiKey),
     createdAt: agent.createdAt,
   }
+}
+
+function normalizeRunScope(run) {
+  return run.scope === 'local' || run.scope === 'cloud' ? run.scope : agentScopeFor(run.provider)
 }
 
 async function readUserAgents(actorId, forWrite = false) {
@@ -222,7 +231,7 @@ export async function getAgentState(actor) {
   return {
     defaultId: bucket.defaultId || bucket.items[0]?.id || '',
     agents: bucket.items.map(sanitizeAgent),
-    runs: items.slice(-40),
+    runs: items.slice(-60).map(run => ({ ...run, scope: normalizeRunScope(run) })),
     tools: workbenchToolSpecs.map(({ name, description }) => ({ name, description })),
     toolSpecs: workbenchToolSpecs,
     serverCli,
@@ -233,10 +242,10 @@ export async function saveAgentConfig(actor, input) {
   const run = queue.then(async () => {
     const { data, etag, bucket } = await readUserAgents(actor.id, true)
     const provider = clean(input.provider, 30)
-    if (!['codex-cli', 'antigravity-cli', 'gemini-cli', 'gemini', 'openai', 'cloud-agent'].includes(provider)) fail('请选择有效的 Agent 类型')
+    if (!['codex-cli', 'antigravity-cli', 'gemini-cli', 'gemini', 'openai', 'cloud-agent'].includes(provider)) fail('请选择有效的助手类型')
     const name = clean(input.name, 60)
-    if (!name) fail('请填写 Agent 名称')
-    const isLocalCli = ['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(provider)
+    if (!name) fail('请填写助手显示名称')
+    const isLocalCli = LOCAL_CLI_PROVIDERS.has(provider)
     const baseUrl = isLocalCli ? '' : clean(input.baseUrl, 400)
     if (baseUrl) {
       try {
@@ -246,7 +255,7 @@ export async function saveAgentConfig(actor, input) {
         fail('请填写以 https:// 或 http:// 开头的接口地址')
       }
     } else if (provider === 'cloud-agent') {
-      fail('云端 Agent 接入需要填写端点地址（URL）')
+      fail('云端助手接入需要填写端点地址（URL）')
     }
     const model = clean(input.model, 120) || (isLocalCli ? 'default' : '')
     if (!isLocalCli && provider !== 'cloud-agent' && !model) fail('请填写模型名称')
@@ -270,7 +279,7 @@ export async function saveAgentConfig(actor, input) {
     }
     if (existing) Object.assign(existing, record)
     else bucket.items.push(record)
-    if (input.setDefault || !bucket.defaultId) bucket.defaultId = record.id
+    if (input.setDefault === true || !bucket.defaultId) bucket.defaultId = record.id
     await writeJson(agentsPath, data, etag)
     return {
       defaultId: bucket.defaultId,
@@ -285,8 +294,8 @@ export async function deleteAgentConfig(actor, id) {
   const run = queue.then(async () => {
     const { data, etag, bucket } = await readUserAgents(actor.id, true)
     const index = bucket.items.findIndex(item => item.id === id)
-    if (index < 0) fail('找不到该外接 Agent', 404)
-    if (bucket.items.length <= 1) fail('至少保留一个外接 Agent')
+    if (index < 0) fail('找不到该助手配置', 404)
+    if (bucket.items.length <= 1) fail('至少保留一个助手配置')
     bucket.items.splice(index, 1)
     if (bucket.defaultId === id) bucket.defaultId = bucket.items[0]?.id || ''
     await writeJson(agentsPath, data, etag)
@@ -299,7 +308,7 @@ export async function deleteAgentConfig(actor, id) {
 export async function setDefaultAgent(actor, id) {
   const run = queue.then(async () => {
     const { data, etag, bucket } = await readUserAgents(actor.id, true)
-    if (!bucket.items.some(item => item.id === id)) fail('找不到该外接 Agent', 404)
+    if (!bucket.items.some(item => item.id === id)) fail('找不到该助手配置', 404)
     bucket.defaultId = id
     await writeJson(agentsPath, data, etag)
     return { defaultId: bucket.defaultId, agents: bucket.items.map(sanitizeAgent) }
@@ -308,12 +317,14 @@ export async function setDefaultAgent(actor, id) {
   return run
 }
 
-export async function clearAgentRuns(actor) {
+export async function clearAgentRuns(actor, input = {}) {
+  const scope = input?.scope === 'local' || input?.scope === 'cloud' ? input.scope : ''
   const run = queue.then(async () => {
-    const { data, etag } = await readUserRuns(actor.id, true)
-    data.users[actor.id] = []
+    const { data, etag, items } = await readUserRuns(actor.id, true)
+    const remaining = scope ? items.filter(item => normalizeRunScope(item) !== scope) : []
+    data.users[actor.id] = remaining
     await writeJson(runsPath, data, etag)
-    return { runs: [] }
+    return { runs: remaining.slice(-60).map(r => ({ ...r, scope: normalizeRunScope(r) })) }
   })
   queue = run.catch(() => {})
   return run
@@ -357,7 +368,32 @@ async function remoteFetch(url, options = {}) {
   }
 }
 
-export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments }) {
+function resolveStageUpdateTarget(data, stage, args = {}) {
+  const project = data.projects.find(item => item.id === stage.projectId)
+  if (!project) fail('找不到阶段所属的项目', 404)
+  const isRelease = stage.kind === release
+  const status = stageStates.includes(args.status) ? args.status : stage.status
+  // 发布节点的实际日期保存在 project.end 上，未显式传入新日期时必须沿用项目原发布日，绝不误清空
+  const currentStart = isRelease ? (project.end || '') : (stage.start || '')
+  const currentEnd = isRelease ? (project.end || '') : (stage.end || '')
+  const start = typeof args.start === 'string' ? args.start.trim() : currentStart
+  const end = typeof args.end === 'string' ? args.end.trim() : (isRelease && typeof args.start === 'string' ? args.start.trim() : currentEnd)
+  const startPeriod = isRelease ? (project.endPeriod || 'pm') : (stage.startPeriod || 'am')
+  const endPeriod = isRelease ? (project.endPeriod || 'pm') : (stage.endPeriod || 'pm')
+  return {
+    project,
+    isRelease,
+    status,
+    start,
+    end,
+    startPeriod,
+    endPeriod,
+    beforeLabel: `${stage.status} · ${dateRange(stageStart(stage, project), stageEnd(stage, project), stagePeriod(stage, project, true), stagePeriod(stage, project, false))}`,
+    afterLabel: `${status} · ${dateRange(isRelease ? end : start, end, startPeriod, endPeriod)}`,
+  }
+}
+
+export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments, proposeOnly = false }) {
   if (name === 'list_projects') {
     const { data } = await loadData()
     const month = clean(args.month, 20)
@@ -381,8 +417,8 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
             id: s.id,
             kind: s.kind,
             status: s.status,
-            start: s.start,
-            end: s.end,
+            start: stageStart(s, project) || '',
+            end: stageEnd(s, project) || '',
             videos: (s.videos || []).map((v, i) => ({ id: v.id, version: i + 1, name: v.name })),
           })),
       }))
@@ -417,7 +453,41 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
     const { data } = await loadData()
     const stage = data.stages.find(item => item.id === args.stageId)
     if (!stage) fail('找不到指定的项目阶段', 404)
-    const status = stageStates.includes(args.status) ? args.status : stage.status
+    const resolved = resolveStageUpdateTarget(data, stage, args)
+
+    if (proposeOnly) {
+      const proposal = {
+        id: randomUUID(),
+        tool: 'update_stage',
+        state: 'pending',
+        projectId: resolved.project.id,
+        projectName: resolved.project.name,
+        stageId: stage.id,
+        stageKind: stage.kind,
+        beforeLabel: resolved.beforeLabel,
+        afterLabel: resolved.afterLabel,
+        args: {
+          stageId: stage.id,
+          status: resolved.status,
+          ...(typeof args.start === 'string' ? { start: resolved.start } : {}),
+          ...(typeof args.end === 'string' ? { end: resolved.end } : {}),
+        },
+      }
+      return {
+        result: {
+          ok: true,
+          pendingConfirmation: true,
+          projectName: resolved.project.name,
+          stageKind: stage.kind,
+          before: resolved.beforeLabel,
+          after: resolved.afterLabel,
+          message: '已生成排期修改待确认卡片，需用户在聊天框点击「确认修改」后正式写入工作台。',
+        },
+        proposal,
+        dataChanged: false,
+      }
+    }
+
     const updated = await mutateData({
       action: 'stage.save',
       id: stage.id,
@@ -425,18 +495,30 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
         projectId: stage.projectId,
         kind: stage.kind,
         name: stage.name,
-        status,
-        start: typeof args.start === 'string' ? args.start : stage.start,
-        end: typeof args.end === 'string' ? args.end : stage.end,
-        startPeriod: stage.startPeriod || 'am',
-        endPeriod: stage.endPeriod || 'pm',
+        status: resolved.status,
+        start: resolved.start,
+        end: resolved.end,
+        startPeriod: resolved.startPeriod,
+        endPeriod: resolved.endPeriod,
         ownerId: stage.ownerId || '',
+        ...(stage.reviewerId !== undefined ? { reviewerId: stage.reviewerId } : {}),
         link: stage.link || '',
         reviewUrl: stage.reviewUrl || '',
       },
     })
     const saved = updated.stages.find(item => item.id === stage.id)
-    return { result: { ok: true, stageId: saved.id, kind: saved.kind, status: saved.status }, dataChanged: true }
+    const savedProject = updated.projects.find(item => item.id === stage.projectId)
+    return {
+      result: {
+        ok: true,
+        stageId: saved.id,
+        kind: saved.kind,
+        status: saved.status,
+        start: stageStart(saved, savedProject) || '',
+        end: stageEnd(saved, savedProject) || '',
+      },
+      dataChanged: true,
+    }
   }
 
   if (name === 'list_review_comments') {
@@ -463,6 +545,41 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
     const { data } = await loadData()
     const stageId = clean(args.stageId, 80)
     const videoId = clean(args.videoId, 80)
+    const time = Number.isFinite(Number(args.time)) ? Math.max(0, Number(args.time)) : 0
+    const text = clean(args.text, 4000)
+    if (!text) fail('请填写批注修改意见')
+    if (proposeOnly) {
+      const stage = data.stages.find(s => s.id === stageId)
+      const video = stage?.videos?.find(v => v.id === videoId)
+      if (!stage || !video) fail('找不到指定的审片阶段或视频版本', 404)
+      const project = data.projects.find(p => p.id === stage.projectId)
+      const mm = String(Math.floor(time / 60)).padStart(2, '0')
+      const ss = String(Math.floor(time % 60)).padStart(2, '0')
+      const proposal = {
+        id: randomUUID(),
+        tool: 'add_review_comment',
+        state: 'pending',
+        projectId: project?.id || '',
+        projectName: project?.name || '项目审片',
+        stageId: stage.id,
+        stageKind: stage.kind,
+        videoName: video.name || '',
+        timeLabel: `${mm}:${ss}`,
+        commentText: text,
+        args: { stageId, videoId, time, text },
+      }
+      return {
+        result: {
+          ok: true,
+          pendingConfirmation: true,
+          timeLabel: `${mm}:${ss}`,
+          text,
+          message: '已生成审片批注待确认草稿，需成员在聊天框点击「确认写入」后正式写入审片列表。',
+        },
+        proposal,
+        dataChanged: false,
+      }
+    }
     const current = await readComments(data, stageId, videoId)
     const updated = await saveReviewComments({
       stageId,
@@ -470,9 +587,9 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
       revision: current.revision,
       operation: 'add',
       id: randomUUID(),
-      time: Number.isFinite(Number(args.time)) ? Math.max(0, Number(args.time)) : 0,
-      text: clean(args.text, 4000),
-    }, { ...actor, name: actor.name + '（Agent）' })
+      time,
+      text,
+    }, { ...actor, name: actor.name + '（AI 助手）' })
     return { result: { ok: true, total: updated.items.length }, dataChanged: true }
   }
 
@@ -501,6 +618,58 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
   fail('不支持的工具：' + name, 400)
 }
 
+export async function decideAgentAction({ actor, input, loadData, mutateData, saveReviewComments }) {
+  const runId = clean(input?.runId, 80)
+  const actionId = clean(input?.actionId, 80)
+  const decision = input?.decision === 'confirm' ? 'confirm' : input?.decision === 'cancel' ? 'cancel' : ''
+  if (!runId || !actionId || !decision) fail('请指定待确认的排期修改项')
+
+  let targetProposal = null
+  const checkOp = queue.then(async () => {
+    const { items } = await readUserRuns(actor.id)
+    const run = items.find(r => r.id === runId)
+    if (!run) fail('找不到对应的对话记录', 404)
+    const proposal = (run.pendingActions || []).find(a => a.id === actionId)
+    if (!proposal) fail('找不到该待确认操作', 404)
+    if (proposal.state !== 'pending') return { alreadyDecided: true, run }
+    targetProposal = proposal
+    return null
+  })
+  queue = checkOp.catch(() => {})
+  const early = await checkOp
+  if (early?.alreadyDecided) return { ok: true, run: early.run, dataChanged: false }
+
+  let dataChanged = false
+  if (decision === 'confirm') {
+    const exec = await executeWorkbenchTool(targetProposal.tool, targetProposal.args, {
+      actor,
+      loadData,
+      mutateData,
+      saveReviewComments,
+      proposeOnly: false,
+    })
+    dataChanged = Boolean(exec.dataChanged)
+  }
+
+  let updatedRun = null
+  const persistOp = queue.then(async () => {
+    const { data, etag, items } = await readUserRuns(actor.id, true)
+    const run = items.find(r => r.id === runId)
+    const proposal = run?.pendingActions?.find(a => a.id === actionId)
+    if (proposal && proposal.state === 'pending') {
+      proposal.state = decision === 'confirm' ? 'confirmed' : 'cancelled'
+      proposal.decidedAt = new Date().toISOString()
+    }
+    if (run && dataChanged) run.dataChanged = true
+    updatedRun = run ? { ...run, scope: normalizeRunScope(run) } : null
+    data.users[actor.id] = items
+    await writeJson(runsPath, data, etag)
+  })
+  queue = persistOp.catch(() => {})
+  await persistOp
+  return { ok: true, run: updatedRun, dataChanged }
+}
+
 function buildSystemInstruction(agent, context, actor) {
   const ctxIds = [
     context?.projectId ? `projectId=${context.projectId}` : '',
@@ -508,18 +677,18 @@ function buildSystemInstruction(agent, context, actor) {
     context?.videoId ? `videoId=${context.videoId}` : '',
   ].filter(Boolean).join(', ')
   const parts = [
-    agent.systemPrompt || '你是向量森林视频团队的云端 Personal Agent，帮助团队管理项目排期、审片批注、选题和脚本。',
-    `当前操作成员：${actor.name}（${actor.email}），今天日期：${todayDate()}。`,
+    agent.systemPrompt || '你是向量森林视频团队的 AI 助手，帮助团队管理项目排期、审片批注、选题和脚本。',
+    `当前操作成员：${actor.name}（${actor.username}），今天日期：${todayDate()}。`,
     context?.summary ? `当前页面上下文：${context.summary}` : '',
     ctxIds ? `当前页面对象标识（可直接用于工具参数）：${ctxIds}` : '',
-    '如果用户的请求涉及查询项目、改排期、写审片意见、添加选题或读飞书文档，请直接调用对应工具，并基于真实工具返回结果回复，不要编造数据。',
+    '如果用户的请求涉及查询项目、改排期、写审片意见、添加选题或读飞书文档，请直接调用对应工具，并基于真实工具返回结果回复，不要编造数据。修改排期或阶段状态会生成待确认卡片，请提示用户在界面点击确认生效。',
   ].filter(Boolean)
   return parts.join('\n')
 }
 
 async function runGeminiAgent({ agent, message, history, context, actor, toolRunner }) {
   const apiKey = resolveApiKey(agent)
-  if (!apiKey) fail('请先在「外接 Agent」设置中填写 Gemini API Key（或在服务端配置 GEMINI_API_KEY）', 400)
+  if (!apiKey) fail('请先在「助手配置」中填写 Gemini API Key（或在服务端配置 GEMINI_API_KEY）', 400)
   const base = (agent.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '')
   const url = `${base}/models/${encodeURIComponent(agent.model)}:generateContent?key=${encodeURIComponent(apiKey)}`
   const contents = [
@@ -537,6 +706,7 @@ async function runGeminiAgent({ agent, message, history, context, actor, toolRun
     })),
   }]
   const toolCalls = []
+  const pendingActions = []
   let dataChanged = false
 
   for (let step = 0; step < 5; step++) {
@@ -556,7 +726,7 @@ async function runGeminiAgent({ agent, message, history, context, actor, toolRun
     const calls = parts.filter(part => part.functionCall)
     if (!calls.length) {
       const reply = parts.map(part => part.text).filter(Boolean).join('\n').trim() || '已完成处理。'
-      return { reply, toolCalls, dataChanged }
+      return { reply, toolCalls, pendingActions, dataChanged }
     }
     contents.push({ role: 'model', parts })
     const responseParts = []
@@ -564,10 +734,11 @@ async function runGeminiAgent({ agent, message, history, context, actor, toolRun
       const { name, args } = part.functionCall
       let outcome
       try {
-        const exec = await toolRunner(name, args || {})
+        const exec = await toolRunner(name, args || {}, { proposeOnly: CONFIRM_REQUIRED_TOOLS.has(name) })
         if (exec.dataChanged) dataChanged = true
+        if (exec.proposal) pendingActions.push(exec.proposal)
         outcome = exec.result
-        toolCalls.push({ name, args: args || {}, ok: true })
+        toolCalls.push({ name, args: args || {}, ok: true, ...(exec.proposal ? { pending: true } : {}) })
       } catch (error) {
         outcome = { error: error.message }
         toolCalls.push({ name, args: args || {}, ok: false, error: error.message })
@@ -576,12 +747,12 @@ async function runGeminiAgent({ agent, message, history, context, actor, toolRun
     }
     contents.push({ role: 'user', parts: responseParts })
   }
-  return { reply: '已执行多步中台工具调用。', toolCalls, dataChanged }
+  return { reply: '已执行多步中台工具调用。', toolCalls, pendingActions, dataChanged }
 }
 
 async function runOpenAIAgent({ agent, message, history, context, actor, toolRunner }) {
   const apiKey = resolveApiKey(agent)
-  if (!apiKey) fail('请先在「外接 Agent」设置中填写该接口的 API Key', 400)
+  if (!apiKey) fail('请先在「助手配置」中填写该接口的 API Key', 400)
   const base = (agent.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
   const messages = [
@@ -597,6 +768,7 @@ async function runOpenAIAgent({ agent, message, history, context, actor, toolRun
     function: { name: spec.name, description: spec.description, parameters: spec.parameters },
   }))
   const toolCalls = []
+  const pendingActions = []
   let dataChanged = false
 
   for (let step = 0; step < 5; step++) {
@@ -611,7 +783,7 @@ async function runOpenAIAgent({ agent, message, history, context, actor, toolRun
     const msg = payload.choices?.[0]?.message
     if (!msg) fail('外接模型未返回有效内容', 502)
     if (!msg.tool_calls?.length) {
-      return { reply: (msg.content || '').trim() || '已完成处理。', toolCalls, dataChanged }
+      return { reply: (msg.content || '').trim() || '已完成处理。', toolCalls, pendingActions, dataChanged }
     }
     messages.push(msg)
     for (const call of msg.tool_calls) {
@@ -620,10 +792,11 @@ async function runOpenAIAgent({ agent, message, history, context, actor, toolRun
       try { parsedArgs = JSON.parse(call.function?.arguments || '{}') } catch {}
       let outcome
       try {
-        const exec = await toolRunner(name, parsedArgs)
+        const exec = await toolRunner(name, parsedArgs, { proposeOnly: CONFIRM_REQUIRED_TOOLS.has(name) })
         if (exec.dataChanged) dataChanged = true
+        if (exec.proposal) pendingActions.push(exec.proposal)
         outcome = exec.result
-        toolCalls.push({ name, args: parsedArgs, ok: true })
+        toolCalls.push({ name, args: parsedArgs, ok: true, ...(exec.proposal ? { pending: true } : {}) })
       } catch (error) {
         outcome = { error: error.message }
         toolCalls.push({ name, args: parsedArgs, ok: false, error: error.message })
@@ -631,7 +804,7 @@ async function runOpenAIAgent({ agent, message, history, context, actor, toolRun
       messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(outcome) })
     }
   }
-  return { reply: '已执行多步中台工具调用。', toolCalls, dataChanged }
+  return { reply: '已执行多步中台工具调用。', toolCalls, pendingActions, dataChanged }
 }
 
 async function runCloudAgent({ agent, message, history, context, actor, origin }) {
@@ -644,7 +817,7 @@ async function runCloudAgent({ agent, message, history, context, actor, origin }
     },
     body: JSON.stringify({
       taskId: randomUUID(),
-      actor: { id: actor.id, name: actor.name, email: actor.email },
+      actor: { id: actor.id, name: actor.name, email: actor.username, username: actor.username },
       agent: { id: agent.id, name: agent.name, model: agent.model },
       message,
       context: context || {},
@@ -659,10 +832,11 @@ async function runCloudAgent({ agent, message, history, context, actor, origin }
     signal: AbortSignal.timeout(60000),
   })
   const payload = await response.json().catch(() => ({}))
-  if (!response.ok) fail(payload.error || `云端 Agent 返回 ${response.status}`, 502)
+  if (!response.ok) fail(payload.error || `云端助手返回 ${response.status}`, 502)
   return {
-    reply: String(payload.reply || payload.output || payload.message || '云端 Agent 已接收并处理完成。'),
+    reply: String(payload.reply || payload.output || payload.message || '云端助手已接收并处理完成。'),
     toolCalls: Array.isArray(payload.toolCalls) ? payload.toolCalls : [],
+    pendingActions: [],
     dataChanged: Boolean(payload.dataChanged),
   }
 }
@@ -671,12 +845,30 @@ async function buildWorkbenchSnapshot(loadData) {
   try {
     const [{ data }, topics] = await Promise.all([loadData(), readTopics()])
     const memberName = id => data.members.find(m => m.id === id)?.name || '待分配'
-    const projects = (data.projects || []).slice(0, 20).map(p => ({
-      name: p.name, month: p.month, category: p.category, status: p.status, owner: memberName(p.ownerId),
-      stages: (data.stages || []).filter(s => s.projectId === p.id).map(s => `${s.kind}:${s.status}(视频${s.videos?.length || 0}版)`),
-    }))
+    const projects = (data.projects || []).slice(0, 60).map(p => {
+      const owners = (Array.isArray(p.ownerIds) && p.ownerIds.length ? p.ownerIds : (p.ownerId ? [p.ownerId] : []))
+        .map(memberName).filter(Boolean).join('、') || '待分配'
+      return {
+        id: p.id,
+        name: p.name,
+        month: p.month,
+        category: p.category,
+        status: p.status,
+        owner: owners,
+        start: p.start || '',
+        end: p.end || '',
+        stages: (data.stages || []).filter(s => s.projectId === p.id).map(s => ({
+          id: s.id,
+          kind: s.kind,
+          status: s.status,
+          start: stageStart(s, p) || '',
+          end: stageEnd(s, p) || '',
+          videos: s.videos?.length || 0,
+        })),
+      }
+    })
     const activeTopics = (topics.items || []).filter(t => !t.deletedAt)
-    const recentTopics = activeTopics.slice(0, 20).map(t => ({
+    const recentTopics = activeTopics.slice(0, 25).map(t => ({
       title: t.title, kind: topicCategoryLabel(t.category), platform: sourceLabel(t.url),
       author: t.owner?.name || t.recommendations?.[0]?.author, likes: t.likes, url: t.url,
       reasons: (t.recommendations || []).slice(0, 2).map(r => `${r.author}:${r.text}`),
@@ -687,32 +879,70 @@ async function buildWorkbenchSnapshot(loadData) {
   }
 }
 
-async function runLocalCliAgent({ agent, message, history, context, actor, loadData }) {
+async function runLocalCliAgent({ agent, message, history, context, actor, loadData, toolRunner }) {
   const snapshot = await buildWorkbenchSnapshot(loadData)
-  const system = buildSystemInstruction(agent, context, actor) + snapshot
+  const toolGuide = [
+    '\n【中台可执行工具】只有当用户明确要求创建/修改中台数据或读取飞书文档时，才输出一个或多个工具标签（格式严格为 <workbench_tool>{"name":"工具名","args":{...}}</workbench_tool>）；若仅询问或汇总已有项目与选题快照，请直接用中文回答，不要输出工具标签。',
+    JSON.stringify(workbenchToolSpecs),
+  ].join('\n')
+  const system = buildSystemInstruction(agent, context, actor) + snapshot + toolGuide
   const transcript = history.slice(-6).flatMap(item => [
     `用户：${item.prompt}`,
     ...(item.reply ? [`助手：${item.reply}`] : []),
   ])
-  const prompt = [...transcript, `用户：${message}`].join('\n\n')
+  let rollingPrompt = [...transcript, `用户：${message}`].join('\n\n')
+  const toolCalls = []
+  const pendingActions = []
+  let dataChanged = false
+  let finalReply = ''
+
   try {
-    const reply = (agent.provider === 'antigravity-cli' || agent.provider === 'gemini-cli')
-      ? await runAntigravityCli({ system, prompt, model: agent.model })
-      : await runCodexCli({ system, prompt, model: agent.model })
-    return { reply, toolCalls: [], dataChanged: false }
+    for (let step = 0; step < 3; step++) {
+      const rawReply = ((agent.provider === 'antigravity-cli' || agent.provider === 'gemini-cli')
+        ? await runAntigravityCli({ system, prompt: rollingPrompt, model: agent.model })
+        : await runCodexCli({ system, prompt: rollingPrompt, model: agent.model })).trim()
+      const matches = [...rawReply.matchAll(/<workbench_tool>\s*([\s\S]*?)\s*<\/workbench_tool>/g)]
+      if (!matches.length) {
+        finalReply = rawReply
+        break
+      }
+      const results = []
+      for (const match of matches) {
+        let parsed = null
+        try { parsed = JSON.parse(match[1]) } catch {}
+        if (!parsed?.name) continue
+        try {
+          const exec = await toolRunner(parsed.name, parsed.args || {}, { proposeOnly: CONFIRM_REQUIRED_TOOLS.has(parsed.name) })
+          if (exec.dataChanged) dataChanged = true
+          if (exec.proposal) pendingActions.push(exec.proposal)
+          toolCalls.push({ name: parsed.name, ok: true, ...(exec.proposal ? { pending: true } : {}) })
+          results.push({ tool: parsed.name, ok: true, result: exec.result })
+        } catch (err) {
+          toolCalls.push({ name: parsed.name, ok: false, error: err.message })
+          results.push({ tool: parsed.name, ok: false, error: err.message })
+        }
+      }
+      if (!results.length) {
+        finalReply = rawReply.replace(/<workbench_tool>[\s\S]*?<\/workbench_tool>/g, '').trim() || rawReply
+        break
+      }
+      rollingPrompt += `\n\n助手工具调用：${matches.map(m => m[1]).join(' ; ')}\n中台工具执行结果：${JSON.stringify(results)}\n请基于以上真实执行结果，用简洁中文向用户汇报最终结果（不要再重复调用已成功或已生成待确认卡片的工具）。`
+    }
+    if (!finalReply) finalReply = pendingActions.length ? '已生成排期修改待确认卡片，请点击下方按钮确认后生效。' : '已完成中台工具调用。'
+    return { reply: finalReply, toolCalls, pendingActions, dataChanged }
   } catch (error) {
-    fail(error.message || '本机 CLI 执行失败，请确认已完成登录', 502)
+    fail(error.message || '本机命令行执行失败，请确认已完成登录', 502)
   }
 }
 
 export async function testAgentConnection(actor, id) {
   const { bucket } = await readUserAgents(actor.id)
   const agent = bucket.items.find(item => item.id === id)
-  if (!agent) fail('找不到该外接 Agent', 404)
-  if (['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(agent.provider)) {
+  if (!agent) fail('找不到该助手配置', 404)
+  if (LOCAL_CLI_PROVIDERS.has(agent.provider)) {
     const status = await checkLocalCli(agent.provider)
     const label = agent.provider === 'codex-cli' ? 'codex' : 'agy (Antigravity)'
-    if (!status.installed) fail(`本机未找到 ${label} CLI，请先安装`, 503)
+    if (!status.installed) fail(`本机未找到 ${label} CLI，请先安装并登录`, 503)
     return { ok: true, detail: `本机 ${label} CLI 已就绪（${status.version}）` }
   }
   if (agent.provider === 'gemini') {
@@ -750,23 +980,26 @@ export async function testAgentConnection(actor, id) {
     headers: agent.apiKey ? { Authorization: 'Bearer ' + agent.apiKey } : {},
     signal: AbortSignal.timeout(12000),
   }).catch(() => null)
-  if (!response) fail('无法访问该云端 Agent 地址', 502)
+  if (!response) fail('无法访问该云端助手地址', 502)
   return { ok: true, detail: `端点可达（HTTP ${response.status}）` }
 }
 
 export async function chatWithAgent({ actor, input, origin, loadData, mutateData, saveReviewComments }) {
   const message = clean(input.message, 4000)
-  if (!message) fail('请输入要交给 Agent 处理的内容')
-  const [{ bucket }, { items: history }] = await Promise.all([
+  if (!message) fail('请输入要交给 AI 助手处理的内容')
+  const [{ bucket }, { items: allRuns }] = await Promise.all([
     readUserAgents(actor.id),
     readUserRuns(actor.id),
   ])
   const agent = bucket.items.find(item => item.id === (input.agentId || bucket.defaultId)) || bucket.items[0]
-  if (!agent) fail('请先配置一个外接 Agent')
-  const toolRunner = (name, args) => executeWorkbenchTool(name, args, { actor, loadData, mutateData, saveReviewComments })
+  if (!agent) fail('请先配置一个 AI 助手')
+  const scope = agentScopeFor(agent.provider)
+  // 本机与云端聊天历史严格隔离：切换云端助手时绝不携带此前的本机对话记录
+  const history = allRuns.filter(item => normalizeRunScope(item) === scope)
+  const toolRunner = (name, args, opts = {}) => executeWorkbenchTool(name, args, { actor, loadData, mutateData, saveReviewComments, ...opts })
   let outcome
-  if (['codex-cli', 'antigravity-cli', 'gemini-cli'].includes(agent.provider)) {
-    outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor, loadData })
+  if (LOCAL_CLI_PROVIDERS.has(agent.provider)) {
+    outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor, loadData, toolRunner })
   } else if (agent.provider === 'gemini') {
     outcome = await runGeminiAgent({ agent, message, history, context: input.context, actor, toolRunner })
   } else if (agent.provider === 'openai') {
@@ -779,16 +1012,18 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
     agentId: agent.id,
     agentName: agent.name,
     provider: agent.provider,
+    scope,
     prompt: message,
     contextSummary: clean(input.context?.summary, 200),
     reply: outcome.reply,
     toolCalls: outcome.toolCalls,
+    ...(outcome.pendingActions?.length ? { pendingActions: outcome.pendingActions } : {}),
     dataChanged: outcome.dataChanged,
     createdAt: new Date().toISOString(),
   }
   const saveRun = queue.then(async () => {
     const { data, etag } = await readUserRuns(actor.id, true)
-    data.users[actor.id] = [...(data.users[actor.id] || []), record].slice(-60)
+    data.users[actor.id] = [...(data.users[actor.id] || []), record].slice(-80)
     await writeJson(runsPath, data, etag)
   })
   queue = saveRun.catch(() => {})
@@ -800,11 +1035,16 @@ export async function recordLocalAgentRun(actor, input) {
   const prompt = clean(input?.prompt, 4000)
   const reply = clean(input?.reply, 12000)
   if (!prompt || !reply) fail('缺少对话内容')
+  const provider = clean(input.provider, 30) || 'codex-cli'
+  const pendingActions = Array.isArray(input.pendingActions)
+    ? input.pendingActions.slice(0, 8).filter(a => a && a.id && CONFIRM_REQUIRED_TOOLS.has(a.tool))
+    : []
   const record = {
     id: randomUUID(),
     agentId: clean(input.agentId, 72) || 'local-cli',
     agentName: clean(input.agentName, 60) || '本机 CLI',
-    provider: clean(input.provider, 30) || 'codex-cli',
+    provider,
+    scope: agentScopeFor(provider),
     prompt,
     contextSummary: clean(input.contextSummary, 200),
     reply,
@@ -812,16 +1052,18 @@ export async function recordLocalAgentRun(actor, input) {
       ? input.toolCalls.slice(0, 12).map(c => ({
           name: clean(c?.name, 60),
           ok: Boolean(c?.ok),
+          ...(c?.pending ? { pending: true } : {}),
           ...(c?.error ? { error: clean(c.error, 200) } : {}),
         })).filter(c => c.name)
       : [],
+    ...(pendingActions.length ? { pendingActions } : {}),
     dataChanged: Boolean(input.dataChanged),
     createdAt: new Date().toISOString(),
   }
   const saveRun = queue.then(async () => {
     const { data, etag, items } = await readUserRuns(actor.id, true)
     items.push(record)
-    data.users[actor.id] = items.slice(-60)
+    data.users[actor.id] = items.slice(-80)
     await writeJson(runsPath, data, etag)
   })
   queue = saveRun.catch(() => {})

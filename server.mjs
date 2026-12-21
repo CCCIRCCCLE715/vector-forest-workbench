@@ -26,7 +26,7 @@ import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, r
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import { importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
 import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
-import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
+import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
 import { decideReviewProposal, issueReviewTaskToken, listReviewProposals, proposeScopedComment, readScopedReview, verifyReviewTaskToken } from './orca-review.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
@@ -38,7 +38,7 @@ import {
   acceptSkillPackage, deleteSkill, readSkills, saveSkill, sendSkillPackage,
 } from './skills.mjs'
 import {
-  chatWithAgent, clearAgentRuns, deleteAgentConfig, executeWorkbenchTool,
+  chatWithAgent, clearAgentRuns, decideAgentAction, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
   testAgentConnection, workbenchToolSpecs,
 } from './agents.mjs'
@@ -446,7 +446,10 @@ export async function api(request, response) {
       actor = scoped?.actor || await currentAccount(request)
       activityAction = 'agent.tool'
       activityTarget = typeof body.input.name === 'string' ? body.input.name : ''
-      return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, { actor, loadData, mutateData, saveReviewComments }))
+      return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, {
+        actor, loadData, mutateData, saveReviewComments,
+        proposeOnly: Boolean(body.input.proposeOnly),
+      }))
     }
     actor = await currentAccount(request)
     activityAction = body.action
@@ -454,7 +457,7 @@ export async function api(request, response) {
     if (body.action === 'agent.save') return await success(await saveAgentConfig(actor, body.input))
     if (body.action === 'agent.delete') return await success(await deleteAgentConfig(actor, body.input.id))
     if (body.action === 'agent.setDefault') return await success(await setDefaultAgent(actor, body.input.id))
-    if (body.action === 'agent.clear') return await success(await clearAgentRuns(actor))
+    if (body.action === 'agent.clear') return await success(await clearAgentRuns(actor, body.input))
     if (body.action === 'agent.test') return await success(await testAgentConnection(actor, body.input.id))
     if (body.action === 'agent.chat') {
       const origin = process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
@@ -464,6 +467,9 @@ export async function api(request, response) {
       if (body.input.actorId && body.input.actorId !== actor.id) fail('登录账号已变更', 409)
       return await success(await recordLocalAgentRun(actor, body.input))
     }
+    if (body.action === 'agent.decideAction') {
+      return await success(await decideAgentAction({ actor, input: body.input, loadData, mutateData, saveReviewComments }))
+    }
     if (body.action === 'account.signOut') {
       await signOutAccount(request, response)
       return await success({ ok: true })
@@ -471,9 +477,47 @@ export async function api(request, response) {
     if (body.action === 'account.createInvite') {
       return await success(await createInviteCode(actor, body.input))
     }
+    if (body.action === 'account.revokeInvite') {
+      activityTarget = body.input.code || body.input.inviteId || ''
+      return await success(await revokeInviteCode(actor, body.input))
+    }
+    if (body.action === 'account.updateProfile') {
+      const updated = await updateAccountProfile(actor, body.input)
+      if (updated.nameChanged) {
+        const syncName = writes.then(async () => {
+          const { data, etag } = await loadData(true)
+          const targetMember = data.members.find(m => m.id === actor.id)
+          if (targetMember && targetMember.name !== updated.user.name) {
+            targetMember.name = updated.user.name
+            data.revision++
+            await persist(data, etag)
+          }
+        })
+        writes = syncName.catch(() => {})
+        await syncName
+      }
+      actor = updated.user
+      activityTarget = updated.user.name
+      return await success({ user: updated.user })
+    }
     if (body.action === 'account.setAccess') {
       activityTarget = body.input.email || body.input.accountId || ''
-      return await success(await setMemberAccess(actor, body.input))
+      const updated = await setMemberAccess(actor, body.input)
+      if (typeof body.input.disabled === 'boolean' && updated.member?.id) {
+        const syncAccess = writes.then(async () => {
+          const { data, etag } = await loadData(true)
+          const targetMember = data.members.find(m => m.id === updated.member.id)
+          if (targetMember) {
+            if (updated.member.disabled) targetMember.disabled = true
+            else delete targetMember.disabled
+            data.revision++
+            await persist(data, etag)
+          }
+        })
+        writes = syncAccess.catch(() => {})
+        await syncAccess
+      }
+      return await success(updated)
     }
     if (body.action === 'orca.issueReviewToken') {
       const { data } = await loadData()

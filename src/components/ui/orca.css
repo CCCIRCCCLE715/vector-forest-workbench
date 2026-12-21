@@ -1,95 +1,120 @@
-/* Orca 1.4.315 · 默认配色。宿主可用同名变量覆盖。 */
+/* 向量森林工作台 · 统一基础变量与通用控件对齐（14px 正文 + 36px 标准控件） */
 :root {
-  color-scheme: light;
-  --background: #fff;
-  --foreground: #0a0a0a;
-  --card: #fff;
-  --card-foreground: #0a0a0a;
-  --popover: #fff;
-  --popover-foreground: #0a0a0a;
-  --primary: #171717;
-  --primary-foreground: #fafafa;
-  --secondary: #f5f5f5;
-  --secondary-foreground: #171717;
-  --muted: #f5f5f5;
-  --muted-foreground: #696969;
-  --accent: #f5f5f5;
-  --accent-foreground: #171717;
-  --border: #e5e5e5;
-  --input: #e5e5e5;
-  --ring: #a1a1a1;
-  --sidebar: #fafafa;
-  --sidebar-foreground: #0a0a0a;
-  --sidebar-accent: #f5f5f5;
-  --sidebar-accent-foreground: #171717;
-  --sidebar-border: #e5e5e5;
-  --vf-success: #18734b;
-  --vf-warning: #925300;
-  --vf-danger: #b42318;
-  --destructive: #b42318;
-}
-:root.dark, :root[data-vf-theme="dark"] {
-  color-scheme: dark;
-  --background: #0a0a0a;
-  --foreground: #f0f0f0;
-  --card: #171717;
-  --card-foreground: #f0f0f0;
-  --popover: #171717;
-  --popover-foreground: #f0f0f0;
-  --primary: #e5e5e5;
-  --primary-foreground: #171717;
-  --secondary: #262626;
-  --secondary-foreground: #f0f0f0;
-  --muted: #262626;
-  --muted-foreground: #acacac;
-  --accent: #404040;
-  --accent-foreground: #f0f0f0;
-  --border: #ffffff12;
-  --input: #ffffff26;
-  --ring: #737373;
-  --sidebar: #171717;
-  --sidebar-foreground: #f0f0f0;
-  --sidebar-accent: #262626;
-  --sidebar-accent-foreground: #f0f0f0;
-  --sidebar-border: #ffffff12;
-  --vf-success: #66d5a2;
-  --vf-warning: #f6bd60;
-  --vf-danger: #ff918b;
-  --destructive: #ba342b;
-}
-:root {
-  --vf-font: Geist, -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  --vf-font: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft Yahei", system-ui, sans-serif;
   --vf-mono: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  --vf-xs: 11px; --vf-sm: 12px; --vf-body: 13px; --vf-title: 15px; --vf-heading: 18px;
-  --vf-1: 4px; --vf-2: 8px; --vf-3: 12px; --vf-4: 16px; --vf-6: 24px; --vf-8: 32px;
-  --vf-control-sm: 24px; --vf-control: 30px; --vf-control-lg: 36px; --vf-bar: 44px;
-  --vf-radius-sm: 4px; --vf-radius: 6px; --vf-radius-lg: 8px; --vf-radius-dialog: 12px;
-  --vf-fast: 100ms; --vf-normal: 160ms;
-  --vf-popover-shadow: 0 1px 3px #0001, 0 8px 28px #00000012;
-  --vf-selected: color-mix(in srgb,var(--sidebar-foreground) 9%,var(--sidebar));
+  --vf-xs: 11px;
+  --vf-sm: 12px;
+  --vf-body: 14px;
+  --vf-title: 16px;
+  --vf-heading: 18px;
+  --vf-1: 4px;
+  --vf-2: 8px;
+  --vf-3: 12px;
+  --vf-4: 16px;
+  --vf-6: 24px;
+  --vf-8: 32px;
+  --vf-control-xs: 26px;
+  --vf-control-sm: 32px;
+  --vf-control: 36px;
+  --vf-control-lg: 40px;
+  --vf-bar: 60px;
+  --vf-radius-sm: 5px;
+  --vf-radius: 7px;
+  --vf-radius-lg: 10px;
+  --vf-radius-dialog: 13px;
+  --vf-icon-stroke: 1.75;
+  --vf-fast: 120ms;
+  --vf-normal: 180ms;
+  --vf-popover-shadow: 0 2px 6px rgb(0 0 0 / 0.06), 0 12px 32px rgb(0 0 0 / 0.14);
+  --vf-selected: var(--selected, color-mix(in srgb, var(--sidebar-foreground) 9%, var(--sidebar)));
 }
+
+/* 全站线性图标统一视觉粗细，解决不同控件旁图标粗细不一 */
+.lucide {
+  stroke-width: var(--vf-icon-stroke, 1.75);
+}
+
 [data-slot="button"] {
-  --h:var(--vf-control);
-  min-height:var(--h); height:var(--h); padding:0 10px; gap:6px;
-  border-radius:var(--vf-radius); font:500 var(--vf-body)/1.25 var(--vf-font);
-  box-shadow:none; cursor:pointer; transition:background-color var(--vf-fast),color var(--vf-fast);
+  --h: var(--vf-control);
+  min-height: var(--h);
+  height: var(--h);
+  padding: 0 13px;
+  gap: 6px;
+  border-radius: var(--vf-radius);
+  font: 500 13.5px/1.25 var(--vf-font);
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color var(--vf-fast), color var(--vf-fast), border-color var(--vf-fast), transform 140ms ease-out;
 }
-[data-slot="button"]:disabled {opacity:.48;cursor:not-allowed}
-[data-slot="button"]:is([data-size=xs],[data-size=icon-xs]) {--h:var(--vf-control-sm);padding-inline:7px;font-size:12px}
-[data-slot="button"]:is([data-size=sm],[data-size=icon-sm]) {--h:28px;font-size:12px}
-[data-slot="button"]:is([data-size=lg],[data-size=icon-lg]) {--h:var(--vf-control-lg);padding-inline:14px}
-[data-slot="button"][data-size^=icon] {width:var(--h);padding:0}
-[data-slot="button"] svg {width:15px;height:15px;stroke-width:1.75}
-[data-slot=badge] {font:500 11px/18px var(--vf-font);border-radius:5px;padding:0 6px}
-[data-slot=card] {border-radius:var(--vf-radius-lg);box-shadow:none}
-/* Business panels define spacing per layout, including narrow screens. */
-[data-slot=card]:not(:where(.panel)) {padding:var(--vf-4);gap:var(--vf-3)}
-[data-slot=button]:focus-visible {outline:2px solid var(--ring);outline-offset:2px}
-@media(prefers-reduced-motion:reduce){[data-slot=button]{transition:none;transform:none}}
-[data-slot=button][data-variant=default]{color:var(--primary-foreground)}
-[data-slot=button][data-variant=destructive]{color:#fff}
-[data-slot=button][data-variant=secondary]{color:var(--secondary-foreground)}
-[data-slot=button][data-variant=link]{color:var(--primary)}
-[data-slot=button][data-variant=outline]{border-color:var(--input)}
-[data-slot=card]{border-color:var(--border)}
-[data-slot=badge]{border-radius:var(--vf-radius-sm)}
+[data-slot="button"]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+[data-slot="button"]:is([data-size="xs"], [data-size="icon-xs"]) {
+  --h: var(--vf-control-xs);
+  padding-inline: 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+[data-slot="button"]:is([data-size="sm"], [data-size="icon-sm"]) {
+  --h: var(--vf-control-sm);
+  padding-inline: 11px;
+  font-size: 12.5px;
+}
+[data-slot="button"]:is([data-size="lg"], [data-size="icon-lg"]) {
+  --h: var(--vf-control-lg);
+  padding-inline: 16px;
+  font-size: 14px;
+}
+[data-slot="button"][data-size^="icon"] {
+  width: var(--h);
+  padding: 0;
+}
+[data-slot="button"] svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: var(--vf-icon-stroke, 1.75);
+}
+[data-slot="button"]:is([data-size="xs"], [data-size="icon-xs"]) svg {
+  width: 13px;
+  height: 13px;
+}
+[data-slot="badge"] {
+  font: 540 11.5px/19px var(--vf-font);
+  border-radius: var(--vf-radius-sm);
+  padding: 0 7px;
+}
+[data-slot="card"] {
+  border-radius: var(--vf-radius-lg);
+  border-color: var(--border);
+  box-shadow: none;
+}
+[data-slot="card"]:not(:where(.panel)) {
+  padding: var(--vf-4);
+  gap: var(--vf-3);
+}
+[data-slot="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="button"] {
+    transition: none;
+    transform: none;
+  }
+}
+[data-slot="button"][data-variant="default"] {
+  color: var(--primary-foreground);
+}
+[data-slot="button"][data-variant="destructive"] {
+  color: #ffffff;
+}
+[data-slot="button"][data-variant="secondary"] {
+  color: var(--secondary-foreground);
+}
+[data-slot="button"][data-variant="link"] {
+  color: var(--primary);
+}
+[data-slot="button"][data-variant="outline"] {
+  border-color: var(--border);
+}
