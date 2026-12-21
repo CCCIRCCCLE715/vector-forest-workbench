@@ -4,8 +4,10 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  saveCodexCover, cleanupExpiredCoverHistory, finalizeCover,
-  listCoverHistory, normalizeDocKey, sendCoverFace, sendCoverImage,
+  adaptHorizontalCovers, cleanupExpiredCoverHistory, finalizeCover, generateCover,
+  getCoverCapabilities, listCoverHistory, normalizeDocKey, prepareCoverPrompt,
+  saveCodexCover, saveLayoutCover, sendCoverFace, sendCoverImage,
+  switchHorizontalVariant, verifyProjectCoverArtifact,
 } from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import {
@@ -16,7 +18,10 @@ import {
 } from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
-import { assistProjectStep, generateVideoPackaging, readProjectDocument } from './content-sources.mjs'
+import {
+  assistProjectStep, coverScriptLimit, generateCoverCreative, generateVideoPackaging,
+  parseCoverCreativeReply, parseVideoPackagingReply, readProjectDocument,
+} from './content-sources.mjs'
 import { acknowledgeStudioUpstream, composeStudioAssistPrompt, findStudioProject, saveStudioCover, saveStudioStep, studioSources, toggleStudioStepSkip } from './studio.mjs'
 import { finishLocalPlan, planForChange, readPlans, runPlan } from './project-plans.mjs'
 import { importWriting, syncWriting, writePrompt } from './studio-writing.mjs'
@@ -472,11 +477,19 @@ export async function api(request, response) {
         if (!item) fail('找不到这条选题', 404)
         return await sendTopicThumb(item, response)
       }
-      if (query.has('coverHistory')) {
-        const docKey = query.get('docKey') || normalizeDocKey(query.get('docUrl') || '', query.get('projectId') || '')
-        return json(response, 200, { docKey, items: await listCoverHistory(docKey) })
+      if (query.has('coverCapabilities')) {
+        return json(response, 200, await getCoverCapabilities())
       }
-      if (query.has('coverFace')) return await sendCoverFace(response, request.method)
+      if (query.has('coverHistory')) {
+        const all = query.get('all') === '1'
+        const rawPid = query.get('projectId') || ''
+        const docKey = query.get('docKey') || normalizeDocKey(query.get('docUrl') || '', rawPid, actor.id)
+        return json(response, 200, { docKey, items: await listCoverHistory(docKey, { projectId: rawPid, all }) })
+      }
+      if (query.has('coverFace')) {
+        const facePreset = query.get('facePreset') || (query.get('coverFace') !== '1' ? query.get('coverFace') : '') || 'portrait'
+        return await sendCoverFace(response, request.method, facePreset)
+      }
       if (query.has('coverImage')) return await sendCoverImage(response,query.get('coverImage'),request.method)
       if (query.has('analytics')) {
         return json(response,200,await readSnapshot())
@@ -553,10 +566,21 @@ export async function api(request, response) {
     if (request.method !== 'POST') return json(response, 405, { error: '请求方式不支持' })
     if (query.has('cover')) {
       actor = await currentAccount(request)
-      if (query.get('cover') !== 'codex') fail('请更新至 Mac 工作台 0.4.7 或以上并刷新，使用本机 Codex 生图', 409)
-      const input = await bodyJson(request, 17*1024*1024)
-      activityAction = input.ratio === '3:4' ? 'cover.generate' : 'cover.adaptHorizontal'
-      return await success(await saveCodexCover(input, actor))
+      const coverOp = query.get('cover')
+      const input = await bodyJson(request, 17 * 1024 * 1024)
+      if (coverOp === 'codex') {
+        activityAction = input.ratio === '3:4' ? 'cover.generate' : 'cover.adaptHorizontal'
+        return await success(await saveCodexCover(input, actor))
+      }
+      if (coverOp === 'layout') {
+        activityAction = 'cover.generate'
+        return await success(await saveLayoutCover(input, actor))
+      }
+      if (coverOp === 'generate') {
+        activityAction = 'cover.generate'
+        return await success(await generateCover(input, actor.id, actor))
+      }
+      fail('不支持的封面保存类型', 400)
     }
     if (query.has('opsExpense')) {
       actor = await currentAccount(request)
@@ -1122,14 +1146,35 @@ export async function api(request, response) {
       const topics = body.input.key === 'outline' ? studioTopics(project, (await readTopics()).items) : []
       return await success(await writePrompt(project, data.stages.filter(s => s.projectId === project.id), body.input, topics))
     }
-    if (body.action === 'content.read' || body.action === 'content.assist' || body.action === 'content.package') {
+    if (body.action === 'content.read' || body.action === 'content.assist' || body.action === 'content.package' || body.action === 'content.creative') {
       const { input } = body
       if (body.action === 'content.package') {
-        return await success(await generateVideoPackaging({ script: input.script, actorId: actor.id }))
+        if (typeof input.rawReply === 'string') {
+          return await success(parseVideoPackagingReply(input.rawReply, input.provider || '本机 CLI'))
+        }
+        return await success(await generateVideoPackaging({ script: input.script, actorId: actor.id, promptOnly: Boolean(input.promptOnly) }))
+      }
+      if (body.action === 'content.creative') {
+        if (typeof input.rawReply === 'string') {
+          return await success(parseCoverCreativeReply(input.rawReply, input.script || '', input.provider || '本机 CLI'))
+        }
+        return await success(await generateCoverCreative({
+          script: input.script,
+          style: input.style,
+          coverTitle: input.coverTitle,
+          subtitle: input.subtitle,
+          actorId: actor.id,
+          promptOnly: Boolean(input.promptOnly),
+        }))
       }
       const data = input.projectId || body.action === 'content.assist' ? (await loadData()).data : null
       const project = data && findStudioProject(data, input.projectId)
-      if (body.action === 'content.read') return await success(await readProjectDocument(input.url || project?.link))
+      if (body.action === 'content.read') {
+        if (input.extractScript) {
+          return await success(await readProjectDocument(input.url || project?.link, coverScriptLimit, { extractScript: true }))
+        }
+        return await success(await readProjectDocument(input.url || project?.link))
+      }
       const sources = studioSources(project, input.key, input.text)
       if (input.key === 'retrospective') {
         const metrics = studioMetrics(data, project, await readSnapshot())
@@ -1144,12 +1189,21 @@ export async function api(request, response) {
         : await finishLocalPlan(project, body.input, actor.id)
       return json(response, 200, result)
     }
+    if (body.action === 'cover.prepare') {
+      return json(response, 200, await prepareCoverPrompt(body.input, actor.id))
+    }
+    if (body.action === 'cover.generate') {
+      return await success(await generateCover(body.input, actor.id, actor))
+    }
     if (body.action === 'cover.finalize') {
       const items = await finalizeCover(body.input)
       return await success({ items })
     }
     if (body.action === 'cover.adaptHorizontal') {
-      fail('请更新至 Mac 工作台 0.4.7 或以上并刷新，使用本机 Codex 生图', 409)
+      return await success(await adaptHorizontalCovers(body.input, actor.id))
+    }
+    if (body.action === 'cover.switchVariant') {
+      return await success({ item: await switchHorizontalVariant(body.input) })
     }
     if (body.action === 'video.begin') {
       const result = await beginVideo((await loadData()).data, body.input, actor)
@@ -1221,6 +1275,9 @@ export async function api(request, response) {
         (!project || (project.link || '') !== string(body.input.link, 3000) || (project.note || '') !== string(body.input.note, 6000))
       if (body.action === 'workflow.step' && body.input.files) {
         body.input.files = await checkedFiles(findStudioProject(data, body.id), body.input.key, body.input.files, actor)
+      }
+      if (body.action === 'workflow.cover' && body.input.coverImageUrl) {
+        await verifyProjectCoverArtifact(body.id, body.input.coverImageUrl)
       }
       let source
       if (body.action === 'workflow.work') source = await readSnapshot()

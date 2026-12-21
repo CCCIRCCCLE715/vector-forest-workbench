@@ -82,14 +82,21 @@ export async function ossGet(key, { range = '', signal } = {}) {
 export async function ossDelete(keys) {
   const cfg = ossConfig()
   if (!cfg) return
-  const list = Array.isArray(keys) ? keys : [keys]
-  await Promise.all(list.filter(Boolean).map(async key => {
-    const date = new Date().toUTCString()
-    const auth = signOss({ method: 'DELETE', bucket: cfg.bucket, key, date, ...cfg })
-    await fetch(ossUrl(cfg, key), {
-      method: 'DELETE',
-      headers: { Date: date, Authorization: auth },
-      signal: AbortSignal.timeout(15000),
-    }).catch(() => {})
+  const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean)
+  const failed = []
+  await Promise.all(list.map(async key => {
+    try {
+      const date = new Date().toUTCString()
+      const auth = signOss({ method: 'DELETE', bucket: cfg.bucket, key, date, ...cfg })
+      const res = await fetch(ossUrl(cfg, key), {
+        method: 'DELETE',
+        headers: { Date: date, Authorization: auth },
+        signal: AbortSignal.timeout(15000),
+      })
+      if (!res.ok && res.status !== 404) failed.push(`${key}(HTTP ${res.status})`)
+    } catch (err) {
+      failed.push(`${key}(${err?.message || 'network'})`)
+    }
   }))
+  if (failed.length) throw new Error(`OSS 删除失败：${failed.join(', ')}`)
 }
