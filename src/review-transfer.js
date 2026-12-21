@@ -77,10 +77,15 @@ async function sendFile(job, signal, progress, status) {
   const target = await request(signal, { action:'video.begin', input:{ ...descriptor, resumable:true, checkpoint } })
   if (!target.local) {
     const { put } = await import('@vercel/blob/client')
-    await put(target.pathname,file,{
-      access:'private', token:target.token, contentType:target.type, multipart:file.size > 8*1024*1024,
-      abortSignal:signal, onUploadProgress:({percentage})=>progress(Math.round(percentage)),
-    })
+    try {
+      await put(target.pathname, file, {
+        access: 'private', token: target.token, contentType: target.type, multipart: file.size > 8 * 1024 * 1024,
+        abortSignal: signal, onUploadProgress: ({ percentage }) => progress(Math.round(percentage)),
+      })
+    } catch (error) {
+      if (signal.aborted || error?.status === 401 || error?.status === 403) throw error
+      throw disconnected()
+    }
     descriptor.videoId = target.id
     return
   }

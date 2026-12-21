@@ -1,6 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { lookupVideo, readComments } from './review.mjs'
+import { unlink } from 'node:fs/promises'
+import { join } from 'node:path'
+import { del } from '@vercel/blob'
+import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { lookupVideo, readComments, videoVersion } from './review.mjs'
 import { onSessionRevoked, verifyActiveSession } from './accounts.mjs'
 
 const tokensPath = storagePrefix + 'orca-tokens.json'
@@ -10,10 +13,20 @@ const emptyProposals = () => ({ revision: 0, items: [] })
 const defaultTtlMinutes = 15
 
 let tokenWrites = Promise.resolve()
-let proposalWrites = Promise.resolve()
+const proposalQueues = new Map()
 
 const digest = value => createHash('sha256').update(value).digest('hex')
 const clean = (value, max = 4000) => typeof value === 'string' ? value.trim().slice(0, max) : ''
+
+function serializeProposalOp(videoId, task) {
+  const prev = proposalQueues.get(videoId) || Promise.resolve()
+  const next = prev.then(task)
+  const settled = next.catch(() => {}).finally(() => {
+    if (proposalQueues.get(videoId) === settled) proposalQueues.delete(videoId)
+  })
+  proposalQueues.set(videoId, settled)
+  return next
+}
 
 function deterministicCommentId(proposalId) {
   const hex = digest('vf-proposal:' + proposalId).slice(0, 32)
@@ -55,9 +68,7 @@ function runProposalWrite(videoId, operation) {
     return result
   }
   if (cloud) return update()
-  const next = proposalWrites.then(update)
-  proposalWrites = next.catch(() => {})
-  return next
+  return serializeProposalOp(videoId, update)
 }
 
 onSessionRevoked(({ accountId, sessionTokenHash }) => {
@@ -71,24 +82,38 @@ onSessionRevoked(({ accountId, sessionTokenHash }) => {
   }).catch(() => {})
 })
 
+export async function removeVideoProposalsAndTokens(videoId) {
+  if (!videoId) return
+  const path = proposalPath(videoId)
+  if (cloud) {
+    await del([path]).catch(() => {})
+  } else {
+    await unlink(join(directory, path)).catch(() => {})
+  }
+  await runTokenWrite(store => {
+    store.items = (store.items || []).filter(item => item.videoId !== videoId)
+  }).catch(() => {})
+}
+
 export async function issueReviewTaskToken({ data, actor, sessionTokenHash, input, origin }) {
   const stageId = clean(input?.stageId, 80)
   const videoId = clean(input?.videoId, 80)
   const { stage, video } = lookupVideo(data, stageId, videoId)
   const project = data.projects.find(item => item.id === stage.projectId)
   if (!project) fail('找不到这版视频所属的项目', 404)
-  const version = (stage.videos || []).findIndex(item => item.id === video.id) + 1
+  const version = videoVersion(stage, video)
   const ttlMinutes = Math.min(60, Math.max(1, Number(input?.ttlMinutes) || defaultTtlMinutes))
   const now = Date.now()
   const issuedAt = new Date(now).toISOString()
   const expiresAt = new Date(now + ttlMinutes * 60 * 1000).toISOString()
   const rawToken = 'vft_' + randomBytes(24).toString('base64url')
   const tokenHash = digest(rawToken)
+  const tokenId = randomUUID()
   const permissions = ['review:read', 'review:propose']
 
   await runTokenWrite(store => {
     store.items.push({
-      id: randomUUID(),
+      id: tokenId,
       tokenHash,
       actorId: actor.id,
       actorName: actor.name,
@@ -107,6 +132,7 @@ export async function issueReviewTaskToken({ data, actor, sessionTokenHash, inpu
   return {
     bundle: {
       kind: 'vf-orca-review-task',
+      tokenId,
       workbenchUrl: origin.replace(/\/$/, ''),
       taskToken: rawToken,
       issuedAt,
@@ -120,6 +146,25 @@ export async function issueReviewTaskToken({ data, actor, sessionTokenHash, inpu
   }
 }
 
+export async function revokeReviewTaskToken({ actor, input }) {
+  const tokenId = clean(input?.tokenId, 80)
+  const rawToken = clean(input?.taskToken, 160)
+  const videoId = clean(input?.videoId, 80)
+  const tokenHash = rawToken ? digest(rawToken) : ''
+  let revoked = 0
+  await runTokenWrite(store => {
+    const before = store.items.length
+    store.items = store.items.filter(item => {
+      if (tokenId && item.id === tokenId) return false
+      if (tokenHash && item.tokenHash === tokenHash) return false
+      if (!tokenId && !tokenHash && videoId && item.videoId === videoId && item.actorId === actor?.id) return false
+      return true
+    })
+    revoked = before - store.items.length
+  })
+  return { ok: true, revoked }
+}
+
 export async function verifyReviewTaskToken(request) {
   const auth = request.headers.authorization || ''
   if (!auth.startsWith('Bearer ')) fail('缺少审片任务凭证', 401)
@@ -130,7 +175,7 @@ export async function verifyReviewTaskToken(request) {
   const entry = (data.items || []).find(item => item.tokenHash === tokenHash && !item.revokedAt)
   if (!entry) throw Object.assign(new Error('审片任务凭证无效或已失效，请在工作台审片页重新发起'), { status: 401, code: 'TASK_TOKEN_INVALID' })
   if (Date.parse(entry.expiresAt) <= Date.now()) {
-    throw Object.assign(new Error('审片任务凭证已过期，请在工作台审片页重新点击「交给 ORCA 助手」'), { status: 401, code: 'TASK_TOKEN_EXPIRED' })
+    throw Object.assign(new Error('审片任务凭证已过期，请在工作台审片页重新点击「交给助手」'), { status: 401, code: 'TASK_TOKEN_EXPIRED' })
   }
   const actor = await verifyActiveSession(entry.actorId, entry.sessionTokenHash)
   return { ...entry, actor }
@@ -171,6 +216,7 @@ export function annotateCommentConflicts(items, windowSeconds = 3) {
       ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
       conflict: conflictWith.length > 0,
       conflictWith,
+      ...(conflictWith.length > 0 ? { nearbyNote: '相近时间点存在多条不同意见，请结合画面确认互补或取舍' } : {}),
     }
   })
 }
@@ -180,7 +226,7 @@ export async function readScopedReview({ data, tokenEntry, input = {} }) {
   const { stage, video } = lookupVideo(data, tokenEntry.stageId, tokenEntry.videoId)
   const project = data.projects.find(item => item.id === stage.projectId)
   if (!project || project.id !== tokenEntry.projectId) fail('当前绑定项目不存在或已归档', 404)
-  const version = (stage.videos || []).findIndex(item => item.id === video.id) + 1
+  const version = videoVersion(stage, video)
   const comments = await readComments(data, stage.id, video.id)
   const allItems = comments.items || []
   const openRaw = allItems.filter(item => !item.resolved)
@@ -192,7 +238,13 @@ export async function readScopedReview({ data, tokenEntry, input = {} }) {
   return {
     project: { id: project.id, name: project.name, month: project.month, status: project.status, ownerName },
     stage: { id: stage.id, kind: stage.kind, name: stage.name || stage.kind, status: stage.status },
-    video: { id: video.id, name: video.name, version, reviewStatus: video.review?.status || 'unsubmitted' },
+    video: {
+      id: video.id,
+      name: video.name,
+      version,
+      ...(Number.isFinite(video.duration) && video.duration > 0 ? { duration: video.duration } : {}),
+      reviewStatus: video.review?.status || 'unsubmitted',
+    },
     actor: tokenEntry.actor,
     permissions: tokenEntry.permissions,
     expiresAt: tokenEntry.expiresAt,
@@ -207,18 +259,21 @@ function normalizeCommentText(text) {
   return String(text || '').replace(/\s+/g, ' ').trim()
 }
 
-export async function proposeScopedComment({ data, tokenEntry, input = {}, origin = '' }) {
-  assertTokenScope(tokenEntry, input, 'review:propose')
-  const { stage, video } = lookupVideo(data, tokenEntry.stageId, tokenEntry.videoId)
-  const project = data.projects.find(item => item.id === stage.projectId)
-  if (!project || project.id !== tokenEntry.projectId) fail('当前绑定项目不存在或已归档', 404)
+function validateProposalTime(rawTime, video, explicitMaxDuration) {
+  const numeric = Number(rawTime)
+  if (!Number.isFinite(numeric) || numeric < 0 || numeric > 86400) fail('批注时间点无效')
+  const maxDuration = Number(explicitMaxDuration) > 0 ? Number(explicitMaxDuration) : (Number(video?.duration) > 0 ? Number(video.duration) : 0)
+  if (maxDuration > 0 && numeric > Math.ceil(maxDuration * 100) / 100 + 0.25) {
+    fail(`批注时间点（${formatTimecode(numeric)}）超出视频总时长（${formatTimecode(maxDuration)}）`)
+  }
+  return Math.round(numeric * 100) / 100
+}
 
+async function createCommentProposal({ data, stage, video, project, actor, proposedByLabel, input = {}, origin = '' }) {
   const text = normalizeCommentText(input.text)
   if (!text || text.length > 4000) fail('请填写 4000 字以内的补充意见')
-  const rawTime = Number(input.time)
-  if (!Number.isFinite(rawTime) || rawTime < 0 || rawTime > 86400) fail('批注时间点无效')
-  const time = Math.round(rawTime * 100) / 100
-  const clientRequestId = clean(input.clientRequestId, 120) || digest(`${tokenEntry.actor.id}:${video.id}:${time}:${text}`).slice(0, 32)
+  const time = validateProposalTime(input.time, video, input.duration)
+  const clientRequestId = clean(input.clientRequestId, 120) || digest(`${actor.id}:${video.id}:${time}:${text}`).slice(0, 32)
 
   const comments = await readComments(data, stage.id, video.id)
   const alreadyInComments = (comments.items || []).some(item =>
@@ -228,14 +283,14 @@ export async function proposeScopedComment({ data, tokenEntry, input = {}, origi
     fail('当前视频版本中已存在相同时间点与内容的批注，整理已有意见不会重复提交', 409)
   }
 
-  const version = (stage.videos || []).findIndex(item => item.id === video.id) + 1
+  const version = videoVersion(stage, video)
   const baseRevision = Number.isInteger(input.baseRevision) ? input.baseRevision : (comments.revision || 0)
-  const confirmUrl = `${origin.replace(/\/$/, '')}/#review/${stage.id}/${video.id}`
+  const confirmUrl = origin ? `${origin.replace(/\/$/, '')}/#review/${stage.id}/${video.id}` : `#review/${stage.id}/${video.id}`
 
   return runProposalWrite(video.id, async store => {
     const existing = store.items.find(item => item.clientRequestId === clientRequestId && item.status !== 'cancelled')
     if (existing) {
-      return { ok: true, duplicate: true, proposal: existing, confirmUrl }
+      return { ok: true, duplicate: true, proposal: existing, confirmUrl, pendingItems: store.items.filter(i => i.status === 'pending') }
     }
     if (store.items.filter(item => item.status === 'pending').length >= 50) {
       fail('当前版本待确认的补充意见已达上限，请先在网页端处理现有草稿', 429)
@@ -255,23 +310,60 @@ export async function proposeScopedComment({ data, tokenEntry, input = {}, origi
       text,
       baseRevision,
       proposedBy: {
-        id: tokenEntry.actor.id,
-        name: tokenEntry.actor.name,
-        username: tokenEntry.actor.username,
+        id: actor.id,
+        name: proposedByLabel || actor.name,
+        username: actor.username,
       },
       status: 'pending',
       createdAt: new Date().toISOString(),
     }
     store.items.push(proposal)
-    return { ok: true, duplicate: false, proposal, confirmUrl }
+    return { ok: true, duplicate: false, proposal, confirmUrl, pendingItems: store.items.filter(i => i.status === 'pending') }
   })
 }
 
-export async function listReviewProposals(data, stageId, videoId) {
+export async function proposeScopedComment({ data, tokenEntry, input = {}, origin = '' }) {
+  assertTokenScope(tokenEntry, input, 'review:propose')
+  const { stage, video } = lookupVideo(data, tokenEntry.stageId, tokenEntry.videoId)
+  const project = data.projects.find(item => item.id === stage.projectId)
+  if (!project || project.id !== tokenEntry.projectId) fail('当前绑定项目不存在或已归档', 404)
+  const res = await createCommentProposal({
+    data,
+    stage,
+    video,
+    project,
+    actor: tokenEntry.actor,
+    proposedByLabel: tokenEntry.actor.name,
+    input,
+    origin,
+  })
+  return { ok: res.ok, duplicate: res.duplicate, proposal: res.proposal, confirmUrl: res.confirmUrl }
+}
+
+export async function proposeAgentComment({ data, actor, input = {}, origin = '' }) {
+  const stageId = clean(input.stageId, 80)
+  const videoId = clean(input.videoId, 80)
+  const { stage, video } = lookupVideo(data, stageId, videoId)
+  const project = data.projects.find(item => item.id === stage.projectId)
+  if (!project) fail('找不到这版视频所属的项目', 404)
+  const baseName = String(actor?.name || '助手').replace(/（Agent）$/, '')
+  return createCommentProposal({
+    data,
+    stage,
+    video,
+    project,
+    actor: { id: actor?.id || 'local-agent', name: baseName, username: actor?.username || '' },
+    proposedByLabel: `${baseName}（助手草稿）`,
+    input: { ...input, time: Number.isFinite(Number(input.time)) ? Math.max(0, Number(input.time)) : 0 },
+    origin,
+  })
+}
+
+export async function listReviewProposals(data, stageId, videoId, preloadedComments = null) {
   lookupVideo(data, stageId, videoId)
   const [{ data: store }, comments] = await Promise.all([
     readJson(proposalPath(videoId), emptyProposals),
-    readComments(data, stageId, videoId),
+    preloadedComments ? Promise.resolve(preloadedComments) : readComments(data, stageId, videoId),
   ])
   const items = (store.items || []).filter(item => item.status === 'pending')
   return {
@@ -288,67 +380,82 @@ export async function decideReviewProposal({ data, actor, input = {}, saveReview
   const decision = input.decision
   if (!proposalId) fail('缺少待确认意见编号')
   if (!['confirm', 'cancel'].includes(decision)) fail('请选择确认写入或取消')
-  lookupVideo(data, stageId, videoId)
+  const { video } = lookupVideo(data, stageId, videoId)
 
-  const currentStore = (await readJson(proposalPath(videoId), emptyProposals)).data
-  const target = (currentStore.items || []).find(item => item.id === proposalId)
-  if (!target) fail('找不到这条待确认意见', 404)
-  if (target.videoId !== videoId || target.stageId !== stageId) {
-    fail('目标视频版本已切换，请回到对应版本后再确认', 409)
-  }
+  // Serialize decisions per videoId so concurrent confirm & cancel cannot race.
+  return serializeProposalOp(videoId, async () => {
+    const path = proposalPath(videoId)
+    const { data: store, etag } = await readJson(path, emptyProposals, true)
+    store.items ??= []
+    const target = store.items.find(item => item.id === proposalId)
+    if (!target) fail('找不到这条待确认意见', 404)
+    if (target.videoId !== videoId || target.stageId !== stageId) {
+      fail('目标视频版本已切换，请回到对应版本后再确认', 409)
+    }
 
-  if (decision === 'cancel') {
-    if (target.status === 'confirmed') fail('这条意见已经确认写入，无法取消', 409)
-    await runProposalWrite(videoId, async store => {
-      const row = store.items.find(item => item.id === proposalId)
-      if (row && row.status === 'pending') {
-        row.status = 'cancelled'
-        row.decidedAt = new Date().toISOString()
-        row.decidedBy = { id: actor.id, name: actor.name, username: actor.username }
+    if (decision === 'cancel') {
+      if (target.status === 'confirmed') fail('这条意见已经确认写入，无法取消', 409)
+      if (target.status === 'pending') {
+        target.status = 'cancelled'
+        target.decidedAt = new Date().toISOString()
+        target.decidedBy = { id: actor.id, name: actor.name, username: actor.username }
+        store.revision = (store.revision || 0) + 1
+        await writeJson(path, store, etag)
       }
-    })
-    const latestComments = await readComments(data, stageId, videoId)
-    const remaining = await listReviewProposals(data, stageId, videoId)
-    return { ok: true, cancelled: true, comments: latestComments, proposals: remaining.items }
-  }
+      const latestComments = await readComments(data, stageId, videoId)
+      return {
+        ok: true,
+        cancelled: true,
+        proposalsRevision: store.revision || 0,
+        comments: latestComments,
+        proposals: store.items.filter(item => item.status === 'pending'),
+      }
+    }
 
-  // decision === 'confirm'
-  if (target.status === 'confirmed') {
-    const latestComments = await readComments(data, stageId, videoId)
-    const remaining = await listReviewProposals(data, stageId, videoId)
-    return { ok: true, duplicate: true, proposal: target, comments: latestComments, proposals: remaining.items }
-  }
-  if (target.status === 'cancelled') fail('这条待确认意见已取消', 409)
+    // decision === 'confirm'
+    if (target.status === 'confirmed') {
+      const latestComments = await readComments(data, stageId, videoId)
+      return {
+        ok: true,
+        duplicate: true,
+        proposal: target,
+        proposalsRevision: store.revision || 0,
+        comments: latestComments,
+        proposals: store.items.filter(item => item.status === 'pending'),
+      }
+    }
+    if (target.status === 'cancelled') fail('这条待确认意见已取消', 409)
 
-  const currentComments = await readComments(data, stageId, videoId)
-  const expectedRevision = Number.isInteger(input.expectedRevision) ? input.expectedRevision : target.baseRevision
-  if (Number.isInteger(expectedRevision) && expectedRevision !== (currentComments.revision || 0)) {
-    throw Object.assign(
-      new Error('当前版本批注已有更新，已刷新最新记录，请重新核对后再点击确认写入'),
-      { status: 409, code: 'PROPOSAL_REVISION_CHANGED', commentsRevision: currentComments.revision || 0 }
-    )
-  }
+    const currentComments = await readComments(data, stageId, videoId)
+    const expectedRevision = Number.isInteger(input.expectedRevision) ? input.expectedRevision : target.baseRevision
+    if (Number.isInteger(expectedRevision) && expectedRevision !== (currentComments.revision || 0)) {
+      throw Object.assign(
+        new Error('当前版本批注已有更新，已刷新最新记录，请重新核对后再点击确认写入'),
+        { status: 409, code: 'PROPOSAL_REVISION_CHANGED', commentsRevision: currentComments.revision || 0 }
+      )
+    }
 
-  const finalText = input.text !== undefined ? normalizeCommentText(input.text) : target.text
-  if (!finalText || finalText.length > 4000) fail('请填写 4000 字以内的修改意见')
-  const finalTime = input.time !== undefined ? Math.round(Number(input.time) * 100) / 100 : target.time
-  if (!Number.isFinite(finalTime) || finalTime < 0 || finalTime > 86400) fail('批注时间点无效')
+    const finalText = input.text !== undefined ? normalizeCommentText(input.text) : target.text
+    if (!finalText || finalText.length > 4000) fail('请填写 4000 字以内的修改意见')
+    const finalTime = input.time !== undefined
+      ? validateProposalTime(input.time, video, input.duration)
+      : validateProposalTime(target.time, video, input.duration)
 
-  const commentId = deterministicCommentId(proposalId)
-  // 先以确定性 ID 写入正式批注（若中途断网或失败，草稿保持 pending 不会丢失；重试时 deterministic ID 天然幂等只写一条）
-  const savedComments = await saveReviewComments({
-    stageId,
-    videoId,
-    revision: currentComments.revision || 0,
-    operation: 'add',
-    id: commentId,
-    time: finalTime,
-    text: finalText,
-  }, actor)
+    const commentId = deterministicCommentId(proposalId)
+    const savedComments = await saveReviewComments({
+      stageId,
+      videoId,
+      revision: currentComments.revision || 0,
+      operation: 'add',
+      id: commentId,
+      time: finalTime,
+      text: finalText,
+    }, actor)
 
-  let confirmedProposal = target
-  await runProposalWrite(videoId, async store => {
-    const row = store.items.find(item => item.id === proposalId)
+    // Re-read in cloud mode if needed, or persist directly with the held lock in local mode.
+    const latestStoreLoad = cloud ? await readJson(path, emptyProposals, true) : { data: store, etag }
+    const row = (latestStoreLoad.data.items || []).find(item => item.id === proposalId)
+    let confirmedProposal = target
     if (row) {
       row.status = 'confirmed'
       row.text = finalText
@@ -359,14 +466,16 @@ export async function decideReviewProposal({ data, actor, input = {}, saveReview
       row.decidedBy = { id: actor.id, name: actor.name, username: actor.username }
       confirmedProposal = { ...row }
     }
-  })
+    latestStoreLoad.data.revision = (latestStoreLoad.data.revision || 0) + 1
+    await writeJson(path, latestStoreLoad.data, latestStoreLoad.etag)
 
-  const remaining = await listReviewProposals(data, stageId, videoId)
-  return {
-    ok: true,
-    duplicate: false,
-    proposal: confirmedProposal,
-    comments: savedComments,
-    proposals: remaining.items,
-  }
+    return {
+      ok: true,
+      duplicate: false,
+      proposal: confirmedProposal,
+      proposalsRevision: latestStoreLoad.data.revision,
+      comments: savedComments,
+      proposals: (latestStoreLoad.data.items || []).filter(item => item.status === 'pending'),
+    }
+  })
 }

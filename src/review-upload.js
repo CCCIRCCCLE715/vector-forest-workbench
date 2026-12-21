@@ -59,7 +59,7 @@ export async function uploadVideoParts(transfer, send, onProgress) {
     if (target.maxPartSize) {
       const elapsed = performance.now() - started
       if (elapsed < 7000) step = Math.min(step * 2, target.maxPartSize)
-      else if (elapsed > 16000) step = Math.max(step / 2, target.minPartSize || target.partSize)
+      else if (elapsed > 16000) step = Math.max(Math.floor(step / 2), target.minPartSize || target.partSize)
     }
   }
 }
@@ -76,7 +76,7 @@ export async function finishVideoUpload(uploaded, commit, confirmReplacement) {
       if (error.code === 'VIDEO_REPLACEMENT_REQUIRED') {
         if (!error.replaceVideoId) throw error
         if (!confirmReplacement(error.message)) {
-          throw new Error('已保留原有版本。要继续上传这份视频，请重试生成链接。')
+          throw new Error('已保留原有版本。要继续上传这份视频，请点击「重试同步」。')
         }
         input = { ...input, replaceVideoId: error.replaceVideoId }
       } else {
