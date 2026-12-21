@@ -7,11 +7,12 @@
 #import "InstagramReader.h"
 #import "CoverCodex.h"
 #import "StatusBar.h"
+#import "LocalSkills.h"
 #ifdef WORKBENCH_SPARKLE
 #import <Sparkle/Sparkle.h>
 #endif
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply>
 @property BOOL coverBusy;
 #ifdef WORKBENCH_SPARKLE
 @property (strong) SPUStandardUpdaterController *updaterController;
@@ -322,6 +323,7 @@
     [config.userContentController addScriptMessageHandler:self name:@"reviewUpload"];
     [config.userContentController addScriptMessageHandler:self name:@"localCli"];
     [config.userContentController addScriptMessageHandlerWithReply:self contentWorld:WKContentWorld.pageWorld name:@"coverCodex"];
+    [config.userContentController addScriptMessageHandlerWithReply:self contentWorld:WKContentWorld.pageWorld name:@"localSkills"];
     self.webView = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds configuration:config];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.UIDelegate = self;
@@ -417,6 +419,7 @@
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (error.code == NSURLErrorCancelled) return;
+    if ([error.domain isEqualToString:@"WebKitErrorDomain"] && error.code == 102) return;
     NSString *msg = error.localizedDescription ?: @"网络连接失败";
     NSString *urlStr = self.targetURL.absoluteString ?: @"";
     NSString *html = [NSString stringWithFormat:
@@ -430,6 +433,51 @@
         "<button onclick=\"location.href='%@'\">重新连接</button></div></body></html>",
         msg, urlStr, urlStr];
     [self.webView loadHTMLString:html baseURL:nil];
+}
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    if (navigationAction.shouldPerformDownload) {
+        decisionHandler(WKNavigationActionPolicyDownload);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    if (!navigationResponse.canShowMIMEType) {
+        decisionHandler(WKNavigationResponsePolicyDownload);
+        return;
+    }
+    if ([navigationResponse.response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSHTTPURLResponse *http = (NSHTTPURLResponse *)navigationResponse.response;
+        NSString *disp = http.allHeaderFields[@"Content-Disposition"] ?: http.allHeaderFields[@"content-disposition"] ?: @"";
+        if ([disp.lowercaseString hasPrefix:@"attachment"]) {
+            decisionHandler(WKNavigationResponsePolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView navigationAction:(WKNavigationAction *)navigationAction didBecomeDownload:(WKDownload *)download {
+    download.delegate = self;
+}
+
+- (void)webView:(WKWebView *)webView navigationResponse:(WKNavigationResponse *)navigationResponse didBecomeDownload:(WKDownload *)download {
+    download.delegate = self;
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.nameFieldStringValue = suggestedFilename.length ? suggestedFilename : @"skill.zip";
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK && panel.URL) {
+            [NSFileManager.defaultManager removeItemAtURL:panel.URL error:nil];
+            completionHandler(panel.URL);
+        } else {
+            completionHandler(nil);
+        }
+    }];
 }
 
 - (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> * _Nullable))completionHandler {
@@ -705,9 +753,58 @@
                  replyHandler:(void (^)(id, NSString *))reply {
     WKSecurityOrigin *origin = message.frameInfo.securityOrigin;
     NSDictionary *req = message.body;
-    if (!message.frameInfo.isMainFrame || ![origin.protocol isEqual:self.targetURL.scheme] ||
-        ![origin.host isEqual:self.targetURL.host] || origin.port != self.targetURL.port.integerValue ||
-        ![req isKindOfClass:NSDictionary.class] || ![req[@"prompt"] isKindOfClass:NSString.class] ||
+    BOOL sameOrigin = message.frameInfo.isMainFrame &&
+        [origin.protocol isEqual:self.targetURL.scheme] &&
+        [origin.host isEqual:self.targetURL.host] &&
+        origin.port == self.targetURL.port.integerValue &&
+        [req isKindOfClass:NSDictionary.class];
+
+    if ([message.name isEqualToString:@"localSkills"]) {
+        if (!sameOrigin) {
+            reply(@{ @"ok": @NO, @"error": @"请求来源无效" }, nil);
+            return;
+        }
+        NSString *op = [req[@"op"] isKindOfClass:NSString.class] ? req[@"op"] : @"list";
+        if ([op isEqualToString:@"saveZip"]) {
+            NSString *b64 = [req[@"zipBase64"] isKindOfClass:NSString.class] ? req[@"zipBase64"] : @"";
+            NSString *fname = [req[@"filename"] isKindOfClass:NSString.class] && [req[@"filename"] length] ? req[@"filename"] : @"skill.zip";
+            NSData *bytes = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+            if (!bytes.length) { reply(@{ @"ok": @NO, @"error": @"安装包内容为空" }, nil); return; }
+            NSSavePanel *panel = [NSSavePanel savePanel];
+            panel.nameFieldStringValue = [fname lastPathComponent];
+            [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse answer) {
+                if (answer != NSModalResponseOK || !panel.URL) {
+                    reply(@{ @"ok": @NO, @"cancelled": @YES }, nil);
+                    return;
+                }
+                BOOL ok = [bytes writeToURL:panel.URL options:NSDataWritingAtomic error:NULL];
+                reply(ok ? @{ @"ok": @YES } : @{ @"ok": @NO, @"error": @"无法写入所选位置" }, nil);
+            }];
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *res = nil;
+            if ([op isEqualToString:@"list"]) {
+                res = vfListLocalSkills();
+            } else if ([op isEqualToString:@"sync"]) {
+                NSString *slug = [req[@"slug"] isKindOfClass:NSString.class] ? req[@"slug"] : @"";
+                NSString *vhash = [req[@"versionHash"] isKindOfClass:NSString.class] ? req[@"versionHash"] : @"";
+                NSString *b64 = [req[@"zipBase64"] isKindOfClass:NSString.class] ? req[@"zipBase64"] : @"";
+                res = vfSyncLocalSkill(slug, vhash, b64);
+            } else if ([op isEqualToString:@"packLocal"]) {
+                NSString *slug = [req[@"slug"] isKindOfClass:NSString.class] ? req[@"slug"] : @"";
+                res = vfPackLocalSkill(slug);
+            } else {
+                res = @{ @"ok": @NO, @"error": @"不支持的本地操作" };
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                reply(res ?: @{ @"ok": @NO, @"error": @"操作失败" }, nil);
+            });
+        });
+        return;
+    }
+
+    if (!sameOrigin || ![req[@"prompt"] isKindOfClass:NSString.class] ||
         ![req[@"prompt"] length] || [req[@"prompt"] length] > 32000 ||
         ![req[@"face"] isKindOfClass:NSString.class] || [req[@"face"] length] > 17*1024*1024 ||
         ([req[@"face"] length] && ![req[@"face"] hasPrefix:@"data:image/"])) {

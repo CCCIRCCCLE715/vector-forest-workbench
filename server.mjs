@@ -46,8 +46,10 @@ import {
   readTeamOps, sendOpsFile, updateAttendanceStatus, updateExpenseStatus,
 } from './team-ops.mjs'
 import {
-  acceptSkillPackage, deleteSkill, readSkills, saveSkill, sendSkillPackage,
+  acceptSkillPackage, checkGithubSkillUpdates, deleteSkill, discardStagedPackage,
+  readSkillDetail, readSkills, restoreBuiltinSkills, saveSkill, sendSkillPackage,
 } from './skills.mjs'
+import { handleLoopbackLocalSkills } from './local-skills.mjs'
 import {
   chatWithAgent, clearAgentRuns, decideAgentAction, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
@@ -458,7 +460,14 @@ export async function api(request, response) {
       if (query.has('deals')) return json(response, 200, await readDeals())
       if (query.has('agents')) return json(response, 200, await getAgentState(actor))
       if (query.has('activity')) return json(response, 200, await readActivity(query, actor))
-      if (query.has('skills')) return json(response, 200, await readSkills())
+      if (query.has('skills')) {
+        return json(response, 200, await readSkills(actor, {
+          summary: query.get('summary') === '1',
+          sinceRevision: query.get('sinceRevision'),
+          checkRemote: query.get('checkGithub') === '1',
+        }))
+      }
+      if (query.has('skillDetail')) return json(response, 200, await readSkillDetail(query.get('skillDetail')))
       if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
@@ -549,9 +558,8 @@ export async function api(request, response) {
     }
     if (request.method === 'PUT' && query.has('skillPackage')) {
       actor = await currentAccount(request)
-      activityAction = 'skills.package'
-      activityTarget = query.get('name') || ''
-      return await success(await acceptSkillPackage(request, query.get('name') || ''), 201)
+      const staged = await acceptSkillPackage(request, query.get('name') || '', actor)
+      return json(response, 201, staged)
     }
     if (!cloud && request.method === 'PUT' && query.has('upload')) {
       actor = await currentAccount(request)
@@ -1081,14 +1089,48 @@ export async function api(request, response) {
     if (body.action === 'ops.attendance.status') return await success(await updateAttendanceStatus(body.input, actor))
     if (body.action === 'ops.attendance.delete') return await success(await deleteAttendance(body.input))
     if (body.action === 'skills.save') {
-      activityAction = body.input.id ? 'skills.update' : 'skills.save'
-      activityTarget = body.input.name || body.input.githubUrl || body.input.id || ''
-      return await success(await saveSkill(body.input, actor))
+      try {
+        const result = await saveSkill(body.input, actor)
+        if (!result.unchanged) {
+          const act = body.input.id || body.input.overwriteExisting ? 'skills.update' : 'skills.save'
+          const tgt = result.saved?.name || body.input.name || body.input.githubUrl || body.input.id || ''
+          await recordActivity(actor, act, tgt).catch(() => {})
+        }
+        return json(response, 200, result)
+      } catch (err) {
+        if (err?.code === 'SKILL_EXISTS') {
+          return json(response, 409, { error: err.message, code: err.code, existingSkill: err.existingSkill })
+        }
+        throw err
+      }
     }
     if (body.action === 'skills.delete') {
-      activityAction = 'skills.delete'
-      activityTarget = body.input.name || body.input.id || ''
-      return await success(await deleteSkill(body.input))
+      const result = await deleteSkill(body.input, actor)
+      await recordActivity(actor, 'skills.delete', body.input.name || body.input.id || '').catch(() => {})
+      return json(response, 200, result)
+    }
+    if (body.action === 'skills.discardStage') {
+      return json(response, 200, await discardStagedPackage(body.input, actor))
+    }
+    if (body.action === 'skills.restoreBuiltins') {
+      const result = await restoreBuiltinSkills(actor)
+      if (result.restored > 0) await recordActivity(actor, 'skills.update', `恢复 ${result.restored} 个内置 Skill`).catch(() => {})
+      return json(response, 200, result)
+    }
+    if (body.action === 'skills.checkGithub') {
+      const result = await checkGithubSkillUpdates({ force: true, actor })
+      if (result.updatedCount > 0) {
+        await recordActivity(actor, 'skills.update', `同步 GitHub 更新：${result.updatedNames.join('、')}`).catch(() => {})
+      }
+      return json(response, 200, result)
+    }
+    if (body.action === 'skills.localBridge') {
+      const remoteAddr = String(request.socket?.remoteAddress || '')
+      const isLocalSocket = !cloud && !request.headers['x-forwarded-for'] && (
+        remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1'
+      )
+      if (!isLocalSocket) fail('远程服务器不支持直接读写客户端本地目录，请在桌面客户端或 Orca 中打开', 403)
+      return json(response, 200, await handleLoopbackLocalSkills(body.input))
     }
     if (['topics.add','topics.update'].includes(body.action) && body.input.projectId) {
       findStudioProject((await loadData()).data, body.input.projectId)

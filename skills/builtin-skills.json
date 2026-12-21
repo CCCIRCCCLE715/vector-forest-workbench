@@ -28,7 +28,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-09-15T04:06:19.139Z",
-    "updatedAt": "2026-09-15T04:06:21.085Z"
+    "updatedAt": "2026-09-15T04:06:21.085Z",
+    "category": "planning"
   },
   {
     "id": "builtin-huangbai-broll-maker",
@@ -89,7 +90,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-11-24T08:39:14.266Z",
-    "updatedAt": "2026-12-03T03:34:31.679Z"
+    "updatedAt": "2026-12-03T03:34:31.679Z",
+    "category": "production"
   },
   {
     "id": "builtin-huangbai-cover-and-copy",
@@ -196,7 +198,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-09-15T04:06:19.439Z",
-    "updatedAt": "2026-12-10T08:01:23.134Z"
+    "updatedAt": "2026-12-10T08:01:23.134Z",
+    "category": "production"
   },
   {
     "id": "builtin-short-video-cover-generator",
@@ -298,7 +301,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-09-16T08:14:25.701Z",
-    "updatedAt": "2026-12-03T03:34:31.997Z"
+    "updatedAt": "2026-12-03T03:34:31.997Z",
+    "category": "production"
   },
   {
     "id": "builtin-huangbai-aroll-maker",
@@ -331,7 +335,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-11-24T08:39:11.858Z",
-    "updatedAt": "2026-12-03T03:34:31.653Z"
+    "updatedAt": "2026-12-03T03:34:31.653Z",
+    "category": "production"
   },
   {
     "id": "builtin-huangbai-video-editor",
@@ -367,7 +372,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-11-24T08:39:16.282Z",
-    "updatedAt": "2026-12-07T04:37:33.747Z"
+    "updatedAt": "2026-12-07T04:37:33.747Z",
+    "category": "production"
   },
   {
     "id": "builtin-huangbai-videocheck",
@@ -416,7 +422,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-09-15T04:06:19.147Z",
-    "updatedAt": "2026-12-03T03:34:31.625Z"
+    "updatedAt": "2026-12-03T03:34:31.625Z",
+    "category": "production"
   },
   {
     "id": "builtin-huangbai-guoshen",
@@ -520,7 +527,8 @@
       "username": "huangbai"
     },
     "createdAt": "2026-12-08T03:36:43.103Z",
-    "updatedAt": "2026-12-08T03:36:43.118Z"
+    "updatedAt": "2026-12-08T03:36:43.118Z",
+    "category": "operations"
   },
   {
     "id": "builtin-video-collect",
@@ -587,6 +595,7 @@
       "username": "huangbai"
     },
     "createdAt": "2026-12-08T03:36:37.755Z",
-    "updatedAt": "2026-12-08T03:36:37.760Z"
+    "updatedAt": "2026-12-08T03:36:37.760Z",
+    "category": "planning"
   }
 ]
