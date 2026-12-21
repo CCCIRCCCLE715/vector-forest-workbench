@@ -1,12 +1,46 @@
-import { readJson, storagePrefix, fail } from './storage.mjs'
+import { cloud, readJson, storagePrefix, writeJson, fail } from './storage.mjs'
 import { listCoverHistory, normalizeDocKey } from './cover.mjs'
 import { readTopics } from './topics.mjs'
 import { readComments } from './review.mjs'
 import { latestStageVideo } from './src/studio-model.js'
 import { projectWorks, topicReferenced, topicReferenceIds, topicReferences, workKey, workOwner } from './src/studio-links.js'
+import { mergeSnapshots, normalizeSnapshot } from './src/analytics-import.js'
 import { coverDocumentUrl } from './src/cover-draft.js'
 
-export const readSnapshot = async () => (await readJson(storagePrefix + 'analytics-snapshot.json', () => null)).data
+const snapshotPath = () => storagePrefix + 'analytics-snapshot.json'
+let snapshotWrites = Promise.resolve()
+
+export async function readSnapshot() {
+  const { data } = await readJson(snapshotPath(), () => null)
+  if (!data) return null
+  const normalized = normalizeSnapshot(data)
+  return normalized.kind === 'empty' ? null : normalized
+}
+
+export function saveSnapshot(incoming, { mode = 'merge' } = {}) {
+  const update = async () => {
+    const { data: current, etag } = await readJson(snapshotPath(), () => null, true)
+    const prepared = incoming && typeof incoming === 'object' ? { ...incoming, kind: 'backend' } : null
+    const parsedIncoming = normalizeSnapshot(prepared)
+    if (parsedIncoming.kind === 'empty') {
+      fail('未找到可保存的有效账号或作品数据，请检查文件内容', 400)
+    }
+    const next = mode === 'replace' ? parsedIncoming : mergeSnapshots(current, parsedIncoming)
+    await writeJson(snapshotPath(), next, etag)
+    return {
+      snapshot: next,
+      stats: {
+        accounts: next.accounts.length,
+        contents: next.contents.length,
+        daily: next.daily.length,
+      },
+    }
+  }
+  if (cloud) return update()
+  const op = snapshotWrites.then(update)
+  snapshotWrites = op.catch(() => {})
+  return op
+}
 
 export function studioTopics(project, items) {
   const urls = topicReferences(project)
@@ -60,17 +94,42 @@ export function studioCovers(projects, project, history) {
   }
 }
 
+function buildWorkSnapshotEntry(item, account, data, snapshotDate) {
+  const { id, accountId, title, published, url, views, likes, comments, saves, shares, gained, impressions } = item
+  return {
+    id, accountId, title, published, ...(url ? { url } : {}),
+    views, likes, comments, saves, shares, gained, impressions,
+    owner: data.members?.find(member => member.id === (item.ownerId || account?.ownerId))?.name || item.ownerName || account?.ownerName,
+    account: account?.name || '',
+    platform: account?.platform || '',
+    ...(snapshotDate ? { snapshotDate } : {}),
+  }
+}
+
 export function studioMetrics(data, project, snapshot) {
-  const rows = projectWorks(data, snapshot).filter(row => row.owner === project.id)
-    .map(({ item, account }) => {
-      const { id, accountId, title, published, views, likes, comments, saves, shares, gained, impressions } = item
-      return {
-        id, accountId, title, published, views, likes, comments, saves, shares, gained, impressions,
-        owner: data.members?.find(member => member.id === (item.ownerId || account.ownerId))?.name || item.ownerName || account.ownerName,
-        account: account.name, platform: account.platform,
+  const liveMatches = projectWorks(data, snapshot).filter(row => row.owner === project.id)
+  const seenKeys = new Set()
+  const rows = liveMatches.map(({ item, account }) => {
+    seenKeys.add(workKey(item))
+    const entry = buildWorkSnapshotEntry(item, account, data, snapshot?.date)
+    delete entry.snapshotDate
+    return entry
+  })
+
+  // Preserve historical review metrics when an older linked work falls outside a partial snapshot
+  if (snapshot?.kind === 'backend' || !snapshot) {
+    const backups = project?.workflow?.workSnapshots || {}
+    for (const key of project?.workflow?.workKeys || []) {
+      if (seenKeys.has(key)) continue
+      const saved = backups[key]
+      if (saved && saved.id && saved.accountId) {
+        seenKeys.add(key)
+        rows.push({ ...saved, historical: true })
       }
-    })
-  return { available: snapshot?.kind === 'backend', date: snapshot?.date, rows }
+    }
+  }
+
+  return { available: snapshot?.kind === 'backend' || rows.length > 0, date: snapshot?.date, rows }
 }
 
 export async function studioProgress(data, project) {
@@ -93,13 +152,74 @@ export async function studioProgress(data, project) {
 }
 
 export function linkWork(data, project, snapshot, input) {
-  const item = snapshot?.kind === 'backend' && snapshot.contents.find(row => row.id === input.contentId && row.accountId === input.accountId)
+  const rawKey = input?.accountId && input?.contentId ? JSON.stringify([input.accountId, input.contentId]) : ''
+  const matches = snapshot?.kind === 'backend'
+    ? (snapshot.contents || []).filter(row => row.id === input?.contentId && row.accountId === input?.accountId)
+    : []
+  const item = matches.at(-1)
+
+  // Allow detaching stale work associations even if the work was removed from the latest snapshot
+  if ((!item || !item.id || !item.accountId) && input?.detach && rawKey) {
+    const workflow = project.workflow
+    if (workflow?.workKeys?.includes(rawKey) || workflow?.workSnapshots?.[rawKey]) {
+      workflow.workKeys = (workflow.workKeys || []).filter(k => k !== rawKey)
+      if (workflow.workSnapshots) delete workflow.workSnapshots[rawKey]
+      const detached = new Set(workflow.detachedWorkKeys || [])
+      detached.add(rawKey)
+      workflow.detachedWorkKeys = [...detached]
+      return
+    }
+  }
+
   if (!item || !item.id || !item.accountId) fail('未找到这条真实作品数据，请刷新看板', 404)
-  const owner = workOwner(data.projects, item)
-  if (item.projectId || (owner && owner !== project.id)) fail('此作品已关联项目，请核对数据来源', 409)
+
+  const key = workKey(item)
+  const allMatches = projectWorks(data, snapshot)
+  const currentMatch = allMatches.find(row => workKey(row.item) === key)
+  const currentOwner = currentMatch?.owner || workOwner(data.projects, item)
+
+  if (input.detach) {
+    const workflow = project.workflow ??= { steps: {} }
+    const keys = new Set(workflow.workKeys || [])
+    keys.delete(key)
+    workflow.workKeys = [...keys]
+    if (workflow.workSnapshots) delete workflow.workSnapshots[key]
+    // Mark explicitly detached so publish-link or snapshot.projectId auto-matching does not immediately re-attach it
+    const stillAutoMatches = item.projectId === project.id || projectWorks(data, snapshot).some(r => workKey(r.item) === key && r.owner === project.id)
+    if (stillAutoMatches) {
+      const detached = new Set(workflow.detachedWorkKeys || [])
+      detached.add(key)
+      workflow.detachedWorkKeys = [...detached]
+    }
+    return
+  }
+
+  if ((item.projectId && item.projectId !== project.id && !input.rebind) || (currentOwner && currentOwner !== project.id && !input.rebind)) {
+    fail('此作品已关联项目，请核对数据来源', 409)
+  }
+
+  // Rebind from previous owner cleanly when requested
+  if (currentOwner && currentOwner !== project.id && input.rebind) {
+    const previousProject = data.projects.find(p => p.id === currentOwner)
+    if (previousProject) {
+      const prevWorkflow = previousProject.workflow ??= { steps: {} }
+      prevWorkflow.workKeys = (prevWorkflow.workKeys || []).filter(k => k !== key)
+      if (prevWorkflow.workSnapshots) delete prevWorkflow.workSnapshots[key]
+      const prevDetached = new Set(prevWorkflow.detachedWorkKeys || [])
+      prevDetached.add(key)
+      prevWorkflow.detachedWorkKeys = [...prevDetached]
+    }
+  }
+
   const workflow = project.workflow ??= { steps: {} }
-  const keys = new Set(workflow.workKeys)
-  if (input.detach) keys.delete(workKey(item))
-  else keys.add(workKey(item))
+  const keys = new Set(workflow.workKeys || [])
+  keys.add(key)
   workflow.workKeys = [...keys]
+  if (workflow.detachedWorkKeys?.length) {
+    workflow.detachedWorkKeys = workflow.detachedWorkKeys.filter(k => k !== key)
+    if (!workflow.detachedWorkKeys.length) delete workflow.detachedWorkKeys
+  }
+  const account = (snapshot.accounts || []).find(a => a.id === item.accountId)
+  workflow.workSnapshots ??= {}
+  workflow.workSnapshots[key] = buildWorkSnapshotEntry(item, account, data, snapshot.date)
 }
