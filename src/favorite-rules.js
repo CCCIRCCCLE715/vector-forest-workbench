@@ -5,6 +5,7 @@ export function favoriteStart(today) {
 }
 
 export function favoriteKey(item) {
+  if (!item) return ''
   if (/^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24})$/.test(item.sourcePostId)) return item.sourcePostId
   for (const raw of [item.resolvedUrl, item.url]) {
     if (!raw) continue
@@ -22,17 +23,88 @@ export function favoriteKey(item) {
   return ''
 }
 
-// 仅核对原作者。平台账号 ID 优先于昵称，旧客户端没有 ID 时才用完整昵称。
+export function instagramCode(url) {
+  if (typeof url !== 'string' || !url) return undefined
+  return url.match(/^https?:\/\/(?:(?:www|m)\.)?instagram\.com\/(?:[\w.]+\/)?(?:reels?|p)\/([\w-]{5,24})(?:[/?#]|$)/i)?.[1]
+}
+
+// 跨平台统一提取原帖唯一标识，消除分享参数与长短链差异造成的重复入库。
+export function canonicalPostKey(input) {
+  const item = typeof input === 'string' ? { url: input } : input
+  if (!item) return ''
+  const fav = favoriteKey(item)
+  if (fav) return fav
+  if (typeof item.sourcePostId === 'string' && /^(?:douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):[\w:-]+$/.test(item.sourcePostId)) {
+    return item.sourcePostId
+  }
+  for (const raw of [item.resolvedUrl, item.url]) {
+    if (typeof raw !== 'string' || !raw) continue
+    const ig = instagramCode(raw)
+    if (ig) return 'instagram:' + ig
+    let url
+    try { url = new URL(raw) } catch { continue }
+    const host = url.hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
+      const bvid = url.pathname.match(/\/video\/(BV[A-Za-z0-9]+)/i)?.[1]
+      if (bvid) {
+        const page = Number(url.searchParams.get('p')) || 1
+        return 'bilibili:' + bvid + (page > 1 ? ':p' + page : '')
+      }
+    }
+    if (host === 'youtu.be') {
+      const id = url.pathname.slice(1).split('/')[0]
+      if (/^[A-Za-z0-9_-]{11}$/.test(id)) return 'youtube:' + id
+    }
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      const id = url.pathname === '/watch'
+        ? url.searchParams.get('v')
+        : url.pathname.match(/^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/)?.[1]
+      if (/^[A-Za-z0-9_-]{11}$/.test(id || '')) return 'youtube:' + id
+    }
+    if (host === 'x.com' || host === 'twitter.com') {
+      const id = url.pathname.match(/\/status\/(\d{10,22})(?:\/|$)/)?.[1]
+      if (id) return 'x:' + id
+    }
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
+      const id = url.pathname.match(/\/@[\w.-]+\/video\/(\d{15,22})(?:\/|$)/)?.[1]
+      if (id) return 'tiktok:' + id
+    }
+  }
+  return ''
+}
+
+// 采用「平台账号编号 + 本人昵称清单」双保险排除黄白本人作品，并过滤空环境变量避免空字符串误拦普通链接。
 const authorSettings = globalThis.process?.env || {}
-const douyinIds = (authorSettings.WORKBENCH_DOUYIN_IDS || '').split(',').filter(Boolean)
-const redUid = authorSettings.WORKBENCH_RED_UID
-const authorHandle = authorSettings.WORKBENCH_AUTHOR_HANDLE?.toLowerCase()
+const douyinIds = (authorSettings.WORKBENCH_DOUYIN_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
+const redUids = (authorSettings.WORKBENCH_RED_UID || '').split(',').map(s => s.trim()).filter(Boolean)
+const authorHandles = (authorSettings.WORKBENCH_AUTHOR_HANDLE || '')
+  .split(',')
+  .map(s => s.trim().toLowerCase().replace(/^[@＠]+\s*/, ''))
+  .filter(Boolean)
+const ownAuthorNames = new Set([
+  '黄白',
+  '黃白',
+  '黄白aigc',
+  '黃白aigc',
+  '设计师黄白',
+  '设计师黃白',
+  '黄白ai',
+  '黃白ai',
+  'huangbaiaigc',
+  ...authorHandles,
+])
 
 export function isOwnAuthor(author, authorId, platform) {
-  if (platform === 'douyin' && authorId) return douyinIds.includes(String(authorId))
-  if (platform === 'xiaohongshu' && authorId) return authorId === redUid
-  const name = typeof author === 'string' ? author.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '').trim().replace(/^@\s*/, '') : ''
-  return name === '黄白' || name === '黃白' || name.toLowerCase() === authorHandle
+  const cleanId = authorId !== null && authorId !== undefined ? String(authorId).trim() : ''
+  if (cleanId) {
+    if ((!platform || platform === 'douyin') && douyinIds.includes(cleanId)) return true
+    if ((!platform || platform === 'xiaohongshu') && redUids.includes(cleanId)) return true
+    if (authorHandles.includes(cleanId.toLowerCase())) return true
+  }
+  const name = typeof author === 'string'
+    ? author.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '').trim().replace(/^[@＠]+\s*/, '').toLowerCase()
+    : ''
+  return Boolean(name && ownAuthorNames.has(name))
 }
 
 const themes = [
@@ -42,32 +114,34 @@ const themes = [
 ]
 
 export function favoriteTheme(text) {
-  const normalized = text.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '')
+  const normalized = String(text || '').normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '')
   const content = normalized.replace(/(?:AI换脸)?免责声明[：:].*|(?:本作品|本视频|本内容)?(?:不含|未使用|不涉及|非)\s*AI(?:生成|制作|合成|创作)?(?:内容)?|#(?:即梦)?AI创作者成长计划|(?:内容|画面|视频)(?:由|为)AI生成/gi, '')
   return themes.find(([, pattern]) => pattern.test(content))?.[0] || ''
 }
 
-export function screenFavorite(row, today) {
-  if (!row || typeof row.sourcePostId !== 'string' || row.type !== 'video' || typeof row.title !== 'string' || !row.title.trim() ||
+export function screenFavorite(row, today, options = {}) {
+  if (!row || typeof row.sourcePostId !== 'string' || typeof row.title !== 'string' || !row.title.trim() ||
       !/^(douyin:\d{15,21}|xiaohongshu:[0-9a-f]{24})$/.test(row.sourcePostId)) return { skip: 'invalid' }
-  if (isOwnAuthor(row.author, row.authorId, row.sourcePostId.split(':')[0])) return { skip: 'own' }
+  const platform = row.sourcePostId.split(':')[0]
+  const allowedTypes = platform === 'xiaohongshu' ? ['video', 'normal', 'image'] : ['video']
+  if (!allowedTypes.includes(row.type)) return { skip: 'invalid' }
+  if (isOwnAuthor(row.author, row.authorId, platform)) return { skip: 'own' }
   const day = row.publishedAt
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
       new Date(day).toISOString().slice(0, 10) !== day || day > today) return { skip: 'unknown' }
   if (day < favoriteStart(today)) return { skip: 'old' }
-  const theme = favoriteTheme(row.title.slice(0, 300) + ' ' + String(row.description || '').slice(0, 1000))
-  return theme ? { theme } : { skip: 'unrelated' }
-}
-
-export function instagramCode(url) {
-  return url.match(/^https?:\/\/(?:(?:www|m)\.)?instagram\.com\/(?:[\w.]+\/)?(?:reels?|p)\/([\w-]{5,24})(?:[/?#]|$)/i)?.[1]
+  const matched = favoriteTheme(row.title.slice(0, 300) + ' ' + String(row.description || '').slice(0, 1000))
+  const theme = matched || (options?.skipThemeFilter ? '收藏灵感' : '')
+  if (!theme) return { skip: 'unrelated' }
+  const mediaType = row.type === 'video' ? 'video' : 'image'
+  return { theme, mediaType }
 }
 
 // 只保留笔记本身的分享参数，不保存收藏者主页、追踪参数或浏览器登录信息。
 export function redNoteUrl(id, token, source = 'pc_user') {
   const base = 'https://www.xiaohongshu.com/explore/' + id
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{12,256}={0,2}$/.test(token)) return base
-  const params = new URLSearchParams({xsec_token:token})
-  if (/^pc_[a-z_]{1,32}$/.test(source)) params.set('xsec_source',source)
+  const params = new URLSearchParams({ xsec_token: token })
+  if (/^pc_[a-z_]{1,32}$/.test(source)) params.set('xsec_source', source)
   return base + '?' + params
 }

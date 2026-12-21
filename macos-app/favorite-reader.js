@@ -21,11 +21,18 @@ function douyinPage() {
     let fiber = li[Object.keys(li).find(k => k.startsWith('__reactFiber'))]
     while (fiber && !fiber.memoizedProps?.itemInfo) fiber = fiber.return
     const info = fiber?.memoizedProps?.itemInfo
-    if (info?.awemeId !== id || !info.createTime) { rows.push({id}); continue }
-    rows.push({id, time:info.createTime * 1000, title:info.itemTitle || info.desc, description:info.desc,
-      author:info.authorInfo?.nickname, authorId:info.authorInfo?.uid || info.authorInfo?.secUid, cover:info.video?.coverUrlList?.[0]})
+    if (info?.awemeId !== id || !info.createTime) { rows.push({ id, pending: true }); continue }
+    rows.push({
+      id,
+      time: info.createTime * 1000,
+      title: info.itemTitle || info.desc,
+      description: info.desc,
+      author: info.authorInfo?.nickname,
+      authorId: info.authorInfo?.uid || info.authorInfo?.secUid,
+      cover: info.video?.coverUrlList?.[0],
+    })
   }
-  return {rows, end:/暂时没有更多|没有更多了|暂无收藏|还没有收藏/.test(list.parentElement.innerText)}
+  return { rows, end: /暂时没有更多|没有更多了|暂无收藏|还没有收藏/.test(list.parentElement.innerText) }
 }
 
 function scrollDouyin() {
@@ -41,58 +48,76 @@ function redPage() {
   if (user?.activeTab?.index !== 1 || new URL(location.href).searchParams.get('tab') !== 'fav' ||
       !location.pathname.endsWith('/' + user.noteQueries[1]?.userId)) return
   const notes = user.notes[1]
-  return { rows:notes.map(n => ({ id:n.noteCard?.noteId || n.id, type:n.noteCard?.type, token:n.xsecToken,
-    author:n.noteCard?.user?.nickname || n.noteCard?.user?.nickName, authorId:n.noteCard?.user?.userId })),
-    end:user.noteQueries[1].hasMore === false }
+  return {
+    rows: notes.map(n => ({
+      id: n.noteCard?.noteId || n.id,
+      type: n.noteCard?.type,
+      token: n.xsecToken,
+      title: n.noteCard?.displayTitle || '',
+      author: n.noteCard?.user?.nickname || n.noteCard?.user?.nickName,
+      authorId: n.noteCard?.user?.userId,
+      cover: n.noteCard?.cover?.urlDefault,
+    })),
+    end: user.noteQueries[1].hasMore === false,
+  }
 }
 
 async function redDetail(page, id) {
-  // 从自己的收藏卡片打开详情。只接收当前视频的原帖日期，不能用收藏或修改时间代替。
+  // 从自己的收藏卡片打开详情（支持视频与图文笔记）。只接收当前原帖的发布时间，不能用收藏时间代替。
   const selector = 'section.note-item a.cover[href*="/' + id + '"]'
-  const opened = await page.evaluate(({id, selector}) => {
+  const opened = await page.evaluate(({ id, selector }) => {
     const user = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('user')
     const link = document.querySelector(selector)
     if (!link || !link.pathname.endsWith('/' + id) || user.activeTab.index !== 1 ||
         !location.pathname.endsWith('/' + user.noteQueries[1].userId)) return false
-    link.scrollIntoView({block:'center', behavior:'instant'})
+    link.scrollIntoView({ block: 'center', behavior: 'instant' })
     link.click()
     return true
-  }, {id, selector})
-  if (!opened) return {missingCard:true}
+  }, { id, selector })
+  if (!opened) return { missingCard: true }
   let row = {}
   for (let wait = 0; wait < 10; wait++) {
     await page.waitForTimeout(450)
-    if (await page.evaluate(blocked)) return {blocked:true}
+    if (await page.evaluate(blocked)) return { blocked: true }
     row = await page.evaluate(id => {
       const stores = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s
       const detail = stores.get('note')
       const note = detail?.noteDetailMap[id]?.note
-      if (detail?.currentNoteId !== id || note?.noteId !== id || note.type !== 'video' || !note.time) return {}
+      if (detail?.currentNoteId !== id || note?.noteId !== id || !['video', 'normal'].includes(note.type) || !note.time) return {}
       const card = stores.get('user').notes[1].find(n => n.noteCard?.noteId === id)?.noteCard
-      return { id, time:note.time, title:note.title || card?.displayTitle || note.desc,
-        description:[note.desc, ...(note.tagList || []).map(tag => tag.name)].join(' '),
-        author:note.user?.nickname || note.user?.nickName || card?.user?.nickname || card?.user?.nickName,
-        authorId:note.user?.userId || card?.user?.userId, cover:card?.cover?.urlDefault }
+      const noteCover = card?.cover?.urlDefault || note.imageList?.[0]?.urlDefault || note.imageList?.[0]?.urlPre
+      return {
+        id,
+        noteType: note.type === 'video' ? 'video' : 'normal',
+        time: note.time,
+        title: note.title || card?.displayTitle || note.desc,
+        description: [note.desc, ...(note.tagList || []).map(tag => tag.name)].filter(Boolean).join(' '),
+        author: note.user?.nickname || note.user?.nickName || card?.user?.nickname || card?.user?.nickName,
+        authorId: note.user?.userId || card?.user?.userId,
+        cover: noteCover,
+      }
     }, id)
     if (row.time) break
   }
   if (await page.evaluate(() => !!document.querySelector('.note-detail-mask'))) {
-    await page.press('body','Escape')
-    await page.waitForFunction(() => !document.querySelector('.note-detail-mask') && new URL(location.href).searchParams.get('tab') === 'fav', undefined, {timeout:6000})
+    await page.press('body', 'Escape')
+    await page.waitForFunction(() => !document.querySelector('.note-detail-mask') && new URL(location.href).searchParams.get('tab') === 'fav', undefined, { timeout: 6000 })
   }
   return row
 }
 
-async function readList(page, platform, known, cache, report, stopped, repair) {
+async function readList(page, platform, known, cache, report, stopped, repair, options = {}) {
   const dy = platform === 'douyin'
   const name = dy ? '抖音' : '小红书'
-  const stats = {platform, read:0, duplicates:0, unknown:0, filtered:0, added:0, message:'正在打开' + name}
+  const skipThemeFilter = Boolean(options.skipThemeFilter)
+  const stats = { platform, read: 0, duplicates: 0, unknown: 0, filtered: 0, added: 0, message: '正在打开' + name }
   const seen = new Set()
+  const pendingRetries = new Map()
   const today = day(Date.now())
   let batch = []
   function flush(message) {
     stats.message = message
-    report({ ...stats, items:batch })
+    report({ ...stats, items: batch })
     batch = []
   }
   const restricted = name + '需要登录或验证，请在 ego lite 完成后重试'
@@ -102,7 +127,7 @@ async function readList(page, platform, known, cache, report, stopped, repair) {
     else {
       await page.goto('https://www.xiaohongshu.com/explore')
       const ownPath = () => [...document.querySelectorAll('a[href*="/user/profile/"]')].find(a => a.innerText.trim() === '我')?.pathname
-      await page.waitForFunction(ownPath, undefined, {timeout:12000})
+      await page.waitForFunction(ownPath, undefined, { timeout: 12000 })
       const path = await page.evaluate(ownPath)
       if (!/^\/user\/profile\/[a-f\d]{24}$/i.test(path)) return flush(restricted)
       await page.goto('https://www.xiaohongshu.com' + path + '?tab=fav&subTab=note')
@@ -113,7 +138,7 @@ async function readList(page, platform, known, cache, report, stopped, repair) {
       if (stopped()) return flush('已停止')
       if (await page.evaluate(blocked)) return flush(restricted)
       const result = await page.evaluate(read)
-      if (!result || !result.rows.length && !result.end) {
+      if (!result || (!result.rows.length && !result.end)) {
         if (++idle >= 15) return flush(name + '未读到收藏列表，请检查登录及收藏页')
         await page.waitForTimeout(800)
         continue
@@ -121,38 +146,65 @@ async function readList(page, platform, known, cache, report, stopped, repair) {
       let fresh = 0
       for (let row of result.rows) {
         if (!row.id || seen.has(row.id)) continue
+        // 卡片数据尚未加载完时先留最多 2 轮重试机会，避免滚动途中漏读
+        if ((dy && row.pending) || (!dy && !row.type)) {
+          const tries = (pendingRetries.get(row.id) || 0) + 1
+          pendingRetries.set(row.id, tries)
+          if (tries <= 2 && !result.end) continue
+        }
         seen.add(row.id)
         fresh++
-        if (!dy && row.type !== 'video') continue
+        if (!dy && !['video', 'normal'].includes(row.type)) continue
         const key = platform + ':' + row.id
         stats.read++
         if (known.has(key)) {
           stats.duplicates++
           if (row.token && repair.has(key)) {
-            batch.push({sourcePostId:key, noteToken:row.token, repair:true})
+            batch.push({ sourcePostId: key, noteToken: row.token, repair: true })
             if (batch.length >= 10) flush('补齐原帖链接')
           }
           continue
         }
-        if (isOwnAuthor(row.author, row.authorId, platform) || cache.has(key)) { stats.filtered++; continue }
+        if (isOwnAuthor(row.author, row.authorId, platform) || (!skipThemeFilter && cache.has(key))) {
+          stats.filtered++
+          continue
+        }
         const noteToken = row.token
+        const cardType = row.type
         if (!dy) {
           if (stopped()) return flush('已停止')
           if (await page.evaluate(blocked)) return flush(restricted)
-          row = await redDetail(page,row.id)
+          row = await redDetail(page, row.id)
           if (row.blocked) return flush(restricted)
-          await page.waitForTimeout(2200)
+          await page.waitForTimeout(2000)
         }
-        if (!row.time || !Number.isFinite(row.time)) { stats.unknown++; missing++ }
-        else {
+        if (!row.time || !Number.isFinite(row.time)) {
+          stats.unknown++
+          missing++
+        } else {
           missing = 0
-          const item = { sourcePostId:key, noteToken, type:'video', publishedAt:day(row.time),
-            title:(row.title || '').trim().slice(0,300), description:(row.description || '').slice(0,1000),
-            author:row.author?.slice(0,100), authorId:row.authorId, cover:row.cover?.slice(0,2048) }
-          const {skip} = screenFavorite(item, today)
+          const finalType = dy ? 'video' : (row.noteType || (cardType === 'normal' ? 'normal' : 'video'))
+          const item = {
+            sourcePostId: key,
+            noteToken,
+            type: finalType,
+            publishedAt: day(row.time),
+            title: (row.title || '').trim().slice(0, 300),
+            description: (row.description || '').slice(0, 1000),
+            author: row.author?.slice(0, 100),
+            authorId: row.authorId,
+            cover: row.cover?.slice(0, 2048),
+          }
+          const { skip } = screenFavorite(item, today, { skipThemeFilter })
           if (skip === 'unknown' || skip === 'invalid') stats.unknown++
-          else if (skip) { cache.add(key); stats.filtered++ }
-          else { batch.push(item); stats.added++ }
+          else if (skip) {
+            // 仅将日期过早或本人作品写入持久跳过，开启“不过滤主题”时不把主题未命中的卡片锁死
+            if (skip === 'own' || skip === 'old' || !skipThemeFilter) cache.add(key)
+            stats.filtered++
+          } else {
+            batch.push(item)
+            stats.added++
+          }
         }
         if (missing >= 5) return flush(row.missingCard ? '收藏卡片未显示，已暂停' : '未能核实原帖信息，已暂停')
         if (batch.length >= 10 || (!dy && (stats.read % 5 === 0 || (batch.length && stats.added === 1)))) flush('读取中')
@@ -165,9 +217,8 @@ async function readList(page, platform, known, cache, report, stopped, repair) {
       else await page.evaluate(count => {
         const u = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('user')
         if (u.activeTab.index !== 1 || u.notes[1].length > count) return
-        // 已收录和已筛除的视频不会打开详情，也需要随列表滚动以显示后续卡片。
         const cards = document.querySelectorAll('section.note-item a.cover')
-        cards[cards.length - 1]?.scrollIntoView({block:'start', behavior:'instant'})
+        cards[cards.length - 1]?.scrollIntoView({ block: 'start', behavior: 'instant' })
       }, result.rows.length)
       await page.waitForTimeout(dy ? 2600 : 2200)
     }
@@ -181,18 +232,29 @@ async function syncFavorites(input) {
   const { existsSync, readFileSync, writeFileSync, mkdirSync } = await import('node:fs')
   const { homedir } = await import('node:os')
   const folder = homedir() + '/Library/Application Support/VectorForest/Favorites'
-  mkdirSync(folder, {recursive:true, mode:0o700})
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
   const file = folder + '/' + input.accountId + '.txt'
-  const cache = new Set(existsSync(file) ? readFileSync(file,'utf8').split('\n').filter(Boolean) : [])
+  if (input.clearCache) {
+    writeFileSync(file, '', { mode: 0o600 })
+  }
+  const cache = new Set(!input.clearCache && existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [])
   const known = new Set(input.known)
   const stopped = () => existsSync(input.stopPath)
+  const platforms = Array.isArray(input.platforms) && input.platforms.length
+    ? input.platforms.filter(p => p === 'douyin' || p === 'xiaohongshu')
+    : ['douyin', 'xiaohongshu']
   const task = await taskSpace('向量森林 · 同步收藏 ' + Date.now())
   const page = task.page('p1')
-  for (const platform of ['douyin','xiaohongshu']) {
-    if (stopped()) break
-    await readList(page, platform, known, cache, emit, stopped, new Set(input.repair))
-    writeFileSync(file, [...cache].join('\n'), {mode:0o600})
+  try {
+    for (const platform of platforms) {
+      if (stopped()) break
+      await readList(page, platform, known, cache, emit, stopped, new Set(input.repair), {
+        skipThemeFilter: Boolean(input.skipThemeFilter),
+      })
+      writeFileSync(file, [...cache].join('\n'), { mode: 0o600 })
+    }
+  } finally {
+    await task.finish({ keep: [] })
   }
-  await task.finish({keep:[]})
-  emit({done:true, stopped:stopped()})
+  emit({ done: true, stopped: stopped() })
 }

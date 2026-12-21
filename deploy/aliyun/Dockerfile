@@ -1,6 +1,6 @@
 FROM node:24-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates python3 yt-dlp \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -11,7 +11,7 @@ RUN npm ci --omit=dev
 COPY dist ./dist
 COPY skills ./skills
 COPY *.mjs ./
-COPY src/model.js src/studio-model.js src/topic-week.js ./src/
+COPY src/*.js ./src/
 
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0

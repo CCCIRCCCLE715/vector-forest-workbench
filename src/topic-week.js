@@ -20,7 +20,10 @@ export function topicWeekEnd(start) {
 
 export function topicWeekLabel(start) {
   const end = topicWeekEnd(start)
-  return `${start.slice(5)} – ${end.slice(5)}`
+  const startYear = start.slice(0, 4)
+  const endYear = end.slice(0, 4)
+  if (startYear !== endYear) return `${startYear}/${start.slice(5)} – ${endYear}/${end.slice(5)}`
+  return `${startYear} · ${start.slice(5)} – ${end.slice(5)}`
 }
 
 export function itemCollectedDate(item) {
@@ -37,9 +40,48 @@ export function itemMonth(item) {
   return itemCollectedDate(item).slice(0, 7)
 }
 
+// 本周重新推荐的历史视频也会进入对应推荐周的选题会列表，避免周四开会漏看。
+export function itemActiveWeeks(item) {
+  const weeks = new Set([itemWeekStart(item)])
+  for (const rec of item.recommendations || []) {
+    if (!rec || rec.sourceType === 'browser-favorite' || !rec.createdAt) continue
+    try { weeks.add(topicWeekStart(shanghaiDate(rec.createdAt))) } catch {}
+  }
+  return [...weeks]
+}
+
+export function itemActiveMonths(item) {
+  const months = new Set([itemMonth(item)])
+  for (const rec of item.recommendations || []) {
+    if (!rec || rec.sourceType === 'browser-favorite' || !rec.createdAt) continue
+    try { months.add(shanghaiDate(rec.createdAt).slice(0, 7)) } catch {}
+  }
+  return [...months]
+}
+
+export function isAutoSyncedTopic(item) {
+  if (!item?.favoriteTheme) return false
+  if (item.category === '选题') return false
+  return !(item.recommendations || []).some(rec => rec && rec.sourceType !== 'browser-favorite')
+}
+
+const playableHostPattern = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
+
+export function isPlayableTopicMedia(item) {
+  if (!item?.url || item.mediaType === 'image') return false
+  if (item.videoUrl || item.embedUrl) return true
+  try {
+    const host = new URL(item.resolvedUrl || item.url).hostname.toLowerCase()
+    return playableHostPattern.test(host)
+  } catch {
+    return false
+  }
+}
+
 // 旧记录可能只有署名。只要存有账号 ID，就不能再用同名匹配。
-function matchesAccount(id, name, user) {
-  return id ? id === user.id : Boolean(name && name === user.name)
+export function matchesAccount(id, name, user) {
+  if (!user) return false
+  return id && user.id ? id === user.id : (!id && Boolean(name && name === user.name))
 }
 
 export function isTopicOwner(item, user) {
@@ -47,8 +89,25 @@ export function isTopicOwner(item, user) {
   return matchesAccount(item.owner?.id || first?.accountId, item.owner?.name || first?.author, user)
 }
 
+export function ownManualRecommendation(item, user) {
+  if (!user || !Array.isArray(item?.recommendations)) return undefined
+  const matches = item.recommendations.filter(rec => rec.sourceType !== 'browser-favorite' && matchesAccount(rec.accountId, rec.author, user))
+  return matches.at(-1)
+}
+
 export function ownRecommendation(item, user) {
-  return item.recommendations?.find(rec => matchesAccount(rec.accountId, rec.author, user))
+  return ownManualRecommendation(item, user) || item?.recommendations?.find(rec => matchesAccount(rec.accountId, rec.author, user))
+}
+
+export function isTopicFavorited(item, userOrName, explicitId = '') {
+  const name = typeof userOrName === 'object' ? userOrName?.name : userOrName
+  const id = typeof userOrName === 'object' ? userOrName?.id : explicitId
+  if (id && Array.isArray(item?.favoriteIds)) {
+    if (item.favoriteIds.includes(id)) return true
+    // 若同时记录了 favoriteIds，避免同名成员误命中对方的名字收藏
+    if (item.favoriteIds.length === (item.favorites?.length || 0)) return false
+  }
+  return Boolean(name && (item?.favorites || []).includes(name))
 }
 
 export function normalizeTopicTags(raw) {
@@ -64,20 +123,27 @@ export function normalizeTopicTags(raw) {
 }
 
 export function topicEditDraft(item, user) {
-  const own = ownRecommendation(item, user)
+  const own = ownManualRecommendation(item, user)
   const original = {
     category: item.category,
     title: item.title || '',
+    description: item.description || '',
     tagsText: (item.tags || []).join('、'),
     angle: item.angle || '',
     meetingDecision: item.meetingDecision || '',
     meetingNote: item.meetingNote || '',
   }
   if (own) original.recommendation = own.text
-  return { id: item.id, ...original, original }
+  return {
+    id: item.id,
+    url: item.url || '',
+    itemRevision: item.itemRevision || 1,
+    ...original,
+    original,
+  }
 }
 
-export function topicEditChanges({ id, original, ...values }) {
+export function topicEditChanges({ id, url, itemRevision, original, ...values }) {
   const input = { id }
   for (const key of Object.keys(original)) {
     if (values[key] !== original[key]) {
@@ -88,32 +154,45 @@ export function topicEditChanges({ id, original, ...values }) {
   return input
 }
 
-export function matchesTopicMember(item, name) {
-  return name === 'all' || item.owner?.name === name || Boolean(item.recommendations?.some(rec => rec.author === name))
+export function matchesTopicMember(item, name, members = []) {
+  if (!name || name === 'all') return true
+  const targetMember = members.find(m => m?.id === name || m?.name === name)
+  const targetId = targetMember?.id || ''
+  const targetName = targetMember?.name || name
+  if (targetId && item.owner?.id) {
+    if (item.owner.id === targetId) return true
+  } else if (item.owner?.name === targetName) {
+    return true
+  }
+  return Boolean(item.recommendations?.some(rec =>
+    (targetId && rec.accountId) ? rec.accountId === targetId : rec.author === targetName
+  ))
 }
 
-export function matchesTopicScope(item, period, member, currentUserName) {
-  if (period.mode === 'deleted') return Boolean(item.deletedAt) && matchesTopicMember(item, member)
+export function matchesTopicScope(item, period, member, currentUserName, currentUserId = '', members = []) {
+  if (period.mode === 'deleted') return Boolean(item.deletedAt) && matchesTopicMember(item, member, members)
   if (item.deletedAt) return false
   if (period.mode === 'favorites') {
-    const target = member === 'all' ? currentUserName : member
-    return (item.favorites || []).includes(target)
+    if (member === 'team') return Boolean((item.favoriteIds?.length || 0) > 0 || (item.favorites?.length || 0) > 0)
+    if (member === 'all') return isTopicFavorited(item, currentUserName, currentUserId)
+    const targetMember = members.find(m => m?.name === member || m?.id === member)
+    return isTopicFavorited(item, targetMember?.name || member, targetMember?.id || '')
   }
-  if (!matchesTopicMember(item, member)) return false
-  if (period.mode === 'month') return period.month === 'all' || itemMonth(item) === period.month
-  return period.week === 'all' || itemWeekStart(item) === period.week
+  if (!matchesTopicMember(item, member, members)) return false
+  if (period.mode === 'month') return period.month === 'all' || itemActiveMonths(item).includes(period.month)
+  return period.week === 'all' || itemActiveWeeks(item).includes(period.week)
 }
 
 export function topicCategoryLabel(category) {
   return category === '选题' ? '选题' : '参考视频'
 }
 
-export function sourceLabel(link) {
+export function sourceLabel(link, item = null) {
   if (!link) return '原创选题'
   try {
     const host = new URL(link).hostname.replace(/^www\./, '').toLowerCase()
-    if (/(^|\.)douyin\.com$/.test(host)) return '抖音'
-    if (/(^|\.)(xiaohongshu\.com|xhslink\.com)$/.test(host)) return '小红书'
+    if (/(^|\.)(douyin\.com|iesdouyin\.com)$/.test(host)) return '抖音'
+    if (/(^|\.)(xiaohongshu\.com|xhslink\.com)$/.test(host)) return item?.mediaType === 'image' ? '小红书图文' : '小红书'
     if (/(^|\.)(bilibili\.com|b23\.tv)$/.test(host)) return '哔哩哔哩'
     if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return 'YouTube'
     if (/(^|\.)instagram\.com$/.test(host)) return 'Instagram'
@@ -125,36 +204,101 @@ export function sourceLabel(link) {
   }
 }
 
+const platformBoilerplateTitles = /^(?:小红书|抖音|哔哩哔哩|bilibili|快手|视频号|YouTube|Instagram|TikTok)(?:App)?$/i
+
+export function isPlaceholderShareTitle(title) {
+  const clean = typeof title === 'string' ? title.trim() : ''
+  if (!clean) return true
+  return platformBoilerplateTitles.test(clean) || /^[^【】\s]{1,40}的作品$/.test(clean)
+}
+
 export function extractVideoShare(raw) {
   const text = typeof raw === 'string' ? raw.trim() : ''
   if (!text) return { url: '', title: '', sourceAuthor: '' }
-  const match = text.match(/https?:\/\/[^\s"'<>，。！？）】》]+/i)
-  const url = match ? match[0].replace(/[),.;:!?，。；：！？】》]+$/, '') : ''
+  const match = text.match(/https?:\/\/[^\s"'<>，。；：！？、（）【】《》「」『』]+/i)
+  let url = match ? match[0] : ''
+  if (url) {
+    // 剥离紧贴在短链后面未加空格的中文分享提示语（如“https://v.douyin.com/xxx/复制此链接”）
+    url = url
+      .replace(/(?:复制(?:本条信息|此链接|打开)|打开(?:抖音|小红书|哔哩哔哩)).*$/i, '')
+      .replace(/^((?:https?:\/\/)(?:v\.douyin\.com|xhslink\.com|b23\.tv|youtu\.be)\/[A-Za-z0-9/_-]+)[\p{Script=Han}].*$/u, '$1')
+      .replace(/[),.;:!?，。；：！？】》]+$/, '')
+  }
   let title = ''
   let sourceAuthor = ''
-  const bracket = text.match(/【([^【】]{2,200})】/)
-  if (bracket) {
-    const cleanBracket = bracket[1].replace(/\s*\|\s*(小红书|抖音|哔哩哔哩|bilibili|YouTube)[^|]*$/i, '').trim()
+
+  // 抖音分享口令常见格式：“9.48 复制打开抖音，看看【小王的作品】这才是视频标题 https://v.douyin.com/xxx/”
+  const douyinAuthorWork = text.match(/看看【([^【】]{1,80}?)的作品】\s*([^]*?)(?=https?:\/\/|$)/i)
+  if (douyinAuthorWork) {
+    sourceAuthor = douyinAuthorWork[1].trim().slice(0, 80)
+    const afterWork = douyinAuthorWork[2]
+      .replace(/\s+\d{2}\/\d{2}\s+[A-Za-z0-9@._:/-]+.*$/i, '')
+      .replace(/#[^\s#]+/g, entry => entry)
+      .trim()
+    if (afterWork) title = afterWork.slice(0, 200)
+    return { url, title, sourceAuthor }
+  }
+
+  const brackets = [...text.matchAll(/【([^【】]{2,200})】/g)].map(m => m[1].trim())
+  for (const rawBracket of brackets) {
+    if (platformBoilerplateTitles.test(rawBracket)) continue
+    const cleanBracket = rawBracket.replace(/\s*\|\s*(小红书|抖音|哔哩哔哩|bilibili|YouTube)[^|]*$/i, '').trim()
+    if (!cleanBracket || platformBoilerplateTitles.test(cleanBracket)) continue
     const parts = cleanBracket.split(/\s+-\s+/)
     if (parts.length >= 2) {
       sourceAuthor = parts.pop().trim().slice(0, 80)
       title = parts.join(' - ').trim().slice(0, 200)
-    } else {
+    } else if (!/^[^【】\s]{1,40}的作品$/.test(cleanBracket)) {
       title = cleanBracket.slice(0, 200)
     }
+    if (title || sourceAuthor) break
   }
   return { url, title, sourceAuthor }
 }
 
+function normalizeCheckText(value) {
+  return typeof value === 'string'
+    ? value.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim()
+    : ''
+}
+
+function looksLikeRawShareCopy(text) {
+  const withoutUrls = text.replace(/https?:\/\/[^\s，。！？]+/gi, '').trim()
+  if (!/[\p{L}\p{N}]/u.test(withoutUrls)) return true
+  if (/https?:\/\//i.test(text) && /(?:复制本条信息|复制此链接|复制打开抖音|打开【?小红书】?App|快来看吧)/.test(text)) {
+    return true
+  }
+  return false
+}
+
 // A pasted share or its title is source material, not a recommendation.
 export function topicReasonIssue(reason, share, title) {
-  const normalize = value => typeof value === 'string' ? value.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim() : ''
-  const text = normalize(reason)
+  const text = normalizeCheckText(reason)
   if (!text) return '请填写推荐理由'
-  if (reason.trim().length > 2000) return '推荐理由最多 2000 字'
-  if (text === normalize(share) || text === normalize(title) || text === normalize(extractVideoShare(share).title) ||
-      !/[\p{L}\p{N}]/u.test(text.replace(/https?:\/\/[^\s，。！？]+/gi, ''))) {
+  if (String(reason).trim().length > 2000) return '推荐理由最多 2000 字'
+  const extracted = extractVideoShare(share)
+  if (text === normalizeCheckText(share) ||
+      (extracted.url && text === normalizeCheckText(extracted.url)) ||
+      (title && text === normalizeCheckText(title)) ||
+      (extracted.title && text === normalizeCheckText(extracted.title)) ||
+      looksLikeRawShareCopy(text)) {
     return '请用自己的话说明为什么适合我们的账号'
+  }
+  return ''
+}
+
+// 正式选题（新建或从参考视频库转入）必须人工填写一段选题描述。
+export function topicDescriptionIssue(description, share = '', title = '') {
+  const text = normalizeCheckText(description)
+  if (!text) return '请填写选题描述，写明这期准备拍什么或切入方向'
+  if (String(description).trim().length > 3000) return '选题描述最多 3000 字'
+  const extracted = extractVideoShare(share)
+  if ((share && text === normalizeCheckText(share)) ||
+      (extracted.url && text === normalizeCheckText(extracted.url)) ||
+      (title && text === normalizeCheckText(title)) ||
+      (extracted.title && text === normalizeCheckText(extracted.title)) ||
+      looksLikeRawShareCopy(text)) {
+    return '请用自己的话描述选题方向与准备拍的内容，不要只贴链接或原标题'
   }
   return ''
 }

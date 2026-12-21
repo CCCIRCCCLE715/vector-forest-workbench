@@ -24,8 +24,8 @@ import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
-import { importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
-import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
+import { cleanupTopicMedia, importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
+import { proxyTopicMedia, sendCachedTopicThumbById, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
 import { decideReviewProposal, issueReviewTaskToken, listReviewProposals, proposeScopedComment, readScopedReview, verifyReviewTaskToken } from './orca-review.mjs'
@@ -325,13 +325,15 @@ export async function api(request, response) {
       if (query.has('topics')) return json(response, 200, await readTopics())
       if (query.has('topicMedia')) {
         const topics = await readTopics()
-        const item = topics.items.find(row => row.id === query.get('id'))
+        const item = topics.items.find(row => row.id === query.get('id') && !row.deletedAt)
         if (!item?.videoUrl) fail('该视频暂未获取到直链，请刷新后重试', 404)
         return await proxyTopicMedia(item.videoUrl, request, response)
       }
       if (query.has('topicThumb')) {
+        const thumbId = query.get('id') || ''
+        if (await sendCachedTopicThumbById(thumbId, response, request.method)) return
         const topics = await readTopics()
-        const item = topics.items.find(row => row.id === query.get('id'))
+        const item = topics.items.find(row => row.id === thumbId && !row.deletedAt)
         if (!item) fail('找不到这条选题', 404)
         return await sendTopicThumb(item, response)
       }
@@ -510,16 +512,59 @@ export async function api(request, response) {
       if (!topic) fail('找不到这条选题', 404)
       let created = false
       let targetProject = null
+      let updatedTopics = null
+      const hasMeetingNote = typeof body.input.meetingNote === 'string'
+      const resolvedNote = hasMeetingNote ? string(body.input.meetingNote, 2000) : (topic.meetingNote || '')
+      const manualRec = (topic.recommendations || []).find(r => r && r.sourceType !== 'browser-favorite')?.text
+        || topic.recommendations?.[0]?.text || ''
+      const buildTopicSummary = () => [
+        topic.title ? `定题来源：${topic.title}` : '',
+        topic.description ? `选题描述：${topic.description}` : '',
+        topic.url ? `参考链接：${topic.url.split('?xsec_token=')[0]}` : '',
+        topic.angle ? `切入角度：${topic.angle}` : '',
+        resolvedNote ? `定题结论：${resolvedNote}` : '',
+        manualRec && manualRec !== topic.description ? `推荐理由：${manualRec}` : '',
+      ].filter(Boolean).join('\n')
+
       const promoteOp = writes.then(async () => {
         const { data, etag } = await loadData(true)
         const existingId = string(body.input.existingProjectId, 80)
+        const promoteKey = string(body.input.promoteKey, 80)
+        const allowMultiple = Boolean(body.input.allowMultiple)
+        const duplicateByKey = promoteKey ? data.projects.find(p => p.promoteKey === promoteKey) : null
         const existing = existingId
           ? findStudioProject(data, existingId)
-          : data.projects.find(p => p.sourceTopicId === topic.id || (topic.promotedProjectId && p.id === topic.promotedProjectId))
+          : duplicateByKey || (!allowMultiple
+            ? data.projects.find(p =>
+              p.sourceTopicId === topic.id ||
+              p.sourceTopicIds?.includes(topic.id) ||
+              topic.promotedProjectIds?.includes(p.id) ||
+              (topic.promotedProjectId && p.id === topic.promotedProjectId)
+            )
+            : null)
         if (existing) {
           targetProject = existing
           if (!existing.sourceTopicId) existing.sourceTopicId = topic.id
+          existing.sourceTopicIds = [...new Set([...(existing.sourceTopicIds || []), existing.sourceTopicId, topic.id].filter(Boolean))]
           if (body.input.dealId && !existing.dealId) existing.dealId = string(body.input.dealId, 80)
+          if (existingId) {
+            const summary = buildTopicSummary()
+            const prevStep = existing.workflow?.steps?.topic
+            const prevText = prevStep?.text?.trim() || ''
+            const nextText = !prevText ? summary : (prevText.includes(summary) ? prevText : `${prevText}\n\n---\n${summary}`)
+            const nextLinks = [...new Set([...(prevStep?.links || []), prevStep?.link, topic.url].filter(Boolean))]
+            saveStudioStep(data, existing, {
+              key: 'topic',
+              ownerId: existing.ownerId || prevStep?.ownerId || actor.id,
+              text: nextText,
+              link: prevStep?.link || topic.url || '',
+              ...(nextLinks.length ? { links: nextLinks } : {}),
+              adopted: true,
+              confirm: true,
+            }, checkedLink, { topics: [topic] }, actor.name)
+            const topicStage = data.stages.find(s => s.projectId === existing.id && s.kind === '选题')
+            if (topicStage && topicStage.status === '未开始') topicStage.status = '已完成'
+          }
         } else {
           created = true
           const end = validDate(body.input.end)
@@ -531,21 +576,18 @@ export async function api(request, response) {
           const projectCats = Array.isArray(body.input.categories)
             ? [...new Set(body.input.categories.filter(c => categories.includes(c)))]
             : (categories.includes(body.input.category) ? [body.input.category] : [])
+          if (body.input.requireCategories && !projectCats.length) fail('请至少选择一个项目类型')
           const finalCats = projectCats.length ? projectCats : [categories[0]]
+          const explicitOwners = Array.isArray(body.input.ownerIds) || Object.hasOwn(body.input, 'ownerId')
           const rawOwners = ownerIds(data, body.input)
-          const finalOwners = rawOwners.length ? rawOwners : [actor.id]
-          const projectName = string(body.input.name) || string(topic.title) || string(topic.recommendations?.[0]?.text, 60) || '新立项视频'
+          const finalOwners = explicitOwners ? rawOwners : (rawOwners.length ? rawOwners : [actor.id])
+          const projectName = string(body.input.name) || string(topic.title) || string(topic.description, 60) || string(manualRec, 60) || '新立项视频'
           const projectId = randomUUID()
-          const reasonSummary = [
-            topic.title ? `定题来源：${topic.title}` : '',
-            topic.url ? `参考链接：${topic.url}` : '',
-            topic.angle ? `切入角度：${topic.angle}` : '',
-            body.input.meetingNote || topic.meetingNote ? `定题结论：${body.input.meetingNote || topic.meetingNote}` : '',
-            topic.recommendations?.[0]?.text ? `推荐理由：${topic.recommendations[0].text}` : '',
-          ].filter(Boolean).join('\n')
+          const reasonSummary = buildTopicSummary()
           targetProject = {
             id: projectId,
             createdById: actor.id,
+            ...(promoteKey ? { promoteKey } : {}),
             name: projectName,
             month,
             category: finalCats[0],
@@ -555,6 +597,7 @@ export async function api(request, response) {
             ownerIds: finalOwners,
             reviewerId: ownerId(data, body.input.reviewerId),
             sourceTopicId: topic.id,
+            sourceTopicIds: [topic.id],
             ...(body.input.dealId ? { dealId: string(body.input.dealId, 80) } : {}),
             start,
             end,
@@ -579,13 +622,19 @@ export async function api(request, response) {
             confirm: true,
           }, checkedLink, { topics: [topic] }, actor.name)
         }
-        data.revision++
-        await persist(data, etag)
+        const promoted = await markTopicPromoted(topic.id, targetProject.id, resolvedNote, actor, { hasMeetingNote })
+        try {
+          data.revision++
+          await persist(data, etag)
+        } catch (err) {
+          await promoted.rollback().catch(() => {})
+          throw err
+        }
+        updatedTopics = { revision: promoted.revision, items: promoted.items, topic: promoted.topic }
         return data
       })
       writes = promoteOp.catch(() => {})
       const updatedData = await promoteOp
-      const updatedTopics = await markTopicPromoted(topic.id, targetProject.id, body.input.meetingNote || '', actor)
       if (body.input.dealId) await linkDealToProject(body.input.dealId, targetProject.id, actor)
       activityTarget = targetProject.name
       return await success({
@@ -683,7 +732,7 @@ export async function api(request, response) {
       const updatedData = await dealPromoteOp
       const updatedDeals = await linkDealToProject(deal.id, targetProject.id, actor)
       if (targetProject.sourceTopicId) {
-        await markTopicPromoted(targetProject.sourceTopicId, targetProject.id, deal.proposal || '', actor).catch(() => {})
+        await markTopicPromoted(targetProject.sourceTopicId, targetProject.id, deal.proposal || '', actor, { preserveExistingNote: true }).catch(() => {})
       }
       activityTarget = `${deal.client} → ${targetProject.name}`
       return await success({
@@ -721,12 +770,42 @@ export async function api(request, response) {
       activityTarget = '新增 ' + result.added + ' 条'
       return await success(result)
     }
-    if (body.action === 'topics.add') return await success(await addTopic(body.input, actor))
-    if (body.action === 'topics.enrich') return await success(await enrichTopic(body.input))
-    if (body.action === 'topics.update') return await success(await updateTopic(body.input, actor))
-    if (body.action === 'topics.favorite') return await success(await toggleTopicFavorite(body.input, actor))
-    if (body.action === 'topics.comment') return await success(await addTopicComment(body.input, actor))
-    if (body.action === 'topics.delete') return await success(await setTopicDeleted(body.input, actor))
+    if (body.action === 'topics.add') {
+      const result = await addTopic(body.input, actor)
+      const saved = result.items?.find(i => i.id === result.collectedId)
+      activityTarget = saved?.title || (saved?.url ? saved.url.split('?')[0] : '')
+      return await success(result)
+    }
+    if (body.action === 'topics.enrich') {
+      const result = await enrichTopic(body.input)
+      const saved = result.items?.find(i => i.id === body.input.id)
+      activityTarget = saved?.title || ''
+      return await success(result)
+    }
+    if (body.action === 'topics.update') {
+      const result = await updateTopic(body.input, actor)
+      const saved = result.items?.find(i => i.id === body.input.id)
+      activityTarget = saved?.title || (saved?.url ? saved.url.split('?')[0] : '')
+      return await success(result)
+    }
+    if (body.action === 'topics.favorite') {
+      const result = await toggleTopicFavorite(body.input, actor)
+      const saved = result.items?.find(i => i.id === body.input.id)
+      activityTarget = saved?.title || ''
+      return await success(result)
+    }
+    if (body.action === 'topics.comment') {
+      const result = await addTopicComment(body.input, actor)
+      const saved = result.items?.find(i => i.id === body.input.id)
+      activityTarget = saved?.title || ''
+      return await success(result)
+    }
+    if (body.action === 'topics.delete') {
+      const result = await setTopicDeleted(body.input, actor)
+      const saved = result.items?.find(i => i.id === body.input.id)
+      activityTarget = saved?.title || ''
+      return await success(result)
+    }
     if (['studio.search','studio.import','studio.draft','studio.sync'].includes(body.action)) {
       const { data } = await loadData()
       const project = findStudioProject(data, body.input.projectId)
@@ -928,11 +1007,12 @@ export async function runMediaCleanup(now = Date.now()) {
     return cleanedCount
   })
   writes = reviewOp.catch(() => {})
-  const [reviewCleaned, coverRes] = await Promise.all([
+  const [reviewCleaned, coverRes, topicThumbsCleaned] = await Promise.all([
     reviewOp.catch(() => 0),
     cleanupExpiredCoverHistory(now).catch(() => ({ cleanedCount: 0 })),
+    cleanupTopicMedia().catch(() => 0),
   ])
-  return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0 }
+  return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0, topicThumbsCleaned }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

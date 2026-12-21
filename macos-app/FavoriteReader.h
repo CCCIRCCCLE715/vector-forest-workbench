@@ -1,19 +1,32 @@
 // 收藏读取只启动安装包内固定的脚本，平台会话保留在本机 ego lite。
+static inline NSInteger vfFavoriteResolvedPort(NSURL *url) {
+    if (!url) return -1;
+    if (url.port) return url.port.integerValue;
+    if ([url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) return 443;
+    if ([url.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame) return 80;
+    return -1;
+}
+
 @interface FavoriteReader : NSObject <WKScriptMessageHandler>
 @property (copy) NSURL *origin;
 @property (copy) NSString *stopPath;
 @end
 
 @implementation FavoriteReader
+- (BOOL)sameOrigin:(NSURL *)url {
+    if (!url || !self.origin || !url.scheme || !url.host) return NO;
+    return [url.scheme caseInsensitiveCompare:self.origin.scheme] == NSOrderedSame
+        && [url.host caseInsensitiveCompare:self.origin.host] == NSOrderedSame
+        && vfFavoriteResolvedPort(url) == vfFavoriteResolvedPort(self.origin);
+}
+
 - (BOOL)acceptsURL:(NSURL *)url {
-    return [url.scheme isEqual:self.origin.scheme] && [url.host isEqual:self.origin.host]
-        && [url.port isEqual:self.origin.port] && [url.fragment hasPrefix:@"topics"];
+    return [self sameOrigin:url] && [url.fragment hasPrefix:@"topics"];
 }
 
 - (void)send:(NSString *)payload to:(WKWebView *)view {
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSURL *url = view.URL;
-        if (![url.scheme isEqual:self.origin.scheme] || ![url.host isEqual:self.origin.host] || ![url.port isEqual:self.origin.port]) return;
+        if (![self sameOrigin:view.URL]) return;
         [view callAsyncJavaScript:@"window.__vfFavorites?.(payload)" arguments:@{@"payload":payload}
                          inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     });
@@ -36,10 +49,25 @@
         || ![request[@"known"] isKindOfClass:NSArray.class] || ![request[@"member"] isKindOfClass:NSString.class]) {
         [self send:@"error" to:view]; return;
     }
+
+    NSMutableArray<NSString *> *platforms = [NSMutableArray array];
+    if ([request[@"platforms"] isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)request[@"platforms"]) {
+            if ([item isKindOfClass:NSString.class] && ([(NSString *)item isEqualToString:@"douyin"] || [(NSString *)item isEqualToString:@"xiaohongshu"])) {
+                if (![platforms containsObject:item]) [platforms addObject:item];
+            }
+        }
+    }
+    if (!platforms.count) [platforms addObjectsFromArray:@[@"douyin", @"xiaohongshu"]];
+    BOOL clearCache = [request[@"clearCache"] boolValue];
+    BOOL skipThemeFilter = [request[@"skipThemeFilter"] boolValue];
+
+    NSString *platformNames = platforms.count == 2 ? @"抖音和小红书"
+        : ([platforms.firstObject isEqualToString:@"douyin"] ? @"抖音" : @"小红书");
     self.stopPath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"同步这台 Mac 的视频收藏？";
-    alert.informativeText = [NSString stringWithFormat:@"请确认 ego lite 登录的是你的小红书和抖音。符合日期与主题的收藏会以「%@」的名义加入团队参考视频，所有成员可见。", request[@"member"]];
+    alert.messageText = @"同步这台 Mac 的收藏夹？";
+    alert.informativeText = [NSString stringWithFormat:@"请确认 ego lite 登录的是你的%@。符合条件的收藏（含小红书图文与视频）会以「%@」的名义加入团队参考视频库。", platformNames, request[@"member"]];
     [alert addButtonWithTitle:@"同步收藏"];
     [alert addButtonWithTitle:@"取消"];
     [alert beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse response) {
@@ -48,8 +76,16 @@
             [self send:@"cancel" to:view];
             return;
         }
-        NSDictionary *args = @{@"accountId":account, @"known":request[@"known"], @"repair":request[@"repair"] ?: @[], @"stopPath":self.stopPath};
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        NSDictionary *args = @{
+            @"accountId": account,
+            @"known": request[@"known"],
+            @"repair": request[@"repair"] ?: @[],
+            @"platforms": platforms,
+            @"clearCache": @(clearCache),
+            @"skipThemeFilter": @(skipThemeFilter),
+            @"stopPath": self.stopPath,
+        };
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             [self read:args executable:exe view:view];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if ([NSFileManager.defaultManager fileExistsAtPath:self.stopPath])
