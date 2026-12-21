@@ -645,4 +645,217 @@ test('交叉验收问题全量回归测试（审片防误删/重试、Skill 安�
       globalThis.fetch = prevFetch
     }
   })
+
+  await t.test('11. A 下载期间只换绑 B（不立即拉包）：释放 A 后自动补查拉取 B（或标记 staleCount），绝不误报已是最新', async () => {
+    const repoAZip = Buffer.from(zipSync({
+      'repo-a-main/SKILL.md': strToU8('---\nname: lazy-rebind\ndescription: A仓库说明\n---\n# A仓库正文\n'),
+      'repo-a-main/scripts/run.sh': strToU8('echo "from_A"\n'),
+    }))
+    const repoBZip = Buffer.from(zipSync({
+      'repo-b-main/SKILL.md': strToU8('---\nname: lazy-rebind\ndescription: B仓库说明\n---\n# B仓库全新正文\n'),
+      'repo-b-main/scripts/run.sh': strToU8('echo "from_B"\n'),
+    }))
+
+    const targetId = 'lazy-rebind-during-sync'
+    const skillsData = (await readJson('skills.json', () => ({ revision: 1, items: [] }))).data
+    skillsData.items = [{
+      id: targetId,
+      name: '懒换绑并发同步技能',
+      slug: 'lazy-rebind',
+      category: 'editing',
+      description: '旧记录',
+      githubUrl: 'https://github.com/demo-org/repo-a',
+      githubCommit: '1111111',
+      contentHash: 'hash_a_0',
+      fileCount: 1,
+      packageSize: 100,
+      files: ['SKILL.md'],
+      skillMarkdown: '# 旧记录',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }]
+    skillsData.revision++
+    await writeJson('skills.json', skillsData)
+
+    let releaseADownload
+    const aDownloadGate = new Promise(resolve => { releaseADownload = resolve })
+    let aStartedResolve
+    const aStarted = new Promise(resolve => { aStartedResolve = resolve })
+
+    const prevFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async url => {
+        const u = String(url)
+        if (u.includes('repo-a.git/info/refs')) {
+          const pkt = '001e# service=git-upload-pack\n00000041aaaaaaa111111122222223333333444444455555 HEAD\0symref=HEAD:refs/heads/main\n003faaaaaaa111111122222223333333444444455555 refs/heads/main\n0000'
+          return new Response(pkt, { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/repo-a/zip/main')) {
+          aStartedResolve()
+          await aDownloadGate
+          return new Response(repoAZip, { status: 200 })
+        }
+        if (u.includes('repo-b.git/info/refs')) {
+          const pkt = '001e# service=git-upload-pack\n00000041bbbbbbb999999988888887777777666666655555 HEAD\0symref=HEAD:refs/heads/main\n003fbbbbbbb999999988888887777777666666655555 refs/heads/main\n0000'
+          return new Response(pkt, { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/repo-b/zip/main')) {
+          return new Response(repoBZip, { status: 200 })
+        }
+        return new Response('Offline', { status: 503 })
+      }
+
+      const syncTask = checkGithubSkillUpdates({ force: true, actor })
+      await aStarted
+
+      // A 下载期间：只填写 B 地址保存（不传 syncGithub，不立即拉包）
+      const lazyRebind = await saveSkill({
+        id: targetId,
+        name: '懒换绑并发同步技能',
+        githubUrl: 'https://github.com/demo-org/repo-b',
+      }, actor)
+      assert.equal(lazyRebind.saved.githubUrl, 'https://github.com/demo-org/repo-b')
+      assert.equal(lazyRebind.saved.contentHash, '')
+      assert.equal(lazyRebind.saved.githubCommit, '')
+
+      // 释放 A：旧结果被丢弃后，自动触发对未核对新仓库 B 的补查拉包
+      releaseADownload()
+      const syncRes = await syncTask
+      assert.equal(syncRes.total, 1)
+      assert.equal(syncRes.checked, 1)
+      assert.equal(syncRes.failedCount, 0)
+      assert.equal(syncRes.updatedCount, 1, '新换绑且尚未拉包的仓库 B 在补查落盘后必须计入已更新，绝不能误报 updatedCount=0')
+      assert.ok(syncRes.updatedNames.includes('懒换绑并发同步技能'))
+
+      const itemB = syncRes.items.find(i => i.id === targetId)
+      assert.equal(itemB.githubCommit, 'bbbbbbb')
+      assert.ok(itemB.contentHash, '补查后 B 必须具备真实 contentHash')
+      assert.match(itemB.skillMarkdown, /B仓库全新正文/)
+
+      // 再测极端连续换绑（补查 B 期间又被第三次改成 C）：此时超过单轮补查上限，必须返回 checked: 0, staleCount: 1，绝不误报最新
+      let releaseB2
+      const b2Gate = new Promise(r => { releaseB2 = r })
+      let b2StartedResolve
+      const b2Started = new Promise(r => { b2StartedResolve = r })
+      let releaseA2
+      const a2Gate = new Promise(r => { releaseA2 = r })
+      let a2StartedResolve
+      const a2Started = new Promise(r => { a2StartedResolve = r })
+
+      await saveSkill({ id: targetId, name: '懒换绑并发同步技能', githubUrl: 'https://github.com/demo-org/repo-a' }, actor)
+
+      globalThis.fetch = async url => {
+        const u = String(url)
+        if (u.includes('repo-a.git/info/refs')) {
+          return new Response('001e# service=git-upload-pack\n00000041aaaaaaa111111122222223333333444444455555 HEAD\0symref=HEAD:refs/heads/main\n003faaaaaaa111111122222223333333444444455555 refs/heads/main\n0000', { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/repo-a/zip/main')) {
+          a2StartedResolve()
+          await a2Gate
+          return new Response(repoAZip, { status: 200 })
+        }
+        if (u.includes('repo-b.git/info/refs')) {
+          return new Response('001e# service=git-upload-pack\n00000041bbbbbbb999999988888887777777666666655555 HEAD\0symref=HEAD:refs/heads/main\n003fbbbbbbb999999988888887777777666666655555 refs/heads/main\n0000', { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/repo-b/zip/main')) {
+          b2StartedResolve()
+          await b2Gate
+          return new Response(repoBZip, { status: 200 })
+        }
+        return new Response('Offline', { status: 503 })
+      }
+
+      const syncTask2 = checkGithubSkillUpdates({ force: true, actor })
+      await a2Started
+      await saveSkill({ id: targetId, name: '懒换绑并发同步技能', githubUrl: 'https://github.com/demo-org/repo-b' }, actor)
+      releaseA2()
+      await b2Started
+      await saveSkill({ id: targetId, name: '懒换绑并发同步技能', githubUrl: 'https://github.com/demo-org/repo-c' }, actor)
+      releaseB2()
+
+      const syncRes2 = await syncTask2
+      assert.equal(syncRes2.total, 1)
+      assert.equal(syncRes2.checked, 0, '已失效的旧检查绝不能算进 checked')
+      assert.equal(syncRes2.staleCount, 1, '未完成最新仓库核对的记录必须标记 staleCount=1')
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
+
+  await t.test('12. 先同步 A -> 清空地址解绑保存 -> 再只填 B 地址保存（不上传新包）：彻底清除 A 旧包与旧说明，下载自动拉取 B', async () => {
+    const zipA = Buffer.from(zipSync({
+      'unbind-rebind-main/SKILL.md': strToU8('---\nname: unbind-rebind\ndescription: A旧说明\n---\n# A旧说明文档\n'),
+      'unbind-rebind-main/scripts/run.py': strToU8('print("OLD_SCRIPT_FROM_A")\n'),
+    }))
+    const zipB = Buffer.from(zipSync({
+      'unbind-rebind-main/SKILL.md': strToU8('---\nname: unbind-rebind\ndescription: B新说明\n---\n# B新说明文档\n'),
+      'unbind-rebind-main/scripts/run.py': strToU8('print("FRESH_SCRIPT_FROM_B")\n'),
+    }))
+
+    const prevFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async (url, init) => {
+        const u = String(url)
+        if (u.startsWith(endpoint)) return prevFetch(url, init)
+        if (u.includes('chain-repo-a.git/info/refs')) {
+          return new Response('001e# service=git-upload-pack\n000000411111111aaaaaaa2222222bbbbbbb333333344444 HEAD\0symref=HEAD:refs/heads/main\n003f1111111aaaaaaa2222222bbbbbbb333333344444 refs/heads/main\n0000', { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/chain-repo-a/zip/main')) {
+          return new Response(zipA, { status: 200 })
+        }
+        if (u.includes('chain-repo-b.git/info/refs')) {
+          return new Response('001e# service=git-upload-pack\n000000419999999ccccccc8888888ddddddd777777766666 HEAD\0symref=HEAD:refs/heads/main\n003f9999999ccccccc8888888ddddddd777777766666 refs/heads/main\n0000', { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/chain-repo-b/zip/main')) {
+          return new Response(zipB, { status: 200 })
+        }
+        return new Response('Offline', { status: 503 })
+      }
+
+      // 1) 先同步仓库 A
+      const createdA = await saveSkill({
+        name: '解绑再绑测试技能',
+        githubUrl: 'https://github.com/demo-org/chain-repo-a',
+        syncGithub: true,
+      }, actor)
+      const skillId = createdA.saved.id
+      assert.match(createdA.saved.skillMarkdown, /A旧说明文档/)
+      await assert.doesNotReject(() => stat(join(dir, 'skill-packages', `${skillId}.zip`)))
+
+      // 2) 清空地址解绑保存
+      const cleared = await saveSkill({
+        id: skillId,
+        name: '解绑再绑测试技能',
+        clearGithub: true,
+      }, actor)
+      assert.equal(cleared.saved.githubUrl, '')
+
+      // 3) 只填写新仓库 B 地址保存（不传 packageToken，不传 syncGithub）
+      const boundB = await saveSkill({
+        id: skillId,
+        name: '解绑再绑测试技能',
+        githubUrl: 'https://github.com/demo-org/chain-repo-b',
+      }, actor)
+      assert.equal(boundB.saved.githubUrl, 'https://github.com/demo-org/chain-repo-b')
+      assert.equal(boundB.saved.contentHash, '', '新绑仓库且未拉包时不得沿用旧 A 的 contentHash')
+      assert.equal(boundB.saved.skillMarkdown, '', '新绑仓库且未拉包时不得保留旧 A 的 SKILL.md 说明')
+      assert.deepEqual(boundB.saved.files, [], '新绑仓库且未拉包时不得保留旧 A 的文件清单')
+      await assert.rejects(() => stat(join(dir, 'skill-packages', `${skillId}.zip`)), { code: 'ENOENT' }, '磁盘上旧 A 的压缩包必须已被删除')
+
+      // 4) 下载安装包：必须按需从新仓库 B 拉取最新包，绝不复用旧 A 的脚本或说明
+      const dlRes = await prevFetch(`${endpoint}?skillDownload=${encodeURIComponent(skillId)}`, {
+        headers: { cookie },
+      })
+      assert.equal(dlRes.status, 200)
+      const dlBytes = new Uint8Array(await dlRes.arrayBuffer())
+      const dlEntries = unzipSync(dlBytes)
+      const slugPrefix = `${boundB.saved.slug}/`
+      assert.match(strFromU8(dlEntries[`${slugPrefix}SKILL.md`]), /B新说明文档/)
+      assert.match(strFromU8(dlEntries[`${slugPrefix}scripts/run.py`]), /FRESH_SCRIPT_FROM_B/)
+      assert.doesNotMatch(strFromU8(dlEntries[`${slugPrefix}scripts/run.py`]), /OLD_SCRIPT_FROM_A/)
+      assert.ok(dlRes.headers.get('x-skill-version'), '下载响应头应携带新拉取仓库 B 的真实版本哈希')
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
 })

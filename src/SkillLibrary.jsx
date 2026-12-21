@@ -843,11 +843,14 @@ export default function SkillLibrary({ refreshAuth }) {
       const total = Number(json.total ?? 0)
       const checked = Number(json.checked ?? 0)
       const failedCount = Number(json.failedCount ?? 0)
+      const staleCount = Number(json.staleCount ?? 0)
       const failedNames = Array.isArray(json.failedNames) ? json.failedNames : []
       if (total === 0) {
         showToast('当前没有关联 GitHub 仓库的 Skill')
       } else if (json.updatedCount > 0 && failedCount > 0) {
         showToast(`已从 GitHub 同步更新 ${json.updatedNames.join('、')}，但有 ${failedCount} 个仓库同步失败（${failedNames.slice(0, 3).join('、')}）`, true)
+      } else if (json.updatedCount > 0 && staleCount > 0) {
+        showToast(`已从 GitHub 同步更新 ${json.updatedNames.join('、')}，另有 ${staleCount} 个仓库在同步期间变更，请重新核对`, true)
       } else if (json.updatedCount > 0) {
         showToast(`已从 GitHub 同步更新：${json.updatedNames.join('、')}`)
       } else if (failedCount > 0 && checked === 0) {
@@ -855,6 +858,8 @@ export default function SkillLibrary({ refreshAuth }) {
         showToast(`GitHub 同步检查失败：${failedCount} 个仓库均未成功核对${detail}`, true)
       } else if (failedCount > 0) {
         showToast(`已核对 ${checked} 个仓库无更新，另有 ${failedCount} 个仓库检查失败（${failedNames.slice(0, 3).join('、')}）`, true)
+      } else if (staleCount > 0) {
+        showToast(`同步期间有 ${staleCount} 个关联仓库发生变更，请重新点击检查`, true)
       } else if (json.skipped || checked < total) {
         showToast(`本次仅完成 ${checked}/${total} 个仓库核对，请稍后重新检查`, true)
       } else {
