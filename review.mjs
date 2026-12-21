@@ -716,46 +716,105 @@ export function syncVideoCompletion(stage, videoId, completed, now = Date.now())
   return true
 }
 
-function approvedAfterVideo(approvedRecord, candidateVideo) {
-  // 若初稿的返修工单明确指向了这一版过审修改稿，直接认定存在前后因果关系
-  if (candidateVideo?.review?.rework?.resubmittedVideoId &&
-      candidateVideo.review.rework.resubmittedVideoId === approvedRecord?.id) {
+function isStrictlyLaterSameStageVersion(stage, laterRecord, targetVideo) {
+  if (!laterRecord || !targetVideo || laterRecord.id === targetVideo.id) return false
+  const targetCreatedMs = Date.parse(targetVideo.createdAt || '')
+  const laterCreatedMs = Date.parse(laterRecord.createdAt || '')
+  if (Number.isFinite(targetCreatedMs) && Number.isFinite(laterCreatedMs) && laterCreatedMs < targetCreatedMs) {
+    return false
+  }
+  const laterDecidedMs = Date.parse(laterRecord.review?.decidedAt || '')
+  if (Number.isFinite(targetCreatedMs) && Number.isFinite(laterDecidedMs) && laterDecidedMs < targetCreatedMs) {
+    return false
+  }
+  const hasExplicitVersions = Number.isInteger(laterRecord.version) && laterRecord.version > 0 &&
+    Number.isInteger(targetVideo.version) && targetVideo.version > 0
+  if (hasExplicitVersions) {
+    return laterRecord.version > targetVideo.version
+  }
+  const activeList = stage?.videos || []
+  const laterIdx = activeList.findIndex(entry => entry.id === laterRecord.id)
+  const targetIdx = activeList.findIndex(entry => entry.id === targetVideo.id)
+  if (laterIdx >= 0 && targetIdx >= 0) {
+    return laterIdx > targetIdx
+  }
+  const archivedVer = Number(laterRecord.version) || 0
+  const myVer = Number.isInteger(targetVideo.version) && targetVideo.version > 0 ? targetVideo.version : 0
+  if (archivedVer > 0 && myVer > 0) {
+    return archivedVer > myVer
+  }
+  return Number.isFinite(targetCreatedMs) && Number.isFinite(laterCreatedMs) && laterCreatedMs > targetCreatedMs
+}
+
+function hasEnteredDraftReviewFlow(draftVideo) {
+  const status = draftVideo?.review?.status
+  if (status === 'superseded' || status === 'approved') return true
+  if (status === 'changes_requested' && draftVideo.review?.rework?.state !== 'open') return true
+  return false
+}
+
+function isModApprovedAfterDraft(modRecord, draftVideo) {
+  if (!modRecord || modRecord.review?.status !== 'approved' || !draftVideo) return false
+  const draftCreatedMs = Date.parse(draftVideo.createdAt || '')
+  const modCreatedMs = Date.parse(modRecord.createdAt || '')
+  const modDecidedMs = Date.parse(modRecord.review?.decidedAt || '')
+
+  // 硬性时间先后：修改版自身的上传时间绝不能早于该版初稿的上传时间（防止“旧修改版在晚上传的新初稿之后才点通过”误删新初稿）
+  if (Number.isFinite(draftCreatedMs) && Number.isFinite(modCreatedMs) && modCreatedMs < draftCreatedMs) {
+    return false
+  }
+  if (Number.isFinite(draftCreatedMs) && Number.isFinite(modDecidedMs) && modDecidedMs < draftCreatedMs) {
+    return false
+  }
+
+  // 若初稿的返修单明确指向这一版过审修改稿（且返修单已闭合），因果关系直接成立
+  if (draftVideo.review?.rework?.resubmittedVideoId &&
+      draftVideo.review.rework.resubmittedVideoId === modRecord.id &&
+      draftVideo.review.rework.state !== 'open') {
     return true
   }
-  const candidateMs = Date.parse(candidateVideo?.createdAt || '')
-  const decidedMs = Date.parse(approvedRecord?.review?.decidedAt || '')
-  const createdMs = Date.parse(approvedRecord?.createdAt || '')
-  const approvedMs = Math.max(
-    Number.isFinite(decidedMs) ? decidedMs : -Infinity,
-    Number.isFinite(createdMs) ? createdMs : -Infinity,
-  )
-  return Number.isFinite(candidateMs) && Number.isFinite(approvedMs) && approvedMs > candidateMs
+
+  // 多轮修改间接覆盖时，要求修改版的上传创建时间严格晚于初稿创建时间
+  return Number.isFinite(draftCreatedMs) && Number.isFinite(modCreatedMs) && modCreatedMs > draftCreatedMs
 }
 
 // C2：本版或同阶段/前序初稿的后续版本审核通过后，才启动 3 天自动清理倒计时
-// 严格校验版本与时间顺序：绝不把“早先过审之后才上传的新初稿/新未审版本”误判为可自动清理。
+// 严格校验因果链、版本与上传时间先后：未提审且无后续已审版本的初稿绝不因「视频修改」过审而被跨阶段误删。
 export function isVideoEligibleForApprovalCleanup(data, stage, video) {
   if (!stage || !video) return false
   if (video.review?.status === 'approved') return true
   if (video.review?.status === 'submitted' || video.review?.rework?.state === 'open') return false
-  const myVersion = videoVersion(stage, video)
+
   const sameStageHasLaterApproved = (stage.videos || []).some(other =>
-    other.id !== video.id &&
     other.review?.status === 'approved' &&
-    videoVersion(stage, other) > myVersion
+    isStrictlyLaterSameStageVersion(stage, other, video)
   ) || (stage.archivedVideos || []).some(arch =>
     arch.reason === 'auto_cleanup_3d' &&
     arch.review?.status === 'approved' &&
-    (Number(arch.version) || 0) > myVersion
+    isStrictlyLaterSameStageVersion(stage, arch, video)
   )
   if (sameStageHasLaterApproved) return true
+
   if (stage.kind === '视频初稿' && Array.isArray(data?.stages)) {
     const modStages = data.stages.filter(s => s.projectId === stage.projectId && s.kind === '视频修改')
-    const modApprovedAfterDraft = modStages.some(s =>
-      (s.videos || []).some(v => v.review?.status === 'approved' && approvedAfterVideo(v, video)) ||
-      (s.archivedVideos || []).some(v => v.reason === 'auto_cleanup_3d' && v.review?.status === 'approved' && approvedAfterVideo(v, video))
+    const approvedMods = modStages.flatMap(s => [
+      ...(s.videos || []).filter(v => v.review?.status === 'approved'),
+      ...(s.archivedVideos || []).filter(v => v.reason === 'auto_cleanup_3d' && v.review?.status === 'approved'),
+    ])
+    if (!approvedMods.length) return false
+
+    // 情况 A：本版初稿自身已经历过提审（退回并已提交修改，或被同阶段后续版替代），且存在上传于本初稿之后的过审修改版
+    if (hasEnteredDraftReviewFlow(video) && approvedMods.some(mod => isModApprovedAfterDraft(mod, video))) {
+      return true
+    }
+
+    // 情况 B：本版初稿是未提审的早期废稿，但同阶段在它之后已有更新的初稿进入了审核链并被后续过审修改版覆盖
+    const laterReviewedDrafts = (stage.videos || []).filter(other =>
+      isStrictlyLaterSameStageVersion(stage, other, video) && hasEnteredDraftReviewFlow(other)
     )
-    if (modApprovedAfterDraft) return true
+    if (laterReviewedDrafts.some(laterDraft => approvedMods.some(mod => isModApprovedAfterDraft(mod, laterDraft)))) {
+      return true
+    }
   }
   return false
 }

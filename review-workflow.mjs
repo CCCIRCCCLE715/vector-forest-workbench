@@ -155,12 +155,23 @@ export function updateReview(data, action, input, validDate, now = new Date(), a
   Object.assign(current, { status: decision, decidedAt: now.toISOString(), reason })
   if (stage.videos.at(-1)?.id === video.id) {
     stage.status = decision === 'approved' ? '已完成' : '进行中'
-    // 若在「视频修改」阶段审核通过，同步将此前退回后挂在「进行中」的「视频初稿」阶段标为已完成
+    // 若在「视频修改」阶段审核通过，仅当「视频初稿」没有待审、待返修或晚上传的未提审新初稿时，才同步标为已完成
     if (decision === 'approved' && stage.kind === '视频修改') {
+      const modCreatedMs = Date.parse(video.createdAt || '')
       for (const draftStage of data.stages) {
         if (draftStage.projectId === project.id && draftStage.kind === '视频初稿' && draftStage.status === '进行中') {
-          const hasPendingDraft = (draftStage.videos || []).some(v => v.review?.status === 'submitted')
-          if (!hasPendingDraft) draftStage.status = '已完成'
+          const drafts = draftStage.videos || []
+          const hasActiveOrNewerUnsubmittedDraft = drafts.some(v => {
+            if (v.review?.status === 'submitted' || v.review?.rework?.state === 'open') return true
+            if (!v.review) {
+              const draftMs = Date.parse(v.createdAt || '')
+              if (!Number.isFinite(modCreatedMs) || !Number.isFinite(draftMs) || draftMs >= modCreatedMs || drafts.at(-1)?.id === v.id) {
+                return true
+              }
+            }
+            return false
+          })
+          if (!hasActiveOrNewerUnsubmittedDraft) draftStage.status = '已完成'
         }
       }
     }

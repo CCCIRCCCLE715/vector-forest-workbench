@@ -324,5 +324,146 @@ test('交叉验收问题全量回归测试（审片防误删/重试、Skill 安�
     assert.doesNotMatch(tlSrc, /projectId:\s*project\?\.id/)
     assert.doesNotMatch(crSrc, /draft\.(subtitle|focus|highlight|directions)/)
     assert.match(slSrc, /failedCount/)
+    assert.match(slSrc, /checked < total/)
+  })
+
+  await t.test('7. 时间穿插防误删：12月1日传修改版 -> 12月3日传未提审新初稿 -> 12月4日过审旧修改版 -> 12月7日绝不误删新初稿', async () => {
+    const created = await post('project.save', {
+      name: '跨天交叉审片防误删项目',
+      month: '2026-12',
+      category: 'AIGC 类',
+      status: '进行中',
+      ownerId: actor.id,
+      platforms: ['小红书'],
+      link: '',
+      note: '',
+    }, cookie, { revision: (await readJson('workbench.json', () => ({}))).data.revision })
+    assert.equal(created.status, 200)
+    const proj = created.data.projects.find(p => p.name === '跨天交叉审片防误删项目')
+    const draftSt = created.data.stages.find(s => s.projectId === proj.id && s.kind === '视频初稿')
+    const modSt = created.data.stages.find(s => s.projectId === proj.id && s.kind === '视频修改')
+
+    // 1) 12 月 1 日上传修改版并提审
+    const modBuf = Buffer.from('mod-dec01-bytes')
+    const begMod = await post('video.begin', { stageId: modSt.id, name: 'mod-1201.mp4', size: modBuf.length }, cookie)
+    await putLocalVideo(modSt.id, begMod.data.id, modBuf, cookie)
+    await post('video.commit', { stageId: modSt.id, videoId: begMod.data.id, name: 'mod-1201.mp4', size: modBuf.length }, cookie)
+    await post('review.submit', { stageId: modSt.id, videoId: begMod.data.id }, cookie)
+
+    // 2) 12 月 3 日上传新的初稿（未提审）
+    const draftBuf = Buffer.from('draft-dec03-unsubmitted-bytes')
+    const begDraft = await post('video.begin', { stageId: draftSt.id, name: 'draft-1203.mp4', size: draftBuf.length }, cookie)
+    await putLocalVideo(draftSt.id, begDraft.data.id, draftBuf, cookie)
+    await post('video.commit', { stageId: draftSt.id, videoId: begDraft.data.id, name: 'draft-1203.mp4', size: draftBuf.length }, cookie)
+
+    // 精确写入 12 月 1 日与 12 月 3 日时间戳
+    const wsBeforeApprove = (await readJson('workbench.json', () => ({}))).data
+    const storedMod = wsBeforeApprove.stages.find(s => s.id === modSt.id).videos.find(v => v.id === begMod.data.id)
+    const storedDraft = wsBeforeApprove.stages.find(s => s.id === draftSt.id).videos.find(v => v.id === begDraft.data.id)
+    storedMod.createdAt = '2026-12-01T10:00:00.000Z'
+    storedMod.review.submittedAt = '2026-12-01T10:05:00.000Z'
+    storedDraft.createdAt = '2026-12-03T10:00:00.000Z'
+    wsBeforeApprove.stages.find(s => s.id === draftSt.id).status = '进行中'
+    wsBeforeApprove.revision++
+    await writeJson('workbench.json', wsBeforeApprove)
+
+    // 3) 12 月 4 日审核通过 12 月 1 日的修改版
+    const decideRes = await post('review.decide', {
+      stageId: modSt.id,
+      videoId: begMod.data.id,
+      decision: 'approved',
+    }, cookie)
+    assert.equal(decideRes.status, 200)
+
+    const wsAfterApprove = (await readJson('workbench.json', () => ({}))).data
+    const draftAfterApprove = wsAfterApprove.stages.find(s => s.id === draftSt.id).videos.find(v => v.id === begDraft.data.id)
+    assert.equal(draftAfterApprove.cleanupAt, undefined, '12月4日通过旧修改版时，绝不能给12月3日上传的未提审新初稿挂上清理倒计时')
+    assert.equal(wsAfterApprove.stages.find(s => s.id === draftSt.id).status, '进行中', '存在未提审新初稿时，初稿阶段状态应保持进行中')
+
+    // 4) 推进到 12 月 7 日（超过 3 天保留期）执行清理
+    await runMediaCleanup(Date.now() + 5 * 24 * 3600 * 1000)
+
+    const modFilePath = join(dir, 'review-videos', modSt.id, `${begMod.data.id}.mp4`)
+    const draftFilePath = join(dir, 'review-videos', draftSt.id, `${begDraft.data.id}.mp4`)
+    await assert.rejects(() => stat(modFilePath), { code: 'ENOENT' }, '已过审满3天的旧修改版应正常清理')
+    await assert.doesNotReject(() => stat(draftFilePath), '未提审的新初稿物理文件绝不能被连带清理')
+
+    const wsDec07 = (await readJson('workbench.json', () => ({}))).data
+    assert.ok(
+      wsDec07.stages.find(s => s.id === draftSt.id).videos.some(v => v.id === begDraft.data.id),
+      '未提审的新初稿必须继续安全保留在初稿阶段中',
+    )
+  })
+
+  await t.test('8. Skill 库无历史 commit（内置/换绑/镜像入库）与不存在分支时，同步检查必须真实拉包比对并拒绝误报最新版', async () => {
+    // 构造一个模拟内置或镜像入库后缺少 githubCommit 与 contentHash 的记录
+    const skillsData = (await readJson('skills.json', () => ({ revision: 1, items: [] }))).data
+    const seedId = 'seed-no-commit-skill'
+    skillsData.items.push({
+      id: seedId,
+      name: '无初始Commit测试技能',
+      slug: 'seed-no-commit',
+      category: 'planning',
+      description: '旧版说明',
+      descriptionSource: 'builtin',
+      builtin: true,
+      githubUrl: 'https://github.com/demo-org/seed-no-commit',
+      githubCommit: '',
+      fileCount: 1,
+      packageSize: 120,
+      files: ['SKILL.md'],
+      skillMarkdown: '---\nname: seed-no-commit\ndescription: 旧版说明\n---\n# 旧版内容 v1\n',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    })
+    const badBranchId = 'bad-branch-skill'
+    skillsData.items.push({
+      id: badBranchId,
+      name: '错误分支技能',
+      slug: 'bad-branch-skill',
+      category: 'planning',
+      description: '指向已删除分支',
+      githubUrl: 'https://github.com/demo-org/seed-no-commit/tree/deleted-branch',
+      githubCommit: '1111111',
+      fileCount: 1,
+      packageSize: 120,
+      files: ['SKILL.md'],
+      skillMarkdown: '# 旧内容',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    })
+    skillsData.revision = (skillsData.revision || 0) + 1
+    await writeJson('skills.json', skillsData)
+
+    const prevFetch = globalThis.fetch
+    const v2Zip = Buffer.from(zipSync({
+      'seed-no-commit-main/SKILL.md': strToU8('---\nname: seed-no-commit\ndescription: 新版说明 v2\n---\n# 全新升级内容 v2\n'),
+    }))
+    try {
+      globalThis.fetch = async url => {
+        const u = String(url)
+        if (u.includes('info/refs?service=git-upload-pack')) {
+          const pkt = '001e# service=git-upload-pack\n00000041abcdef1234567890abcdef1234567890abcdef12 HEAD\0symref=HEAD:refs/heads/main\n003fabcdef1234567890abcdef1234567890abcdef12 refs/heads/main\n0000'
+          return new Response(pkt, { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/seed-no-commit/zip/main')) {
+          return new Response(v2Zip, { status: 200, headers: { 'content-length': String(v2Zip.length) } })
+        }
+        if (u.includes('/commits/deleted-branch') || u.includes('/zip/deleted-branch')) {
+          return new Response('Not Found', { status: 404 })
+        }
+        return new Response('Offline', { status: 503 })
+      }
+
+      const res = await checkGithubSkillUpdates({ force: true, actor })
+      assert.ok(res.updatedNames.includes('无初始Commit测试技能'), '缺少初始 githubCommit 但远端内容已变时，必须拉取更新并计入 updatedNames，绝不能静默误报已是最新版')
+      assert.ok(res.failedNames.includes('错误分支技能'), '指定分支在远端不存在时，绝不能用默认分支 HEAD 冒充成功，必须计入失败列表')
+      const updatedSeed = res.items.find(i => i.id === seedId)
+      assert.equal(updatedSeed.githubCommit, 'abcdef1')
+      assert.match(updatedSeed.skillMarkdown, /全新升级内容 v2/)
+      assert.ok(updatedSeed.contentHash, '同步后应补齐真实 contentHash')
+    } finally {
+      globalThis.fetch = prevFetch
+    }
   })
 })

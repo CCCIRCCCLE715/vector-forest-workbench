@@ -792,13 +792,28 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
   const smart = await fetchGithubSmartRefs(parsed.owner, parsed.repo)
   if (smart && !smart.notFound && smart.branches) {
     const resolved = resolveBranchAndSubpathFromRefs(parsed, smart)
-    const targetBranch = resolved.branch || smart.defaultBranch || 'main'
-    const fullSha = smart.branches.get(targetBranch) || smart.headSha || ''
-    return {
-      branch: targetBranch,
-      subpath: resolved.subpath,
-      canonicalUrl: resolved.canonicalUrl,
-      commit: fullSha ? fullSha.slice(0, 7) : '',
+    if (parsed.branch) {
+      // 用户明确指定了分支/引用名：仅在该分支确实存在于 smart.branches 时直接返回，绝不用默认分支 headSha 冒充不存在的分支
+      const branchSha = smart.branches.get(resolved.branch) || ''
+      if (branchSha) {
+        return {
+          branch: resolved.branch,
+          subpath: resolved.subpath,
+          canonicalUrl: resolved.canonicalUrl,
+          commit: branchSha.slice(0, 7),
+        }
+      }
+    } else {
+      const targetBranch = resolved.branch || smart.defaultBranch || 'main'
+      const fullSha = smart.branches.get(targetBranch) || smart.headSha || ''
+      if (fullSha) {
+        return {
+          branch: targetBranch,
+          subpath: resolved.subpath,
+          canonicalUrl: resolved.canonicalUrl,
+          commit: fullSha.slice(0, 7),
+        }
+      }
     }
   }
 
@@ -1421,18 +1436,46 @@ export async function readSkillDetail(id) {
   return { item: decorateRecord(found) }
 }
 
+function isSkillPackageDifferent(existing, pkg) {
+  if (!existing || !pkg) return false
+  if (existing.contentHash && pkg.contentHash) {
+    return existing.contentHash !== pkg.contentHash
+  }
+  const prevMd = String(existing.skillMarkdown || '').replace(/\r\n/g, '\n').trim()
+  const nextMd = String(pkg.skillMarkdown || '').replace(/\r\n/g, '\n').trim()
+  if (prevMd !== nextMd) return true
+  const prevFiles = Array.isArray(existing.files) ? [...existing.files].sort() : []
+  const nextFiles = Array.isArray(pkg.files) ? [...pkg.files].sort() : []
+  if (prevFiles.length !== nextFiles.length) return true
+  return prevFiles.some((file, idx) => file !== nextFiles[idx])
+}
+
 export async function checkGithubSkillUpdates({ force = false, actor = null } = {}) {
   if (force && actor) await assertSkillAdmin(actor)
   const nowMs = Date.now()
   if (!force && nowMs - lastGithubCheckAt < githubCheckCooldownMs) {
     const current = await ensureSkillsInitialized()
     const total = (current.items || []).filter(item => item.githubUrl).length
-    return { total, checked: 0, failedCount: 0, failedNames: [], errors: [], updatedCount: 0, updatedNames: [], revision: current.revision || 0, items: current.items || [] }
+    return {
+      total,
+      checked: 0,
+      skipped: true,
+      failedCount: 0,
+      failedNames: [],
+      errors: [],
+      updatedCount: 0,
+      updatedNames: [],
+      revision: current.revision || 0,
+      items: current.items || [],
+    }
   }
-  if (activeGithubCheck) return activeGithubCheck
+  if (activeGithubCheck) {
+    if (!force) return activeGithubCheck
+    // 手动强制检查时，等待此前后台检查收尾后再按当前最新库状态完整执行一轮，避免复用启动前的旧快照
+    await activeGithubCheck.catch(() => {})
+  }
 
   activeGithubCheck = (async () => {
-    lastGithubCheckAt = Date.now()
     const current = await ensureSkillsInitialized()
     const candidates = (current.items || []).filter(item => item.githubUrl)
     let checked = 0
@@ -1454,27 +1497,28 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
           }
           const hadCommit = Boolean(item.githubCommit)
           const commitChanged = hadCommit && item.githubCommit !== remote.commit
-          if (commitChanged) {
+          const packageStored = await hasPackageStored(item.id)
+          const needsPackageVerify = !hadCommit || !item.contentHash || !packageStored
+
+          if (commitChanged || needsPackageVerify) {
+            // 当缺少历史 commit / contentHash / 本地缓存包（如内置 Skill、换绑仓库或镜像兜底导入）时，
+            // 必须真实拉取远端包比对内容，绝不能不拉包就直接写死 remote.commit 误报“已是最新版本”
             const pkg = await fetchGithubSkillPackage(item.githubUrl)
             const targetZip = pkg.detectedSlug === item.slug
               ? pkg.zipBuffer
               : wrapEntriesWithSlug(pkg.entries, item.slug)
             await writePackageAtomic(item.id, targetZip)
+            const contentDiffers = isSkillPackageDifferent(item, pkg)
+            const meaningfullyUpdated = hadCommit ? (commitChanged && (contentDiffers || !item.contentHash)) : contentDiffers
             updates.push({
               id: item.id,
-              commitChanged: true,
+              commitChanged: meaningfullyUpdated,
               githubCommit: remote.commit || pkg.githubCommit,
               contentHash: pkg.contentHash,
               files: pkg.files,
               fileCount: pkg.fileCount,
               packageSize: targetZip.length,
               skillMarkdown: pkg.skillMarkdown,
-            })
-          } else if (!hadCommit) {
-            updates.push({
-              id: item.id,
-              commitChanged: false,
-              githubCommit: remote.commit,
             })
           }
           checked++
@@ -1484,6 +1528,10 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
           if (errors.length < 3) errors.push(`${item.name}：${err?.message || '连接失败'}`)
         }
       }))
+    }
+
+    if (candidates.length === 0 || checked > 0) {
+      lastGithubCheckAt = Date.now()
     }
 
     if (!updates.length) {
