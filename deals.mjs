@@ -64,8 +64,10 @@ export function saveDeal(input = {}, actor, members = []) {
   const proposal = clean(input.proposal, 8000)
   const feedback = clean(input.feedback, 4000)
   const status = dealStates.includes(input.status) ? input.status : dealStates[0]
+  const hasOwnerInput = Object.hasOwn(input, 'ownerId')
   const ownerId = clean(input.ownerId, 80)
-  if (ownerId && members.length && !members.some(member => member.id === ownerId)) {
+  const targetMember = ownerId && members.length ? members.find(member => member.id === ownerId) : null
+  if (ownerId && members.length && !targetMember) {
     fail('请从团队成员中选择商单负责人')
   }
   const topicIds = Array.isArray(input.topicIds)
@@ -78,6 +80,16 @@ export function saveDeal(input = {}, actor, members = []) {
     if (id) {
       const existing = data.items.find(item => item.id === id && !item.deletedAt)
       if (!existing) fail('找不到这条商单记录', 404)
+      if (input.baseUpdatedAt !== undefined && (existing.updatedAt || '') !== (input.baseUpdatedAt || '')) {
+        fail('这条商单刚才已被同事修改，请关闭弹窗刷新核对后再保存', 409)
+      }
+      if (targetMember?.disabled && existing.ownerId !== ownerId) {
+        fail('该成员已停用，请选择其他在职成员')
+      }
+      // Never accidentally wipe a linked projectId from an edit form unless explicitly unlinking.
+      const nextProjectId = input.unlinkProject === true
+        ? ''
+        : (projectId ? projectId : (existing.projectId || ''))
       Object.assign(existing, {
         client,
         title,
@@ -90,12 +102,15 @@ export function saveDeal(input = {}, actor, members = []) {
         feedback,
         status,
         ownerId,
+        projectId: nextProjectId,
         ...(topicIds !== undefined ? { topicIds } : {}),
-        ...(projectId !== undefined ? { projectId } : {}),
         updatedAt: now,
         updatedBy: { id: actor.id, name: actor.name },
       })
       return { savedId: existing.id, deal: existing, items: data.items.filter(item => !item.deletedAt) }
+    }
+    if (targetMember?.disabled) {
+      fail('该成员已停用，请选择其他在职成员')
     }
     const created = {
       id: randomUUID(),
@@ -109,7 +124,7 @@ export function saveDeal(input = {}, actor, members = []) {
       proposal,
       feedback,
       status,
-      ownerId: ownerId || actor.id,
+      ownerId: hasOwnerInput ? ownerId : (actor?.id || ''),
       topicIds: topicIds || [],
       projectId: projectId || '',
       createdAt: now,
@@ -127,6 +142,8 @@ export function linkDealToProject(dealId, projectId, actor) {
   return runWrite(async data => {
     const existing = data.items.find(item => item.id === id && !item.deletedAt)
     if (!existing) fail('找不到这条商单记录', 404)
+    const clashing = projectId && data.items.find(item => !item.deletedAt && item.id !== id && item.projectId === projectId)
+    if (clashing) fail(`该项目已关联商单「${clashing.client}」，商单与项目为一对一绑定`, 409)
     existing.projectId = projectId
     if (['待提案', '已发提案', '客户反馈中'].includes(existing.status)) {
       existing.status = '已定题'
@@ -137,14 +154,60 @@ export function linkDealToProject(dealId, projectId, actor) {
   })
 }
 
+export function syncDealFromProject(dealId, patch = {}, actor = null) {
+  const id = clean(dealId, 80)
+  if (!id) return Promise.resolve(null)
+  return runWrite(async data => {
+    const existing = data.items.find(item => item.id === id && !item.deletedAt)
+    if (!existing) return { deal: null, items: data.items.filter(item => !item.deletedAt) }
+    let changed = false
+    if (patch.completed && existing.status !== '已终止' && existing.status !== '已交付') {
+      existing.status = '已交付'
+      changed = true
+    }
+    if (patch.deliveryDate !== undefined) {
+      const nextDate = validOptionalDate(patch.deliveryDate)
+      const nextPeriod = patch.deliveryPeriod === 'am' ? 'am' : 'pm'
+      if (existing.deliveryDate !== nextDate || existing.deliveryPeriod !== nextPeriod) {
+        existing.deliveryDate = nextDate
+        existing.deliveryPeriod = nextPeriod
+        changed = true
+      }
+    }
+    if (changed) {
+      existing.updatedAt = new Date().toISOString()
+      if (actor) existing.updatedBy = { id: actor.id, name: actor.name }
+    }
+    return { deal: existing, items: data.items.filter(item => !item.deletedAt) }
+  })
+}
+
+export function unlinkProjectFromDeals(projectId, actor = null) {
+  const pid = clean(projectId, 80)
+  if (!pid) return Promise.resolve(null)
+  return runWrite(async data => {
+    const now = new Date().toISOString()
+    for (const item of data.items) {
+      if (item.deletedAt || item.projectId !== pid) continue
+      item.projectId = ''
+      if (item.status === '已定题') item.status = '客户反馈中'
+      item.updatedAt = now
+      if (actor) item.updatedBy = { id: actor.id, name: actor.name }
+    }
+    return { items: data.items.filter(item => !item.deletedAt) }
+  })
+}
+
 export function deleteDeal(input = {}, actor) {
   const id = clean(input.id, 80)
   if (!id) fail('缺少商单编号')
   return runWrite(async data => {
     const existing = data.items.find(item => item.id === id && !item.deletedAt)
     if (!existing) fail('找不到这条商单记录', 404)
+    const linkedProjectId = existing.projectId || ''
+    existing.projectId = ''
     existing.deletedAt = new Date().toISOString()
     existing.deletedBy = { id: actor.id, name: actor.name }
-    return { deletedId: id, items: data.items.filter(item => !item.deletedAt) }
+    return { deletedId: id, linkedProjectId, items: data.items.filter(item => !item.deletedAt) }
   })
 }

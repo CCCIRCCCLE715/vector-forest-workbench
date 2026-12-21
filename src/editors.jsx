@@ -6,12 +6,20 @@ import { ArrowUpRight, Check, Trash2, X } from 'lucide-react'
 import { VideoUpload } from './VideoReview.jsx'
 import { acceptMaterials, materialKind, readMaterial } from './project-material.js'
 import { linkedStepKey, stageReviewLocks } from './studio-model.js'
-import { categories, kinds, platforms, projectCategories, projectOwnerIds, projectStates, release, stageStates, reviewKinds } from './model.js'
+import { assignableMembers, categories, defaultStageKinds, kinds, monthLabel, platforms, projectCategories, projectOwnerIds, projectStates, release, stageStates, reviewKinds } from './model.js'
 
 export const options = values => values.map(value => <option key={value} value={value}>{value}</option>)
 
-export function OwnerOptions({ members, empty = '待分配' }) {
-  return <><option value="">{empty}</option>{members.map(member => <option value={member.id} key={member.id}>{member.name}</option>)}</>
+export function OwnerOptions({ members = [], empty = '待分配', currentId = '' }) {
+  const visible = assignableMembers(members, currentId ? [currentId] : [])
+  return <>
+    <option value="">{empty}</option>
+    {visible.map(member => (
+      <option value={member.id} key={member.id}>
+        {member.name}{member.disabled ? '（已停用）' : ''}
+      </option>
+    ))}
+  </>
 }
 
 export function CategoryChecks({ value = [], onChange, legend = '项目类型' }) {
@@ -26,13 +34,14 @@ export function CategoryChecks({ value = [], onChange, legend = '项目类型' }
   </div></fieldset>
 }
 
-export function OwnerChecks({ members, value = [], onChange, legend = '负责人' }) {
+export function OwnerChecks({ members = [], value = [], onChange, legend = '负责人' }) {
+  const visible = assignableMembers(members, value)
   return <fieldset className="span-2"><legend>{legend}</legend><div className="checks">
-    {members.map(member => {
+    {visible.map(member => {
       const checked = value.includes(member.id)
       return <label key={member.id} className={checked ? 'checked' : ''}>
         <input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked ? [...value, member.id] : value.filter(id => id !== member.id))}/>
-        {checked && <Check size={13}/>} {member.name}
+        {checked && <Check size={13}/>} {member.name}{member.disabled ? '（已停用）' : ''}
       </label>
     })}
     {!value.length && <span className="checks-hint">未选即为待分配</span>}
@@ -45,23 +54,46 @@ export function ExternalLink({ href, children }) {
 }
 
 export const projectFieldLabels = {
-  name:'项目名称', category:'项目类型', ownerId:'负责人', reviewerId:'审核人', date:'项目排期',
-  platforms:'分发平台', status:'排期状态', link:'项目文档链接', note:'备注',
+  name: '项目名称', category: '项目类型', ownerId: '负责人', reviewerId: '审核人', date: '项目排期',
+  platforms: '分发平台', status: '排期状态', link: '项目文档链接', note: '备注',
 }
 
 export function Editor({ editor, data, close, save, onUploaded }) {
+  if (!data || !editor) return null
   const editingProject = editor.type === 'project'
   const project = editor.project
   const field = editingProject ? editor.field : null
   const showField = key => !field || field === key
   const formRef = useRef(null)
+  const openedRecordRef = useRef(editor.record ? structuredClone(editor.record) : null)
+  const availableKinds = defaultStageKinds.slice(0, -1)
+  const allSelectableKinds = kinds.slice(0, -1)
+
+  const [customKindMode, setCustomKindMode] = useState(() => {
+    if (editingProject || !editor.record) return false
+    return editor.record.kind !== release && !allSelectableKinds.includes(editor.record.kind)
+  })
+  const [syncMonthToDate, setSyncMonthToDate] = useState(true)
+  const [syncDealDelivery, setSyncDealDelivery] = useState(true)
+  const [statusTouched, setStatusTouched] = useState(false)
+
   const [form, setForm] = useState(() => {
     if (!editingProject) {
       return {
-        kind: editor.kind || kinds[0], name: '', start: editor.date || '', end: editor.date || '', startPeriod: editor.period || 'am', endPeriod: editor.period || 'pm',
-        projectId: project.id, status: '未开始', ownerId: '', reviewerId: '', link: '', reviewUrl: '',
+        kind: editor.kind || availableKinds[0],
+        name: '',
+        start: editor.date || '',
+        end: editor.date || '',
+        startPeriod: editor.period || 'am',
+        endPeriod: editor.period || 'pm',
+        projectId: project?.id || '',
+        status: '未开始',
+        ownerId: '',
+        reviewerId: '',
+        link: '',
+        reviewUrl: '',
         ...editor.record,
-        ...(editor.record?.kind === release ? { start: '', end: project.end, endPeriod: project.endPeriod || 'pm' } : {}),
+        ...(editor.record?.kind === release ? { start: '', end: project?.end || '', endPeriod: project?.endPeriod || 'pm' } : {}),
       }
     }
     const initCategories = editor.record ? projectCategories(editor.record) : ['AIGC 类']
@@ -76,49 +108,97 @@ export function Editor({ editor, data, close, save, onUploaded }) {
       ownerIds: initOwnerIds,
     }
   })
+
   const [error, setError] = useState('')
   const [scheduleImpact, setScheduleImpact] = useState(null)
   const [pending, setPending] = useState('')
   const busy = Boolean(pending)
-  const [uploading,setUploading] = useState(false)
+  const [uploading, setUploading] = useState(false)
+
+  function updateForm(updater) {
+    setScheduleImpact(null)
+    setForm(updater)
+  }
+
   async function attachMaterial(file) {
     if (form.materialText && !confirm('用文件正文替换当前项目资料？')) return
     setUploading(true)
     setError('')
     try {
       const materialText = await readMaterial(file)
-      setForm(current => ({ ...current, materialName: file.name, materialText,
-        materialType: materialKind(file.name, materialText) }))
+      updateForm(current => ({
+        ...current,
+        materialName: file.name,
+        materialText,
+        materialType: materialKind(file.name, materialText),
+      }))
     } catch (failure) {
       setError(failure.message)
     } finally { setUploading(false) }
   }
   const pickMaterial = singleFile(attachMaterial, setError)
-  const videoStage = !editingProject && editor.record && data.stages.find(stage=>stage.id===editor.record.id)
+  const videoStage = !editingProject && editor.record && data.stages.find(stage => stage.id === editor.record.id)
   const { kindLocked, statusLocked } = stageReviewLocks(videoStage)
   const stepKey = linkedStepKey(form.kind)
-  const managedStatus = !editingProject && (statusLocked || (project.workflow?.steps?.[stepKey] && !['topic','publish'].includes(stepKey)))
-  const set = (key, value) => setForm(current => ({ ...current, [key]: value }))
-  const input = (key, props) => <input {...props} name={key} value={form[key]} onChange={event => set(key, event.target.value)}/>
-  const select = (key, children) => <select value={form[key]} onChange={event => set(key, event.target.value)}>{children}</select>
+  const managedStatus = !editingProject && (statusLocked || (project?.workflow?.steps?.[stepKey] && !['topic', 'publish', 'aroll', 'fine'].includes(stepKey)))
+
+  const set = (key, value) => {
+    if (key === 'status') setStatusTouched(true)
+    updateForm(current => {
+      const next = { ...current, [key]: value }
+      if (editingProject && (key === 'start' || key === 'end') && !statusTouched) {
+        if ((next.start || next.end) && current.status === '未排期') next.status = '已排期'
+      }
+      return next
+    })
+  }
+
+  const input = (key, props) => <input {...props} name={key} value={form[key] || ''} onChange={event => set(key, event.target.value)}/>
+  const select = (key, children) => <select value={form[key] || ''} onChange={event => set(key, event.target.value)}>{children}</select>
   const dateField = (key, label, props = {}) => <div className="date-field">
-    <label htmlFor={'editor-'+key}>{label}</label>
-    <div><input type="date" id={'editor-'+key} name={key} defaultValue={form[key]}
-        onInput={event => set(key,event.currentTarget.value)} {...props}/>
-      <select name={key+'Period'} value={form[key+'Period'] || (key === 'start' ? 'am' : 'pm')} aria-label={label+'时段'} onChange={event => set(key+'Period',event.target.value)}>
+    <label htmlFor={'editor-' + key}>{label}</label>
+    <div>
+      <input type="date" id={'editor-' + key} name={key} value={form[key] || ''}
+        onChange={event => set(key, event.currentTarget.value)} {...props}/>
+      <select name={key + 'Period'} value={form[key + 'Period'] || (key === 'start' ? 'am' : 'pm')} aria-label={label + '时段'} onChange={event => set(key + 'Period', event.target.value)}>
         <option value="am">上午</option><option value="pm">下午</option>
       </select>
     </div>
   </div>
+
   const isRelease = !editingProject && form.kind === release
   const title = editingProject ? (editor.record ? (field ? '编辑' + projectFieldLabels[field] : '编辑项目') : '新建项目') : (editor.record ? '编辑节点' : '添加节点')
-  const projectPlatforms = [...new Set([...platforms, ...form.platforms || []])]
-  const availableKinds = kinds.slice(0, -1)
+  const projectPlatforms = [...new Set([...platforms, ...(form.platforms || [])])]
   const effectiveStart = project?.start || ''
   const effectiveEnd = project?.end || ''
+
+  const derivedDateMonth = editingProject ? (form.end || form.start || '').slice(0, 7) : ''
+  const showMonthSyncOption = Boolean(
+    editingProject &&
+    field === 'date' &&
+    derivedDateMonth &&
+    /^\d{4}-\d{2}$/.test(derivedDateMonth) &&
+    derivedDateMonth !== form.month
+  )
+
+  const hasDealDeliveryChange = Boolean(
+    (editingProject && editor.record?.dealId && (
+      (form.end || '') !== (editor.record.end || '') ||
+      (form.end && (form.endPeriod || 'pm') !== (editor.record.endPeriod || 'pm'))
+    )) ||
+    (isRelease && project?.dealId && (
+      (form.end || '') !== (project.end || '') ||
+      (form.end && (form.endPeriod || 'pm') !== (project.endPeriod || 'pm'))
+    ))
+  )
+
+  const matchingUnscheduledStage = !editingProject && !editor.record && !customKindMode && project
+    ? data.stages.find(st => st.projectId === project.id && st.kind === form.kind && !st.start && !st.end)
+    : null
+
   async function deleteProject() {
     const { id, name } = editor.record
-    if (!confirm(`确定删除「${name}」？\n项目、排期、任务和审片记录将从团队工作台移除。外部文档不受影响，审片文件仍按原期限清理。`)) return
+    if (!confirm(`确定删除「${name}」？\n项目、排期、任务和审片记录将从团队工作台移除，已关联商单将自动解绑。外部文档不受影响。`)) return
     setPending('delete')
     setError('')
     try {
@@ -130,6 +210,23 @@ export function Editor({ editor, data, close, save, onUploaded }) {
       setPending('')
     }
   }
+
+  async function deleteStage() {
+    if (!editor.record || isRelease) return
+    const label = editor.record.name || editor.record.kind
+    if (!confirm(`确定删除阶段「${label}」吗？`)) return
+    setPending('delete')
+    setError('')
+    try {
+      await save('stage.delete', editor.record.id, { projectId: project.id })
+      close()
+    } catch (failure) {
+      setError(failure.message)
+    } finally {
+      setPending('')
+    }
+  }
+
   const submit = async (event, confirmImpact = false) => {
     event?.preventDefault?.()
     if (uploading) return
@@ -137,26 +234,55 @@ export function Editor({ editor, data, close, save, onUploaded }) {
       setError('请至少选择一个项目类型')
       return
     }
+    if (!editingProject && customKindMode && !form.kind?.trim()) {
+      setError('请填写自定义阶段类型')
+      return
+    }
     const fields = formRef.current ? Object.fromEntries(new FormData(formRef.current)) : {}
     setPending('save')
     setError('')
     try {
       const edited = { ...form, ...fields }
+      if (!editingProject && customKindMode) {
+        edited.kind = form.kind.trim()
+      }
       let payload = edited
-      if (field) {
+      const opened = openedRecordRef.current
+      if (field && editor.record) {
         const latest = data.projects.find(item => item.id === editor.record.id)
         if (!latest) throw new Error('项目已找不到')
         const keys = field === 'date'
-          ? ['start','end','startPeriod','endPeriod']
+          ? ['start', 'end', 'startPeriod', 'endPeriod']
           : field === 'category'
-            ? ['category','categories']
+            ? ['category', 'categories']
             : field === 'ownerId'
-              ? ['ownerId','ownerIds']
+              ? ['ownerId', 'ownerIds']
               : [field]
-        payload = { ...latest, ...Object.fromEntries(keys.map(key => [key,edited[key]])) }
+        if (opened) {
+          const sameFieldModifiedByOthers = keys.some(k => JSON.stringify(latest[k]) !== JSON.stringify(opened[k]))
+          if (sameFieldModifiedByOthers) {
+            throw new Error(`该项目的「${projectFieldLabels[field]}」刚才已被其他成员修改，请关闭后重新查看再保存`)
+          }
+        }
+        payload = {
+          ...latest,
+          ...Object.fromEntries(keys.map(key => [key, edited[key]])),
+          ...(showMonthSyncOption && syncMonthToDate ? { month: derivedDateMonth } : {}),
+          baseUpdatedAt: latest.updatedAt || '',
+        }
+      } else if (opened) {
+        payload = {
+          ...edited,
+          baseUpdatedAt: opened.updatedAt || '',
+        }
       }
-      if (editor.record && (editingProject || isRelease)) {
-        payload = { ...payload, checkScheduleImpact: true, ...(confirmImpact ? { confirmScheduleImpact: true } : {}) }
+      if (hasDealDeliveryChange && syncDealDelivery) {
+        payload = { ...payload, syncDealDelivery: true }
+      }
+      payload = {
+        ...payload,
+        checkScheduleImpact: true,
+        ...(confirmImpact ? { confirmScheduleImpact: true } : {}),
       }
       await save(editingProject ? 'project.save' : 'stage.save', editor.record?.id, payload)
       setScheduleImpact(null)
@@ -172,34 +298,48 @@ export function Editor({ editor, data, close, save, onUploaded }) {
       setPending('')
     }
   }
+
+  const kindOptionsList = editor.record?.kind === '视频修改' ? allSelectableKinds : availableKinds
+
   return <Dialog.Root open onOpenChange={open => { if (!open && !busy && !uploading) close() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="dialog-overlay"/>
-      <Dialog.Content className="dialog-content" onOpenAutoFocus={event=>{
-        const input = formRef.current?.querySelector('input, select, textarea')
-        if (input) { event.preventDefault(); input.focus() }
+      <Dialog.Content className="dialog-content" onOpenAutoFocus={event => {
+        const firstInput = formRef.current?.querySelector('input, select, textarea')
+        if (firstInput) { event.preventDefault(); firstInput.focus() }
       }}>
         <div className="dialog-head">
           <Dialog.Title>{title}</Dialog.Title>
-          <Dialog.Description>{editingProject ? editor.record?.name || '填写项目基本信息和排期。' : project.name}</Dialog.Description>
+          <Dialog.Description>{editingProject ? editor.record?.name || '填写项目基本信息和排期。' : project?.name}</Dialog.Description>
         </div>
         <Dialog.Close disabled={uploading} className="icon-button dialog-close" aria-label="关闭"><X size={18}/></Dialog.Close>
         <form ref={formRef} onSubmit={submit} className="edit-form">
           {editingProject ? <>
             {showField('name') && <label className="span-2">项目名称{input('name', { required: true, placeholder: '填写项目名称' })}</label>}
-            {!field && <label>归属月份{input('month', {type: 'month', required: true})}</label>}
-            {showField('category') && <CategoryChecks value={form.categories || []} onChange={next => setForm(cur => ({ ...cur, categories: next, category: next[0] || '' }))}/>}
-            {showField('ownerId') && <OwnerChecks members={data.members} value={form.ownerIds || []} onChange={next => setForm(cur => ({ ...cur, ownerIds: next, ownerId: next[0] || '' }))}/>}
-            {!field && <label>审核人{select('reviewerId', <OwnerOptions members={data.members} empty="项目负责人兼任"/>)}</label>}
-            {showField('status') && <label className={field?'span-2':undefined}>排期状态{select('status', options(projectStates))}</label>}
-            {showField('date') && <>{dateField('start','项目开始')}{dateField('end','项目结束')}</>}
+            {!field && <label>归属月份{input('month', { type: 'month', required: true })}</label>}
+            {showField('category') && <CategoryChecks value={form.categories || []} onChange={next => updateForm(cur => ({ ...cur, categories: next, category: next[0] || '' }))}/>}
+            {showField('ownerId') && <OwnerChecks members={data.members} value={form.ownerIds || []} onChange={next => updateForm(cur => ({ ...cur, ownerIds: next, ownerId: next[0] || '' }))}/>}
+            {!field && <label>审核人{select('reviewerId', <OwnerOptions members={data.members} currentId={form.reviewerId} empty="项目负责人兼任"/>)}</label>}
+            {showField('status') && <label className={field ? 'span-2' : undefined}>排期状态{select('status', options(projectStates))}</label>}
+            {showField('date') && <>
+              {dateField('start', '项目开始')}
+              {dateField('end', '项目结束')}
+              {showMonthSyncOption && <label className="span-2 studio-inline-check">
+                <input type="checkbox" checked={syncMonthToDate} onChange={e => setSyncMonthToDate(e.target.checked)}/>
+                <span>排期已跨月，将归属月份同步更新为 {monthLabel(derivedDateMonth)}</span>
+              </label>}
+            </>}
+            {hasDealDeliveryChange && <label className="span-2 studio-inline-check">
+              <input type="checkbox" checked={syncDealDelivery} onChange={e => setSyncDealDelivery(e.target.checked)}/>
+              <span>同步更新关联商单的「客户要求交付日」</span>
+            </label>}
             {showField('platforms') && <fieldset className="span-2"><legend>分发平台</legend><div className="checks">
               {projectPlatforms.map(platform => <label key={platform} className={form.platforms.includes(platform) ? 'checked' : ''}>
                 <input type="checkbox" checked={form.platforms.includes(platform)} onChange={event => set('platforms', event.target.checked ? [...form.platforms, platform] : form.platforms.filter(p => p !== platform))}/>
                 {form.platforms.includes(platform) && <Check size={13}/>} {platform}
               </label>)}
             </div></fieldset>}
-            {showField('link') && <label className="span-2">项目文档链接{input('link', {type:'url', placeholder:'粘贴飞书链接，选题和脚本共用这份文档'})}</label>}
+            {showField('link') && <label className="span-2">项目文档链接{input('link', { type: 'url', placeholder: '粘贴团队内部飞书文档链接，选题和脚本共用这份文档' })}</label>}
             {!editor.record && <details className="span-2 studio-extra" {...fileDrop(pickMaterial, busy || uploading)}><summary>补充项目资料（可拖入文件）</summary>
               <div className="studio-extra-body"><label>项目资料
                 <select value={form.materialType || 'auto'} onChange={event => set('materialType', event.target.value)}>
@@ -216,49 +356,73 @@ export function Editor({ editor, data, close, save, onUploaded }) {
                 <small>保存后自动匹配选题或准备封面与文案。优先使用正文，其次读取飞书。</small>
               </label></div>
             </details>}
-            {showField('note') && <label className="span-2">备注<textarea rows="3" value={form.note} onChange={event => set('note', event.target.value)} placeholder="补充项目要求或待确认事项"/></label>}
+            {showField('note') && <label className="span-2">备注<textarea rows="3" value={form.note || ''} onChange={event => set('note', event.target.value)} placeholder="补充项目要求或待确认事项"/></label>}
           </> : <>
-            <label className="span-2">阶段名称{input('name', {placeholder: form.kind})}</label>
+            <label className="span-2">阶段名称{input('name', { placeholder: form.kind || '例如：第一轮客户审核' })}</label>
             {isRelease ? <div className="release-hint span-2">发布日期与项目结束日期联动。</div> : <label>阶段类型
               {kindLocked ? <input name="kind" value={videoStage.kind} readOnly title="已有审片视频或保留审核结果，不能更换类型"/>
-                : <select value={availableKinds.includes(form.kind) ? form.kind : '自定义'} onChange={event => set('kind', event.target.value)}>
-                    {options([...availableKinds, '自定义'])}
+                : <select value={customKindMode ? '__custom__' : (kindOptionsList.includes(form.kind) ? form.kind : '__custom__')}
+                    onChange={event => {
+                      const val = event.target.value
+                      if (val === '__custom__') {
+                        setCustomKindMode(true)
+                        set('kind', kindOptionsList.includes(form.kind) ? '' : form.kind)
+                      } else {
+                        setCustomKindMode(false)
+                        set('kind', val)
+                      }
+                    }}>
+                    {options(kindOptionsList)}
+                    <option value="__custom__">自定义</option>
                   </select>}
             </label>}
-            {!isRelease && !kindLocked && !availableKinds.includes(form.kind) && <label>自定义类型{input('kind', {required:true})}</label>}
+            {!isRelease && !kindLocked && customKindMode && (
+              <label>自定义类型<input required value={form.kind || ''} placeholder="输入阶段类型名称" onChange={event => set('kind', event.target.value)}/></label>
+            )}
+            {matchingUnscheduledStage && <div className="release-hint span-2">项目已有未排期的「{form.kind}」阶段，保存后将直接填入该阶段日期，不会重复新建。</div>}
             <label>阶段状态{managedStatus ? <input value={videoStage?.status || form.status} readOnly title="由项目协作或视频审核更新"/> : select('status', options(stageStates))}</label>
-            <label>执行人{select('ownerId', <OwnerOptions members={data.members} empty="沿用项目负责人"/>)}</label>
-            <label>审核人{select('reviewerId', <OwnerOptions members={data.members} empty="沿用项目审核人"/>)}</label>
-            {isRelease ? dateField('end','发布日期', { min:effectiveStart || undefined }) : <>
-              {dateField('start','开始日期')}
-              {dateField('end','节点日期')}
+            <label>执行人{select('ownerId', <OwnerOptions members={data.members} currentId={form.ownerId} empty="沿用项目负责人"/>)}</label>
+            <label>审核人{select('reviewerId', <OwnerOptions members={data.members} currentId={form.reviewerId} empty="沿用项目审核人"/>)}</label>
+            {isRelease ? dateField('end', '发布日期', { min: effectiveStart || undefined }) : <>
+              {dateField('start', '开始日期')}
+              {dateField('end', '节点日期')}
             </>}
-            {!isRelease && effectiveStart && effectiveEnd && (form.end || form.start) && ((form.end || form.start) < effectiveStart || (form.end || form.start) > effectiveEnd) ?
-              <div className="release-hint span-2">此节点在项目总排期之外，保存后会显示在对应日期。</div> : null}
-            <label className="span-2">阶段资料{input('link', {type:'url', placeholder:'https://'})}</label>
-            <label className="span-2">审片链接{input('reviewUrl', {type:'url', placeholder:'https://'})}</label>
+            {hasDealDeliveryChange && <label className="span-2 studio-inline-check">
+              <input type="checkbox" checked={syncDealDelivery} onChange={e => setSyncDealDelivery(e.target.checked)}/>
+              <span>同步更新关联商单的「客户要求交付日」</span>
+            </label>}
+            {!isRelease && (effectiveStart || effectiveEnd) && (form.end || form.start) && (
+              (effectiveStart && (form.start || form.end) < effectiveStart) ||
+              (effectiveEnd && (form.end || form.start) > effectiveEnd)
+            ) ? <div className="release-hint span-2">此节点超出项目总排期范围，保存时会提示核对排期影响。</div> : null}
+            <label className="span-2">阶段资料{input('link', { type: 'url', placeholder: 'https://' })}</label>
+            <label className="span-2">审片链接{input('reviewUrl', { type: 'url', placeholder: 'https://' })}</label>
           </>}
           {scheduleImpact && <div role="alert" className="release-hint span-2" style={{ border: '1px solid var(--border)', padding: '10px 12px', borderRadius: '8px' }}>
-            <strong>发布日期变更影响确认（{scheduleImpact.previousRelease} → {scheduleImpact.nextRelease}）</strong>
-            {scheduleImpact.outOfRangeStages?.length > 0 && <p style={{ marginTop: '4px' }}>越出新发布日的阶段：{scheduleImpact.outOfRangeStages.map(s => `${s.name}（${s.ownerName} · ${s.date}）`).join('、')}</p>}
-            {scheduleImpact.ownerConflicts?.length > 0 && <p style={{ marginTop: '4px' }}>负责人跨项目撞期：{scheduleImpact.ownerConflicts.map(c => `${c.ownerName} 在「${c.projectName} · ${c.stageKind}」同一时段已有排期`).join('；')}</p>}
+            <strong>排期冲突与越界核对{scheduleImpact.releaseChanged ? `（${scheduleImpact.previousRelease} → ${scheduleImpact.nextRelease}）` : ''}</strong>
+            {scheduleImpact.outOfRangeStages?.length > 0 && <p style={{ marginTop: '4px' }}>超出项目总排期的阶段：{scheduleImpact.outOfRangeStages.map(s => `${s.name}（${s.ownerName} · ${s.date}${s.reason ? ' · ' + s.reason : ''}）`).join('、')}</p>}
+            {scheduleImpact.ownerConflicts?.length > 0 && <p style={{ marginTop: '4px' }}>人员跨项目时间撞期：{scheduleImpact.ownerConflicts.map(c => `${c.ownerName} 在「${c.projectName} · ${c.stageKind}」（${c.rangeText || c.date}）已有排期`).join('；')}</p>}
             {scheduleImpact.affectedStages?.length > 0 && <p style={{ marginTop: '4px' }}>涉及未完成节点：{scheduleImpact.affectedStages.map(s => `${s.name}（${s.ownerName}）`).join('、')}</p>}
             <div style={{ display: 'flex', gap: '8px', marginTop: '8px', justifyContent: 'flex-end' }}>
               <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => setScheduleImpact(null)}>返回调整</Button>
-              <Button type="button" size="xs" disabled={busy} onClick={() => submit(null, true)}>确认影响并调整排期</Button>
+              <Button type="button" size="xs" disabled={busy} onClick={() => submit(null, true)}>已知晓，继续保存</Button>
             </div>
           </div>}
           {error && <p role="alert" className="form-error span-2">{error}</p>}
           <div className="form-actions span-2">
             {editingProject && !field && editor.record?.canDelete &&
-              <Button type="button" className="mr-auto text-destructive" variant="ghost" onClick={deleteProject} disabled={busy||uploading}>
+              <Button type="button" className="mr-auto text-destructive" variant="ghost" onClick={deleteProject} disabled={busy || uploading}>
                 <Trash2 size={15}/>{pending === 'delete' ? '删除中…' : '删除项目'}
               </Button>}
-            <Button type="button" variant="outline" onClick={close} disabled={busy||uploading}>取消</Button>
-            <Button disabled={busy||uploading}>{pending === 'save' ? '保存中…' : '保存'}</Button>
+            {!editingProject && editor.record && !isRelease && !kindLocked && !(videoStage?.videos?.length) && !(videoStage?.archivedVideos?.length) &&
+              <Button type="button" className="mr-auto text-destructive" variant="ghost" onClick={deleteStage} disabled={busy || uploading}>
+                <Trash2 size={15}/>{pending === 'delete' ? '删除中…' : '删除阶段'}
+              </Button>}
+            <Button type="button" variant="outline" onClick={close} disabled={busy || uploading}>取消</Button>
+            <Button disabled={busy || uploading}>{pending === 'save' ? '保存中…' : '保存'}</Button>
           </div>
         </form>
-        {videoStage && (reviewKinds.includes(videoStage.kind) || videoStage.videos?.length>0) &&
+        {videoStage && (reviewKinds.includes(videoStage.kind) || videoStage.videos?.length > 0) &&
           <div className="stage-upload-area"><VideoUpload stage={videoStage} onUploaded={onUploaded} onBusy={setUploading}/></div>}
       </Dialog.Content>
     </Dialog.Portal>

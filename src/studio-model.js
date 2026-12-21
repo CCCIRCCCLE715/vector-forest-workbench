@@ -22,21 +22,21 @@ export const reviewChecks = {
 
 export const workflowGroups = [
   { key: 'planning', label: '策划', items: [
-    { key: 'topic', sync: '选题中台', label: '选题', help: '收集参考，确定这一期拍什么、给谁看。', hint: '写下选题方向，或贴一段视频分享文案' },
-    { key: 'demo', label: '跑 Demo', sources: ['topic'], ai: true, help: '留下可查看的成果和实测结论。', hint: '做出了什么？哪些效果值得放进大纲？' },
-    { key: 'outline', label: '写大纲', deps: ['demo'], help: '黄白写稿会结合项目文档、选题和 Demo 起草大纲。' },
+    { key: 'topic', sync: '选题中台', label: '选题', help: '收集参考，确定这一期拍什么、给谁看；点「确认定题」后进入下游。', hint: '写下选题方向、切入角度或定题结论' },
+    { key: 'demo', label: '跑 Demo', sources: ['topic'], ai: true, skippable: true, help: '留下可查看的成果和实测结论。', hint: '做出了什么？哪些效果值得放进大纲？' },
+    { key: 'outline', label: '写大纲', deps: ['demo'], skippable: true, help: '黄白写稿会结合项目文档、选题和 Demo 起草大纲。' },
     { key: 'script', label: '写脚本', deps: ['outline'], help: '黄白写稿会把已确认的大纲细化成逐句口播和对应画面。' },
   ] },
   { key: 'production', label: '制作', items: [
-    { key: 'materials', label: '素材与录制', deps: ['outline'], sources: ['script'], ai: true, help: '按段准备素材，记录录屏、拍摄和备用镜头的位置。' },
-    { key: 'aroll', sync: '审片中台', label: roughKind, deps: ['script'], video: true, help: '选出最佳口播并保留剪辑余量。审核通过后进入精剪。' },
-    { key: 'fine', sync: '审片中台', label: '精剪与审片', deps: ['aroll'], sources: ['materials'], video: true, help: '分段剪辑。每轮先完成三层自检，负责人再完整审核两遍。' },
-    { key: 'cover', sync: '封面与文案', label: '封面与文案', deps: ['script'], sources: ['fine'], ai: true, help: '从脚本提炼封面看点，核对成图、标题和发布文案。' },
+    { key: 'materials', label: '素材与录制', deps: ['outline'], sources: ['script'], ai: true, skippable: true, help: '按段准备素材，记录录屏、拍摄和备用镜头的位置。' },
+    { key: 'aroll', sync: '审片中台', label: roughKind, deps: ['script'], video: true, skippable: true, help: '选出最佳口播并保留剪辑余量。无口播项目可标为「本期跳过」。' },
+    { key: 'fine', sync: '审片中台', label: '精剪与审片', deps: ['aroll'], sources: ['materials'], video: true, help: '分段剪辑。初稿与返修均在此阶段多版本流转，每轮先自检再审核。' },
+    { key: 'cover', sync: '封面与文案', label: '封面与文案', deps: ['script'], sources: ['fine'], ai: true, skippable: true, help: '从脚本提炼封面看点，核对成图、标题和发布文案；外部做图也可在此补充链接并手动确认。', hint: '可补充外部封面图链接、定稿标题与发布正文' },
   ] },
   { key: 'operations', label: '运营', items: [
-    { key: 'publish', sync: '发布排期与数据看板', label: '发布与分享', deps: ['fine', 'cover'], help: '核对版本、商单标识和分享资料，登记平台及作品地址。' },
-    { key: 'comments', label: '互动维护', sources: ['publish'], help: '汇总评论区和社群里的重要反馈、高频问题与回复。' },
-    { key: 'retrospective', sync: '数据看板', label: '数据复盘', deps: ['comments'], sources: ['publish'], ai: true, help: '根据数据和反馈，记录下一条的改进方向。' },
+    { key: 'publish', sync: '发布排期与数据看板', label: '发布与分享', deps: ['fine', 'cover'], help: '核对版本、商单标识和分享资料，登记各平台发布链接并确认发布。', hint: '登记已发布的平台与作品链接，或补充发布备注' },
+    { key: 'comments', label: '互动维护', sources: ['publish'], skippable: true, help: '汇总评论区和社群里的重要反馈、高频问题与回复。' },
+    { key: 'retrospective', sync: '数据看板', label: '数据复盘', deps: ['comments'], sources: ['publish'], ai: true, skippable: true, help: '结合作品表现数据和评论反馈，记录下一条的改进方向。', hint: '记录本期数据亮点、不足与下期改进结论' },
   ] },
 ]
 
@@ -48,6 +48,10 @@ export const extras = {
 }
 Object.assign(workflowSteps, extras)
 
+export function canSkipStep(key) {
+  return Boolean(workflowSteps[key] && key !== 'publish' && !extras[key])
+}
+
 export function stageTypesFor(key) {
   if (key === 'aroll') return [roughKind]
   if (key === 'fine') return fineKinds
@@ -56,10 +60,15 @@ export function stageTypesFor(key) {
 
 export function linkedStage(stages, key) {
   const kind = ['topic', 'outline', 'script', 'publish'].includes(key) ? stageTypesFor(key)[0] : undefined
-  return kind && stages.find(stage => stage.kind === kind)
+  if (!kind) return undefined
+  const matches = stages.filter(stage => stage.kind === kind)
+  // Prefer a stage with scheduled dates if legacy duplicate stages exist.
+  return matches.find(stage => stage.end || stage.start) || matches[0]
 }
 
 export function linkedStepKey(kind) {
+  if (kind === roughKind) return 'aroll'
+  if (fineKinds.includes(kind)) return 'fine'
   return ['topic', 'outline', 'script', 'publish'].find(key => stageTypesFor(key)[0] === kind)
 }
 
@@ -84,35 +93,55 @@ export function latestStageVideo(stages, key) {
 }
 
 export function workflowStatus(project, stages, key, progress) {
+  const steps = project?.workflow?.steps
+  const stepEntry = steps?.[key]
   if (!workflowSteps[key]?.video) {
-    const steps = project.workflow?.steps
     const stage = linkedStage(stages, key)
-    const scheduled = { 已完成: 'done', 进行中: 'draft', 已停滞: 'paused' }[stage?.status]
-    const status = workflowSteps[key].sync ? scheduled || steps?.[key]?.status : steps?.[key]?.status || scheduled
-    if (status === 'done') return status
+    const scheduled = { 已完成: 'done', 进行中: 'draft', 已停滞: 'paused', 已跳过: 'skipped' }[stage?.status]
+    if (stepEntry?.status === 'skipped' || scheduled === 'skipped') return 'skipped'
+    if (stepEntry?.status === 'done' || scheduled === 'done') return 'done'
+    const status = workflowSteps[key].sync ? scheduled || stepEntry?.status : stepEntry?.status || scheduled
     if (key === 'cover') {
-      if (progress?.cover) return progress.cover.finalWithCopy ? 'done' : 'draft'
-      if (project.workflow?.artifacts || project.workflow?.copyDraft) return 'draft'
+      if (progress?.cover?.finalWithCopy) return 'done'
+      if (progress?.cover || project?.workflow?.artifacts || project?.workflow?.copyDraft || stepEntry?.text || stepEntry?.link) return status === 'paused' ? 'paused' : 'draft'
     }
     if (key === 'topic') {
-      if (progress?.topics?.some(item => item.category === '选题') || steps?.topic?.adopted) return 'done'
-      if (progress?.topics?.length || stage?.link) return 'draft'
+      const confirmedTopic = progress?.topics?.some(item =>
+        item.category === '选题' && (!item.meetingDecision || item.meetingDecision === '已定题')
+      )
+      if (confirmedTopic || stepEntry?.adopted) return 'done'
+      if (progress?.topics?.length || stepEntry?.topicRefs?.length || stepEntry?.files?.length || stepEntry?.text || stepEntry?.link || stage?.link) {
+        return status === 'paused' ? 'paused' : 'draft'
+      }
     }
     const rows = progress?.metrics?.rows
     if (key === 'publish') {
       if (rows?.some(row => row.published)) return 'done'
-      if (rows?.length || stage?.link) return 'draft'
+      if (rows?.length || stepEntry?.text || stepEntry?.link || stage?.link) return status === 'paused' ? 'paused' : 'draft'
     }
-    if (key === 'retrospective' && rows?.length) {
-      return rows.some(row => ['views','likes','comments','saves','shares','gained','impressions'].some(field => Number.isFinite(row[field]))) ? 'done' : 'draft'
+    if (key === 'retrospective') {
+      if (rows?.length) {
+        const hasNumbers = rows.some(row => ['views', 'likes', 'comments', 'saves', 'shares', 'gained', 'impressions'].some(field => Number.isFinite(row[field])))
+        return hasNumbers ? 'done' : 'draft'
+      }
+      if (stepEntry?.text || stepEntry?.link) return status === 'paused' ? 'paused' : 'draft'
     }
     if (status) return status
     return Object.keys(mergedSteps).some(old => !extras[old] && mergedSteps[old] === key && steps?.[old]) ? 'draft' : 'todo'
   }
+
   const video = latestStageVideo(stages, key)?.video
-  if (!video) return 'todo'
+  const matchingStages = stages.filter(stage => stageTypesFor(key).includes(stage.kind))
+  if (!video) {
+    if (stepEntry?.status === 'skipped' || (matchingStages.length > 0 && matchingStages.every(s => s.status === '已跳过'))) {
+      return 'skipped'
+    }
+    if (matchingStages.some(s => s.status === '已停滞')) return 'paused'
+    return 'todo'
+  }
   const decision = { approved: 'done', submitted: 'review', changes_requested: 'changes' }[video.review?.status]
   if (decision) return decision
+  if (stepEntry?.status === 'skipped') return 'skipped'
   const comments = progress?.reviews?.[key]
   return comments?.id === video.id && comments.open ? 'changes' : 'draft'
 }
@@ -131,48 +160,82 @@ export function syncedOwner(project, stages, members, key, progress) {
   const source = key === 'topic' ? names(progress?.topics) || project.workflow?.steps?.topic?.author
     : key === 'cover' ? cover?.final?.author || cover?.latest?.author || cover?.copy?.author || project.workflow?.artifacts?.author
     : active ? active.video.uploadedBy?.name
-    : ['publish','retrospective'].includes(key) ? names(progress?.metrics?.rows) : ''
+    : ['publish', 'retrospective'].includes(key) ? names(progress?.metrics?.rows) : ''
   const fallbackOwners = (Array.isArray(project.ownerIds) && project.ownerIds.length ? project.ownerIds : (project.ownerId ? [project.ownerId] : [])).map(member).filter(Boolean).join('、')
   return source || fallbackOwners || '未分配'
 }
 
 export function workflowBlockers(project, stages, key, progress) {
-  return (workflowSteps[key]?.deps || []).filter(dep => workflowStatus(project, stages, dep, progress) !== 'done')
+  return (workflowSteps[key]?.deps || []).filter(dep => !['done', 'skipped'].includes(workflowStatus(project, stages, dep, progress)))
+}
+
+export function upstreamUpdates(project, key) {
+  const step = workflowSteps[key]
+  const steps = project?.workflow?.steps
+  const target = steps?.[key]
+  if (!step || !target?.confirmedAt || target.status !== 'done') return []
+  const baseline = Math.max(
+    Date.parse(target.confirmedAt) || 0,
+    Date.parse(target.upstreamAckAt || '') || 0
+  )
+  if (!baseline) return []
+  const upstreamKeys = [...new Set([...(step.deps || []), ...(step.sources || [])])]
+  return upstreamKeys.flatMap(upKey => {
+    const upEntry = steps?.[upKey]
+    const changedAt = Date.parse(upEntry?.contentUpdatedAt || '') || 0
+    if (changedAt > baseline) {
+      return [{ key: upKey, label: workflowSteps[upKey]?.label || upKey, changedAt: upEntry.contentUpdatedAt }]
+    }
+    return []
+  })
 }
 
 export function releaseDeliverables(project, stages, progress) {
-  const fineDone = workflowStatus(project, stages, 'fine', progress) === 'done'
+  const fineDone = ['done', 'skipped'].includes(workflowStatus(project, stages, 'fine', progress))
   const shareStep = project?.workflow?.steps?.share
   const shareDone = Boolean(shareStep?.status === 'done' || shareStep?.text?.trim() || shareStep?.link?.trim())
-  const coverDone = Boolean(progress?.cover?.final || project?.workflow?.artifacts?.coverImageUrl)
-  const copyDone = Boolean(progress?.cover?.finalWithCopy || project?.workflow?.artifacts?.post || project?.workflow?.artifacts?.titles?.length)
+  const coverStep = project?.workflow?.steps?.cover
+  const manualCoverConfirmed = Boolean(coverStep?.status === 'done' && coverStep?.confirmedAt)
+  const coverDone = Boolean(
+    progress?.cover?.final ||
+    manualCoverConfirmed ||
+    project?.workflow?.artifacts?.coverFinalized
+  )
+  const hasSavedTitleAndPost = Boolean(
+    project?.workflow?.artifacts?.post?.trim() &&
+    Array.isArray(project?.workflow?.artifacts?.titles) &&
+    project.workflow.artifacts.titles.some(title => typeof title === 'string' && title.trim())
+  )
+  const copyDone = Boolean(
+    progress?.cover?.finalWithCopy ||
+    hasSavedTitleAndPost ||
+    (manualCoverConfirmed && coverStep?.text?.trim())
+  )
   return [
     { key: 'fine', label: '已通过精剪成片', ready: fineDone },
-    { key: 'share', label: '分享文档', ready: shareDone },
-    { key: 'copy', label: '标题与发布文案', ready: copyDone },
     { key: 'cover', label: '定稿封面', ready: coverDone },
+    { key: 'copy', label: '标题与发布文案', ready: copyDone },
+    { key: 'share', label: '分享文档（可选）', ready: shareDone, optional: true },
   ]
 }
 
 export function nextHandoverActions(project, stages, members, progress) {
-  if (!project) return []
+  if (!project || ['已完成', '已取消'].includes(project.status)) return []
   const memberName = id => members.find(item => item.id === id)?.name
   const actions = []
   const allItems = workflowGroups.flatMap(group => group.items)
 
   for (const item of allItems) {
     const state = workflowStatus(project, stages, item.key, progress)
-    if (state === 'done') continue
-    const blockers = workflowBlockers(project, stages, item.key, progress)
-    if (blockers.length > 0) continue
-    if (item.key === 'demo' && workflowStatus(project, stages, 'topic', progress) !== 'done') continue
-    if (item.key === 'comments' && workflowStatus(project, stages, 'publish', progress) !== 'done') continue
+    if (['done', 'skipped', 'paused'].includes(state)) continue
 
     const activeVideo = item.video ? latestStageVideo(stages, item.key) : null
     const matchedStage = activeVideo?.stage || linkedStage(stages, item.key) || stages.find(s => stageTypesFor(item.key).includes(s.kind))
+    if (matchedStage?.status === '已停滞' || matchedStage?.status === '已跳过') continue
     const dueDate = item.key === 'publish' ? project.end : (matchedStage?.end || matchedStage?.start || '')
     const duePeriod = item.key === 'publish' ? (project.endPeriod || 'pm') : (matchedStage?.end ? (matchedStage.endPeriod || 'pm') : (matchedStage?.startPeriod || 'am'))
 
+    // Video review / rework actions always surface even if an upstream optional step (like aroll) wasn't marked done.
     if (item.video && activeVideo?.video?.review?.status === 'submitted') {
       const reviewer = memberName(matchedStage?.reviewerId || project.reviewerId || project.ownerId) || '审核负责人'
       actions.push({
@@ -196,6 +259,12 @@ export function nextHandoverActions(project, stages, members, progress) {
       })
       continue
     }
+
+    const blockers = workflowBlockers(project, stages, item.key, progress)
+    if (blockers.length > 0) continue
+    if (item.key === 'demo' && !['done', 'skipped'].includes(workflowStatus(project, stages, 'topic', progress))) continue
+    if (item.key === 'comments' && !['done', 'skipped'].includes(workflowStatus(project, stages, 'publish', progress))) continue
+
     actions.push({
       stepKey: item.key,
       kind: 'work',
