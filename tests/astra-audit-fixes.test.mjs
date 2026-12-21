@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { zipSync, strToU8 } from 'fflate'
+import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
 
 const dir = await mkdtemp(join(tmpdir(), 'vf-astra-audit-'))
 process.env.WORKBENCH_DATA = dir
@@ -355,6 +355,8 @@ test('交叉验收问题全量回归测试（审片防误删/重试、Skill 安�
     const begDraft = await post('video.begin', { stageId: draftSt.id, name: 'draft-1203.mp4', size: draftBuf.length }, cookie)
     await putLocalVideo(draftSt.id, begDraft.data.id, draftBuf, cookie)
     await post('video.commit', { stageId: draftSt.id, videoId: begDraft.data.id, name: 'draft-1203.mp4', size: draftBuf.length }, cookie)
+    // 等待后台异步转码探测落盘收尾，避免测试直接改磁盘 JSON 时与转码回调并发覆盖
+    await new Promise(r => setTimeout(r, 150))
 
     // 精确写入 12 月 1 日与 12 月 3 日时间戳
     const wsBeforeApprove = (await readJson('workbench.json', () => ({}))).data
@@ -462,6 +464,183 @@ test('交叉验收问题全量回归测试（审片防误删/重试、Skill 安�
       assert.equal(updatedSeed.githubCommit, 'abcdef1')
       assert.match(updatedSeed.skillMarkdown, /全新升级内容 v2/)
       assert.ok(updatedSeed.contentHash, '同步后应补齐真实 contentHash')
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
+
+  await t.test('9. 无历史版本记录时仅修改技能内部脚本（文件名与 SKILL.md 不变），首次同步必须如实报告已更新', async () => {
+    const sameMd = '---\nname: script-only-change\ndescription: 固定说明文档\n---\n# 固定标题与正文\n'
+    const oldPkgZip = Buffer.from(zipSync({
+      'script-only-change/SKILL.md': strToU8(sameMd),
+      'script-only-change/scripts/run.py': strToU8('print("old_v1")\n'),
+    }))
+    const newRemoteZip = Buffer.from(zipSync({
+      'script-only-change-main/SKILL.md': strToU8(sameMd),
+      'script-only-change-main/scripts/run.py': strToU8('print("new_v2_patched")\n'),
+    }))
+
+    // 场景 A：本地已有旧 zip 包但记录缺少 githubCommit 与 contentHash；场景 B：内置目录记录尚未缓存旧 zip 包
+    const pkgDir = join(dir, 'skill-packages')
+    await (await import('node:fs/promises')).mkdir(pkgDir, { recursive: true })
+    const storedNoHashId = 'stored-no-hash-script-skill'
+    const unstoredBuiltinId = 'unstored-builtin-script-skill'
+    await writeFile(join(pkgDir, `${storedNoHashId}.zip`), oldPkgZip)
+
+    const skillsData = (await readJson('skills.json', () => ({ revision: 1, items: [] }))).data
+    skillsData.items = skillsData.items.filter(i => i.githubUrl?.includes('script-only'))
+    skillsData.items.push(
+      {
+        id: storedNoHashId,
+        name: '仅改内部脚本测试A',
+        slug: 'script-only-a',
+        category: 'editing',
+        description: '固定说明文档',
+        githubUrl: 'https://github.com/demo-org/script-only-a',
+        githubCommit: '',
+        contentHash: '',
+        fileCount: 2,
+        packageSize: oldPkgZip.length,
+        files: ['SKILL.md', 'scripts/run.py'],
+        skillMarkdown: sameMd,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: unstoredBuiltinId,
+        name: '仅改内部脚本测试B',
+        slug: 'script-only-b',
+        category: 'editing',
+        description: '固定说明文档',
+        builtin: true,
+        githubUrl: 'https://github.com/demo-org/script-only-b',
+        githubCommit: '',
+        contentHash: '',
+        fileCount: 2,
+        packageSize: oldPkgZip.length,
+        files: ['SKILL.md', 'scripts/run.py'],
+        skillMarkdown: sameMd,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    )
+    skillsData.revision++
+    await writeJson('skills.json', skillsData)
+
+    const prevFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async url => {
+        const u = String(url)
+        if (u.includes('script-only-') && u.includes('info/refs?service=git-upload-pack')) {
+          const pkt = '001e# service=git-upload-pack\n000000412222222333333344444445555555666666677777 HEAD\0symref=HEAD:refs/heads/main\n003f2222222333333344444445555555666666677777 refs/heads/main\n0000'
+          return new Response(pkt, { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/script-only-')) {
+          return new Response(newRemoteZip, { status: 200 })
+        }
+        return new Response('Offline', { status: 503 })
+      }
+
+      const res = await checkGithubSkillUpdates({ force: true, actor })
+      assert.ok(res.updatedNames.includes('仅改内部脚本测试A'), '已存旧包但内部脚本字节已改时，即使文件名与 SKILL.md 不变也必须提示已更新')
+      assert.ok(res.updatedNames.includes('仅改内部脚本测试B'), '未缓存旧包且含内部脚本的内置记录首次同步落盘新版时，必须如实提示已更新')
+
+      // 第二次在远端无任何改动的情况下再同步，此时已有精确 contentHash 与 commit，应准确返回 updatedCount: 0
+      const resAgain = await checkGithubSkillUpdates({ force: true, actor })
+      assert.ok(!resAgain.updatedNames.includes('仅改内部脚本测试A'))
+      assert.ok(!resAgain.updatedNames.includes('仅改内部脚本测试B'))
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
+
+  await t.test('10. 同步下载进行中更换关联仓库时，迟到的旧仓库下载结果绝不能覆盖新仓库内容与安装包', async () => {
+    const oldRepoZip = Buffer.from(zipSync({
+      'old-repo-main/SKILL.md': strToU8('---\nname: race-skill\ndescription: 旧仓库内容\n---\n# 旧仓库过期版本\n'),
+    }))
+    const newRepoZip = Buffer.from(zipSync({
+      'new-repo-main/SKILL.md': strToU8('---\nname: race-skill\ndescription: 新仓库内容\n---\n# 换绑后的新仓库正式版本\n'),
+    }))
+
+    const raceId = 'race-rebind-skill'
+    const skillsData = (await readJson('skills.json', () => ({ revision: 1, items: [] }))).data
+    skillsData.items = [{
+      id: raceId,
+      name: '并发换绑防覆盖技能',
+      slug: 'race-skill',
+      category: 'editing',
+      description: '初始版本',
+      githubUrl: 'https://github.com/demo-org/old-repo',
+      githubCommit: '1111111',
+      contentHash: 'oldhash000',
+      fileCount: 1,
+      packageSize: 100,
+      files: ['SKILL.md'],
+      skillMarkdown: '# 初始版本',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }]
+    skillsData.revision++
+    await writeJson('skills.json', skillsData)
+
+    let releaseOldDownload
+    const oldDownloadGate = new Promise(resolve => { releaseOldDownload = resolve })
+    let oldDownloadStartedResolve
+    const oldDownloadStarted = new Promise(resolve => { oldDownloadStartedResolve = resolve })
+
+    const prevFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async url => {
+        const u = String(url)
+        if (u.includes('old-repo.git/info/refs')) {
+          const pkt = '001e# service=git-upload-pack\n000000418888888999999900000001111111222222233333 HEAD\0symref=HEAD:refs/heads/main\n003f8888888999999900000001111111222222233333 refs/heads/main\n0000'
+          return new Response(pkt, { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/old-repo/zip/main')) {
+          oldDownloadStartedResolve()
+          await oldDownloadGate
+          return new Response(oldRepoZip, { status: 200 })
+        }
+        if (u.includes('new-repo.git/info/refs')) {
+          const pkt = '001e# service=git-upload-pack\n00000041fffffffeeeeeedddddddcccccccbbbbbbbaaaaaa HEAD\0symref=HEAD:refs/heads/main\n003fffffffffeeeeeedddddddcccccccbbbbbbbaaaaaa refs/heads/main\n0000'
+          return new Response(pkt, { status: 200 })
+        }
+        if (u.includes('codeload.github.com/demo-org/new-repo/zip/main')) {
+          return new Response(newRepoZip, { status: 200 })
+        }
+        return new Response('Offline', { status: 503 })
+      }
+
+      // 1) 启动后台/手动同步，卡在 old-repo 下载途中
+      const syncPromise = checkGithubSkillUpdates({ force: true, actor })
+      await oldDownloadStarted
+
+      // 2) 在 old-repo 尚未下载完期间，用户将关联仓库换绑为 new-repo 并立即拉取保存新仓库内容
+      const rebound = await saveSkill({
+        id: raceId,
+        name: '并发换绑防覆盖技能',
+        githubUrl: 'https://github.com/demo-org/new-repo',
+        syncGithub: true,
+      }, actor)
+      assert.equal(rebound.saved.githubUrl, 'https://github.com/demo-org/new-repo')
+      assert.match(rebound.saved.skillMarkdown, /换绑后的新仓库正式版本/)
+
+      // 3) 放行迟到的 old-repo 下载完成
+      releaseOldDownload()
+      const syncRes = await syncPromise
+      assert.equal(syncRes.updatedCount, 0, '已被换绑的旧仓库下载结果应被丢弃，不得计为更新')
+
+      // 4) 核验最终元数据与磁盘 zip 包均保持为 new-repo，未被 old-repo 覆盖
+      const finalSkills = (await readJson('skills.json', () => ({ items: [] }))).data
+      const finalRecord = finalSkills.items.find(i => i.id === raceId)
+      assert.equal(finalRecord.githubUrl, 'https://github.com/demo-org/new-repo')
+      assert.match(finalRecord.skillMarkdown, /换绑后的新仓库正式版本/)
+
+      const diskZipBytes = await readFile(join(dir, 'skill-packages', `${raceId}.zip`))
+      const unzipped = unzipSync(new Uint8Array(diskZipBytes))
+      const diskMd = strFromU8(unzipped['race-skill/SKILL.md'])
+      assert.match(diskMd, /换绑后的新仓库正式版本/)
+      assert.doesNotMatch(diskMd, /旧仓库过期版本/)
     } finally {
       globalThis.fetch = prevFetch
     }

@@ -279,10 +279,8 @@ function App() {
   function showRoute(next) {
     setRoute(next)
     setEditor(null)
-    if (mobileNavOpen) {
-      sheetHistoryPushed.current = false
-      setMobileNavOpen(false)
-    }
+    sheetHistoryPushed.current = false
+    setMobileNavOpen(false)
   }
 
   async function navigate(next) {
@@ -323,6 +321,10 @@ function App() {
     const key = next.split('/')[0]
     if (!pages.some(item => item[0] === key)) return
     event.preventDefault()
+    if (link.matches('.mobile-app-tile')) {
+      sheetHistoryPushed.current = false
+      setMobileNavOpen(false)
+    }
     if (link.matches('.navitem, .mobile-app-tile, .mobile-tab')) selectNav(key)
     navigate(next)
   }

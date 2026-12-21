@@ -1436,18 +1436,26 @@ export async function readSkillDetail(id) {
   return { item: decorateRecord(found) }
 }
 
-function isSkillPackageDifferent(existing, pkg) {
-  if (!existing || !pkg) return false
-  if (existing.contentHash && pkg.contentHash) {
-    return existing.contentHash !== pkg.contentHash
+async function resolveBaselineContentHash(existing, pkg) {
+  if (!existing) return ''
+  if (existing.contentHash) return existing.contentHash
+  const storedZip = await readPackageBuffer(existing.id)
+  if (storedZip) {
+    try {
+      const inspected = inspectSkillEntries(parseZipBuffer(storedZip), '', { requireSkillDoc: false })
+      if (inspected?.contentHash) return inspected.contentHash
+    } catch {}
   }
-  const prevMd = String(existing.skillMarkdown || '').replace(/\r\n/g, '\n').trim()
-  const nextMd = String(pkg.skillMarkdown || '').replace(/\r\n/g, '\n').trim()
-  if (prevMd !== nextMd) return true
-  const prevFiles = Array.isArray(existing.files) ? [...existing.files].sort() : []
-  const nextFiles = Array.isArray(pkg.files) ? [...pkg.files].sort() : []
-  if (prevFiles.length !== nextFiles.length) return true
-  return prevFiles.some((file, idx) => file !== nextFiles[idx])
+  // 本地尚未缓存过完整安装包：仅当远端整个包就只有单个 SKILL.md 且本地已有正文时，才可精确还原单文件字节哈希；
+  // 若远端包内还含有内部脚本或其他附属文件，本地此前并无旧脚本字节可核对，返回空字符串以如实视为首次同步拉取新版。
+  const pkgFiles = Array.isArray(pkg?.files) ? pkg.files : []
+  if (pkgFiles.length === 1 && pkgFiles[0].toLowerCase() === 'skill.md' && typeof existing.skillMarkdown === 'string' && existing.skillMarkdown) {
+    try {
+      const single = inspectSkillEntries([{ path: 'SKILL.md', data: Buffer.from(existing.skillMarkdown, 'utf8') }], '', { requireSkillDoc: false })
+      return single?.contentHash || ''
+    } catch {}
+  }
+  return ''
 }
 
 export async function checkGithubSkillUpdates({ force = false, actor = null } = {}) {
@@ -1488,30 +1496,38 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
       const batch = candidates.slice(i, i + 4)
       await Promise.all(batch.map(async item => {
         try {
-          const remote = await fetchGithubLatestCommitInfo(item.githubUrl)
+          const snapshotGithubUrl = item.githubUrl || ''
+          const snapshotGithubCommit = item.githubCommit || ''
+          const snapshotContentHash = item.contentHash || ''
+          const snapshotUpdatedAt = item.updatedAt || ''
+
+          const remote = await fetchGithubLatestCommitInfo(snapshotGithubUrl)
           if (!remote.commit) {
             failedCount++
             failedNames.push(item.name)
             errors.push(`${item.name}：未获取到版本信息`)
             return
           }
-          const hadCommit = Boolean(item.githubCommit)
-          const commitChanged = hadCommit && item.githubCommit !== remote.commit
+          const hadCommit = Boolean(snapshotGithubCommit)
+          const commitChanged = hadCommit && snapshotGithubCommit !== remote.commit
           const packageStored = await hasPackageStored(item.id)
-          const needsPackageVerify = !hadCommit || !item.contentHash || !packageStored
+          const needsPackageVerify = !hadCommit || !snapshotContentHash || !packageStored
 
           if (commitChanged || needsPackageVerify) {
-            // 当缺少历史 commit / contentHash / 本地缓存包（如内置 Skill、换绑仓库或镜像兜底导入）时，
-            // 必须真实拉取远端包比对内容，绝不能不拉包就直接写死 remote.commit 误报“已是最新版本”
-            const pkg = await fetchGithubSkillPackage(item.githubUrl)
+            const pkg = await fetchGithubSkillPackage(snapshotGithubUrl)
             const targetZip = pkg.detectedSlug === item.slug
               ? pkg.zipBuffer
               : wrapEntriesWithSlug(pkg.entries, item.slug)
-            await writePackageAtomic(item.id, targetZip)
-            const contentDiffers = isSkillPackageDifferent(item, pkg)
-            const meaningfullyUpdated = hadCommit ? (commitChanged && (contentDiffers || !item.contentHash)) : contentDiffers
+            const baselineHash = await resolveBaselineContentHash(item, pkg)
+            const meaningfullyUpdated = baselineHash ? baselineHash !== pkg.contentHash : true
+            // 严禁在写锁外提前落盘 zip：统一带快照基线进入 queueWrite 核验未发生换绑/并发修改后再原子写入
             updates.push({
               id: item.id,
+              expectedGithubUrl: snapshotGithubUrl,
+              expectedGithubCommit: snapshotGithubCommit,
+              expectedContentHash: snapshotContentHash,
+              expectedUpdatedAt: snapshotUpdatedAt,
+              targetZip,
               commitChanged: meaningfullyUpdated,
               githubCommit: remote.commit || pkg.githubCommit,
               contentHash: pkg.contentHash,
@@ -1554,11 +1570,22 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
       const items = Array.isArray(data.items) ? data.items : []
       const updatedNames = []
       const isoNow = new Date().toISOString()
+      let appliedCount = 0
 
       for (const patch of updates) {
         const idx = items.findIndex(row => row.id === patch.id)
         if (idx < 0) continue
         const prev = items[idx]
+        // 若同步下载期间该 Skill 已被换绑关联仓库、解除关联或手动更新了新内容，立即丢弃旧仓库下载结果防覆盖
+        if ((prev.githubUrl || '') !== patch.expectedGithubUrl ||
+            (prev.updatedAt || '') !== patch.expectedUpdatedAt ||
+            (prev.contentHash || '') !== patch.expectedContentHash ||
+            (prev.githubCommit || '') !== patch.expectedGithubCommit) {
+          continue
+        }
+        if (patch.targetZip) {
+          await writePackageAtomic(prev.id, patch.targetZip)
+        }
         const next = decorateRecord({
           ...prev,
           githubCommit: patch.githubCommit || prev.githubCommit,
@@ -1572,7 +1599,22 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
           ...(patch.commitChanged ? { updatedAt: isoNow } : {}),
         })
         items[idx] = next
+        appliedCount++
         if (patch.commitChanged) updatedNames.push(next.name)
+      }
+
+      if (!appliedCount) {
+        return {
+          total: candidates.length,
+          checked,
+          failedCount,
+          failedNames,
+          errors,
+          updatedCount: 0,
+          updatedNames: [],
+          revision: data.revision || 0,
+          items: items.map(decorateRecord),
+        }
       }
 
       data.items = items
@@ -1646,6 +1688,9 @@ export async function saveSkill(input, actor) {
       if (expectedUpdatedAt && existing.updatedAt && existing.updatedAt !== expectedUpdatedAt) {
         fail('该 Skill 刚刚已被其他成员更新，已刷新最新内容，请确认后再保存', 409)
       }
+      if (syncGithub && !rawGithubUrl && snapshotExisting && (existing.githubUrl || '') !== (snapshotExisting.githubUrl || '')) {
+        fail('该 Skill 的关联仓库刚刚已被更换，请刷新后再试', 409)
+      }
     }
 
     const effectiveName = inputName
@@ -1679,6 +1724,7 @@ export async function saveSkill(input, actor) {
 
     let githubUrl = existing?.githubUrl || ''
     let githubCommit = existing?.githubCommit || ''
+    let repoSwitchedWithoutNewPkg = false
     if (clearGithub) {
       githubUrl = ''
       githubCommit = ''
@@ -1689,6 +1735,9 @@ export async function saveSkill(input, actor) {
       const changedRepo = parsedInputGithub.canonicalUrl !== existing?.githubUrl
       githubUrl = parsedInputGithub.canonicalUrl
       if (changedRepo || packageToken) githubCommit = ''
+      if (changedRepo && existing?.githubUrl && !packageToken && !syncGithub) {
+        repoSwitchedWithoutNewPkg = true
+      }
     } else if (packageToken) {
       // Local package replacement no longer matches the previous GitHub commit SHA
       githubCommit = ''
@@ -1729,8 +1778,8 @@ export async function saveSkill(input, actor) {
     )
 
     let finalZipBuffer = null
-    let finalPackageSize = existing?.packageSize || 0
-    let finalContentHash = existing?.contentHash || ''
+    let finalPackageSize = repoSwitchedWithoutNewPkg ? 0 : (existing?.packageSize || 0)
+    let finalContentHash = repoSwitchedWithoutNewPkg ? '' : (existing?.contentHash || '')
 
     if (pkg?.zipBuffer) {
       finalContentHash = pkg.contentHash || ''
@@ -1782,7 +1831,7 @@ export async function saveSkill(input, actor) {
       builtin: Boolean(existing?.builtin),
       githubUrl,
       githubCommit,
-      contentHash: finalContentHash || existing?.contentHash || '',
+      contentHash: finalZipBuffer ? finalContentHash : (repoSwitchedWithoutNewPkg ? '' : (finalContentHash || existing?.contentHash || '')),
       fileCount: effectiveFileCount,
       packageSize: finalPackageSize,
       files: effectiveFiles,
@@ -1807,6 +1856,10 @@ export async function saveSkill(input, actor) {
       data.items = items.map(decorateRecord)
       data.revision = (data.revision || 0) + 1
       await writeJson(skillsFile, data, etag)
+      if (repoSwitchedWithoutNewPkg && !finalZipBuffer) {
+        // 换绑到新仓库且尚未同步新包时，清理旧仓库残留的本地缓存 zip，确保后续下载或同步必定拉取新仓库
+        await deletePackageStored(targetId).catch(() => {})
+      }
     } catch (err) {
       if (finalZipBuffer) {
         if (backupZip) await writePackageAtomic(targetId, backupZip).catch(() => {})
@@ -1852,40 +1905,54 @@ export async function deleteSkill(input, actor) {
   })
 }
 
-async function ensureCompleteSkillPackage(skill) {
+async function ensureCompleteSkillPackage(skill, depth = 0) {
   if (await hasPackageStored(skill.id)) return
   if (!skill.githubUrl) {
     fail(`「${skill.name}」尚未缓存完整安装包，请联系管理员上传完整 Skill 包`, 404)
   }
   assertBinaryStorageSupported()
+  const expectedUrl = skill.githubUrl
   let pkg
   try {
-    pkg = await fetchGithubSkillPackage(skill.githubUrl)
+    pkg = await fetchGithubSkillPackage(expectedUrl)
   } catch (err) {
     fail(err?.message || `暂时无法从 GitHub 拉取「${skill.name}」完整安装包，请检查网络后重试`, err?.status || 502)
   }
   const normalizedZip = wrapEntriesWithSlug(pkg.entries, skill.slug || pkg.detectedSlug)
-  await writePackageAtomic(skill.id, normalizedZip)
 
+  let retryTarget = null
   await queueWrite(async () => {
     const { data, etag } = await readJson(skillsFile, emptySkills, true)
     const items = Array.isArray(data.items) ? data.items : []
     const idx = items.findIndex(item => item.id === skill.id)
-    if (idx >= 0) {
-      items[idx] = decorateRecord({
-        ...items[idx],
-        githubCommit: pkg.githubCommit || items[idx].githubCommit || '',
-        contentHash: pkg.contentHash,
-        files: pkg.files,
-        fileCount: pkg.fileCount,
-        packageSize: normalizedZip.length,
-        skillMarkdown: pkg.skillMarkdown || items[idx].skillMarkdown,
-      })
-      data.items = items
-      data.revision = (data.revision || 0) + 1
-      await writeJson(skillsFile, data, etag)
+    if (idx < 0) fail('找不到该 Skill，可能已被删除', 404)
+    const current = items[idx]
+    // 下载期间若该 Skill 已换绑了关联仓库，绝不把旧仓库的 zip 覆盖写入
+    if ((current.githubUrl || '') !== expectedUrl) {
+      if (!(await hasPackageStored(current.id)) && current.githubUrl && depth < 1) {
+        retryTarget = current
+      }
+      return
     }
-  }).catch(() => {})
+    if (await hasPackageStored(current.id)) return
+    await writePackageAtomic(current.id, normalizedZip)
+    items[idx] = decorateRecord({
+      ...current,
+      githubCommit: pkg.githubCommit || current.githubCommit || '',
+      contentHash: pkg.contentHash,
+      files: pkg.files,
+      fileCount: pkg.fileCount,
+      packageSize: normalizedZip.length,
+      skillMarkdown: pkg.skillMarkdown || current.skillMarkdown,
+    })
+    data.items = items
+    data.revision = (data.revision || 0) + 1
+    await writeJson(skillsFile, data, etag)
+  })
+
+  if (retryTarget) {
+    await ensureCompleteSkillPackage(retryTarget, depth + 1)
+  }
 }
 
 export async function sendSkillPackage(response, id, method) {
