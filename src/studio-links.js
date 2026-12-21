@@ -1,23 +1,83 @@
 // A snapshot may contain one row per platform for the same work.
 export const workKey = item => JSON.stringify([item.accountId, item.id])
 
-export function workOwner(projects, item) {
-  const key = workKey(item)
-  return item.projectId || projects.find(p => p.workflow?.workKeys?.includes(key))?.id
+export function isWorkDetached(project, key) {
+  return Boolean(project?.workflow?.detachedWorkKeys?.includes(key))
 }
 
+export function manualWorkOwner(projects, item) {
+  const key = workKey(item)
+  return (projects || []).find(p => p.workflow?.workKeys?.includes(key))?.id
+}
+
+export function workOwner(projects, item) {
+  const key = workKey(item)
+  const manual = manualWorkOwner(projects, item)
+  if (manual) return manual
+  if (item?.projectId) {
+    const target = (projects || []).find(p => p.id === item.projectId)
+    if (!isWorkDetached(target, key)) return item.projectId
+  }
+  return undefined
+}
+
+const TRACKING_PARAMS = /^utm_|^(?:share_token|share_source|share_from|share_medium|share_plat|share_uid|xhsshare|appuid|apptime|from|spm_id_from|vd_source|unique_k|xsec_token|xsec_source|fbclid|gclid|isappinstalled|scene|timestamp|tt_from|u_code|iid|did|app)$/i
+
 export function workUrl(value) {
-  if (!/^https?:\/\//i.test(value || '') || !URL.canParse(value)) return ''
-  const url = new URL(value)
+  if (typeof value !== 'string') return ''
+  const extracted = value.trim().match(/https?:\/\/[^\s，。；！？）】"'<>]+/i)?.[0] || value.trim()
+  if (!/^https?:\/\//i.test(extracted) || !URL.canParse(extracted)) return ''
+  const url = new URL(extracted)
+  const host = url.hostname.toLowerCase().replace(/^www\./, '')
+  const cleanPath = url.pathname.replace(/\/+$/, '')
+
+  // Normalize Douyin URLs & share links
+  if (host === 'douyin.com' || host === 'm.douyin.com' || host === 'iesdouyin.com') {
+    const modalId = url.searchParams.get('modal_id')
+    if (modalId && /^\d+$/.test(modalId)) return `douyin.com/video/${modalId}`
+    const match = cleanPath.match(/\/(?:video|note|share\/video|share\/slides|share\/note)\/(\d+)/)
+    if (match) return `douyin.com/video/${match[1]}`
+  }
+  if (host === 'v.douyin.com') {
+    const code = cleanPath.replace(/^\/+/, '').split('/')[0]
+    if (code) return `v.douyin.com/${code}`
+  }
+
+  // Normalize Xiaohongshu URLs & xhslink short links
+  if (host === 'xiaohongshu.com') {
+    const match = cleanPath.match(/\/(?:explore|discovery\/item|user\/profile\/[^/]+)\/([0-9a-f]{24})/i)
+    if (match) return `xiaohongshu.com/item/${match[1].toLowerCase()}`
+  }
+  if (host === 'xhslink.com') {
+    const code = cleanPath.replace(/^\/+/, '')
+    if (code) return `xhslink.com/${code}`
+  }
+
+  // Normalize Bilibili URLs & b23.tv short links
+  if (host === 'bilibili.com' || host === 'm.bilibili.com' || host === 'b23.tv') {
+    const bv = cleanPath.match(/\/(?:video\/)?(BV[0-9A-Za-z]{10})\b/)
+    if (bv) return `bilibili.com/video/${bv[1]}`
+    const av = cleanPath.match(/\/(?:video\/)?(av\d+)\b/i)
+    if (av) return `bilibili.com/video/${av[1].toLowerCase()}`
+    if (host === 'b23.tv') {
+      const code = cleanPath.replace(/^\/+/, '').split('/')[0]
+      if (code) return `b23.tv/${code}`
+    }
+  }
+
   for (const key of [...url.searchParams.keys()]) {
-    if (/^utm_|^(share_token|share_source|share_from|from|spm_id_from|xsec_token|xsec_source|fbclid|gclid)$/i.test(key)) url.searchParams.delete(key)
+    if (TRACKING_PARAMS.test(key)) url.searchParams.delete(key)
   }
   url.searchParams.sort()
-  return url.host + url.pathname.replace(/\/+$/, '') + url.search + (/^#(?:!|\/)/.test(url.hash) ? url.hash : '')
+  return url.host.toLowerCase() + cleanPath + url.search + (/^#(?:!|\/)/.test(url.hash) ? url.hash : '')
 }
 
 function stepUrls(step) {
-  return [step?.link, ...(step?.links || []), ...(step?.text?.match(/https?:\/\/[^\s，。；！？）】]+/ig) || [])]
+  return [step?.link, ...(step?.links || []), ...(step?.text?.match(/https?:\/\/[^\s，。；！？）】"'<>]+/ig) || [])]
+}
+
+export function itemWorkUrls(item) {
+  return [...new Set([item?.url, item?.link, item?.shareUrl, item?.shortUrl, item?.resolvedUrl].map(workUrl).filter(Boolean))]
 }
 
 export function topicReferences(project) {
@@ -26,27 +86,58 @@ export function topicReferences(project) {
 }
 
 export function topicReferenced(urls, item) {
-  return urls.size > 0 && [item.url, item.resolvedUrl].some(url => urls.has(workUrl(url)))
+  return urls.size > 0 && itemWorkUrls(item).some(url => urls.has(url))
 }
 
-export function projectWorks(data, snapshot) {
-  if (snapshot?.kind !== 'backend') return []
+export function projectPublishLinkMap(data) {
   const links = new Map()
-  for (const project of data.projects) {
-    const urls = [...stepUrls(project.workflow?.steps?.publish),
-      ...data.stages.filter(s => s.projectId === project.id && s.kind === '发布／发稿').map(s => s.link)]
+  for (const project of data?.projects || []) {
+    const urls = [
+      ...stepUrls(project.workflow?.steps?.publish),
+      ...(data?.stages || []).filter(s => s.projectId === project.id && s.kind === '发布／发稿').map(s => s.link),
+    ]
     for (const url of urls) {
       const key = workUrl(url)
       if (key) links.set(key, links.has(key) && links.get(key) !== project.id ? null : project.id)
     }
   }
+  return links
+}
+
+export function projectWorks(data, snapshot) {
+  if (snapshot?.kind !== 'backend') return []
+  const projects = data?.projects || []
+  const links = projectPublishLinkMap(data)
   const unique = new Map()
   for (const item of snapshot.contents || []) {
-    if (!item.id || !item.accountId) continue
-    const account = snapshot.accounts.find(a => a.id === item.accountId)
+    if (!item?.id || !item?.accountId) continue
+    const account = (snapshot.accounts || []).find(a => a.id === item.accountId)
     if (!account) continue
-    const owner = workOwner(data.projects, item) || links.get(workUrl(item.url || item.link || item.shareUrl))
-    if (owner) unique.set(workKey(item), { item, account, owner })
+    const key = workKey(item)
+    const manual = manualWorkOwner(projects, item)
+    let owner = manual
+    let source = manual ? 'manual' : ''
+    if (!owner && item.projectId) {
+      const snapProj = projects.find(p => p.id === item.projectId)
+      if (!isWorkDetached(snapProj, key)) {
+        owner = item.projectId
+        source = 'snapshot'
+      }
+    }
+    if (!owner) {
+      for (const candidateUrl of itemWorkUrls(item)) {
+        const linkedOwner = links.get(candidateUrl)
+        if (linkedOwner) {
+          const linkedProj = projects.find(p => p.id === linkedOwner)
+          if (!isWorkDetached(linkedProj, key)) {
+            owner = linkedOwner
+            source = 'link'
+            break
+          }
+        }
+      }
+    }
+    if (owner) unique.set(key, { item, account, owner, source })
   }
   return [...unique.values()]
 }

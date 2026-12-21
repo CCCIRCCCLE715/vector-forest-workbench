@@ -19,7 +19,8 @@ import { findStudioProject, saveStudioCover, saveStudioStep, studioSources } fro
 import { finishLocalPlan, planForChange, readPlans, runPlan } from './project-plans.mjs'
 import { importWriting, syncWriting, writePrompt } from './studio-writing.mjs'
 import { checkedFiles, downloadStudioFile, uploadStudioFile } from './studio-files.mjs'
-import { linkWork, readSnapshot, studioProgress, studioMetrics, studioTopics } from './studio-progress.mjs'
+import { linkWork, readSnapshot, saveSnapshot, studioProgress, studioMetrics, studioTopics } from './studio-progress.mjs'
+import { parseAnalyticsBuffer } from './src/analytics-import.js'
 import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
@@ -394,6 +395,31 @@ export async function api(request, response) {
       actor = await currentAccount(request)
       activityAction = 'ops.expense.add'
       return await success(await addExpense(await bodyJson(request, 15 * 1024 * 1024), actor))
+    }
+    if (query.has('analyticsImport') || query.has('analyticsPush')) {
+      const pushKey = process.env.WORKBENCH_ANALYTICS_KEY?.trim() || process.env.WORKBENCH_IMPORT_KEY?.trim()
+      const authorizedByKey = query.has('analyticsPush') && Boolean(pushKey) && equal(request.headers['x-workbench-analytics-key'], pushKey)
+      actor = authorizedByKey ? null : await currentAccount(request)
+      const payload = await bodyJson(request, 12 * 1024 * 1024)
+      let incoming = payload?.snapshot || payload
+      if (typeof payload?.fileBase64 === 'string' && payload.fileBase64) {
+        try {
+          incoming = await parseAnalyticsBuffer(Buffer.from(payload.fileBase64, 'base64'), {
+            fileName: string(payload.fileName, 240),
+            defaultPlatform: string(payload.platform, 40),
+            defaultAccountName: string(payload.accountName, 80),
+          })
+        } catch (err) {
+          fail(err.message || '无法解析导入的数据文件', 400)
+        }
+      }
+      const saved = await saveSnapshot(incoming, { mode: payload?.mode === 'replace' ? 'replace' : 'merge' })
+      if (actor) {
+        activityAction = '更新看板数据快照'
+        activityTarget = string(payload?.fileName, 160) || `${saved.stats.accounts} 个账号 · ${saved.stats.contents} 条作品`
+        return await success(saved)
+      }
+      return json(response, 200, saved)
     }
     const body = await bodyJson(request, 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {
