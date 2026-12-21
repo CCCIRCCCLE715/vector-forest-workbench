@@ -1,25 +1,106 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
+import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { completeWorkbenchText } from './content-sources.mjs'
-import { directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { isOssEnabled, ossDelete, ossGet, ossHead, ossPut } from './oss.mjs'
+import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const skillsFile = storagePrefix + 'skills.json'
 const builtinCatalogPath = join(rootDir, 'skills', 'builtin-skills.json')
 const packagesDir = () => join(directory, 'skill-packages')
 const stagingDir = () => join(directory, 'skill-staging')
+const ossPkgKey = id => `${storagePrefix}skill-packages/${id}.zip`
+const ossStageZipKey = token => `${storagePrefix}skill-staging/${token}.zip`
+const ossStageMetaKey = token => `${storagePrefix}skill-staging/${token}.json`
+
 const maxPackageBytes = 80 * 1024 * 1024
+const maxUncompressedBytes = maxPackageBytes * 2
+const maxEntryCount = 2500
+const maxMarkdownChars = 512000
 const stagingTtlMs = 60 * 60 * 1000
-const emptySkills = () => ({ revision: 0, seededBuiltins: false, items: [] })
+const githubCheckCooldownMs = 5 * 60 * 1000
+
+export const SKILL_CATEGORIES = ['planning', 'production', 'operations', 'general']
+
+const emptySkills = () => ({
+  revision: 0,
+  seededBuiltins: false,
+  seededBuiltinIds: [],
+  deletedBuiltinIds: [],
+  items: [],
+})
+
 let skillWrites = Promise.resolve()
+let lastGithubCheckAt = 0
+let activeGithubCheck = null
+const activeDocEntryCache = new Map() // key: `${id}:${versionHash}:${relPath}` -> text
 
 const clean = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : ''
-const ignoredSegment = /(^|\/)(\.git|node_modules|__pycache__|\.venv|venv|\.DS_Store|__MACOSX)(\/|$)/
+
+const ignoredSegment = /(^|\/)(\.git|node_modules|__pycache__|\.venv|venv|\.DS_Store|__MACOSX|\.pytest_cache|\.mypy_cache|\.vf-sync\.json|\.idea|\.vscode)(\/|$)/
+const allowedEnvExample = /^\.env\.(example|sample|template|defaults)$/i
+
+export function isIgnoredOrSensitivePath(relPath) {
+  if (!relPath || ignoredSegment.test(relPath)) return true
+  const base = posix.basename(relPath)
+  if (/^\.env$/i.test(base)) return true
+  if (/^\.env\..+/i.test(base) && !allowedEnvExample.test(base)) return true
+  if (/\.(pem|key|p12|pfx)$/i.test(base)) return true
+  if (/^(id_rsa|id_ed25519)(\..+)?$/i.test(base)) return true
+  if (/^(\.npmrc|\.pypirc|credentials\.json|client_secret.*\.json)$/i.test(base)) return true
+  return false
+}
+
+export function normalizeSkillCategory(rawCategory, meta = {}) {
+  const cat = typeof rawCategory === 'string' ? rawCategory.trim().toLowerCase() : ''
+  if (SKILL_CATEGORIES.includes(cat)) return cat
+  const slug = String(meta?.slug || '').toLowerCase()
+  const builtinMap = {
+    'huangbai-script': 'planning',
+    'video-collect': 'planning',
+    'huangbai-broll-maker': 'production',
+    'huangbai-cover-and-copy': 'production',
+    'short-video-cover-generator': 'production',
+    'huangbai-aroll-maker': 'production',
+    'huangbai-video-editor': 'production',
+    'huangbai-videocheck': 'production',
+    'huangbai-guoshen': 'operations',
+  }
+  if (builtinMap[slug]) return builtinMap[slug]
+  const probe = `${meta?.name || ''} ${slug} ${meta?.description || ''}`
+  if (/选题|写稿|脚本|大纲|策划|定题|topic|script|outline/.test(probe)) return 'planning'
+  if (/过审|风险预检|发布|运营|数据复盘|评论维护|社群|publish|guoshen|analytics/.test(probe)) return 'operations'
+  if (/b-?roll|a-?roll|配画|口播|剪辑|剪映|封面|拆表|审片|录屏|动画|配音|数字人|字幕|cover|video-editor|videocheck/i.test(probe)) return 'production'
+  return 'general'
+}
+
+export function computeEntriesHash(entries) {
+  const normalized = []
+  for (const item of entries || []) {
+    const rel = sanitizeRelPath(item.path)
+    if (!rel) continue
+    const buf = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data || '')
+    const fileSha = createHash('sha256').update(buf).digest('hex')
+    normalized.push({ path: rel, size: buf.length, sha: fileSha })
+  }
+  normalized.sort((a, b) => Buffer.compare(Buffer.from(a.path, 'utf8'), Buffer.from(b.path, 'utf8')))
+  const overall = createHash('sha256')
+  for (const row of normalized) {
+    overall.update(`${row.path}\t${row.size}\t${row.sha}\n`, 'utf8')
+  }
+  return overall.digest('hex').slice(0, 16)
+}
+
+function fallbackVersionHash(record) {
+  if (record?.contentHash) return record.contentHash
+  const seed = `${record?.slug || ''}:${record?.githubCommit || ''}:${record?.updatedAt || ''}:${record?.packageSize || 0}`
+  return 'seed-' + createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 12)
+}
 
 const crcTable = (() => {
   const table = new Uint32Array(256)
@@ -39,6 +120,52 @@ function crc32(buf) {
   return (crc ^ 0xffffffff) >>> 0
 }
 
+function dateToDos(date = new Date()) {
+  const d = date instanceof Date && Number.isFinite(date.getTime()) ? date : new Date()
+  const year = Math.min(2107, Math.max(1980, d.getFullYear()))
+  const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()
+  const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)
+  return { dosDate: dosDate & 0xffff, dosTime: dosTime & 0xffff }
+}
+
+function inferEntryMode(relPath, data, explicitMode) {
+  if (typeof explicitMode === 'number' && (explicitMode & 0o777) !== 0) {
+    return 0o100000 | (explicitMode & 0o777)
+  }
+  if (/\.(sh|bash|zsh|command)$/i.test(relPath)) return 0o100755
+  if (/^(scripts|bin)\//i.test(relPath) && /\.(py|mjs|js|ts|rb|pl)$/i.test(relPath)) return 0o100755
+  if (Buffer.isBuffer(data) && data.length >= 2 && data[0] === 0x23 && data[1] === 0x21) return 0o100755
+  return 0o100644
+}
+
+function readZip64Extra(extraBuf, needUncompressed, needCompressed, needOffset) {
+  let pos = 0
+  while (pos + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(pos)
+    const dataSize = extraBuf.readUInt16LE(pos + 2)
+    pos += 4
+    if (pos + dataSize > extraBuf.length) break
+    if (headerId === 0x0001) {
+      let cursor = pos
+      const out = {}
+      if (needUncompressed && cursor + 8 <= pos + dataSize) {
+        out.uncompressedSize = Number(extraBuf.readBigUInt64LE(cursor))
+        cursor += 8
+      }
+      if (needCompressed && cursor + 8 <= pos + dataSize) {
+        out.compressedSize = Number(extraBuf.readBigUInt64LE(cursor))
+        cursor += 8
+      }
+      if (needOffset && cursor + 8 <= pos + dataSize) {
+        out.localOffset = Number(extraBuf.readBigUInt64LE(cursor))
+      }
+      return out
+    }
+    pos += dataSize
+  }
+  return null
+}
+
 export function parseZipBuffer(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 22) fail('压缩包格式无效')
   let eocdOffset = -1
@@ -50,42 +177,109 @@ export function parseZipBuffer(buffer) {
     }
   }
   if (eocdOffset < 0) fail('未识别到有效的 ZIP 压缩包，请上传 .zip / .skill 文件或文件夹')
-  const totalEntries = buffer.readUInt16LE(eocdOffset + 10)
-  const cdSize = buffer.readUInt32LE(eocdOffset + 12)
-  const cdOffset = buffer.readUInt32LE(eocdOffset + 16)
-  if (cdOffset === 0xffffffff || cdOffset + cdSize > buffer.length) fail('压缩包结构超出范围')
+  let totalEntries = buffer.readUInt16LE(eocdOffset + 10)
+  let cdSize = buffer.readUInt32LE(eocdOffset + 12)
+  let cdOffset = buffer.readUInt32LE(eocdOffset + 16)
+
+  // Support ZIP64 End of Central Directory Locator (20 bytes right before EOCD)
+  if ((totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) && eocdOffset >= 20) {
+    const locOffset = eocdOffset - 20
+    if (buffer.readUInt32LE(locOffset) === 0x07064b50) {
+      const zip64EocdOffset = Number(buffer.readBigUInt64LE(locOffset + 8))
+      if (zip64EocdOffset >= 0 && zip64EocdOffset + 56 <= buffer.length && buffer.readUInt32LE(zip64EocdOffset) === 0x06064b50) {
+        totalEntries = Number(buffer.readBigUInt64LE(zip64EocdOffset + 32))
+        cdSize = Number(buffer.readBigUInt64LE(zip64EocdOffset + 40))
+        cdOffset = Number(buffer.readBigUInt64LE(zip64EocdOffset + 48))
+      }
+    }
+  }
+
+  if (!Number.isFinite(cdOffset) || cdOffset < 0 || cdOffset + cdSize > buffer.length) fail('压缩包结构超出范围')
+  if (totalEntries > maxEntryCount) fail(`压缩包内文件过多（超过 ${maxEntryCount} 个），请精简后再上传`)
 
   const entries = []
   let ptr = cdOffset
-  let totalUncompressed = 0
+  let actualTotalUncompressed = 0
   for (let i = 0; i < totalEntries && ptr + 46 <= buffer.length; i++) {
     if (buffer.readUInt32LE(ptr) !== 0x02014b50) fail('压缩包目录结构损坏')
+    const versionMadeBy = buffer.readUInt16LE(ptr + 4)
     const method = buffer.readUInt16LE(ptr + 10)
-    const compressedSize = buffer.readUInt32LE(ptr + 20)
-    const uncompressedSize = buffer.readUInt32LE(ptr + 24)
+    const dosTime = buffer.readUInt16LE(ptr + 12)
+    const dosDate = buffer.readUInt16LE(ptr + 14)
+    const expectedCrc = buffer.readUInt32LE(ptr + 16)
+    let compressedSize = buffer.readUInt32LE(ptr + 20)
+    let uncompressedSize = buffer.readUInt32LE(ptr + 24)
     const nameLen = buffer.readUInt16LE(ptr + 28)
     const extraLen = buffer.readUInt16LE(ptr + 30)
     const commentLen = buffer.readUInt16LE(ptr + 32)
-    const localOffset = buffer.readUInt32LE(ptr + 42)
-    const rawName = buffer.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8').replace(/\\/g, '/')
-    ptr += 46 + nameLen + extraLen + commentLen
+    const externalAttrs = buffer.readUInt32LE(ptr + 38)
+    let localOffset = buffer.readUInt32LE(ptr + 42)
+    const nameEnd = ptr + 46 + nameLen
+    const extraEnd = nameEnd + extraLen
+    if (extraEnd + commentLen > buffer.length) fail('压缩包目录条目损坏')
+    const rawName = buffer.subarray(ptr + 46, nameEnd).toString('utf8').replace(/\\/g, '/')
+
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localOffset === 0xffffffff) {
+      const z64 = readZip64Extra(
+        buffer.subarray(nameEnd, extraEnd),
+        uncompressedSize === 0xffffffff,
+        compressedSize === 0xffffffff,
+        localOffset === 0xffffffff,
+      )
+      if (z64?.uncompressedSize !== undefined) uncompressedSize = z64.uncompressedSize
+      if (z64?.compressedSize !== undefined) compressedSize = z64.compressedSize
+      if (z64?.localOffset !== undefined) localOffset = z64.localOffset
+    }
+    ptr = extraEnd + commentLen
 
     if (!rawName || rawName.endsWith('/')) continue
-    if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) fail('压缩包文件头损坏')
+    // Skip Unix symlinks to prevent symlink escape
+    const hostOs = (versionMadeBy >> 8) & 0xff
+    const unixMode = hostOs === 3 ? ((externalAttrs >>> 16) & 0xffff) : 0
+    if ((unixMode & 0o170000) === 0o120000) continue
+
+    if (localOffset < 0 || localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) {
+      fail('压缩包文件头损坏')
+    }
     const localNameLen = buffer.readUInt16LE(localOffset + 26)
     const localExtraLen = buffer.readUInt16LE(localOffset + 28)
     const dataStart = localOffset + 30 + localNameLen + localExtraLen
     const dataEnd = dataStart + compressedSize
     if (dataEnd > buffer.length) fail('压缩包数据不完整')
-    totalUncompressed += uncompressedSize
-    if (totalUncompressed > maxPackageBytes * 2) fail('解压后内容过大，请精简后再上传')
+    if (uncompressedSize > maxUncompressedBytes) fail('解压后内容过大，请精简后再上传', 413)
+
+    const remainingBudget = maxUncompressedBytes - actualTotalUncompressed
+    if (remainingBudget <= 0) fail('解压后内容过大，请精简后再上传', 413)
 
     const slice = buffer.subarray(dataStart, dataEnd)
     let data
-    if (method === 0) data = Buffer.from(slice)
-    else if (method === 8) data = inflateRawSync(slice)
-    else fail(`暂不支持该 ZIP 压缩算法（method ${method}），请使用标准 ZIP 重新打包`)
-    entries.push({ path: rawName, data })
+    if (method === 0) {
+      if (slice.length > remainingBudget) fail('解压后内容过大，请精简后再上传', 413)
+      data = Buffer.from(slice)
+    } else if (method === 8) {
+      try {
+        data = inflateRawSync(slice, { maxOutputLength: remainingBudget })
+      } catch (err) {
+        if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength|too large/i.test(err?.message || '')) {
+          fail('解压后内容过大，请精简后再上传', 413)
+        }
+        fail('压缩包内文件损坏，解压失败')
+      }
+    } else {
+      fail(`暂不支持该 ZIP 压缩算法（method ${method}），请使用标准 ZIP 重新打包`)
+    }
+
+    actualTotalUncompressed += data.length
+    if (actualTotalUncompressed > maxUncompressedBytes) fail('解压后内容过大，请精简后再上传', 413)
+    if (crc32(data) !== expectedCrc) fail(`压缩包内文件校验失败（${posix.basename(rawName)}）`)
+
+    entries.push({
+      path: rawName,
+      data,
+      mode: unixMode ? (unixMode & 0o777) : undefined,
+      dosDate,
+      dosTime,
+    })
   }
   return entries
 }
@@ -94,6 +288,7 @@ export function createZipBuffer(entries) {
   const localParts = []
   const centralParts = []
   let offset = 0
+  const nowDos = dateToDos(new Date())
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.path, 'utf8')
@@ -103,14 +298,17 @@ export function createZipBuffer(entries) {
     const body = useDeflate ? deflated : rawData
     const method = useDeflate ? 8 : 0
     const sum = crc32(rawData)
+    const dosTime = typeof entry.dosTime === 'number' && entry.dosDate ? entry.dosTime : nowDos.dosTime
+    const dosDate = typeof entry.dosDate === 'number' && entry.dosDate ? entry.dosDate : nowDos.dosDate
+    const unixMode = inferEntryMode(entry.path, rawData, entry.mode)
 
     const local = Buffer.alloc(30)
     local.writeUInt32LE(0x04034b50, 0)
     local.writeUInt16LE(20, 4)
     local.writeUInt16LE(0x0800, 6) // UTF-8 filename flag
     local.writeUInt16LE(method, 8)
-    local.writeUInt16LE(0, 10)
-    local.writeUInt16LE(0x5821, 12)
+    local.writeUInt16LE(dosTime, 10)
+    local.writeUInt16LE(dosDate, 12)
     local.writeUInt32LE(sum, 14)
     local.writeUInt32LE(body.length, 18)
     local.writeUInt32LE(rawData.length, 22)
@@ -119,12 +317,12 @@ export function createZipBuffer(entries) {
 
     const central = Buffer.alloc(46)
     central.writeUInt32LE(0x02014b50, 0)
-    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE((3 << 8) | 20, 4) // Unix + ZIP 2.0
     central.writeUInt16LE(20, 6)
     central.writeUInt16LE(0x0800, 8)
     central.writeUInt16LE(method, 10)
-    central.writeUInt16LE(0, 12)
-    central.writeUInt16LE(0x5821, 14)
+    central.writeUInt16LE(dosTime, 12)
+    central.writeUInt16LE(dosDate, 14)
     central.writeUInt32LE(sum, 16)
     central.writeUInt32LE(body.length, 20)
     central.writeUInt32LE(rawData.length, 24)
@@ -133,7 +331,7 @@ export function createZipBuffer(entries) {
     central.writeUInt16LE(0, 32)
     central.writeUInt16LE(0, 34)
     central.writeUInt16LE(0, 36)
-    central.writeUInt32LE(0, 38)
+    central.writeUInt32LE((unixMode << 16) >>> 0, 38)
     central.writeUInt32LE(offset, 42)
 
     localParts.push(local, nameBuf, body)
@@ -155,10 +353,13 @@ export function createZipBuffer(entries) {
   return Buffer.concat([...localParts, cdBuffer, eocd])
 }
 
-function sanitizeRelPath(rawPath) {
+function sanitizeRelPath(rawPath, outStats = null) {
   const normalized = posix.normalize(String(rawPath || '').replace(/\\/g, '/')).replace(/^\/+/, '')
   if (!normalized || normalized === '.' || normalized.startsWith('../') || normalized.includes('/../')) return ''
-  if (ignoredSegment.test(normalized)) return ''
+  if (isIgnoredOrSensitivePath(normalized)) {
+    if (outStats && !/(^|\/)(\.DS_Store|__MACOSX)(\/|$)/.test(normalized)) outStats.filtered++
+    return ''
+  }
   return normalized
 }
 
@@ -166,6 +367,7 @@ export function parseSkillFrontmatter(markdown) {
   const text = String(markdown || '').replace(/^\uFEFF/, '')
   let fmName = ''
   let fmDesc = ''
+  let fmCategory = ''
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
   const body = match ? text.slice(match[0].length) : text
   if (match) {
@@ -175,139 +377,197 @@ export function parseSkillFrontmatter(markdown) {
       if (!kv) continue
       const key = kv[1].toLowerCase()
       let val = kv[2].trim()
-      if (val === '|' || val === '>' || val === '|-' || val === '>-') {
+      if (val === '|' || val === '>' || val === '|-' || val === '>-' || val === '|+' || val === '>+' || val === '') {
         const block = []
-        while (i + 1 < lines.length && /^\s+/.test(lines[i + 1])) {
-          block.push(lines[++i].trim())
+        while (i + 1 < lines.length) {
+          const nextLine = lines[i + 1]
+          if (/^\s+\S/.test(nextLine)) {
+            block.push(nextLine.trim())
+            i++
+          } else if (nextLine.trim() === '' && block.length > 0 && i + 2 < lines.length && /^\s+\S/.test(lines[i + 2])) {
+            block.push('')
+            i++
+          } else {
+            break
+          }
         }
-        val = block.join(' ')
+        if (block.length) val = block.filter(Boolean).join(' ')
       } else {
         val = val.replace(/^['"]|['"]$/g, '')
       }
       if (key === 'name') fmName = val.trim()
       if (key === 'description') fmDesc = val.trim()
+      if (key === 'category' || key === 'stage') fmCategory = val.trim()
     }
   }
   const heading = body.match(/^#\s+(.+)$/m)?.[1]?.trim() || ''
-  const paragraphs = body
+  const bodyWithoutFences = body.replace(/```[\s\S]*?```/g, '\n\n').replace(/<!--[\s\S]*?-->/g, '')
+  const paragraphs = bodyWithoutFences
     .split(/\r?\n\r?\n/)
-    .map(p => p.replace(/^#+\s+.*$/gm, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*_>#-]/g, ' ').replace(/\s+/g, ' ').trim())
-    .filter(p => p.length >= 12)
+    .map(p => p.trim())
+    .filter(p => p && !p.startsWith('|') && !/^[-:| ]+$/.test(p))
+    .map(p => p.replace(/^#+\s+.*$/gm, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*_>#]/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(p => p.length >= 4)
   return {
     frontmatterName: clean(fmName, 100),
-    frontmatterDescription: clean(fmDesc, 1000),
+    frontmatterDescription: clean(fmDesc, 1200),
+    frontmatterCategory: clean(fmCategory, 40),
     headingTitle: clean(heading, 100),
     firstParagraph: clean(paragraphs[0] || '', 400),
   }
 }
 
-export function inspectSkillEntries(rawEntries, subpath = '') {
-  let cleaned = []
-  for (const item of rawEntries) {
-    const rel = sanitizeRelPath(item.path)
-    if (rel) cleaned.push({ path: rel, data: item.data })
+export function inspectSkillEntries(rawEntries, subpath = '', { requireSkillDoc = true } = {}) {
+  const stats = { filtered: 0 }
+  const dedupMap = new Map()
+  for (const item of rawEntries || []) {
+    const rel = sanitizeRelPath(item.path, stats)
+    if (rel) dedupMap.set(rel, { ...item, path: rel })
   }
-  if (!cleaned.length) fail('Skill 包中没有可读取的有效文件')
+  let cleaned = [...dedupMap.values()]
+  if (!cleaned.length) fail('所选文件夹或压缩包中没有有效的 Skill 文件')
 
-  // Strip common top-level wrapper folder (e.g. GitHub repo-main/ or zipped folder wrapper)
+  if (cleaned.length > 1 && cleaned.every(e => /\.(zip|skill)$/i.test(e.path))) {
+    fail('检测到多个压缩包，请每次上传单个 Skill 压缩包或文件夹')
+  }
+
+  let strippedTopWrapper = ''
   const firstSegs = new Set(cleaned.map(e => e.path.split('/')[0]))
   if (firstSegs.size === 1 && cleaned.every(e => e.path.includes('/'))) {
-    const prefix = [...firstSegs][0] + '/'
-    cleaned = cleaned.map(e => ({ path: e.path.slice(prefix.length), data: e.data })).filter(e => e.path)
+    strippedTopWrapper = [...firstSegs][0]
+    const prefix = strippedTopWrapper + '/'
+    cleaned = cleaned.map(e => ({ ...e, path: e.path.slice(prefix.length) })).filter(e => e.path)
   }
 
-  const targetSub = sanitizeRelPath(subpath).replace(/\/+$/, '')
-  if (targetSub) {
+  const targetSub = posix.normalize(String(subpath || '').replace(/\\/g, '/')).replace(/^\/+|\/+$/g, '')
+  if (targetSub && targetSub !== '.') {
+    if (targetSub.startsWith('../') || targetSub.includes('/../')) fail('子目录路径无效')
     if (cleaned.some(e => e.path === targetSub)) {
-      cleaned = cleaned.filter(e => e.path === targetSub).map(e => ({ path: posix.basename(e.path), data: e.data }))
+      const hit = cleaned.find(e => e.path === targetSub)
+      const base = posix.basename(hit.path)
+      cleaned = [{ ...hit, path: /\.md$/i.test(base) ? 'SKILL.md' : base }]
     } else {
       const subPrefix = targetSub + '/'
-      const scoped = cleaned.filter(e => e.path.startsWith(subPrefix)).map(e => ({ path: e.path.slice(subPrefix.length), data: e.data })).filter(e => e.path)
+      const scoped = cleaned
+        .filter(e => e.path.startsWith(subPrefix))
+        .map(e => ({ ...e, path: e.path.slice(subPrefix.length) }))
+        .filter(e => e.path)
       if (!scoped.length) fail(`在仓库中未找到子路径「${targetSub}」`)
       cleaned = scoped
     }
   }
 
-  // If still wrapped in one single subfolder containing SKILL.md, unwrap once more
+  // Unwrap one more single nested folder if root does not yet have SKILL.md
   if (!cleaned.some(e => e.path.toLowerCase() === 'skill.md')) {
     const subRoots = new Set(cleaned.map(e => e.path.split('/')[0]))
     if (subRoots.size === 1 && cleaned.every(e => e.path.includes('/'))) {
+      strippedTopWrapper = [...subRoots][0] || strippedTopWrapper
       const prefix = [...subRoots][0] + '/'
-      cleaned = cleaned.map(e => ({ path: e.path.slice(prefix.length), data: e.data })).filter(e => e.path)
+      cleaned = cleaned.map(e => ({ ...e, path: e.path.slice(prefix.length) })).filter(e => e.path)
     }
   }
 
-  const skillDocEntry =
-    cleaned.find(e => e.path === 'SKILL.md') ||
-    cleaned.find(e => e.path.toLowerCase() === 'skill.md') ||
-    cleaned.find(e => e.path.toLowerCase().endsWith('/skill.md')) ||
-    cleaned.find(e => e.path.toLowerCase() === 'readme.md') ||
-    cleaned.find(e => /\.md$/i.test(e.path))
+  // Normalize single markdown or lowercase skill.md at root to standard SKILL.md
+  if (cleaned.length === 1 && /\.md$/i.test(cleaned[0].path) && !cleaned[0].path.includes('/')) {
+    cleaned[0] = { ...cleaned[0], path: 'SKILL.md' }
+  } else {
+    const rootLowerIdx = cleaned.findIndex(e => e.path.toLowerCase() === 'skill.md')
+    if (rootLowerIdx >= 0 && cleaned[rootLowerIdx].path !== 'SKILL.md') {
+      cleaned[rootLowerIdx] = { ...cleaned[rootLowerIdx], path: 'SKILL.md' }
+    }
+  }
 
-  const skillMarkdown = skillDocEntry ? skillDocEntry.data.toString('utf8').slice(0, 24000) : ''
+  const rootSkillDoc = cleaned.find(e => e.path === 'SKILL.md')
+  if (!rootSkillDoc) {
+    const nestedSkillDocs = cleaned.filter(e => e.path.toLowerCase().endsWith('/skill.md'))
+    if (nestedSkillDocs.length > 1) {
+      const dirs = nestedSkillDocs.slice(0, 4).map(e => posix.dirname(e.path)).join('、')
+      fail(`检测到多个独立的 Skill 目录（${dirs}${nestedSkillDocs.length > 4 ? ' 等' : ''}），请每次上传一个 Skill 或指定具体子目录地址`)
+    }
+    if (nestedSkillDocs.length === 1 && requireSkillDoc) {
+      const dir = posix.dirname(nestedSkillDocs[0].path)
+      fail(`根目录缺少 SKILL.md（在子目录「${dir}」中发现 SKILL.md，请单独上传该子目录或填写子目录链接）`)
+    }
+    if (requireSkillDoc) {
+      fail('未找到 SKILL.md 说明文件，请确认上传的是有效的 Skill 文件夹、压缩包或 .md 指令文件')
+    }
+  }
+
+  const skillDocEntry = rootSkillDoc || cleaned.find(e => /\.md$/i.test(e.path))
+  const skillMarkdown = skillDocEntry ? skillDocEntry.data.toString('utf8').slice(0, maxMarkdownChars) : ''
   const parsed = parseSkillFrontmatter(skillMarkdown)
   const files = cleaned.map(e => e.path).sort((a, b) => {
-    if (a.toLowerCase() === 'skill.md') return -1
-    if (b.toLowerCase() === 'skill.md') return 1
+    if (a === 'SKILL.md') return -1
+    if (b === 'SKILL.md') return 1
     return a.localeCompare(b)
   })
+  const contentHash = computeEntriesHash(cleaned)
+
   return {
     entries: cleaned,
-    files: files.slice(0, 80),
+    wrapperName: strippedTopWrapper,
+    files: files.slice(0, 200),
     fileCount: cleaned.length,
+    filteredCount: stats.filtered,
+    contentHash,
     skillMarkdown,
     ...parsed,
   }
 }
 
-function toSlug(value) {
+export function toSlug(value) {
   const s = String(value || '')
     .trim()
     .replace(/\.(zip|skill|md)$/i, '')
     .replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-  return s.slice(0, 80) || 'custom-skill'
+  if (!s || /^skill$/i.test(s)) return 'custom-skill'
+  return s.slice(0, 80)
 }
 
-export function synthesizePurposeFromSkillDoc({ skillMarkdown, files = [], name = '' }) {
+function wrapEntriesWithSlug(entries, slug) {
+  const cleanSlug = toSlug(slug)
+  return createZipBuffer(entries.map(e => ({
+    ...e,
+    path: `${cleanSlug}/${e.path}`,
+  })))
+}
+
+function rewrapZipSlug(zipBuffer, targetSlug) {
+  const rawEntries = parseZipBuffer(zipBuffer)
+  const inspected = inspectSkillEntries(rawEntries, '', { requireSkillDoc: false })
+  return wrapEntriesWithSlug(inspected.entries, targetSlug)
+}
+
+export function synthesizePurposeFromSkillDoc({ skillMarkdown, files = [], fileCount = 0, name = '' }) {
   const { frontmatterDescription, headingTitle, firstParagraph } = parseSkillFrontmatter(skillMarkdown)
   if (frontmatterDescription) {
     const stripped = frontmatterDescription
-      .replace(/\s*Use when[\s\S]*$/i, '')
-      .replace(/\s*Trigger this skill[\s\S]*$/i, '')
+      .replace(/\s+(?:Use when|Use this skill when|Trigger this skill)[\s\S]*$/i, '')
       .trim()
-    if (stripped.length >= 14) return stripped.slice(0, 320)
+    if (stripped.length >= 8) return stripped.slice(0, 320)
     return frontmatterDescription.slice(0, 320)
   }
   if (firstParagraph) return firstParagraph.slice(0, 320)
+  const total = fileCount || files.length || 1
   const fileSummary = files.slice(0, 5).join('、')
-  return `${headingTitle || name || '该 Skill'}：包含 ${files.length || 1} 个技能文件${fileSummary ? `（${fileSummary}）` : ''}，用于辅助团队完成对应工作流任务。`
+  return `${headingTitle || name || '该 Skill'}：包含 ${total} 个技能文件${fileSummary ? `（${fileSummary}）` : ''}，用于辅助团队完成对应工作流任务。`
 }
 
-async function analyzeSkillPurpose({ skillMarkdown, files, name, actorId }) {
-  if (skillMarkdown && skillMarkdown.trim().length >= 20 && process.env.WORKBENCH_SKIP_AI_CLI !== '1') {
-    let timer
-    try {
-      const aiText = await Promise.race([
-        completeWorkbenchText({
-          actorId,
-          maxOutputTokens: 280,
-          system: '请用一句简短的中文说明这个 Skill 能完成什么任务。直接从动作写起，建议 12 到 26 字。只输出用途，不重复名称，不列技术参数、文件或链接。',
-          prompt: `Skill 名称：${name}\n包含文件（共 ${files.length} 个）：${files.slice(0, 25).join(', ')}\n\nSKILL.md 内容：\n${skillMarkdown.slice(0, 9000)}`,
-        }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('AI 解析超时')), 22000)
-          timer.unref?.()
-        }),
-      ])
-      const cleaned = aiText.replace(/^["'「『]|["'」』]$/g, '').replace(/\s+/g, ' ').trim()
-      if (cleaned.length >= 12) return cleaned.slice(0, 500)
-    } catch {
-    } finally {
-      clearTimeout(timer)
-    }
+// G2: No cloud/server AI calls. Server-side extraction strictly reads SKILL.md metadata;
+// AI purpose phrasing runs exclusively on the user's local CLI via clientAiDescription.
+
+const unsupportedGithubSections = new Set([
+  'issues', 'pulls', 'pull', 'releases', 'actions', 'commits', 'commit',
+  'wiki', 'security', 'pulse', 'graphs', 'settings', 'discussions', 'projects', 'tags', 'branches',
+])
+
+function decodeUrlPart(part) {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    fail('GitHub 链接中包含无效的编码字符')
   }
-  return synthesizePurposeFromSkillDoc({ skillMarkdown, files, name })
 }
 
 export function parseGithubRepoUrl(rawUrl) {
@@ -320,50 +580,225 @@ export function parseGithubRepoUrl(rawUrl) {
       repo: sshMatch[2],
       branch: '',
       subpath: '',
+      refAndPath: '',
+      refMode: '',
       canonicalUrl: `https://github.com/${sshMatch[1]}/${sshMatch[2]}`,
     }
   }
   let url
   try { url = new URL(text) } catch { fail('请填写有效的 GitHub 仓库链接（如 https://github.com/owner/repo）') }
   if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') {
-    fail('目前仅支持 https://github.com/... 仓库地址')
+    fail('目前仅支持 https://github.com/... 或 git@github.com:... 仓库地址')
   }
-  const parts = url.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
-  if (parts.length < 2) fail('请填写完整的 GitHub 仓库地址（包含 owner/repo）')
+  const rawParts = url.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+  if (rawParts.length < 2) fail('请填写完整的 GitHub 仓库地址（包含 owner/repo）')
+  const parts = rawParts.map(decodeUrlPart)
   const owner = parts[0]
   const repo = parts[1].replace(/\.git$/i, '')
   if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) fail('GitHub 仓库名称格式无效')
 
   let branch = ''
   let subpath = ''
-  if (parts.length >= 4 && (parts[2] === 'tree' || parts[2] === 'blob')) {
-    branch = parts[3]
-    subpath = parts.slice(4).join('/')
-    if (parts[2] === 'blob' && /skill\.md$/i.test(subpath)) {
-      subpath = posix.dirname(subpath)
-      if (subpath === '.') subpath = ''
+  let refAndPath = ''
+  let refMode = ''
+  if (parts.length >= 3) {
+    const section = parts[2].toLowerCase()
+    if (unsupportedGithubSections.has(section)) {
+      fail('请填写 GitHub 仓库主页或具体的代码目录链接（不支持 issues / releases 等页面）')
+    }
+    if (section !== 'tree' && section !== 'blob') {
+      fail('请填写有效的 GitHub 仓库主页或 tree/blob 目录链接')
+    }
+    refMode = section
+    if (parts.length >= 4) {
+      refAndPath = parts.slice(3).join('/')
+      branch = parts[3]
+      subpath = parts.slice(4).join('/')
+      if (section === 'blob' && /skill\.md$/i.test(subpath)) {
+        subpath = posix.dirname(subpath)
+        if (subpath === '.') subpath = ''
+      }
     }
   }
   const canonicalUrl = `https://github.com/${owner}/${repo}` + (branch ? `/tree/${branch}${subpath ? '/' + subpath : ''}` : '')
-  return { owner, repo, branch, subpath, canonicalUrl }
+  return { owner, repo, branch, subpath, refAndPath, refMode, canonicalUrl }
+}
+
+function parseGitUploadPackRefs(rawText) {
+  if (typeof rawText !== 'string' || !rawText.includes('service=git-upload-pack')) return null
+  let defaultBranch = ''
+  let headSha = ''
+  const branches = new Map() // branchName -> sha
+  const symMatch = /symref=HEAD:refs\/heads\/([^\s\0]+)/.exec(rawText)
+  if (symMatch) defaultBranch = symMatch[1]
+
+  const lines = rawText.split('\n')
+  for (const rawLine of lines) {
+    const cleanLine = rawLine.replace(/^[0-9a-f]{4}/i, '').split('\0')[0].trim()
+    const m = /^([0-9a-f]{40})\s+(.+)$/i.exec(cleanLine)
+    if (!m) continue
+    const [, sha, ref] = m
+    if (ref === 'HEAD') headSha = sha
+    else if (ref.startsWith('refs/heads/')) branches.set(ref.slice('refs/heads/'.length), sha)
+  }
+  if (!defaultBranch && headSha) {
+    for (const [b, sha] of branches.entries()) {
+      if (sha === headSha) { defaultBranch = b; break }
+    }
+  }
+  if (!branches.size && !headSha) return null
+  return { defaultBranch, headSha, branches }
+}
+
+async function fetchGithubSmartRefs(owner, repo) {
+  try {
+    const headers = {
+      'User-Agent': 'git/2.43.0 VectorForest-Workbench',
+      ...(process.env.GITHUB_TOKEN?.trim()
+        ? { Authorization: `Basic ${Buffer.from('x-access-token:' + process.env.GITHUB_TOKEN.trim()).toString('base64')}` }
+        : {}),
+    }
+    const res = await fetch(`https://github.com/${owner}/${repo}.git/info/refs?service=git-upload-pack`, {
+      headers,
+      signal: AbortSignal.timeout(8000),
+    })
+    if (res.status === 404 || res.status === 401) return { notFound: true }
+    if (!res.ok) return null
+    const text = await res.text()
+    return parseGitUploadPackRefs(text)
+  } catch {
+    return null
+  }
+}
+
+function resolveBranchAndSubpathFromRefs(parsed, refsInfo) {
+  let branch = parsed.branch
+  let subpath = parsed.subpath
+  if (parsed.refAndPath && refsInfo?.branches?.size) {
+    // Longest matching branch name handles slash-containing branches like feat/skills/sub
+    const sortedBranches = [...refsInfo.branches.keys()].sort((a, b) => b.length - a.length)
+    for (const candidate of sortedBranches) {
+      if (parsed.refAndPath === candidate) {
+        branch = candidate
+        subpath = ''
+        break
+      }
+      if (parsed.refAndPath.startsWith(candidate + '/')) {
+        branch = candidate
+        subpath = parsed.refAndPath.slice(candidate.length + 1)
+        break
+      }
+    }
+    if (parsed.refMode === 'blob') {
+      if (/skill\.md$/i.test(subpath)) {
+        subpath = posix.dirname(subpath)
+        if (subpath === '.') subpath = ''
+      } else if (/^skill\.md$/i.test(posix.basename(parsed.refAndPath)) && !subpath) {
+        subpath = ''
+      }
+    }
+  }
+  if (!branch && refsInfo?.defaultBranch) branch = refsInfo.defaultBranch
+  const canonicalUrl = `https://github.com/${parsed.owner}/${parsed.repo}` + (branch && (parsed.refAndPath || subpath) ? `/tree/${branch}${subpath ? '/' + subpath : ''}` : '')
+  return { branch, subpath, canonicalUrl }
+}
+
+async function fetchGithubLatestCommitInfo(rawUrl) {
+  const parsed = parseGithubRepoUrl(rawUrl)
+  const smart = await fetchGithubSmartRefs(parsed.owner, parsed.repo)
+  if (smart && !smart.notFound && smart.branches) {
+    const resolved = resolveBranchAndSubpathFromRefs(parsed, smart)
+    const targetBranch = resolved.branch || smart.defaultBranch || 'main'
+    const fullSha = smart.branches.get(targetBranch) || smart.headSha || ''
+    return {
+      branch: targetBranch,
+      subpath: resolved.subpath,
+      canonicalUrl: resolved.canonicalUrl,
+      commit: fullSha ? fullSha.slice(0, 7) : '',
+    }
+  }
+
+  // Fallback to GitHub REST API (also preserves compatibility with unit test fetch mocks)
+  const headers = {
+    'User-Agent': 'VectorForest-Workbench/1.0',
+    Accept: 'application/vnd.github+json',
+    ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+  }
+  let branch = parsed.branch
+  if (!branch) {
+    const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+      headers,
+      signal: AbortSignal.timeout(10000),
+    })
+    if (metaRes.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
+    if (metaRes.status === 403 || metaRes.status === 429) fail('GitHub 接口请求过于频繁（触发匿名限流），请稍后重试或配置 GITHUB_TOKEN', 429)
+    if (metaRes.ok) {
+      const meta = await metaRes.json().catch(() => null)
+      branch = meta?.default_branch || ''
+    }
+  }
+  const targetBranch = branch || 'main'
+  let commit = ''
+  const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(targetBranch)}`, {
+    headers,
+    signal: AbortSignal.timeout(8000),
+  })
+  if (commitRes.ok) {
+    const commitData = await commitRes.json().catch(() => null)
+    commit = typeof commitData?.sha === 'string' ? commitData.sha.slice(0, 7) : ''
+  }
+  return { branch, subpath: parsed.subpath, canonicalUrl: parsed.canonicalUrl, commit }
 }
 
 async function fetchGithubSkillPackage(rawUrl) {
   const parsed = parseGithubRepoUrl(rawUrl)
-  const headers = {
+  const apiHeaders = {
     'User-Agent': 'VectorForest-Workbench/1.0',
     Accept: 'application/vnd.github+json',
-    ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+    ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
   }
 
   let branch = parsed.branch
+  let subpath = parsed.subpath
+  let canonicalUrl = parsed.canonicalUrl
+  let githubCommit = ''
+
+  const smart = await fetchGithubSmartRefs(parsed.owner, parsed.repo)
+  if (smart?.notFound && !process.env.GITHUB_TOKEN) {
+    // Double check via REST API in case unit test mocked api.github.com only
+    try {
+      const probe = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+        headers: apiHeaders,
+        signal: AbortSignal.timeout(8000),
+      })
+      if (probe.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
+      if (probe.ok) {
+        const meta = await probe.json().catch(() => null)
+        if (!branch) branch = meta?.default_branch || ''
+      }
+    } catch (err) {
+      if (err.status) throw err
+      fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
+    }
+  } else if (smart?.branches) {
+    const resolved = resolveBranchAndSubpathFromRefs(parsed, smart)
+    branch = resolved.branch
+    subpath = resolved.subpath
+    canonicalUrl = resolved.canonicalUrl
+    const sha = smart.branches.get(branch) || smart.headSha || ''
+    if (sha) githubCommit = sha.slice(0, 7)
+  }
+
   if (!branch) {
     try {
       const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
-        headers,
+        headers: apiHeaders,
         signal: AbortSignal.timeout(12000),
       })
       if (metaRes.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
+      if (metaRes.status === 403 || metaRes.status === 429) {
+        fail('GitHub 接口请求受限（触发匿名频率限制），请稍后重试或在服务端配置 GITHUB_TOKEN', 429)
+      }
       if (metaRes.ok) {
         const meta = await metaRes.json().catch(() => null)
         branch = meta?.default_branch || ''
@@ -380,45 +815,54 @@ async function fetchGithubSkillPackage(rawUrl) {
     let res
     try {
       res = await fetch(`https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`, {
-        headers: { 'User-Agent': 'VectorForest-Workbench/1.0' },
+        headers: {
+          'User-Agent': 'VectorForest-Workbench/1.0',
+          ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+        },
         signal: AbortSignal.timeout(180000),
       })
     } catch {
       fail('连接 GitHub 下载仓库失败，请稍后重试', 502)
     }
     if (res.ok) {
+      const declaredLen = Number(res.headers.get('content-length') || 0)
+      if (declaredLen > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
       const arr = await res.arrayBuffer()
       if (arr.byteLength > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
       zipBytes = Buffer.from(arr)
       resolvedBranch = candidate
       break
     }
+    if (res.status === 429 || res.status === 403) {
+      fail('GitHub 下载请求过于频繁，请稍后重试', 429)
+    }
     if (res.status === 404 && branchCandidates.length === 1) {
       fail('找不到该 GitHub 仓库或分支，请核对仓库地址与公开权限', 404)
     }
   }
-  if (!zipBytes) fail('无法从 GitHub 读取该仓库，请确认仓库公开且包含 main/master 分支', 404)
+  if (!zipBytes) fail('无法从 GitHub 读取该仓库，请确认仓库公开且分支名称正确', 404)
 
-  let githubCommit = ''
-  try {
-    const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(resolvedBranch)}`, {
-      headers,
-      signal: AbortSignal.timeout(8000),
-    })
-    if (commitRes.ok) {
-      const commitData = await commitRes.json().catch(() => null)
-      githubCommit = typeof commitData?.sha === 'string' ? commitData.sha.slice(0, 7) : ''
-    }
-  } catch {}
+  if (!githubCommit) {
+    try {
+      const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(resolvedBranch)}`, {
+        headers: apiHeaders,
+        signal: AbortSignal.timeout(8000),
+      })
+      if (commitRes.ok) {
+        const commitData = await commitRes.json().catch(() => null)
+        githubCommit = typeof commitData?.sha === 'string' ? commitData.sha.slice(0, 7) : ''
+      }
+    } catch {}
+  }
 
   const rawEntries = parseZipBuffer(zipBytes)
-  const inspected = inspectSkillEntries(rawEntries, parsed.subpath)
-  const fallbackSlug = parsed.subpath ? posix.basename(parsed.subpath) : parsed.repo
+  const inspected = inspectSkillEntries(rawEntries, subpath)
+  const fallbackSlug = subpath ? posix.basename(subpath) : parsed.repo.replace(/-skill$/i, '')
   const detectedSlug = toSlug(inspected.frontmatterName || fallbackSlug)
-  const cleanZip = createZipBuffer(inspected.entries.map(e => ({ path: `${detectedSlug}/${e.path}`, data: e.data })))
+  const cleanZip = wrapEntriesWithSlug(inspected.entries, detectedSlug)
   return {
     zipBuffer: cleanZip,
-    githubUrl: parsed.canonicalUrl,
+    githubUrl: canonicalUrl,
     githubCommit,
     detectedSlug,
     detectedName: inspected.headingTitle || inspected.frontmatterName || fallbackSlug,
@@ -426,7 +870,79 @@ async function fetchGithubSkillPackage(rawUrl) {
   }
 }
 
+// G1: Flat team permissions — all signed-in team members have equal read/write access.
+export async function canManageSkills(actor) {
+  return Boolean(actor?.id || actor?.username)
+}
+
+async function assertSkillAdmin(actor) {
+  if (!(await canManageSkills(actor))) {
+    fail('请先登录账号', 401)
+  }
+}
+
+function assertBinaryStorageSupported() {
+  if (cloud && !isOssEnabled()) {
+    fail('当前云端预览环境未配置对象存储，请在团队服务器上传或下载 Skill 包', 501)
+  }
+}
+
+async function writePackageAtomic(id, zipBuffer) {
+  assertBinaryStorageSupported()
+  if (cloud) {
+    await ossPut(ossPkgKey(id), zipBuffer, 'application/zip')
+    return
+  }
+  await mkdir(packagesDir(), { recursive: true, mode: 0o700 })
+  const tmpPath = join(packagesDir(), `${id}.${randomUUID()}.tmp.zip`)
+  const finalPath = join(packagesDir(), `${id}.zip`)
+  await writeFile(tmpPath, zipBuffer, { mode: 0o600 })
+  try {
+    await rename(tmpPath, finalPath)
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {})
+    throw err
+  }
+}
+
+async function readPackageBuffer(id) {
+  if (cloud) {
+    if (!isOssEnabled()) return null
+    const obj = await ossGet(ossPkgKey(id))
+    if (!obj?.stream) return null
+    return Buffer.from(await new Response(obj.stream).arrayBuffer())
+  }
+  try {
+    return await readFile(join(packagesDir(), `${id}.zip`))
+  } catch {
+    return null
+  }
+}
+
+async function hasPackageStored(id) {
+  if (cloud) {
+    if (!isOssEnabled()) return false
+    const info = await ossHead(ossPkgKey(id)).catch(() => null)
+    return Boolean(info && info.size > 0)
+  }
+  try {
+    const info = await stat(join(packagesDir(), `${id}.zip`))
+    return info.size > 0
+  } catch {
+    return false
+  }
+}
+
+async function deletePackageStored(id) {
+  if (cloud) {
+    if (isOssEnabled()) await ossDelete(ossPkgKey(id)).catch(() => {})
+    return
+  }
+  await unlink(join(packagesDir(), `${id}.zip`)).catch(() => {})
+}
+
 async function cleanupStaging() {
+  if (cloud) return
   let files
   try { files = await readdir(stagingDir()) } catch { return }
   const cutoff = Date.now() - stagingTtlMs
@@ -439,7 +955,10 @@ async function cleanupStaging() {
   }))
 }
 
-export async function acceptSkillPackage(request, rawHintName = '') {
+export async function acceptSkillPackage(request, rawHintName = '', actor = null) {
+  if (actor) await assertSkillAdmin(actor)
+  assertBinaryStorageSupported()
+
   const declared = Number(request.headers['content-length'] || 0)
   if (declared > maxPackageBytes) fail('Skill 包体积不能超过 80 MB', 413)
   const chunks = []
@@ -457,65 +976,131 @@ export async function acceptSkillPackage(request, rawHintName = '') {
   if (rawBuf.length >= 4 && rawBuf.readUInt32LE(0) === 0x04034b50) {
     rawEntries = parseZipBuffer(rawBuf)
   } else {
-    // Allow direct single SKILL.md / .md upload as well
+    if (rawBuf.subarray(0, 512).includes(0)) {
+      fail('无法识别该二进制文件，请上传标准 .zip / .skill 压缩包、Skill 文件夹或 SKILL.md')
+    }
     const text = rawBuf.toString('utf8')
-    if (!text.trim()) fail('无法识别上传的 Skill 文件')
-    const entryName = /\.md$/i.test(hint) ? posix.basename(hint) : 'SKILL.md'
-    rawEntries = [{ path: entryName, data: rawBuf }]
+    if (!text.trim()) fail('上传的 Skill 文件内容为空')
+    rawEntries = [{ path: 'SKILL.md', data: rawBuf }]
   }
 
   const inspected = inspectSkillEntries(rawEntries)
-  const fallbackName = hint.replace(/\.(zip|skill|md)$/i, '') || 'custom-skill'
-  const detectedSlug = toSlug(inspected.frontmatterName || fallbackName)
-  const normalizedZip = createZipBuffer(inspected.entries.map(e => ({ path: `${detectedSlug}/${e.path}`, data: e.data })))
+  const hintBase = hint.replace(/\.(zip|skill|md)$/i, '').trim()
+  const nonGenericHint = hintBase && !/^(skill|readme|index)$/i.test(hintBase) ? hintBase : ''
+  const fallbackName = nonGenericHint || inspected.wrapperName || 'custom-skill'
+  const detectedSlug = toSlug(inspected.frontmatterName || nonGenericHint || inspected.wrapperName || inspected.headingTitle || fallbackName)
+  const normalizedZip = wrapEntriesWithSlug(inspected.entries, detectedSlug)
   const detectedName = clean(inspected.headingTitle || inspected.frontmatterName || fallbackName, 100)
+  const detectedCategory = normalizeSkillCategory(inspected.frontmatterCategory, {
+    name: detectedName,
+    slug: detectedSlug,
+    description: inspected.frontmatterDescription || inspected.firstParagraph,
+  })
   const token = randomUUID()
 
-  await mkdir(stagingDir(), { recursive: true, mode: 0o700 })
   const meta = {
     token,
+    actorId: actor?.id || '',
     detectedName,
     detectedSlug,
+    detectedCategory,
+    contentHash: inspected.contentHash,
     frontmatterDescription: inspected.frontmatterDescription,
     skillMarkdown: inspected.skillMarkdown,
     files: inspected.files,
     fileCount: inspected.fileCount,
+    filteredCount: inspected.filteredCount,
     packageSize: normalizedZip.length,
     createdAt: Date.now(),
   }
-  await Promise.all([
-    writeFile(join(stagingDir(), `${token}.zip`), normalizedZip, { mode: 0o600 }),
-    writeFile(join(stagingDir(), `${token}.json`), JSON.stringify(meta), { mode: 0o600 }),
-  ])
-  void cleanupStaging()
+
+  if (cloud) {
+    await Promise.all([
+      ossPut(ossStageZipKey(token), normalizedZip, 'application/zip'),
+      ossPut(ossStageMetaKey(token), Buffer.from(JSON.stringify(meta), 'utf8'), 'application/json'),
+    ])
+  } else {
+    await mkdir(stagingDir(), { recursive: true, mode: 0o700 })
+    await Promise.all([
+      writeFile(join(stagingDir(), `${token}.zip`), normalizedZip, { mode: 0o600 }),
+      writeFile(join(stagingDir(), `${token}.json`), JSON.stringify(meta), { mode: 0o600 }),
+    ])
+    void cleanupStaging()
+  }
+
   return {
     packageToken: token,
     detectedName,
     detectedSlug,
+    detectedCategory,
+    contentHash: inspected.contentHash,
     frontmatterDescription: inspected.frontmatterDescription,
     skillMarkdown: inspected.skillMarkdown,
     files: inspected.files,
     fileCount: inspected.fileCount,
+    filteredCount: inspected.filteredCount,
     packageSize: normalizedZip.length,
   }
 }
 
-async function consumeStagedPackage(token) {
+async function readStagedPackage(token, actor) {
   if (!/^[a-f0-9-]{36}$/.test(token || '')) fail('上传临时凭证无效，请重新选择文件')
-  const zipPath = join(stagingDir(), `${token}.zip`)
-  const metaPath = join(stagingDir(), `${token}.json`)
   let zipBuffer
   let meta
   try {
-    ;[zipBuffer, meta] = await Promise.all([
-      readFile(zipPath),
-      readFile(metaPath, 'utf8').then(JSON.parse),
-    ])
-  } catch {
+    if (cloud) {
+      assertBinaryStorageSupported()
+      const [zipObj, metaObj] = await Promise.all([
+        ossGet(ossStageZipKey(token)),
+        ossGet(ossStageMetaKey(token)),
+      ])
+      if (!zipObj?.stream || !metaObj?.stream) throw new Error('missing')
+      ;[zipBuffer, meta] = await Promise.all([
+        new Response(zipObj.stream).arrayBuffer().then(ab => Buffer.from(ab)),
+        new Response(metaObj.stream).json(),
+      ])
+    } else {
+      const zipPath = join(stagingDir(), `${token}.zip`)
+      const metaPath = join(stagingDir(), `${token}.json`)
+      ;[zipBuffer, meta] = await Promise.all([
+        readFile(zipPath),
+        readFile(metaPath, 'utf8').then(JSON.parse),
+      ])
+    }
+  } catch (err) {
+    if (err.status) throw err
     fail('上传临时文件已过期，请重新选择 Skill 文件')
   }
-  await Promise.all([unlink(zipPath).catch(() => {}), unlink(metaPath).catch(() => {})])
+  if (meta?.actorId && actor?.id && meta.actorId !== actor.id) {
+    fail('该上传临时文件不属于当前登录账号，请重新选择文件', 403)
+  }
+  if (meta?.createdAt && Date.now() - meta.createdAt > stagingTtlMs) {
+    await removeStagedPackage(token)
+    fail('上传临时文件已过期，请重新选择 Skill 文件')
+  }
   return { zipBuffer, ...meta }
+}
+
+async function removeStagedPackage(token) {
+  if (!/^[a-f0-9-]{36}$/.test(token || '')) return
+  if (cloud) {
+    if (isOssEnabled()) await ossDelete([ossStageZipKey(token), ossStageMetaKey(token)]).catch(() => {})
+    return
+  }
+  await Promise.all([
+    unlink(join(stagingDir(), `${token}.zip`)).catch(() => {}),
+    unlink(join(stagingDir(), `${token}.json`)).catch(() => {}),
+  ])
+}
+
+export async function discardStagedPackage(input, actor) {
+  const token = clean(input?.packageToken, 72)
+  if (!/^[a-f0-9-]{36}$/.test(token)) return { ok: true }
+  try {
+    const staged = await readStagedPackage(token, actor)
+    if (staged) await removeStagedPackage(token)
+  } catch {}
+  return { ok: true }
 }
 
 function queueWrite(fn) {
@@ -535,138 +1120,488 @@ async function loadBuiltinCatalog() {
   }
 }
 
+function decorateRecord(item) {
+  const category = normalizeSkillCategory(item.category, item)
+  const versionHash = item.contentHash || item.versionHash || fallbackVersionHash(item)
+  return {
+    ...item,
+    category,
+    versionHash,
+  }
+}
+
+function needsCatalogSync(data, builtins) {
+  if (!builtins.length) return false
+  const items = Array.isArray(data.items) ? data.items : []
+  const deletedSet = new Set(Array.isArray(data.deletedBuiltinIds) ? data.deletedBuiltinIds : [])
+  const seededSet = new Set(Array.isArray(data.seededBuiltinIds) ? data.seededBuiltinIds : [])
+  const existingIds = new Set(items.map(i => i.id))
+  const existingSlugs = new Set(items.map(i => i.slug))
+
+  for (const b of builtins) {
+    if (deletedSet.has(b.id)) continue
+    if (!existingIds.has(b.id) && !existingSlugs.has(b.slug)) {
+      // If previously seededBuiltins was true without seededBuiltinIds, only auto-add genuinely new catalog entries
+      if (!data.seededBuiltins || (data.seededBuiltinIds && !seededSet.has(b.id))) return true
+    }
+  }
+  if (!data.seededBuiltins || !Array.isArray(data.seededBuiltinIds)) return true
+  if (items.some(i => !SKILL_CATEGORIES.includes(i.category) || !i.versionHash)) return true
+  return false
+}
+
 async function ensureSkillsInitialized() {
   const loaded = await readJson(skillsFile, emptySkills)
-  if (loaded.data.seededBuiltins) return loaded.data
   const builtins = await loadBuiltinCatalog()
-  if (!builtins.length) return loaded.data
+  if (!needsCatalogSync(loaded.data, builtins)) {
+    loaded.data.items = (loaded.data.items || []).map(decorateRecord)
+    return loaded.data
+  }
   return queueWrite(async () => {
     const { data, etag } = await readJson(skillsFile, emptySkills, true)
-    if (data.seededBuiltins) return data
-    const existingSlugs = new Set((data.items || []).map(item => item.slug))
-    const seeded = builtins.filter(item => !existingSlugs.has(item.slug))
-    data.items = [...(data.items || []), ...seeded]
+    if (!needsCatalogSync(data, builtins)) {
+      data.items = (data.items || []).map(decorateRecord)
+      return data
+    }
+    const items = Array.isArray(data.items) ? [...data.items] : []
+    const deletedSet = new Set(Array.isArray(data.deletedBuiltinIds) ? data.deletedBuiltinIds : [])
+    const wasLegacySeeded = Boolean(data.seededBuiltins && !Array.isArray(data.seededBuiltinIds))
+    const seededSet = new Set(Array.isArray(data.seededBuiltinIds) ? data.seededBuiltinIds : [])
+    const existingIds = new Set(items.map(item => item.id))
+    const existingSlugs = new Set(items.map(item => item.slug))
+
+    if (wasLegacySeeded) {
+      // Respect builtins that were already deleted in legacy format before seededBuiltinIds existed
+      for (const b of builtins) {
+        seededSet.add(b.id)
+        if (!existingIds.has(b.id) && !existingSlugs.has(b.slug)) deletedSet.add(b.id)
+      }
+    } else {
+      for (const b of builtins) {
+        if (deletedSet.has(b.id)) {
+          seededSet.add(b.id)
+          continue
+        }
+        if (!existingIds.has(b.id) && !existingSlugs.has(b.slug)) {
+          items.push(decorateRecord(b))
+          existingIds.add(b.id)
+          existingSlugs.add(b.slug)
+        }
+        seededSet.add(b.id)
+      }
+    }
+
+    data.items = items.map(decorateRecord)
     data.seededBuiltins = true
+    data.seededBuiltinIds = [...seededSet]
+    data.deletedBuiltinIds = [...deletedSet]
     data.revision = (data.revision || 0) + 1
     await writeJson(skillsFile, data, etag)
     return data
   })
 }
 
-export async function readSkills() {
-  const data = await ensureSkillsInitialized()
+export async function restoreBuiltinSkills(actor) {
+  await assertSkillAdmin(actor)
+  const builtins = await loadBuiltinCatalog()
+  return queueWrite(async () => {
+    const { data, etag } = await readJson(skillsFile, emptySkills, true)
+    const items = Array.isArray(data.items) ? [...data.items] : []
+    const existingIds = new Set(items.map(i => i.id))
+    const existingSlugs = new Set(items.map(i => i.slug))
+    let restored = 0
+    for (const b of builtins) {
+      if (!existingIds.has(b.id) && !existingSlugs.has(b.slug)) {
+        items.push(decorateRecord(b))
+        existingIds.add(b.id)
+        existingSlugs.add(b.slug)
+        restored++
+      }
+    }
+    data.deletedBuiltinIds = []
+    data.seededBuiltins = true
+    data.seededBuiltinIds = builtins.map(b => b.id)
+    data.items = items.map(decorateRecord)
+    if (restored > 0) {
+      data.revision = (data.revision || 0) + 1
+      await writeJson(skillsFile, data, etag)
+    }
+    return { restored, revision: data.revision || 0, items: data.items }
+  })
+}
+
+function summarizeItem(item) {
+  const { skillMarkdown, files, ...rest } = decorateRecord(item)
   return {
-    revision: data.revision || 0,
-    items: Array.isArray(data.items) ? data.items : [],
+    ...rest,
+    hasMarkdown: Boolean(skillMarkdown),
   }
 }
 
+export async function readSkills(actor = null, options = {}) {
+  const data = await ensureSkillsInitialized()
+  if (options.checkRemote && process.env.WORKBENCH_SKIP_AI_CLI !== '1') {
+    void checkGithubSkillUpdates({ force: false }).catch(() => {})
+  }
+  const canManage = actor ? await canManageSkills(actor) : false
+  const revision = data.revision || 0
+  const deletedBuiltinCount = Array.isArray(data.deletedBuiltinIds) ? data.deletedBuiltinIds.length : 0
+
+  if (options.sinceRevision !== undefined && options.sinceRevision !== null && options.sinceRevision !== '') {
+    const since = Number(options.sinceRevision)
+    if (Number.isFinite(since) && since === revision) {
+      return { revision, unchanged: true, canManage, deletedBuiltinCount }
+    }
+  }
+
+  const rawItems = Array.isArray(data.items) ? data.items.map(decorateRecord) : []
+  const items = options.summary ? rawItems.map(summarizeItem) : rawItems
+  return {
+    revision,
+    canManage,
+    deletedBuiltinCount,
+    items,
+  }
+}
+
+export async function readSkillDetail(id) {
+  const cleanId = clean(id, 72)
+  if (!cleanId) fail('缺少 Skill ID')
+  const data = await ensureSkillsInitialized()
+  const found = (data.items || []).find(item => item.id === cleanId || item.slug === cleanId)
+  if (!found) fail('找不到该 Skill', 404)
+  return { item: decorateRecord(found) }
+}
+
+export async function checkGithubSkillUpdates({ force = false, actor = null } = {}) {
+  if (force && actor) await assertSkillAdmin(actor)
+  const nowMs = Date.now()
+  if (!force && nowMs - lastGithubCheckAt < githubCheckCooldownMs) {
+    const current = await ensureSkillsInitialized()
+    return { checked: 0, updatedCount: 0, updatedNames: [], revision: current.revision || 0, items: current.items || [] }
+  }
+  if (activeGithubCheck) return activeGithubCheck
+
+  activeGithubCheck = (async () => {
+    lastGithubCheckAt = Date.now()
+    const current = await ensureSkillsInitialized()
+    const candidates = (current.items || []).filter(item => item.githubUrl)
+    let checked = 0
+    const updates = []
+
+    for (const item of candidates) {
+      try {
+        const remote = await fetchGithubLatestCommitInfo(item.githubUrl)
+        checked++
+        if (!remote.commit) continue
+        const hadCommit = Boolean(item.githubCommit)
+        const commitChanged = hadCommit && item.githubCommit !== remote.commit
+        if (commitChanged) {
+          const pkg = await fetchGithubSkillPackage(item.githubUrl)
+          const targetZip = pkg.detectedSlug === item.slug
+            ? pkg.zipBuffer
+            : wrapEntriesWithSlug(pkg.entries, item.slug)
+          await writePackageAtomic(item.id, targetZip)
+          updates.push({
+            id: item.id,
+            commitChanged: true,
+            githubCommit: remote.commit || pkg.githubCommit,
+            contentHash: pkg.contentHash,
+            files: pkg.files,
+            fileCount: pkg.fileCount,
+            packageSize: targetZip.length,
+            skillMarkdown: pkg.skillMarkdown,
+          })
+        } else if (!hadCommit) {
+          updates.push({
+            id: item.id,
+            commitChanged: false,
+            githubCommit: remote.commit,
+          })
+        }
+      } catch {
+        // Ignore single repo transient network errors during background sync
+      }
+    }
+
+    if (!updates.length) {
+      const latest = await ensureSkillsInitialized()
+      return { checked, updatedCount: 0, updatedNames: [], revision: latest.revision || 0, items: latest.items || [] }
+    }
+
+    return queueWrite(async () => {
+      const { data, etag } = await readJson(skillsFile, emptySkills, true)
+      const items = Array.isArray(data.items) ? data.items : []
+      const updatedNames = []
+      const isoNow = new Date().toISOString()
+
+      for (const patch of updates) {
+        const idx = items.findIndex(row => row.id === patch.id)
+        if (idx < 0) continue
+        const prev = items[idx]
+        const next = decorateRecord({
+          ...prev,
+          githubCommit: patch.githubCommit || prev.githubCommit,
+          ...(patch.contentHash ? {
+            contentHash: patch.contentHash,
+            files: patch.files,
+            fileCount: patch.fileCount,
+            packageSize: patch.packageSize,
+            skillMarkdown: patch.skillMarkdown || prev.skillMarkdown,
+          } : {}),
+          ...(patch.commitChanged ? { updatedAt: isoNow } : {}),
+        })
+        items[idx] = next
+        if (patch.commitChanged) updatedNames.push(next.name)
+      }
+
+      data.items = items
+      data.revision = (data.revision || 0) + 1
+      await writeJson(skillsFile, data, etag)
+      return {
+        checked,
+        updatedCount: updatedNames.length,
+        updatedNames,
+        revision: data.revision,
+        items: data.items,
+      }
+    })
+  })().finally(() => {
+    activeGithubCheck = null
+  })
+
+  return activeGithubCheck
+}
+
 export async function saveSkill(input, actor) {
+  await assertSkillAdmin(actor)
   await ensureSkillsInitialized()
+
   const id = clean(input?.id, 72)
   const packageToken = clean(input?.packageToken, 72)
   const rawGithubUrl = clean(input?.githubUrl, 600)
+  const clearGithub = Boolean(input?.clearGithub)
   const syncGithub = Boolean(input?.syncGithub || (!id && !packageToken && rawGithubUrl))
+  const hasDescField = Object.prototype.hasOwnProperty.call(input || {}, 'description')
   const manualDesc = clean(input?.description, 1200)
   const clientAiDesc = clean(input?.clientAiDescription, 1200)
+  const overwriteExisting = Boolean(input?.overwriteExisting)
 
-  let existing = null
+  let snapshotExisting = null
   if (id) {
     const current = (await readJson(skillsFile, emptySkills)).data
-    existing = (current.items || []).find(item => item.id === id)
-    if (!existing) fail('找不到该 Skill，可能已被删除', 404)
+    snapshotExisting = (current.items || []).find(item => item.id === id)
+    if (!snapshotExisting) fail('找不到该 Skill，可能已被删除', 404)
   } else if (!packageToken && !rawGithubUrl) {
     fail('请先上传 Skill 文件/文件夹，或填写 GitHub 仓库地址')
   }
 
   let pkg = null
-  let githubUrl = rawGithubUrl ? parseGithubRepoUrl(rawGithubUrl).canonicalUrl : (existing?.githubUrl || '')
-  let githubCommit = existing?.githubCommit || ''
+  let parsedInputGithub = rawGithubUrl ? parseGithubRepoUrl(rawGithubUrl) : null
 
   if (packageToken) {
-    pkg = await consumeStagedPackage(packageToken)
+    pkg = await readStagedPackage(packageToken, actor)
   } else if (syncGithub) {
-    const targetUrl = rawGithubUrl || existing?.githubUrl || ''
+    const targetUrl = rawGithubUrl || snapshotExisting?.githubUrl || ''
     if (!targetUrl) fail('请填写要读取的 GitHub 仓库地址')
     pkg = await fetchGithubSkillPackage(targetUrl)
-    githubUrl = pkg.githubUrl
-    githubCommit = pkg.githubCommit || githubCommit
+    parsedInputGithub = { canonicalUrl: pkg.githubUrl }
   }
 
-  const effectiveMarkdown = pkg ? pkg.skillMarkdown : (existing?.skillMarkdown || '')
-  const effectiveFiles = pkg ? pkg.files : (existing?.files || [])
-  const effectiveName = clean(input?.name, 100) || (existing ? existing.name : '') || pkg?.detectedName || '未命名 Skill'
-  const effectiveSlug = existing?.slug || pkg?.detectedSlug || toSlug(effectiveName)
+  const inputName = clean(input?.name, 100)
+  const expectedUpdatedAt = clean(input?.expectedUpdatedAt, 64)
 
-  let description = ''
-  let descriptionSource = existing?.descriptionSource || 'manual'
-  if (manualDesc) {
-    description = manualDesc
-    descriptionSource = 'manual'
-  } else if (clientAiDesc) {
-    description = clientAiDesc
-    descriptionSource = 'ai'
-  } else if (!existing || input?.refreshDescription || !existing.description) {
-    description = await analyzeSkillPurpose({
-      skillMarkdown: effectiveMarkdown,
-      files: effectiveFiles,
-      name: effectiveName,
-      actorId: actor.id,
-    })
-    descriptionSource = 'ai'
-  } else if (pkg && existing.descriptionSource === 'ai') {
-    description = await analyzeSkillPurpose({
-      skillMarkdown: effectiveMarkdown,
-      files: effectiveFiles,
-      name: effectiveName,
-      actorId: actor.id,
-    })
-    descriptionSource = 'ai'
-  } else {
-    description = existing.description
-  }
-
-  const targetId = existing?.id || randomUUID()
-  if (pkg?.zipBuffer) {
-    await mkdir(packagesDir(), { recursive: true, mode: 0o700 })
-    await writeFile(join(packagesDir(), `${targetId}.zip`), pkg.zipBuffer, { mode: 0o600 })
-  }
-
-  const now = new Date().toISOString()
-  const person = { id: actor.id, name: actor.name, username: actor.username }
-
-  return queueWrite(async () => {
+  const result = await queueWrite(async () => {
     const { data, etag } = await readJson(skillsFile, emptySkills, true)
-    const items = Array.isArray(data.items) ? data.items : []
-    const record = {
+    const items = Array.isArray(data.items) ? [...data.items] : []
+
+    let existing = null
+    if (id) {
+      existing = items.find(item => item.id === id)
+      if (!existing) fail('找不到该 Skill，可能已被其他成员删除', 404)
+      if (expectedUpdatedAt && existing.updatedAt && existing.updatedAt !== expectedUpdatedAt) {
+        fail('该 Skill 刚刚已被其他成员更新，已刷新最新内容，请确认后再保存', 409)
+      }
+    }
+
+    const effectiveName = inputName
+      || (existing && pkg && Object.prototype.hasOwnProperty.call(input || {}, 'name') ? pkg.detectedName : '')
+      || existing?.name
+      || pkg?.detectedName
+      || '未命名 Skill'
+    const desiredSlug = existing?.slug || pkg?.detectedSlug || toSlug(effectiveName)
+
+    if (!existing) {
+      const conflict = items.find(item =>
+        item.slug.toLowerCase() === desiredSlug.toLowerCase() ||
+        item.name.trim().toLowerCase() === effectiveName.trim().toLowerCase()
+      )
+      if (conflict) {
+        if (!overwriteExisting) {
+          throw Object.assign(
+            new Error(`库中已存在同名 Skill「${conflict.name}」，请直接更新该 Skill 或修改名称`),
+            { status: 409, code: 'SKILL_EXISTS', existingSkill: summarizeItem(conflict) },
+          )
+        }
+        existing = conflict
+      }
+    }
+
+    const targetId = existing?.id || randomUUID()
+    const effectiveSlug = existing?.slug || desiredSlug
+    const effectiveMarkdown = pkg ? pkg.skillMarkdown : (existing?.skillMarkdown || '')
+    const effectiveFiles = pkg ? pkg.files : (existing?.files || [])
+    const effectiveFileCount = pkg ? pkg.fileCount : (existing?.fileCount || effectiveFiles.length || 1)
+
+    let githubUrl = existing?.githubUrl || ''
+    let githubCommit = existing?.githubCommit || ''
+    if (clearGithub) {
+      githubUrl = ''
+      githubCommit = ''
+    } else if (syncGithub && pkg) {
+      githubUrl = pkg.githubUrl || parsedInputGithub?.canonicalUrl || githubUrl
+      githubCommit = pkg.githubCommit || ''
+    } else if (parsedInputGithub) {
+      const changedRepo = parsedInputGithub.canonicalUrl !== existing?.githubUrl
+      githubUrl = parsedInputGithub.canonicalUrl
+      if (changedRepo || packageToken) githubCommit = ''
+    } else if (packageToken) {
+      // Local package replacement no longer matches the previous GitHub commit SHA
+      githubCommit = ''
+    }
+
+    let description = existing?.description || ''
+    let descriptionSource = existing?.descriptionSource || 'manual'
+    if (manualDesc) {
+      description = manualDesc
+      descriptionSource = 'manual'
+    } else if (clientAiDesc) {
+      description = clientAiDesc
+      descriptionSource = 'ai'
+    } else if (!existing || input?.refreshDescription || !existing.description || (hasDescField && !manualDesc && !input?.keepDescription)) {
+      description = synthesizePurposeFromSkillDoc({
+        skillMarkdown: effectiveMarkdown,
+        files: effectiveFiles,
+        fileCount: effectiveFileCount,
+        name: effectiveName,
+      })
+      descriptionSource = 'doc'
+    } else if (pkg && existing.descriptionSource === 'builtin') {
+      const nextDocDesc = synthesizePurposeFromSkillDoc({
+        skillMarkdown: effectiveMarkdown,
+        files: effectiveFiles,
+        fileCount: effectiveFileCount,
+        name: effectiveName,
+      })
+      if (nextDocDesc && nextDocDesc !== existing.description) {
+        description = nextDocDesc
+        descriptionSource = 'doc'
+      }
+    }
+
+    const effectiveCategory = normalizeSkillCategory(
+      input?.category || existing?.category || pkg?.detectedCategory,
+      { name: effectiveName, slug: effectiveSlug, description },
+    )
+
+    let finalZipBuffer = null
+    let finalPackageSize = existing?.packageSize || 0
+    let finalContentHash = existing?.contentHash || ''
+
+    if (pkg?.zipBuffer) {
+      finalContentHash = pkg.contentHash || ''
+      if (pkg.entries) {
+        finalZipBuffer = wrapEntriesWithSlug(pkg.entries, effectiveSlug)
+      } else if (pkg.detectedSlug && pkg.detectedSlug !== effectiveSlug) {
+        finalZipBuffer = rewrapZipSlug(pkg.zipBuffer, effectiveSlug)
+      } else {
+        finalZipBuffer = pkg.zipBuffer
+      }
+      finalPackageSize = finalZipBuffer.length
+    }
+
+    if (existing) {
+      const packageChanged = Boolean(
+        finalZipBuffer && (
+          !existing.contentHash ||
+          finalContentHash !== existing.contentHash ||
+          !(await hasPackageStored(targetId))
+        )
+      )
+      const metaChanged = (
+        effectiveName !== existing.name ||
+        effectiveCategory !== normalizeSkillCategory(existing.category, existing) ||
+        description !== existing.description ||
+        githubUrl !== (existing.githubUrl || '') ||
+        githubCommit !== (existing.githubCommit || '')
+      )
+      if (!packageChanged && !metaChanged) {
+        const decorated = items.map(decorateRecord)
+        return {
+          revision: data.revision || 0,
+          items: decorated,
+          saved: decorateRecord(existing),
+          unchanged: true,
+        }
+      }
+    }
+
+    const now = new Date().toISOString()
+    const person = { id: actor.id, name: actor.name, username: actor.username }
+    const record = decorateRecord({
       id: targetId,
       name: effectiveName,
       slug: effectiveSlug,
+      category: effectiveCategory,
       description,
       descriptionSource,
       builtin: Boolean(existing?.builtin),
-      githubUrl: rawGithubUrl === '' && input?.clearGithub ? '' : githubUrl,
+      githubUrl,
       githubCommit,
-      fileCount: pkg ? pkg.fileCount : (existing?.fileCount || 1),
-      packageSize: pkg ? pkg.zipBuffer.length : (existing?.packageSize || 0),
+      contentHash: finalContentHash || existing?.contentHash || '',
+      fileCount: effectiveFileCount,
+      packageSize: finalPackageSize,
       files: effectiveFiles,
       skillMarkdown: effectiveMarkdown,
       uploadedBy: existing?.uploadedBy || person,
       updatedBy: person,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
+    })
+
+    // Write package atomically before committing JSON; if JSON write fails on a new skill, clean up the orphan zip
+    let backupZip = null
+    if (finalZipBuffer) {
+      if (existing) backupZip = await readPackageBuffer(targetId)
+      await writePackageAtomic(targetId, finalZipBuffer)
     }
-    const idx = items.findIndex(item => item.id === targetId)
-    if (idx >= 0) items[idx] = record
-    else items.unshift(record)
-    data.items = items
-    data.revision = (data.revision || 0) + 1
-    await writeJson(skillsFile, data, etag)
+
+    try {
+      const idx = items.findIndex(item => item.id === targetId)
+      if (idx >= 0) items[idx] = record
+      else items.unshift(record)
+      data.items = items.map(decorateRecord)
+      data.revision = (data.revision || 0) + 1
+      await writeJson(skillsFile, data, etag)
+    } catch (err) {
+      if (finalZipBuffer) {
+        if (backupZip) await writePackageAtomic(targetId, backupZip).catch(() => {})
+        else await deletePackageStored(targetId).catch(() => {})
+      }
+      throw err
+    }
+
     return { revision: data.revision, items: data.items, saved: record }
   })
+
+  if (packageToken) {
+    await removeStagedPackage(packageToken)
+  }
+  return result
 }
 
-export async function deleteSkill(input) {
+export async function deleteSkill(input, actor) {
+  if (actor) await assertSkillAdmin(actor)
   await ensureSkillsInitialized()
   const id = clean(input?.id, 72)
   if (!id) fail('缺少 Skill ID')
@@ -675,42 +1610,103 @@ export async function deleteSkill(input) {
     const items = Array.isArray(data.items) ? data.items : []
     const idx = items.findIndex(item => item.id === id)
     if (idx < 0) fail('找不到该 Skill', 404)
-    items.splice(idx, 1)
-    data.items = items
+    const [removed] = items.splice(idx, 1)
+    if (removed?.builtin) {
+      const deleted = new Set(Array.isArray(data.deletedBuiltinIds) ? data.deletedBuiltinIds : [])
+      deleted.add(removed.id)
+      data.deletedBuiltinIds = [...deleted]
+    }
+    data.items = items.map(decorateRecord)
     data.revision = (data.revision || 0) + 1
     await writeJson(skillsFile, data, etag)
-    await unlink(join(packagesDir(), `${id}.zip`)).catch(() => {})
-    return { revision: data.revision, items: data.items }
+    await deletePackageStored(id)
+    return {
+      revision: data.revision,
+      deletedBuiltinCount: Array.isArray(data.deletedBuiltinIds) ? data.deletedBuiltinIds.length : 0,
+      items: data.items,
+    }
   })
+}
+
+async function ensureCompleteSkillPackage(skill) {
+  if (await hasPackageStored(skill.id)) return
+  if (!skill.githubUrl) {
+    fail(`「${skill.name}」尚未缓存完整安装包，请联系管理员上传完整 Skill 包`, 404)
+  }
+  assertBinaryStorageSupported()
+  let pkg
+  try {
+    pkg = await fetchGithubSkillPackage(skill.githubUrl)
+  } catch (err) {
+    fail(err?.message || `暂时无法从 GitHub 拉取「${skill.name}」完整安装包，请检查网络后重试`, err?.status || 502)
+  }
+  const normalizedZip = wrapEntriesWithSlug(pkg.entries, skill.slug || pkg.detectedSlug)
+  await writePackageAtomic(skill.id, normalizedZip)
+
+  await queueWrite(async () => {
+    const { data, etag } = await readJson(skillsFile, emptySkills, true)
+    const items = Array.isArray(data.items) ? data.items : []
+    const idx = items.findIndex(item => item.id === skill.id)
+    if (idx >= 0) {
+      items[idx] = decorateRecord({
+        ...items[idx],
+        githubCommit: pkg.githubCommit || items[idx].githubCommit || '',
+        contentHash: pkg.contentHash,
+        files: pkg.files,
+        fileCount: pkg.fileCount,
+        packageSize: normalizedZip.length,
+        skillMarkdown: pkg.skillMarkdown || items[idx].skillMarkdown,
+      })
+      data.items = items
+      data.revision = (data.revision || 0) + 1
+      await writeJson(skillsFile, data, etag)
+    }
+  }).catch(() => {})
 }
 
 export async function sendSkillPackage(response, id, method) {
   await ensureSkillsInitialized()
   const cleanId = clean(id, 72)
   if (!/^[a-zA-Z0-9_-]{4,72}$/.test(cleanId)) fail('找不到该 Skill 安装包', 404)
-  const { items } = await readSkills()
-  const skill = items.find(item => item.id === cleanId)
+  const data = await ensureSkillsInitialized()
+  const skill = (data.items || []).find(item => item.id === cleanId || item.slug === cleanId)
   if (!skill) fail('找不到该 Skill', 404)
 
-  const filePath = join(packagesDir(), `${skill.id}.zip`)
-  let fileSize = 0
-  try {
-    fileSize = (await stat(filePath)).size
-  } catch {
-    // Fallback if zip file was missing (e.g. fresh clone from builtin catalog): pack SKILL.md on the fly
-    const fallbackZip = createZipBuffer([
-      { path: `${skill.slug || 'skill'}/SKILL.md`, data: Buffer.from(skill.skillMarkdown || `# ${skill.name}\n\n${skill.description}\n`, 'utf8') },
-    ])
-    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-    await writeFile(filePath, fallbackZip, { mode: 0o600 })
-    fileSize = fallbackZip.length
+  await ensureCompleteSkillPackage(skill)
+
+  const rawSlug = (skill.slug || skill.name || 'skill').trim()
+  const asciiFallback = rawSlug.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'skill'
+  const utf8Filename = encodeURIComponent(`${rawSlug}.zip`)
+  const disposition = `attachment; filename="${asciiFallback}.zip"; filename*=UTF-8''${utf8Filename}`
+
+  if (cloud) {
+    const headInfo = await ossHead(ossPkgKey(skill.id))
+    if (!headInfo) fail('找不到该 Skill 安装包', 404)
+    response.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Length': headInfo.size,
+      'Content-Disposition': disposition,
+      'X-Skill-Version': skill.contentHash || skill.versionHash || '',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    if (method === 'HEAD') {
+      response.end()
+      return
+    }
+    const obj = await ossGet(ossPkgKey(skill.id))
+    if (!obj?.stream) fail('读取安装包失败', 502)
+    await pipeline(Readable.fromWeb(obj.stream), response)
+    return
   }
 
-  const safeSlug = (skill.slug || 'skill').replace(/[^a-zA-Z0-9._-]/g, '-') || 'skill'
+  const filePath = join(packagesDir(), `${skill.id}.zip`)
+  const fileSize = (await stat(filePath)).size
   response.writeHead(200, {
     'Content-Type': 'application/zip',
     'Content-Length': fileSize,
-    'Content-Disposition': `attachment; filename="${safeSlug}.zip"`,
+    'Content-Disposition': disposition,
+    'X-Skill-Version': skill.contentHash || skill.versionHash || '',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
   })
@@ -719,4 +1715,55 @@ export async function sendSkillPackage(response, id, method) {
     return
   }
   await pipeline(createReadStream(filePath), response)
+}
+
+export async function getCompleteSkillPackageBuffer(idOrSlug) {
+  const cleanId = clean(idOrSlug, 72)
+  if (!cleanId) fail('缺少 Skill ID')
+  const data = await ensureSkillsInitialized()
+  const skill = (data.items || []).find(item => item.id === cleanId || item.slug === cleanId)
+  if (!skill) fail('找不到该 Skill', 404)
+  await ensureCompleteSkillPackage(skill)
+  const buf = await readPackageBuffer(skill.id)
+  if (!buf) fail('读取 Skill 安装包失败', 502)
+  const refreshed = (await ensureSkillsInitialized()).items.find(item => item.id === skill.id) || skill
+  return { zipBuffer: buf, skill: decorateRecord(refreshed) }
+}
+
+export async function getActiveSkillMarkdown(slugOrId) {
+  try {
+    const data = await ensureSkillsInitialized()
+    const hit = (data.items || []).find(item => item.slug === slugOrId || item.id === slugOrId)
+    return typeof hit?.skillMarkdown === 'string' ? hit.skillMarkdown : ''
+  } catch {
+    return ''
+  }
+}
+
+export async function getActiveSkillEntryText(slugOrId, relPath) {
+  const cleanRel = posix.normalize(String(relPath || '').replace(/\\/g, '/')).replace(/^\/+/, '')
+  if (!cleanRel || cleanRel.startsWith('../')) return ''
+  try {
+    const data = await ensureSkillsInitialized()
+    const hit = (data.items || []).find(item => item.slug === slugOrId || item.id === slugOrId)
+    if (!hit) return ''
+    const ver = hit.contentHash || hit.versionHash || hit.updatedAt || '0'
+    const cacheKey = `${hit.id}:${ver}:${cleanRel}`
+    if (activeDocEntryCache.has(cacheKey)) return activeDocEntryCache.get(cacheKey)
+
+    if (cleanRel.toLowerCase() === 'skill.md' && hit.skillMarkdown) {
+      activeDocEntryCache.set(cacheKey, hit.skillMarkdown)
+      return hit.skillMarkdown
+    }
+    const zipBuf = await readPackageBuffer(hit.id)
+    if (!zipBuf) return ''
+    const inspected = inspectSkillEntries(parseZipBuffer(zipBuf), '', { requireSkillDoc: false })
+    const entry = inspected.entries.find(e => e.path === cleanRel)
+    const text = entry ? entry.data.toString('utf8').trim() : ''
+    if (activeDocEntryCache.size > 200) activeDocEntryCache.clear()
+    activeDocEntryCache.set(cacheKey, text)
+    return text
+  } catch {
+    return ''
+  }
 }

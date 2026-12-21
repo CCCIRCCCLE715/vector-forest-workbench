@@ -2,9 +2,53 @@ const dateFormatter = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 })
 
+export const SKILL_CATEGORY_TABS = [
+  ['all', '全部'],
+  ['planning', '策划'],
+  ['production', '制作'],
+  ['operations', '运营'],
+  ['general', '通用'],
+]
+
+export const SKILL_CATEGORY_OPTIONS = SKILL_CATEGORY_TABS.filter(([key]) => key !== 'all')
+
+const categoryLabels = Object.fromEntries(SKILL_CATEGORY_OPTIONS)
+
+export function skillCategoryLabel(category) {
+  return categoryLabels[category] || '通用'
+}
+
+function isValidCalendarYmd(year, month, day) {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false
+  const probe = new Date(Date.UTC(year, month - 1, day))
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  )
+}
+
 export function skillUpdateDate(skill) {
-  if (!skill?.updatedAt) return ''
-  const date = new Date(skill.updatedAt)
+  const raw = typeof skill?.updatedAt === 'string' ? skill.updatedAt.trim() : ''
+  if (!raw) return ''
+
+  // Validate explicit YYYY-MM-DD prefix so impossible dates like 2026-02-30 never roll over
+  const ymdPrefix = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(raw)
+  if (ymdPrefix) {
+    const y = Number(ymdPrefix[1])
+    const m = Number(ymdPrefix[2])
+    const d = Number(ymdPrefix[3])
+    if (!isValidCalendarYmd(y, m, d)) return ''
+    if (raw.length === 10) return `${ymdPrefix[1]}-${ymdPrefix[2]}-${ymdPrefix[3]}`
+  }
+
+  // If timestamp lacks explicit timezone (Z or ±HH:MM), interpret consistently as Beijing time (+08:00)
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)
+  const normalized = !hasTz && /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/.test(raw)
+    ? raw.replace(' ', 'T') + '+08:00'
+    : raw
+
+  const date = new Date(normalized)
   return Number.isFinite(date.getTime()) ? dateFormatter.format(date) : ''
 }
 
@@ -21,6 +65,9 @@ const builtinSummaries = new Map([
   ['video-collect', '汇总各平台的点赞和收藏，去重后存入选题库'],
 ])
 
+const incompleteClauseEnding = /(?:之?[后前时中]|的时候|之后|之前|期间|以内|以外|条件下|情况下)$/
+const completeActionLead = /^(?:自动|批量|一键)?(?:生成|提取|制作|整理|拆分|汇总|分析|检查|标记|校对|导出|同步|创建|撰写|改写|翻译|转换|识别|编写|管理|查询|搜索|收集|设计|录制|剪辑|优化).{3,}/
+
 export function skillSummary(skill) {
   const description = typeof skill?.description === 'string' ? skill.description.trim() : ''
   const builtin = skill?.builtin && builtinSummaries.get(skill.slug)
@@ -36,8 +83,14 @@ export function skillSummary(skill) {
   const [sentence] = text.split(/[。！？；]|[.!?;](?=\s|$)/)
   if (sentence.length <= 30) return sentence || description
 
-  // Only shorten at a complete action. Keep lists, lead-ins and unbroken prose intact.
-  const [first] = sentence.split('，')
-  const action = /^(?:自动|批量|一键)?(?:生成|提取|制作|整理|拆分|汇总|分析|检查|标记|校对|导出|同步|创建|撰写|改写|翻译|转换|识别|编写).{2,}/
-  return action.test(first) ? first : sentence
+  const clauses = sentence.split('，').map(s => s.trim()).filter(Boolean)
+  const [first, second] = clauses
+  if (first && first.length >= 6 && first.length <= 28 && completeActionLead.test(first) && !incompleteClauseEnding.test(first)) {
+    return first
+  }
+  if (first && second) {
+    const pair = `${first}，${second}`
+    if (pair.length <= 38 && !incompleteClauseEnding.test(second)) return pair
+  }
+  return sentence
 }

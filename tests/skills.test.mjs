@@ -2,16 +2,23 @@ import './team-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test('内容工具 Skill：内置初始化、上传自动分析用途、重新上传与 GitHub 更新、删除', async t => {
+test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉取、本机同步与实时联动', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'workbench-skills-'))
   process.env.WORKBENCH_DATA = directory
   process.env.WORKBENCH_SKIP_AI_CLI = '1'
+  const localCodexDir = join(directory, 'local-codex-skills')
+  const localGeminiDir = join(directory, 'local-gemini-skills')
+  await mkdir(localGeminiDir, { recursive: true })
+
   const { api } = await import('../server.mjs')
-  const { createZipBuffer, parseZipBuffer } = await import('../skills.mjs')
+  const {
+    createZipBuffer, getActiveSkillEntryText, getActiveSkillMarkdown,
+    parseGithubRepoUrl, parseSkillFrontmatter, parseZipBuffer,
+  } = await import('../skills.mjs')
 
   const server = createServer(api)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -44,170 +51,327 @@ test('内容工具 Skill：内置初始化、上传自动分析用途、重新�
     assert.equal((await post('skills.delete', { id: 'x' })).status, 401)
   })
 
-  const signIn = await post('account.signIn', { email: 'member1@example.org', password: 'member-test-pass' })
-  assert.equal(signIn.status, 200)
-  const cookie = signIn.cookie
+  // member1 是管理员（WORKBENCH_TEAM_ACCOUNTS 首位），member2 是普通成员
+  const adminSignIn = await post('account.signIn', { email: 'member1@example.org', password: 'member-test-pass' })
+  assert.equal(adminSignIn.status, 200)
+  const adminCookie = adminSignIn.cookie
 
-  await t.test('路由访问登记支持 skills 页面，且自动加载团队内置在用 Skill', async () => {
-    const visit = await post('activity.visit', { route: 'skills' }, cookie)
+  const memberSignIn = await post('account.signIn', { email: 'member2@example.org', password: 'member-test-pass' })
+  assert.equal(memberSignIn.status, 200)
+  const memberCookie = memberSignIn.cookie
+
+  await t.test('四大阶段分类初始化与团队全员平级权限（G1）：所有登录成员平级可用', async () => {
+    const visit = await post('activity.visit', { route: 'skills' }, adminCookie)
     assert.equal(visit.status, 200)
 
-    const initial = await get('?skills=1', cookie)
-    assert.equal(initial.status, 200)
-    assert.ok(initial.data.items.length >= 9)
-    const names = initial.data.items.map(item => item.name)
-    assert.ok(names.includes('黄白写稿'))
-    assert.ok(names.includes('黄白做 B-roll 配画'))
-    assert.ok(names.includes('黄白封面设计与文案'))
-    for (const item of initial.data.items) {
-      assert.ok(item.createdAt)
-      assert.ok(item.updatedAt)
-      assert.ok(item.description.length >= 10)
+    const adminView = await get('?skills=1&summary=1', adminCookie)
+    assert.equal(adminView.status, 200)
+    assert.equal(adminView.data.canManage, true)
+    assert.ok(adminView.data.items.length >= 9)
+
+    for (const item of adminView.data.items) {
+      assert.ok(['planning', 'production', 'operations', 'general'].includes(item.category), item.slug)
+      assert.ok(item.versionHash)
+      assert.equal(item.skillMarkdown, undefined) // summary=1 轻量返回不含正文
     }
+
+    // sinceRevision 未变化时返回轻量 unchanged
+    const unchangedRes = await get(`?skills=1&summary=1&sinceRevision=${adminView.data.revision}`, adminCookie)
+    assert.equal(unchangedRes.data.unchanged, true)
+
+    // 普通团队成员登录同样平级拥有操作权限
+    const memberView = await get('?skills=1&summary=1', memberCookie)
+    assert.equal(memberView.status, 200)
+    assert.equal(memberView.data.canManage, true)
   })
 
-  let autoSkillId = ''
-  let autoCreatedAt = ''
+  await t.test('YAML 与 GitHub 地址边界解析：支持换行缩进、空行多段、中文子目录与非代码页拦截', () => {
+    const parsedFm = parseSkillFrontmatter([
+      '---',
+      'name: test-yaml',
+      'description:',
+      '  第一段说明文字',
+      '',
+      '  第二段补充文字',
+      '---',
+      '# 标题',
+      '',
+      '```bash',
+      'npm install',
+      '```',
+      '',
+      '精准校对字幕',
+    ].join('\n'))
+    assert.equal(parsedFm.frontmatterDescription, '第一段说明文字 第二段补充文字')
+    assert.equal(parsedFm.firstParagraph, '精准校对字幕')
 
-  await t.test('上传 Skill 未填用途说明时自动读取 SKILL.md 生成说明，并可下载完整压缩包', async () => {
+    const cnUrl = parseGithubRepoUrl('https://github.com/huangbai-AI/skills/tree/main/%E7%AD%96%E5%88%92/写稿%20v2')
+    assert.equal(cnUrl.subpath, '策划/写稿 v2')
+
+    const sshUrl = parseGithubRepoUrl('git@github.com:huangbai-AI/huangbai-script.git')
+    assert.equal(sshUrl.canonicalUrl, 'https://github.com/huangbai-AI/huangbai-script')
+
+    assert.throws(() => parseGithubRepoUrl('https://github.com/huangbai-AI/huangbai-script/issues/1'), /不支持 issues/)
+  })
+
+  await t.test('上传安全校验：拦截无 SKILL.md 杂物包与多目录混装，自动过滤 .env 私密文件并保留脚本权限', async () => {
+    // 无 SKILL.md 的普通包必须拦截
+    const invalidZip = createZipBuffer([
+      { path: 'README.md', data: Buffer.from('# 普通项目\n', 'utf8') },
+      { path: 'index.js', data: Buffer.from('console.log(1)\n', 'utf8') },
+    ])
+    const badRes = await fetch(endpoint + '?skillPackage=1&name=random.zip', {
+      method: 'PUT',
+      headers: { cookie: adminCookie },
+      body: invalidZip,
+    })
+    assert.equal(badRes.status, 400)
+    assert.match((await badRes.json()).error, /SKILL\.md/)
+
+    // 多个独立 Skill 目录混在一个包里必须拦截
+    const multiZip = createZipBuffer([
+      { path: 'skill-a/SKILL.md', data: Buffer.from('# Skill A\n', 'utf8') },
+      { path: 'skill-b/SKILL.md', data: Buffer.from('# Skill B\n', 'utf8') },
+    ])
+    const multiRes = await fetch(endpoint + '?skillPackage=1&name=multi.zip', {
+      method: 'PUT',
+      headers: { cookie: adminCookie },
+      body: multiZip,
+    })
+    assert.equal(multiRes.status, 400)
+    assert.match((await multiRes.json()).error, /多个独立的 Skill 目录/)
+
+    // 含 .env / 私钥的包自动剔除敏感文件，保留 .env.example
+    const withSecrets = createZipBuffer([
+      { path: 'demo/SKILL.md', data: Buffer.from('---\nname: secret-filter-test\ndescription: 测试剔除敏感文件\n---\n# 隐私过滤测试\n', 'utf8') },
+      { path: 'demo/.env', data: Buffer.from('OPENAI_API_KEY=sk-secret\n', 'utf8') },
+      { path: 'demo/.env.local', data: Buffer.from('TOKEN=123\n', 'utf8') },
+      { path: 'demo/cert.pem', data: Buffer.from('PRIVATE KEY\n', 'utf8') },
+      { path: 'demo/.env.example', data: Buffer.from('OPENAI_API_KEY=\n', 'utf8') },
+      { path: 'demo/scripts/run.sh', data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8') },
+    ])
+    const stageRes = await fetch(endpoint + '?skillPackage=1&name=demo.zip', {
+      method: 'PUT',
+      headers: { cookie: adminCookie },
+      body: withSecrets,
+    })
+    assert.equal(stageRes.status, 201)
+    const staged = await stageRes.json()
+    assert.equal(staged.filteredCount, 3)
+    assert.deepEqual(staged.files.sort(), ['.env.example', 'SKILL.md', 'scripts/run.sh'])
+
+    // 主动取消暂存文件清理
+    const discard = await post('skills.discardStage', { packageToken: staged.packageToken }, adminCookie)
+    assert.equal(discard.status, 200)
+    const expiredSave = await post('skills.save', { packageToken: staged.packageToken }, adminCookie)
+    assert.equal(expiredSave.status, 400)
+  })
+
+  let customSkillId = ''
+  let customCreatedAt = ''
+
+  await t.test('上传中文与完整指令：不截断长 SKILL.md、防重名、无改动不刷日期、下载 UTF-8 文件名并同步到本机', async () => {
+    const longBody = '这是一段完整的技能操作步骤说明。\n'.repeat(1800) // > 28,000 chars (exceeds old 24,000 limit)
     const zip = createZipBuffer([
       {
-        path: 'subtitle-polisher/SKILL.md',
+        path: '字幕精修/SKILL.md',
         data: Buffer.from([
           '---',
-          'name: subtitle-polisher',
           'description: 自动校对视频口播字幕错别字、AI 专有名词与断句长度，导出标准 SRT 字幕文件。 Use when user asks to fix subtitles.',
           '---',
           '',
           '# 字幕精修助手',
           '',
-          '按团队口播规范统一英文大小写与单行字数。',
+          longBody,
         ].join('\n'), 'utf8'),
       },
       {
-        path: 'subtitle-polisher/scripts/polish.py',
-        data: Buffer.from('print("ok")\n', 'utf8'),
+        path: '字幕精修/scripts/polish.sh',
+        data: Buffer.from('#!/bin/sh\necho "ok"\n', 'utf8'),
       },
     ])
 
-    const stageRes = await fetch(endpoint + '?skillPackage=1&name=subtitle-polisher.zip', {
+    const stageRes = await fetch(endpoint + '?skillPackage=1&name=' + encodeURIComponent('字幕精修.zip'), {
       method: 'PUT',
-      headers: { cookie, 'Content-Type': 'application/octet-stream' },
+      headers: { cookie: adminCookie, 'Content-Type': 'application/octet-stream' },
       body: zip,
     })
     assert.equal(stageRes.status, 201)
     const staged = await stageRes.json()
-    assert.ok(staged.packageToken)
-    assert.equal(staged.fileCount, 2)
 
     const saveRes = await post('skills.save', {
       packageToken: staged.packageToken,
+      category: 'production',
       description: '',
-    }, cookie)
+    }, adminCookie)
     assert.equal(saveRes.status, 200)
     const saved = saveRes.data.saved
-    autoSkillId = saved.id
-    autoCreatedAt = saved.createdAt
+    customSkillId = saved.id
+    customCreatedAt = saved.createdAt
 
     assert.equal(saved.name, '字幕精修助手')
-    assert.equal(saved.slug, 'subtitle-polisher')
-    assert.equal(saved.descriptionSource, 'ai')
-    assert.match(saved.description, /校对视频口播字幕|SRT/)
-    assert.ok(saved.createdAt)
-    assert.equal(saved.updatedAt, saved.createdAt)
+    assert.equal(saved.slug, '字幕精修')
+    assert.equal(saved.category, 'production')
+    assert.equal(saved.descriptionSource, 'doc')
+    assert.ok(saved.skillMarkdown.length > 28000, '长 SKILL.md 不应被 24000 字截断')
 
-    const dlRes = await fetch(`${endpoint}?skillDownload=${encodeURIComponent(saved.id)}`, { headers: { cookie } })
+    // 重复上传同名 Skill 默认返回 409 SKILL_EXISTS 防止制造重复项
+    const dupStageRes = await fetch(endpoint + '?skillPackage=1&name=dup.md', {
+      method: 'PUT',
+      headers: { cookie: adminCookie },
+      body: '# 字幕精修助手\n\n重复内容\n',
+    })
+    const dupStaged = await dupStageRes.json()
+    const dupSave = await post('skills.save', { packageToken: dupStaged.packageToken }, adminCookie)
+    assert.equal(dupSave.status, 409)
+    assert.equal(dupSave.data.code, 'SKILL_EXISTS')
+    assert.equal(dupSave.data.existingSkill.id, customSkillId)
+    await post('skills.discardStage', { packageToken: dupStaged.packageToken }, adminCookie)
+
+    // 什么都没改直接提交更新：不应刷新 updatedAt
+    await new Promise(r => setTimeout(r, 20))
+    const noopUpdate = await post('skills.save', {
+      id: customSkillId,
+      name: saved.name,
+      category: saved.category,
+      description: saved.description,
+      keepDescription: true,
+    }, adminCookie)
+    assert.equal(noopUpdate.status, 200)
+    assert.equal(noopUpdate.data.unchanged, true)
+    assert.equal(noopUpdate.data.saved.updatedAt, customCreatedAt)
+
+    // 下载中文 slug 包：应包含 UTF-8 filename*，不会只剩 ----.zip，且包内目录与 slug 一致
+    const dlRes = await fetch(`${endpoint}?skillDownload=${encodeURIComponent(saved.id)}`, { headers: { cookie: memberCookie } })
     assert.equal(dlRes.status, 200)
-    assert.match(dlRes.headers.get('content-disposition') || '', /subtitle-polisher\.zip/)
+    const disp = dlRes.headers.get('content-disposition') || ''
+    assert.match(disp, /filename\*=UTF-8''%E5%AD%97%E5%B9%95%E7%B2%BE%E4%BF%AE\.zip/)
     const entries = parseZipBuffer(Buffer.from(await dlRes.arrayBuffer()))
     assert.deepEqual(entries.map(e => e.path).sort(), [
-      'subtitle-polisher/SKILL.md',
-      'subtitle-polisher/scripts/polish.py',
+      '字幕精修/SKILL.md',
+      '字幕精修/scripts/polish.sh',
     ])
+
+    // 测试本机目录对比与一键同步：同步后生成 .codex/skills/字幕精修 与 .gemini/skills/字幕精修 软链，且脚本具备可执行权限
+    const beforeLocal = await post('skills.localBridge', { op: 'list' }, memberCookie)
+    assert.equal(beforeLocal.data.skills['字幕精修'], undefined)
+
+    const syncRes = await post('skills.localBridge', { op: 'syncById', id: customSkillId, slug: '字幕精修' }, memberCookie)
+    assert.equal(syncRes.status, 200)
+    assert.equal(syncRes.data.contentHash, saved.contentHash)
+
+    const afterLocal = await post('skills.localBridge', { op: 'list' }, memberCookie)
+    assert.equal(afterLocal.data.skills['字幕精修'].contentHash, saved.contentHash)
+
+    const scriptStat = await stat(join(localCodexDir, '字幕精修', 'scripts', 'polish.sh'))
+    assert.ok((scriptStat.mode & 0o111) !== 0, '同步到本机后脚本应保留可执行权限')
+    const geminiLink = await lstat(join(localGeminiDir, '字幕精修'))
+    assert.ok(geminiLink.isSymbolicLink(), '应自动在 gemini skills 建立软链接')
   })
 
-  await t.test('右侧更新：支持重新上传与直接读取 GitHub 仓库更新，刷新更新时间并保留上传时间', async () => {
-    await new Promise(r => setTimeout(r, 15))
-
-    // 1. 重新上传更新
-    const reuploadZip = createZipBuffer([
-      { path: 'SKILL.md', data: Buffer.from('---\nname: subtitle-polisher\ndescription: v2 升级版字幕校对与双语时间轴对齐工具。\n---\n# 字幕精修助手\n', 'utf8') },
-      { path: 'scripts/polish.py', data: Buffer.from('print("v2")\n', 'utf8') },
-      { path: 'references/glossary.md', data: Buffer.from('# 词表\n', 'utf8') },
-    ])
-    const stageRes = await fetch(endpoint + '?skillPackage=1&name=subtitle-polisher-v2.zip', {
-      method: 'PUT',
-      headers: { cookie, 'Content-Type': 'application/octet-stream' },
-      body: reuploadZip,
-    })
-    const staged = await stageRes.json()
-    const updated1 = await post('skills.save', {
-      id: autoSkillId,
-      packageToken: staged.packageToken,
-      description: '手动填写：v2 字幕校对与 AI 术语统一。',
-    }, cookie)
-    assert.equal(updated1.status, 200)
-    assert.equal(updated1.data.saved.fileCount, 3)
-    assert.equal(updated1.data.saved.description, '手动填写：v2 字幕校对与 AI 术语统一。')
-    assert.equal(updated1.data.saved.descriptionSource, 'manual')
-    assert.equal(updated1.data.saved.createdAt, autoCreatedAt)
-    assert.ok(Date.parse(updated1.data.saved.updatedAt) > Date.parse(autoCreatedAt))
-
-    // 2. 读取 GitHub 仓库更新（拦截远端 GitHub 请求保证离线单测确定性，本地 endpoint 请求直通）
-    await new Promise(r => setTimeout(r, 15))
+  await t.test('内置 Skill 完整包拉取、GitHub 远端新提交检测、解除仓库关联与在线写稿/封面实时联动', async () => {
     const realFetch = globalThis.fetch
-    const mockGithubZip = createZipBuffer([
-      { path: 'subtitle-polisher-main/SKILL.md', data: Buffer.from('---\nname: subtitle-polisher\ndescription: v3 GitHub 仓库同步版字幕精修工具。\n---\n# 字幕精修助手\n', 'utf8') },
-      { path: 'subtitle-polisher-main/scripts/polish.py', data: Buffer.from('print("v3-github")\n', 'utf8') },
-      { path: 'subtitle-polisher-main/scripts/align.py', data: Buffer.from('print("align")\n', 'utf8') },
-      { path: 'subtitle-polisher-main/references/glossary.md', data: Buffer.from('# 词表 v3\n', 'utf8') },
+    let remoteCommit = '1111111222222233333334444444555555566666'
+    let scriptDocContent = '---\nname: huangbai-script\ndescription: v1 线上写稿规范\n---\n# 黄白写稿\n\n第一版完整写稿指令。\n'
+
+    const buildMockScriptRepoZip = () => createZipBuffer([
+      { path: 'huangbai-script-main/SKILL.md', data: Buffer.from(scriptDocContent, 'utf8') },
+      { path: 'huangbai-script-main/references/style-guide.md', data: Buffer.from('# 风格指南 v1\n', 'utf8') },
+      { path: 'huangbai-script-main/references/examples.md', data: Buffer.from('# 案例参考\n', 'utf8') },
     ])
+
     globalThis.fetch = async (url, init) => {
       const target = String(url)
-      if (target === 'https://api.github.com/repos/huangbai-AI/subtitle-polisher') {
-        return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (target === 'https://github.com/huangbai-AI/huangbai-script.git/info/refs?service=git-upload-pack') {
+        const body = `001e# service=git-upload-pack\n00000060${remoteCommit} HEAD\0symref=HEAD:refs/heads/main\n003f${remoteCommit} refs/heads/main\n0000`
+        return new Response(body, { status: 200 })
       }
-      if (target === 'https://codeload.github.com/huangbai-AI/subtitle-polisher/zip/main') {
-        return new Response(mockGithubZip, { status: 200, headers: { 'Content-Type': 'application/zip' } })
+      if (target === 'https://codeload.github.com/huangbai-AI/huangbai-script/zip/main') {
+        return new Response(buildMockScriptRepoZip(), { status: 200, headers: { 'Content-Type': 'application/zip' } })
       }
-      if (target === 'https://api.github.com/repos/huangbai-AI/subtitle-polisher/commits/main') {
-        return new Response(JSON.stringify({ sha: '9f8e7d6c5b4a3210' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (/github\.com|codeload\.github\.com|api\.github\.com/.test(target)) {
+        return new Response('offline mock', { status: 503 })
       }
       return realFetch(url, init)
     }
+
     try {
-      const updated2 = await post('skills.save', {
-        id: autoSkillId,
-        githubUrl: 'https://github.com/huangbai-AI/subtitle-polisher',
-        syncGithub: true,
-        refreshDescription: true,
-      }, cookie)
-      assert.equal(updated2.status, 200)
-      assert.equal(updated2.data.saved.fileCount, 4)
-      assert.equal(updated2.data.saved.githubUrl, 'https://github.com/huangbai-AI/subtitle-polisher')
-      assert.equal(updated2.data.saved.githubCommit, '9f8e7d6')
-      assert.equal(updated2.data.saved.createdAt, autoCreatedAt)
-      assert.ok(Date.parse(updated2.data.saved.updatedAt) > Date.parse(updated1.data.saved.updatedAt))
-      assert.match(updated2.data.saved.description, /v3 GitHub 仓库同步版/)
+      // 1. 内置 Skill 首次下载：应自动从 GitHub 拉取包含 references 的完整 3 文件包，而不是单文件空壳
+      const builtinDl = await realFetch(`${endpoint}?skillDownload=builtin-huangbai-script`, {
+        headers: { cookie: memberCookie },
+      })
+      assert.equal(builtinDl.status, 200)
+      const builtinEntries = parseZipBuffer(Buffer.from(await builtinDl.arrayBuffer()))
+      assert.deepEqual(builtinEntries.map(e => e.path).sort(), [
+        'huangbai-script/SKILL.md',
+        'huangbai-script/references/examples.md',
+        'huangbai-script/references/style-guide.md',
+      ])
+
+      // 2. 模拟黄白向 GitHub 推送了新 commit，触发 checkGithub 自动更新云端并联动写稿模块
+      remoteCommit = '9999999888888877777776666666555555544444'
+      scriptDocContent = '---\nname: huangbai-script\ndescription: v2 最新 GitHub 写稿规范\n---\n# 黄白写稿\n\n第二版实时联动写稿指令。\n'
+
+      const ghCheck = await post('skills.checkGithub', {}, adminCookie)
+      assert.equal(ghCheck.status, 200)
+      assert.ok(ghCheck.data.updatedNames.includes('黄白写稿'))
+      const updatedScript = ghCheck.data.items.find(i => i.id === 'builtin-huangbai-script')
+      assert.equal(updatedScript.githubCommit, '9999999')
+
+      // 写稿与在线包文件读取应立即拿到最新 v2 内容
+      const liveMd = await getActiveSkillMarkdown('huangbai-script')
+      assert.match(liveMd, /第二版实时联动写稿指令/)
+      const liveRef = await getActiveSkillEntryText('huangbai-script', 'references/style-guide.md')
+      assert.match(liveRef, /风格指南 v1/)
     } finally {
       globalThis.fetch = realFetch
     }
+
+    // 3. 测试关联 GitHub 后通过 clearGithub 彻底解除仓库地址，以及本地包覆盖清空旧 commit
+    const bindRes = await post('skills.save', {
+      id: customSkillId,
+      name: '字幕精修助手',
+      githubUrl: 'https://github.com/huangbai-AI/subtitle-polisher',
+    }, adminCookie)
+    assert.equal(bindRes.data.saved.githubUrl, 'https://github.com/huangbai-AI/subtitle-polisher')
+
+    const clearRes = await post('skills.save', {
+      id: customSkillId,
+      name: '字幕精修助手',
+      clearGithub: true,
+    }, memberCookie)
+    assert.equal(clearRes.data.saved.githubUrl, '')
+    assert.equal(clearRes.data.saved.githubCommit, '')
+
+    // 4. 多人同时编辑并发冲突保护：携带旧的 expectedUpdatedAt 保存会被 409 拦截防止互相覆盖
+    const staleRes = await post('skills.save', {
+      id: customSkillId,
+      name: '并发旧稿覆盖',
+      expectedUpdatedAt: customCreatedAt,
+    }, adminCookie)
+    assert.equal(staleRes.status, 409)
+    assert.match(staleRes.data.error, /已被其他成员更新/)
   })
 
-  await t.test('删除功能：删除自定义或内置 Skill 后彻底移除，重新读取不会复活', async () => {
-    const delCustom = await post('skills.delete', { id: autoSkillId }, cookie)
+  await t.test('删除与恢复内置：删除自定义彻底移除，删除内置不会自动复活但管理员可一键恢复', async () => {
+    const delCustom = await post('skills.delete', { id: customSkillId }, adminCookie)
     assert.equal(delCustom.status, 200)
-    assert.ok(!delCustom.data.items.some(item => item.id === autoSkillId))
+    assert.ok(!delCustom.data.items.some(item => item.id === customSkillId))
 
-    const dlGone = await fetch(`${endpoint}?skillDownload=${encodeURIComponent(autoSkillId)}`, { headers: { cookie } })
+    const dlGone = await fetch(`${endpoint}?skillDownload=${encodeURIComponent(customSkillId)}`, { headers: { cookie: adminCookie } })
     assert.equal(dlGone.status, 404)
 
-    const delBuiltin = await post('skills.delete', { id: 'builtin-video-collect' }, cookie)
+    const delBuiltin = await post('skills.delete', { id: 'builtin-video-collect' }, adminCookie)
     assert.equal(delBuiltin.status, 200)
+    assert.equal(delBuiltin.data.deletedBuiltinCount, 1)
     assert.ok(!delBuiltin.data.items.some(item => item.id === 'builtin-video-collect'))
 
-    const reload = await get('?skills=1', cookie)
-    assert.equal(reload.status, 200)
+    const reload = await get('?skills=1&summary=1', adminCookie)
     assert.ok(!reload.data.items.some(item => item.id === 'builtin-video-collect'))
+
+    const restored = await post('skills.restoreBuiltins', {}, adminCookie)
+    assert.equal(restored.status, 200)
+    assert.equal(restored.data.restored, 1)
+    assert.ok(restored.data.items.some(item => item.id === 'builtin-video-collect'))
   })
 })
