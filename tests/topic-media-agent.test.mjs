@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -56,6 +57,7 @@ test('Step 4：选题参考视频异步落盘入桶、本地视频拖入补档�
 
   const { api } = await import('../server.mjs')
   const { closeDatabase } = await import('../db.mjs')
+  const { readJson, writeJson } = await import('../storage.mjs')
   const { cacheTopicVideoById } = await import('../topics.mjs')
 
   const server = createServer(api)
@@ -184,6 +186,21 @@ test('Step 4：选题参考视频异步落盘入桶、本地视频拖入补档�
     assert.equal(idxAll.total, 2)
     assert.ok(idxAll.items.every(item => item.hasCachedVideo === true))
 
+    const page = offset => fetch(`${origin}/api/topics/agent-index?limit=1&offset=${offset}`, {
+      headers: { Authorization: 'Bearer hb-agent-secret-key-2026' },
+    }).then(r => r.json())
+    const first = await page(0)
+    assert.equal(first.total, 2)
+    assert.equal(first.hasMore, true)
+    assert.equal(first.nextOffset, 1)
+    const second = await page(first.nextOffset)
+    assert.equal(second.nextOffset, null)
+    assert.equal(second.hasMore, false)
+    assert.deepEqual([...first.items, ...second.items], idxAll.items)
+    const beyond = await page(2)
+    assert.equal(beyond.total, 2)
+    assert.deepEqual(beyond.items, [])
+
     const idxFiltered = await fetch(`${origin}/api/topics/agent-index?libraryKind=topic&q=遮脸全身三视图`, {
       headers: { Authorization: 'Bearer hb-agent-secret-key-2026' },
     }).then(r => r.json())
@@ -239,5 +256,59 @@ test('Step 4：选题参考视频异步落盘入桶、本地视频拖入补档�
     const purgedRef = await post('topics.delete', { id: refTopicId, purge: true }, cookie)
     assert.equal(purgedRef.status, 200)
     assert.equal(mockTos.objects.has(`topic-media/thumbs/${refTopicId}.jpg`), false)
+  })
+
+  await t.test('项目关联卡片移入回收站后不能彻底删除', async () => {
+    assert.equal((await post('topics.delete', { id: formalTopicId }, cookie)).status, 200)
+    assert.equal((await post('topics.delete', { id: formalTopicId, purge: true }, cookie)).status, 409)
+    assert.ok(mockTos.objects.has(`topic-media/protected/${formalTopicId}.mp4`))
+    assert.equal((await post('topics.delete', { id: formalTopicId, restore: true }, cookie)).status, 200)
+  })
+
+  await t.test('合并后按实际引用保留原片，迁移失败后重试，成功后释放旧文件', async () => {
+    const { setTopicDeleted, cleanupTopicMedia, findTopicById, updateTopic } = await import('../topics.mjs')
+    const { putObject } = await import('../volc-tos.mjs')
+    const { data, etag } = await readJson('topics.json', undefined, true)
+    const url = 'https://example.com/merge'
+    const mediaKey = 'topic-media/videos/source.mp4'
+    const dest = 'topic-media/protected/merged.mp4'
+    data.items.push({ id: 'merged', title: '合并卡片', url }, {
+      id: 'source', url, mediaKey, deletedAt: new Date().toISOString(),
+    })
+    await writeJson('topics.json', data, etag)
+    await putObject(mediaKey, sampleVideo.bytes, 'video/mp4')
+    await setTopicDeleted({ id: 'source', restore: true })
+    await cleanupTopicMedia()
+    assert.equal((await findTopicById('merged')).mediaKey, mediaKey)
+    assert.ok(mockTos.objects.has(mediaKey))
+
+    const original = mockTos.objects.get(mediaKey)
+    mockTos.objects.delete(mediaKey)
+    await updateTopic({ id: 'merged', projectId: 'project' })
+    assert.equal((await findTopicById('merged')).mediaProtected, false)
+    assert.equal((await findTopicById('merged')).mediaKey, mediaKey)
+    mockTos.objects.set(mediaKey, original)
+    await cleanupTopicMedia()
+    assert.equal((await findTopicById('merged')).mediaKey, dest)
+    assert.ok(mockTos.objects.has(dest))
+    assert.ok(!mockTos.objects.has(mediaKey))
+  })
+
+  await t.test('手动补档过程中立项，上传完成时使用最新项目关联', async () => {
+    const { uploadTopicLocalVideo, updateTopic } = await import('../topics.mjs')
+    const { data, etag } = await readJson('topics.json', undefined, true)
+    data.items.push({ id: 'inflight', title: '上传中', url: 'https://example.com/inflight' })
+    await writeJson('topics.json', data, etag)
+    const request = Readable.from((async function * () {
+      yield sampleVideo.bytes.subarray(0, 32)
+      await updateTopic({ id: 'inflight', projectId: 'during-upload' })
+      yield sampleVideo.bytes.subarray(32)
+    })())
+    request.headers = { 'content-length': String(sampleVideo.bytes.length) }
+    const result = await uploadTopicLocalVideo(request, new URLSearchParams({ id: 'inflight' }), { id: 'test', name: '测试' })
+    assert.equal(result.topic.mediaKey, 'topic-media/protected/inflight.mp4')
+    assert.equal(result.topic.mediaProtected, true)
+    assert.ok(mockTos.objects.has(result.topic.mediaKey))
+    assert.ok(!mockTos.objects.has('topic-media/videos/inflight.mp4'))
   })
 })

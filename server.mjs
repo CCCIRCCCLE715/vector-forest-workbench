@@ -1523,6 +1523,18 @@ export async function runDatabaseBackup(date = new Date()) {
   })
 }
 
+async function scheduleBackup() {
+  let delay = 24 * 60 * 60 * 1000
+  try {
+    const backup = await runDatabaseBackup()
+    if (backup?.skipped) delay = 30 * 60 * 1000
+  } catch (error) {
+    delay = 30 * 60 * 1000
+    console.error('数据库备份失败，30 分钟后重试', error.message)
+  }
+  setTimeout(scheduleBackup, delay).unref()
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const dist = join(root, 'dist')
   createServer(async (request, response) => {
@@ -1560,9 +1572,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   }).listen(Number(process.env.PORT || 4173), process.env.HOST || '127.0.0.1', () => {
     console.log('项目工作台已启动')
     void runMediaCleanup()
-    void runDatabaseBackup().catch(err => console.error('数据库快照备份待重试', err?.message || err))
+    void scheduleBackup()
     void loadData().then(({ data }) => recoverPendingPlaybacks(data, persistPlaybackResult)).catch(() => {})
     setInterval(() => void runMediaCleanup(), 30 * 60 * 1000).unref()
-    setInterval(() => void runDatabaseBackup().catch(() => {}), 24 * 60 * 60 * 1000).unref()
+
   })
 }

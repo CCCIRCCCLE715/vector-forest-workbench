@@ -2,7 +2,7 @@ import './team-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { lstat, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -351,6 +351,27 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
     }, adminCookie)
     assert.equal(staleRes.status, 409)
     assert.match(staleRes.data.error, /已被其他成员更新/)
+  })
+
+  await t.test('连续更新同一技能，保留当前及前两个安装包', async () => {
+    for (let v = 1; v <= 4; v++) {
+      const body = createZipBuffer([{ path: '字幕精修/SKILL.md', data: Buffer.from('# 字幕精修助手\n版本' + v) }])
+      const staged = await fetch(endpoint + '?skillPackage=1&name=test.zip', {
+        method: 'PUT', headers: { cookie: adminCookie, 'Content-Type': 'application/octet-stream' }, body,
+      })
+      assert.equal(staged.status, 201)
+      const res = await post('skills.save', { id: customSkillId, packageToken: (await staged.json()).packageToken }, adminCookie)
+      assert.equal(res.status, 200)
+    }
+    const root = join(directory, 'skill-packages')
+    const folder = join(root, 'versions', customSkillId)
+    const names = (await readdir(folder)).sort()
+    assert.equal(names.length, 2)
+    const paths = [...names.map(name => join(folder, name)), join(root, customSkillId + '.zip')]
+    for (const [i, path] of paths.entries()) {
+      const entries = parseZipBuffer(await readFile(path))
+      assert.match(entries.find(file => file.path.endsWith('SKILL.md')).data.toString(), new RegExp('版本' + (i+2)))
+    }
   })
 
   await t.test('删除与恢复内置：删除自定义彻底移除，删除内置不会自动复活但管理员可一键恢复', async () => {

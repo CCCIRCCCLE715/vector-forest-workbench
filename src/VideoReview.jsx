@@ -377,7 +377,7 @@ export default function VideoReview({
   const [activeQuality, setActiveQuality] = useState(() => (ready ? preferred : 'original'))
   useEffect(() => {
     const desired = ready ? preferred : 'original'
-    if (desired !== activeQuality && (!playing || desired === preferred)) {
+    if (!playing && desired !== activeQuality) {
       setActiveQuality(desired)
     }
   }, [ready, preferred, playing, activeQuality])
@@ -712,7 +712,7 @@ export default function VideoReview({
     if (file) setLocalFailed(true)
     if (quality === 'original' && (file || ready)) {
       setPreferred('smooth')
-      setActiveQuality('smooth')
+      if (ready) setActiveQuality('smooth')
       return
     }
     if (processing) {

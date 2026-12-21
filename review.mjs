@@ -9,7 +9,7 @@ import { Readable, Transform } from 'node:stream'
 import { createHash, randomUUID } from 'node:crypto'
 import { BlobNotFoundError, del, get, head } from '@vercel/blob'
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client'
-import { cloud, deleteJson, directory, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, deleteJson, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { getMediaUsageSummary, removeMediaObjects, upsertMediaObject } from './db.mjs'
 import {
   abortMultipartUpload,
@@ -636,6 +636,8 @@ export async function beginVideo(data, input, actor) {
     }
 
     // 大视频（> 8MB）走 S3 V4 分片直传 + 24 小时云端断点续传
+    const fileDigest = typeof input.fileDigest === 'string' && /^[a-f0-9]{64}$/.test(input.fileDigest)
+      ? input.fileDigest : null
     let sessionEntry = null
     let uploadedParts = []
     const existingStore = (await loadActiveTosUploads(false)).data
@@ -644,6 +646,9 @@ export async function beginVideo(data, input, actor) {
       item.stageId === stage.id &&
       item.extension === video.extension &&
       item.size === video.size &&
+      item.partSize === partSize &&
+      (fileDigest ? item.fileDigest === fileDigest : !item.fileDigest && input.checkpoint?.id === item.id) &&
+      (!input.checkpoint?.uploadId || input.checkpoint.uploadId === item.uploadId) &&
       (input.checkpoint?.id ? item.id === input.checkpoint.id : item.name === video.name)
     )
     for (const candidate of candidates) {
@@ -668,6 +673,7 @@ export async function beginVideo(data, input, actor) {
         name: video.name,
         extension: video.extension,
         size: video.size,
+        fileDigest,
         partSize,
         createdAt: new Date().toISOString(),
       }
@@ -696,6 +702,7 @@ export async function beginVideo(data, input, actor) {
       driver: 'volc-tos',
       uploadMode: 'multipart',
       uploadId: sessionEntry.uploadId,
+      fileDigest,
       partSize,
       totalParts,
       uploadedParts,

@@ -584,6 +584,7 @@ async function downloadViaYtDlpToFile(pageUrl, workDir) {
 export async function normalizeAndStoreTopicVideoFile(id, inputFilePath, {
   isProtected = false,
   needThumb = false,
+  commit,
 } = {}) {
   const env = mediaPathEnv()
   const workDir = join(tmpdir(), `vf-topic-mux-${id}-${randomUUID()}`)
@@ -662,29 +663,32 @@ export async function normalizeAndStoreTopicVideoFile(id, inputFilePath, {
     }
 
     const finalInfo = await stat(uploadSourcePath)
-    const targetVideoKey = topicVideoKey(id, isProtected)
-    await uploadFileToObject(targetVideoKey, uploadSourcePath, 'video/mp4')
-    upsertMediaObject({
-      objectKey: targetVideoKey,
-      category: 'topic-video',
-      ownerId: id,
-      sizeBytes: finalInfo.size,
-    })
+    const save = async protectedNow => {
+      const targetVideoKey = topicVideoKey(id, protectedNow)
+      await uploadFileToObject(targetVideoKey, uploadSourcePath, 'video/mp4')
+      upsertMediaObject({
+        objectKey: targetVideoKey,
+        category: 'topic-video',
+        ownerId: id,
+        sizeBytes: finalInfo.size,
+      })
 
-    let savedThumbKey = ''
-    if (needThumb) {
-      const thumbBytes = await readFile(outThumb).catch(() => null)
-      if (thumbBytes && thumbBytes.length > 512) {
-        savedThumbKey = await saveFavoriteCover(id, thumbBytes)
+      let savedThumbKey = ''
+      if (needThumb) {
+        const thumbBytes = await readFile(outThumb).catch(() => null)
+        if (thumbBytes && thumbBytes.length > 512) {
+          savedThumbKey = await saveFavoriteCover(id, thumbBytes)
+        }
+      }
+
+      return {
+        mediaKey: targetVideoKey,
+        sizeBytes: finalInfo.size,
+        ...(duration ? { duration } : {}),
+        ...(savedThumbKey ? { thumbKey: savedThumbKey, hasThumb: true } : {}),
       }
     }
-
-    return {
-      mediaKey: targetVideoKey,
-      sizeBytes: finalInfo.size,
-      ...(duration ? { duration } : {}),
-      ...(savedThumbKey ? { thumbKey: savedThumbKey, hasThumb: true } : {}),
-    }
+    return await (commit ? commit(save) : save(isProtected))
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => {})
   }
@@ -695,6 +699,7 @@ export async function cacheRemoteTopicVideo(id, {
   videoUrl = '',
   isProtected = false,
   needThumb = false,
+  commit,
 } = {}) {
   if (cloud || !id) return null
   const workDir = join(tmpdir(), `vf-topic-dl-${id}-${randomUUID()}`)
@@ -710,7 +715,7 @@ export async function cacheRemoteTopicVideo(id, {
       downloadedPath = await downloadViaYtDlpToFile(pageUrl, workDir).catch(() => '')
     }
     if (!downloadedPath) return null
-    return await normalizeAndStoreTopicVideoFile(id, downloadedPath, { isProtected, needThumb })
+    return await normalizeAndStoreTopicVideoFile(id, downloadedPath, { isProtected, needThumb, commit })
   } catch {
     return null
   } finally {
@@ -721,35 +726,38 @@ export async function cacheRemoteTopicVideo(id, {
 export async function promoteTopicVideoProtection(id, currentMediaKey = '') {
   if (cloud || !id) return ''
   const protectedKey = topicVideoKey(id, true)
-  const candidates = [currentMediaKey, topicVideoKey(id, false)].filter(k => k && k !== protectedKey)
-  if (await headObject(protectedKey).catch(() => null)) return protectedKey
-  for (const srcKey of candidates) {
-    const meta = await headObject(srcKey).catch(() => null)
-    if (meta) {
-      await copyObject(srcKey, protectedKey, { deleteSource: true })
-      removeMediaObjects([srcKey], { hardDelete: true })
-      upsertMediaObject({
-        objectKey: protectedKey,
-        category: 'topic-video',
-        ownerId: id,
-        sizeBytes: meta.size || 0,
-      })
-      return protectedKey
-    }
-  }
-  return ''
+  const source = currentMediaKey || topicVideoKey(id)
+  if (source === protectedKey) return protectedKey
+  const meta = await headObject(source)
+  if (!meta) return (await headObject(protectedKey)) ? protectedKey : ''
+  // 以卡片当前引用为准，旧保护副本可能早于最近一次补档。提交新引用后才能清理源文件。
+  await copyObject(source, protectedKey)
+  const copied = await headObject(protectedKey)
+  if (!copied || copied.size !== meta.size) throw new Error('选题视频保护副本校验失败')
+  upsertMediaObject({
+    objectKey: protectedKey,
+    category: 'topic-video',
+    ownerId: id,
+    sizeBytes: meta.size,
+  })
+  return protectedKey
 }
 
-export async function removeTopicMediaArtifacts(id, { keepThumb = false, mediaKey = '' } = {}) {
+export async function removeTopicVideoKeys(keys) {
+  if (cloud || !keys.length) return
+  await deleteObjects(keys)
+  removeMediaObjects(keys)
+}
+
+export async function removeTopicMediaArtifacts(id, { keepThumb = false, mediaKey = '', retainedKeys = new Set() } = {}) {
   if (cloud || !id) return
   const videoKeys = [...new Set([mediaKey, topicVideoKey(id, false), topicVideoKey(id, true)].filter(Boolean))]
-  await deleteObjects(videoKeys).catch(() => {})
-  removeMediaObjects(videoKeys)
+  await removeTopicVideoKeys(videoKeys.filter(key => !retainedKeys.has(key)))
 
   if (!keepThumb) {
     const tosThumbKey = topicThumbObjectKey(id)
     if (isTosEnabled()) {
-      await deleteObjects([tosThumbKey]).catch(() => {})
+      await deleteObjects([tosThumbKey])
     }
     await unlink(thumbFile(id)).catch(() => {})
     removeMediaObjects([tosThumbKey, `topic-thumbs/${id}.jpg`])
@@ -886,8 +894,7 @@ export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = 
       if (m && !keepVideos.has(m[1])) toDelete.push(obj.key)
     }
     if (toDelete.length) {
-      await deleteObjects(toDelete).catch(() => {})
-      removeMediaObjects(toDelete)
+      await removeTopicVideoKeys(toDelete)
       removed += toDelete.length
     }
   }

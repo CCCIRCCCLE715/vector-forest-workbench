@@ -1,7 +1,7 @@
 import { createSHA256 } from 'hash-wasm'
 
 function readBlock(chunk, signal) {
-  if (!signal) return chunk.arrayBuffer()
+  if (!signal || typeof FileReader === 'undefined') return chunk.arrayBuffer()
   return new Promise((resolve,reject) => {
     const reader = new FileReader()
     const abort = () => reader.abort()
@@ -18,18 +18,22 @@ function readBlock(chunk, signal) {
 }
 
 // The team desktop app also runs over HTTP, where crypto.subtle isn't available.
-export async function findMatchingUpload(file, candidates, signal, onCheck) {
+export async function videoDigest(file, signal, onCheck, start = 0, end = file.size) {
   const hash = await createSHA256()
   const block = 8 * 1024 * 1024
+  for (let pos = start; pos < end; pos += block) {
+    if (signal?.aborted) throw signal.reason
+    const chunk = file.slice(pos, Math.min(pos + block, end))
+    hash.update(new Uint8Array(await readBlock(chunk, signal)))
+    onCheck?.(Math.round((pos + chunk.size) * 100 / end))
+  }
+  return hash.digest('hex')
+}
+
+export async function findMatchingUpload(file, candidates, signal, onCheck) {
   for (const candidate of candidates) {
-    hash.init()
-    for (let start = candidate.start || 0; start < candidate.offset; start += block) {
-      if (signal?.aborted) throw signal.reason
-      const chunk = file.slice(start, Math.min(start + block, candidate.offset))
-      hash.update(new Uint8Array(await readBlock(chunk,signal)))
-      onCheck?.(Math.round((start + chunk.size) * 100 / candidate.offset))
-    }
-    if (hash.digest('hex') === candidate.digest) return candidate
+    const digest = await videoDigest(file, signal, onCheck, candidate.start, candidate.offset)
+    if (digest === candidate.digest) return candidate
   }
 }
 

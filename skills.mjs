@@ -1057,6 +1057,29 @@ function assertBinaryStorageSupported() {
   }
 }
 
+// 当前安装包单独存放，历史目录保留前两个不同版本。
+async function preservePreviousPackage(id, next) {
+  const previous = await readFile(join(packagesDir(), id + '.zip')).catch(err => {
+    if (err.code !== 'ENOENT') throw err
+    return null
+  })
+  if (!previous || previous.equals(next)) return
+  const folder = join(packagesDir(), 'versions', id)
+  await mkdir(folder, { recursive: true, mode: 0o700 })
+  const hash = createHash('sha256').update(previous).digest('hex')
+  const files = (await readdir(folder)).filter(name => /^\d{13}-[a-f0-9]{64}\.zip$/.test(name)).sort().reverse()
+  const stamp = Math.max(Date.now(), Number(files[0]?.slice(0, 13) || 0) + 1)
+  const path = join(folder, stamp + '-' + hash + '.zip')
+  await writeFile(path + '.tmp', previous, { mode: 0o600 })
+  await rename(path + '.tmp', path)
+  const nextHash = createHash('sha256').update(next).digest('hex')
+  let kept = false
+  for (const name of files) {
+    if (!kept && !name.includes(hash) && !name.includes(nextHash)) kept = true
+    else await unlink(join(folder, name))
+  }
+}
+
 async function writePackageAtomic(id, zipBuffer) {
   assertBinaryStorageSupported()
   if (cloud) {
@@ -1068,6 +1091,7 @@ async function writePackageAtomic(id, zipBuffer) {
   const finalPath = join(packagesDir(), `${id}.zip`)
   await writeFile(tmpPath, zipBuffer, { mode: 0o600 })
   try {
+    await preservePreviousPackage(id, zipBuffer)
     await rename(tmpPath, finalPath)
   } catch (err) {
     await unlink(tmpPath).catch(() => {})

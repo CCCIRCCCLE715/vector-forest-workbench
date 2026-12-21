@@ -89,6 +89,11 @@ function findTrackedCoverKeys(id) {
   }
 }
 
+async function hasLocalCover(id) {
+  try { return (await stat(join(getDataDirectory(), imagePath(id)))).isFile() }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error }
+}
+
 async function resolveTosCoverObjectKey(id) {
   const tracked = findTrackedCoverKeys(id)
   for (const entry of tracked) {
@@ -153,8 +158,9 @@ async function removeCoverImageUrl(url) {
     if (isTosEnabled()) {
       const keysToDelete = [...new Set([...trackedKeys, draftCoverKey(id), legacyPath])]
       await deleteObjects(keysToDelete)
-      removeMediaObjects(keysToDelete)
-      return true
+    } else if (trackedKeys.length && !await hasLocalCover(id)) {
+      // 云端配置临时缺失时，不能把本地不存在当作已删除。
+      return false
     }
     const dataDir = getDataDirectory()
     await unlink(join(dataDir, legacyPath)).catch(err => {
@@ -259,7 +265,7 @@ async function readPublishedCoverImage(url, notFoundLabel = '找不到封面原�
     const bytes = Buffer.from(await new Response(result.stream).arrayBuffer())
     return { bytes, type: mime[extension] || 'image/png' }
   }
-  if (isTosEnabled()) {
+  if (isTosEnabled() && !await hasLocalCover(id)) {
     const found = await resolveTosCoverObjectKey(id)
     if (!found) fail(notFoundLabel, 404)
     const bytes = await getObjectBuffer(found.key)
@@ -388,30 +394,35 @@ export async function verifyProjectCoverArtifact(projectId, coverImageUrl) {
   return true
 }
 
+async function moveCoverImage(id, destKey) {
+  const tracked = findTrackedCoverKeys(id)
+  let size = tracked[0]?.sizeBytes || 0
+  if (isTosEnabled()) {
+    const found = await resolveTosCoverObjectKey(id)
+    if (!found) {
+      if (!await hasLocalCover(id)) fail('未找到封面文件，请检查存储连接后重试', 404)
+      const bytes = await readFile(join(getDataDirectory(), imagePath(id)))
+      await putObject(destKey, bytes, mime[id.split('.').at(-1)])
+      size = bytes.length
+    } else {
+      size = found.meta.size
+      if (found.key !== destKey) await copyObject(found.key, destKey, { deleteSource: true })
+    }
+  } else if (tracked.length && !await hasLocalCover(id)) {
+    fail('云存储未连接，暂时无法移动此封面', 503)
+  }
+  removeMediaObjects(tracked.map(row => row.key).filter(key => key !== destKey), { hardDelete: true })
+  return size
+}
+
 async function promoteRecordImagesToFinal(item, projectId = '', docKey = '') {
   if (cloud) return
   const urls = [...new Set([...collectRecordUrls(item), item.faceImageUrl].filter(Boolean))]
-  const tosActive = isTosEnabled()
   for (const url of urls) {
     const imgId = imageIdFromUrl(url)
     if (!imgId) continue
     const destKey = finalCoverKey(imgId, projectId || item.projectId, docKey || item.docKey)
-    let sizeBytes = 0
-    if (tosActive) {
-      const found = await resolveTosCoverObjectKey(imgId)
-      if (found) {
-        sizeBytes = found.meta?.size || 0
-        if (found.key !== destKey) {
-          await copyObject(found.key, destKey, { deleteSource: true })
-          removeMediaObjects([found.key], { hardDelete: true })
-        }
-      }
-    } else {
-      const tracked = findTrackedCoverKeys(imgId)
-      sizeBytes = tracked[0]?.sizeBytes || 0
-      const oldKeys = tracked.map(t => t.key).filter(k => k !== destKey)
-      if (oldKeys.length) removeMediaObjects(oldKeys, { hardDelete: true })
-    }
+    const sizeBytes = await moveCoverImage(imgId, destKey)
     upsertMediaObject({
       objectKey: destKey,
       category: 'cover-final',
@@ -425,27 +436,11 @@ async function promoteRecordImagesToFinal(item, projectId = '', docKey = '') {
 async function demoteRecordImagesToDraft(item, expiresAt, protectedUrls = new Set()) {
   if (cloud) return
   const urls = [...new Set([...collectRecordUrls(item), item.faceImageUrl].filter(u => u && !protectedUrls.has(u)))]
-  const tosActive = isTosEnabled()
   for (const url of urls) {
     const imgId = imageIdFromUrl(url)
     if (!imgId) continue
     const destKey = draftCoverKey(imgId)
-    let sizeBytes = 0
-    if (tosActive) {
-      const found = await resolveTosCoverObjectKey(imgId)
-      if (found) {
-        sizeBytes = found.meta?.size || 0
-        if (found.key !== destKey) {
-          await copyObject(found.key, destKey, { deleteSource: true })
-          removeMediaObjects([found.key], { hardDelete: true })
-        }
-      }
-    } else {
-      const tracked = findTrackedCoverKeys(imgId)
-      sizeBytes = tracked[0]?.sizeBytes || 0
-      const oldKeys = tracked.map(t => t.key).filter(k => k !== destKey)
-      if (oldKeys.length) removeMediaObjects(oldKeys, { hardDelete: true })
-    }
+    const sizeBytes = await moveCoverImage(imgId, destKey)
     upsertMediaObject({
       objectKey: destKey,
       category: 'cover-draft',
@@ -1609,7 +1604,7 @@ export async function sendCoverImage(response, id, method) {
     if (!result?.stream) fail('找不到封面图片', 404)
     stream = Readable.fromWeb(result.stream)
     size = result.blob.size
-  } else if (isTosEnabled()) {
+  } else if (isTosEnabled() && !await hasLocalCover(id)) {
     const found = await resolveTosCoverObjectKey(id)
     if (!found) fail('找不到封面图片', 404)
     size = found.meta.size

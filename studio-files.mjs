@@ -189,17 +189,17 @@ async function removeStudioFileArtifacts(id, meta = null) {
     studioPreviewKey(id, true),
     studioPreviewKey(id, false),
   ]
-  const tasks = [
+  if (meta?.storageDriver === 'volc-tos' && !isTosEnabled()) {
+    throw new Error('云存储未连接，保留附件记录等待重试')
+  }
+  if (isTosEnabled()) await deleteObjects(tosKeys)
+  await Promise.all([
     rm(join(folder, id), { force: true }),
-    rm(join(folder, id + '.json'), { force: true }),
-    deleteJson('studio-files/' + id + '.json').catch(() => {}),
     rm(join(previews, id + '.jpg'), { force: true }),
     rm(join(previews, id + '.mp4'), { force: true }),
-  ]
-  if (isTosEnabled() || meta?.storageDriver === 'volc-tos') {
-    tasks.push(deleteObjects(tosKeys).catch(() => {}))
-  }
-  await Promise.all(tasks)
+  ])
+  await rm(join(folder, id + '.json'), { force: true })
+  await deleteJson('studio-files/' + id + '.json')
   removeMediaObjects([...tosKeys, `studio-files/${id}`])
 }
 
@@ -242,6 +242,16 @@ export async function cleanupExpiredStudioFiles(data, now = Date.now()) {
   const rawGraceMs = Math.min(3600 * 1000, orphanMs)
   const jsonIds = new Set()
   let cleanedCount = 0
+  let failedCount = 0
+  async function cleanOne(id, meta) {
+    try {
+      await removeStudioFileArtifacts(id, meta)
+      cleanedCount++
+    } catch (err) {
+      failedCount++
+      console.error('附件清理失败，下轮重试', id, err.message)
+    }
+  }
 
   for (const name of metaFileNames) {
     if (!name.endsWith('.json')) continue
@@ -258,8 +268,7 @@ export async function cleanupExpiredStudioFiles(data, now = Date.now()) {
     const detachedTime = Date.parse(meta.detachedAt || '') || deletedTime || 0
     if (detachedTime > 0) {
       if (now - detachedTime >= retentionMs) {
-        await removeStudioFileArtifacts(id, meta)
-        cleanedCount++
+        await cleanOne(id, meta)
       }
       continue
     }
@@ -275,8 +284,7 @@ export async function cleanupExpiredStudioFiles(data, now = Date.now()) {
       uploadedTime = st?.mtimeMs || now
     }
     if (now - uploadedTime >= orphanMs) {
-      await removeStudioFileArtifacts(id, meta)
-      cleanedCount++
+      await cleanOne(id, meta)
     }
   }
 
@@ -285,8 +293,7 @@ export async function cleanupExpiredStudioFiles(data, now = Date.now()) {
     if (!/^[a-f0-9-]{36}$/.test(name) || activeIds.has(name) || jsonIds.has(name)) continue
     const st = await stat(join(folder, name)).catch(() => null)
     if (st && now - st.mtimeMs >= rawGraceMs) {
-      await removeStudioFileArtifacts(name)
-      cleanedCount++
+      await cleanOne(name)
     }
   }
 
@@ -301,7 +308,7 @@ export async function cleanupExpiredStudioFiles(data, now = Date.now()) {
     }
   }
 
-  return { cleanedCount }
+  return { cleanedCount, failedCount }
 }
 
 const preparing = new Map()

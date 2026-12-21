@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs'
-import { mkdir, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
+import { backupSkillPackages } from './skill-backup.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const instances = new Map()
@@ -18,6 +19,11 @@ const skipMigrationDirs = new Set([
   'review-uploads',
   'review-videos',
   'skill-packages',
+  'skill-staging',
+  'local-codex-skills',
+  'local-gemini-skills',
+  'tmp',
+  'temp',
   'skills',
   'studio-previews',
   'studio-temp',
@@ -195,7 +201,7 @@ function collectLegacyJsonFiles(baseDir, currentDir = baseDir, depth = 0, list =
     if (entry.isDirectory()) {
       if (skipMigrationDirs.has(entry.name)) continue
       collectLegacyJsonFiles(baseDir, fullPath, depth + 1, list)
-    } else if (entry.isFile() && entry.name.endsWith('.json')) {
+    } else if (entry.isFile() && entry.name.endsWith('.json') && !/^(?:\.|.*\.(?:tmp|temp)\.)/.test(entry.name)) {
       const relKey = relative(baseDir, fullPath).split('\\').join('/')
       list.push({ key: relKey, fullPath })
     }
@@ -520,11 +526,13 @@ export function queryTopicsIndex({
   q = '',
   hasCachedVideo,
   limit = 5000,
+  offset = 0,
+  paginate = false,
   includeDeleted = false,
   customDir,
 } = {}) {
   const dataDir = resolveDataDirectory(customDir)
-  if (!hasDatabaseOrLegacyJson(dataDir)) return []
+  if (!hasDatabaseOrLegacyJson(dataDir)) return paginate ? { rows: [], total: 0 } : []
   const db = getDb(dataDir)
   const clauses = []
   const params = []
@@ -565,7 +573,8 @@ export function queryTopicsIndex({
     }
   }
 
-  const safeLimit = Math.max(1, Math.min(Number(limit) || 5000, 20000))
+  const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit)) || 5000, 20000))
+  const safeOffset = Number.isSafeInteger(Number(offset)) ? Math.max(0, Number(offset)) : 0
   const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
   const rows = db.prepare(`
     SELECT
@@ -577,10 +586,10 @@ export function queryTopicsIndex({
     FROM topics_index
     ${whereSql}
     ORDER BY collected_on DESC, published_at DESC, rowid ASC
-    LIMIT ?
-  `).all(...params, safeLimit)
+    LIMIT ? OFFSET ?
+  `).all(...params, safeLimit, safeOffset)
 
-  return rows.map(row => {
+  const items = rows.map(row => {
     let tags = []
     let linkedProjectIds = []
     try { tags = JSON.parse(row.tags_json || '[]') } catch {}
@@ -613,6 +622,9 @@ export function queryTopicsIndex({
       updatedAt: row.updated_at,
     }
   })
+  if (!paginate) return items
+  const { total } = db.prepare(`SELECT COUNT(*) AS total FROM topics_index ${whereSql}`).get(...params)
+  return { rows: items, total }
 }
 
 export function upsertMediaObject({
@@ -732,19 +744,34 @@ export async function createDatabaseBackupSnapshot({
   storageAdapter = null,
   customDir,
 } = {}) {
-  const { db, dataDir } = getDbInstance(customDir)
+  const dataDir = resolveDataDirectory(customDir)
+  const skipped = { skipped: true, reason: 'empty-database' }
+  if (!hasDatabaseOrLegacyJson(dataDir)) return skipped
+  const db = getDb(dataDir)
+  if (!db.prepare('SELECT 1 FROM kv_documents LIMIT 1').get()) return skipped
+  if (!Number.isSafeInteger(keepCount) || keepCount < 1) throw new Error('备份保留数量必须是正整数')
   const day = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : shanghaiDayString(date)
   const objectKey = `backups/db/workbench-${day}.sqlite.gz`
-  const tempSqlite = join(tmpdir(), `workbench-backup-${day}-${randomUUID()}.sqlite`)
+  const tempDir = await mkdtemp(join(tmpdir(), 'workbench-backup-'))
+  const tempSqlite = join(tempDir, 'snapshot.sqlite')
 
   try {
     db.prepare('VACUUM INTO ?').run(tempSqlite)
+    const snapshot = new DatabaseSync(tempSqlite, { readOnly: true })
+    try {
+      if (!snapshot.prepare('SELECT 1 FROM kv_documents LIMIT 1').get()) return skipped
+    } finally {
+      snapshot.close()
+    }
     const rawBuffer = readFileSync(tempSqlite)
     const compressed = gzipSync(rawBuffer, { level: 6 })
 
     let removedKeys = []
+    let skillBackup = { keys: [], removedKeys: [] }
     if (storageAdapter?.isEnabled?.()) {
+      skillBackup = await backupSkillPackages(dataDir, storageAdapter)
       await storageAdapter.putObject(objectKey, compressed, 'application/gzip')
+      if (skillBackup.removedKeys.length) await storageAdapter.deleteObjects(skillBackup.removedKeys)
       const existing = await storageAdapter.listObjects('backups/db/workbench-')
       const sorted = existing
         .map(entry => (typeof entry === 'string' ? entry : entry.key))
@@ -758,7 +785,13 @@ export async function createDatabaseBackupSnapshot({
       const localBackupDir = join(dataDir, 'backups', 'db')
       await mkdir(localBackupDir, { recursive: true, mode: 0o700 })
       const targetFile = join(dataDir, objectKey)
-      await writeFile(targetFile, compressed, { mode: 0o600 })
+      const staging = `${targetFile}.${randomUUID()}.tmp`
+      try {
+        await writeFile(staging, compressed, { mode: 0o600 })
+        await rename(staging, targetFile)
+      } finally {
+        await rm(staging, { force: true })
+      }
       const names = (await readdir(localBackupDir).catch(() => []))
         .filter(n => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(n))
         .sort()
@@ -784,8 +817,9 @@ export async function createDatabaseBackupSnapshot({
       sizeBytes: compressed.length,
       rawBytes: rawBuffer.length,
       removedKeys,
+      skillBackup,
     }
   } finally {
-    await rm(tempSqlite, { force: true }).catch(() => {})
+    await rm(tempDir, { recursive: true, force: true })
   }
 }

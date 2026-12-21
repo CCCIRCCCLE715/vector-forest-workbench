@@ -51,7 +51,7 @@ function createTinyPng(width, height) {
   ]).toString('base64')
 }
 
-test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过审 3 天删桶留批注、立项附件 7 天清理、封面草稿/定稿分目录入桶', async t => {
+test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过审 3 天清理视频及批注、立项附件 7 天清理、封面草稿/定稿分目录入桶', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'workbench-tiered-step3-'))
   const sampleDir = await mkdtemp(join(tmpdir(), 'workbench-sample-mp4-'))
   const mockTos = await createMockTosServer()
@@ -145,7 +145,7 @@ test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过�
   const project = ws.projects[0]
   const fineStage = ws.stages.find(s => s.projectId === project.id && s.kind === '视频初稿')
 
-  await t.test('1. 审片视频预签名直传 TOS + 内网免流量压流畅版且本地 0 残留 + 302 签名直链 Range 秒播 + 过审 3 天只删桶内视频保留 SQLite 批注', async () => {
+  await t.test('1. 审片视频预签名直传 TOS + 内网免流量压流畅版且本地 0 残留 + 302 签名直链 Range 秒播 + 过审 3 天清理视频及 SQLite 批注', async () => {
     const sample = await buildSampleMp4(sampleDir)
     const begin = await post('video.begin', {
       stageId: fineStage.id,
@@ -222,7 +222,13 @@ test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过�
     }, cookieB)
     assert.equal(dec.status, 200)
 
-    // 推进满 3 天清理期限：只删桶内 raw 与 smooth 视频，数据库内文字批注与审核结论永久可查
+    // 推进满 3 天清理期限：删除原片、流畅版与批注，保留审核结论
+    const internal = process.env.VOLC_TOS_INTERNAL_ENDPOINT
+    try {
+      process.env.VOLC_TOS_INTERNAL_ENDPOINT = 'http://127.0.0.1:1'
+      assert.equal((await runMediaCleanup(Date.now() + 5000)).reviewCleaned, 0)
+      assert.equal((await get(`?comments=1&stage=${fineStage.id}&video=${videoRec.id}`, cookieA)).data.items.length, 1)
+    } finally { process.env.VOLC_TOS_INTERNAL_ENDPOINT = internal }
     const cleanupRes = await runMediaCleanup(Date.now() + 5000)
     assert.equal(cleanupRes.reviewCleaned, 1)
     assert.equal(mockTos.objects.has(`review-videos/raw/${fineStage.id}/${videoRec.id}.mp4`), false)
@@ -230,8 +236,7 @@ test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过�
 
     const notesAfterCleanup = await get(`?comments=1&stage=${fineStage.id}&video=${videoRec.id}`, cookieA)
     assert.equal(notesAfterCleanup.status, 200)
-    assert.equal(notesAfterCleanup.data.items.length, 1)
-    assert.equal(notesAfterCleanup.data.items[0].text, '片头花字再放大一点')
+    assert.equal(notesAfterCleanup.data.items.length, 0)
 
     const wsAfterCleanup = (await get('', cookieA)).data
     const stAfter = wsAfterCleanup.stages.find(s => s.id === fineStage.id)
@@ -313,6 +318,12 @@ test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过�
     assert.match(dlKeep.headers.get('location'), /studio-temp/)
 
     // 推进超过 7 天清理期限：移除的 dropFile 从桶内删除，在用的 keepFile 永久保留
+    const internal = process.env.VOLC_TOS_INTERNAL_ENDPOINT
+    try {
+      process.env.VOLC_TOS_INTERNAL_ENDPOINT = 'http://127.0.0.1:1'
+      assert.equal((await runMediaCleanup(Date.now() + 5000)).studioCleaned, 0)
+      assert.ok(mockTos.objects.has(`studio-temp/${dropFile.id}`))
+    } finally { process.env.VOLC_TOS_INTERNAL_ENDPOINT = internal }
     const cleaned = await runMediaCleanup(Date.now() + 5000)
     assert.equal(cleaned.studioCleaned, 1)
     assert.equal(mockTos.objects.has(`studio-temp/${dropFile.id}`), false)
@@ -371,6 +382,11 @@ test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过�
     assert.ok(mockTos.objects.has(`covers/final/${project.id}/${h16Id}`))
     assert.ok(mockTos.objects.has(`covers/final/${project.id}/${h43Id}`))
 
+    const bucket = process.env.VOLC_TOS_BUCKET
+    try {
+      delete process.env.VOLC_TOS_BUCKET
+      assert.equal((await runMediaCleanup(Date.now() + 5000)).coverCleaned, 0)
+    } finally { process.env.VOLC_TOS_BUCKET = bucket }
     // 推进超过 2 天：落选的 draft1 自动从 covers/drafts/ 删除，定稿三画幅永久保留且仍可正常读取
     const cleaned = await runMediaCleanup(Date.now() + 5000)
     assert.equal(cleaned.coverCleaned, 1)
@@ -382,5 +398,25 @@ test('Step 3：审片视频直传 + 内网免流量转码删临时文件 + 过�
     const imgFetch = await fetch(`${origin}${finalItem.imageUrl}`, { headers: { Cookie: cookieA } })
     assert.equal(imgFetch.status, 200)
     assert.equal(imgFetch.headers.get('content-type'), 'image/png')
+  })
+  await t.test('启用云桶后，旧本地草稿仍可读，定稿后入桶', async () => {
+    const bucket = process.env.VOLC_TOS_BUCKET
+    let draft
+    try {
+      delete process.env.VOLC_TOS_BUCKET
+      const res = await fetch(`${endpoint}?cover=layout`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+        body: JSON.stringify({ projectId: project.id, ratio: '3:4', image: createTinyPng(600,800), coverTitle:'旧稿', finalize:false }),
+      })
+      assert.equal(res.status, 200)
+      draft = (await res.json()).item
+    } finally { process.env.VOLC_TOS_BUCKET = bucket }
+    const res = await fetch(origin + draft.imageUrl, { headers: { Cookie: cookieA } })
+    assert.equal(res.status, 200)
+    assert.ok((await res.arrayBuffer()).byteLength)
+    const final = await post('cover.finalize', { id: draft.id, projectId: project.id, docKey: 'project:' + project.id }, cookieA)
+    assert.equal(final.status, 200)
+    const img = new URL(draft.imageUrl,origin).searchParams.get('coverImage')
+    assert.ok(mockTos.objects.has('covers/final/' + project.id + '/' + img))
   })
 })

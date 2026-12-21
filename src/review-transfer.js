@@ -1,4 +1,4 @@
-import { findMatchingUpload, finishVideoUpload, uploadEstimate, uploadTosDirect, uploadVideoParts } from './review-upload.js'
+import { findMatchingUpload, finishVideoUpload, uploadEstimate, uploadTosDirect, uploadVideoParts, videoDigest } from './review-upload.js'
 
 const api = '/api/workbench'
 const delays = [1000, 2000, 4000, 8000, 15000]
@@ -115,11 +115,20 @@ async function sendFile(job, signal, progress, status) {
   const checkpoint = transfer?.target?.driver === 'volc-tos'
     ? { id: descriptor.videoId, uploadId: transfer.target.uploadId, offset: transfer.offset }
     : (transfer?.target.resumes && { id:descriptor.videoId, offset:transfer.offset })
+  // 只有超过云端单次上传上限的原片才需要跨会话匹配分片。
+  if (file.size > 8 * 1024 * 1024 && !descriptor.fileDigest) {
+    status('正在核对原片内容…')
+    descriptor.fileDigest = await videoDigest(file, signal, percent => status('正在核对原片内容 ' + percent + '%'))
+  }
   status('正在确认服务器进度…')
   const target = await request(signal, { action:'video.begin', input:{ ...descriptor, resumable:true, checkpoint } })
   if (target.driver === 'volc-tos') {
     descriptor.videoId = target.id
-    const prevParts = transfer?.target?.uploadId === target.uploadId ? (transfer.completedParts || []) : []
+    const sameUpload = target.uploadId && transfer?.target?.uploadId === target.uploadId
+    const prevParts = sameUpload ? (transfer.completedParts || []) : []
+    if (!sameUpload && (!descriptor.fileDigest || target.fileDigest !== descriptor.fileDigest)) {
+      target.uploadedParts = []
+    }
     const reusedBytes = (target.uploadedParts || []).reduce((sum, p) => sum + (Number(p.size) || 0), 0)
     job.transfer = { file, target, offset: reusedBytes, completedParts: prevParts }
     const started = performance.now()

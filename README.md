@@ -36,7 +36,7 @@ npm start
 - 甘特图按半天显示。拖动可调整总排期和节点。双击日期格可添加节点，也可点「添加节点」。
 - 发布节点使用项目结束日期。任务进展可切换表格和看板。
 
-自托管服务采用「服务器本地 SQLite 数据库 + 火山云华东 2（上海）标准对象存储桶」分层架构。文字与元数据（项目、排期、商单、账号、审片时间点批注、选题结构化索引 `topics_index` 与媒体台账 `media_objects`）默认存入 `WORKBENCH_DATA`（默认 `data/`）下的内置 `node:sqlite` 数据库 `workbench.sqlite`（开启 WAL 并发模式；首次启动若检测到旧版 `*.json` 会自动在单事务内无损导入并改名为 `*.json.migrated-bak` 留底，且每日自动压缩一致性快照备份至 `backups/db/` 并保留最近 14 份）。配置 `VOLC_TOS_BUCKET` 等火山云上海桶密钥后，审片视频（直传 + 同城内网免流量转码流畅版 + 过审 3 天只清视频留批注）、选题参考视频与封面（异步落盘站内秒播 + 定题立项保护）、立项临时样片（移除 7 天清理）与封面草稿/定稿三画幅统一分层入桶，前端播放器与本机 AI 助手（`GET /api/topics/agent-index` 毫秒级扫全库文字、`GET /api/topics/:id/media-url` 签发高速下载直链）均通过 S3 V4 预签名直链直连对象存储，彻底绕开主机小带宽瓶颈；未配置 `VOLC_TOS_BUCKET` 时自动回退本地 `data/` 目录读写。部署文件在 [deploy/aliyun](deploy/aliyun)，Docker 构建复制本地 `dist/`，需要先构建前端。Compose 将数据卷挂载到 `/data`，Caddy 按 `WORKBENCH_DOMAIN` 反向代理。Vercel 环境使用私有 Blob。
+自托管服务采用「服务器本地 SQLite 数据库 + 火山云华东 2（上海）标准对象存储桶」分层架构。文字与元数据（项目、排期、商单、账号、审片时间点批注、选题结构化索引 `topics_index` 与媒体台账 `media_objects`）默认存入 `WORKBENCH_DATA`（默认 `data/`）下的内置 `node:sqlite` 数据库 `workbench.sqlite`（开启 WAL 并发模式；首次启动若检测到旧版 `*.json` 会自动在单事务内无损导入并改名为 `*.json.migrated-bak` 留底，且每日自动压缩一致性快照备份至 `backups/db/` 并保留最近 14 份）。配置 `VOLC_TOS_BUCKET` 等火山云上海桶密钥后，审片视频（直传 + 同城内网免流量转码流畅版 + 过审满 3 天清理视频及批注）、选题参考视频与封面（异步落盘站内秒播 + 定题立项保护）、立项临时样片（移除 7 天清理）与封面草稿/定稿三画幅统一分层入桶，前端播放器与本机 AI 助手（`GET /api/topics/agent-index` 分页读取全库文字、`GET /api/topics/:id/media-url` 签发高速下载直链）均通过 S3 V4 预签名直链直连对象存储，彻底绕开主机小带宽瓶颈；未配置 `VOLC_TOS_BUCKET` 时自动回退本地 `data/` 目录读写。部署文件在 [deploy/aliyun](deploy/aliyun)，Docker 构建复制本地 `dist/`，需要先构建前端。Compose 将数据卷挂载到 `/data`，Caddy 按 `WORKBENCH_DOMAIN` 反向代理。Vercel 环境使用私有 Blob。
 
 按钮、卡片与标签使用 [shadcn/ui](https://ui.shadcn.com/)，弹窗使用 Radix Dialog。布局参考 [Linear 的导航和界面层级](https://linear.app/now/behind-the-latest-design-refresh) 和 [Atlassian 的间距体系](https://atlassian.design/foundations/spacing/)。标题保留一处，常用操作就近显示，次要操作放进菜单和折叠区。
 
@@ -126,3 +126,5 @@ npm start
 - FEISHU_DOC_HOST 指定用于读取项目文档的团队域名，例如 your-team.feishu.cn。项目文档同步还需要为应用授予读取权限。
 
 本仓库提供应用代码和示例数据。实际项目数据与团队配置由部署者自行管理。
+
+存储上线检查、备份恢复和选题分页见 [存储与数据库方案](STORAGE_DB_PLAN.md#六上线与恢复核对)。

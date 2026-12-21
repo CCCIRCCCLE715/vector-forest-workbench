@@ -230,3 +230,74 @@ test('Step 1：SQLite WAL 存储引擎、旧 JSON 单事务无损迁移、乐观
     assert.equal(topicCnt.cnt, 2)
   })
 })
+
+test('旧数据迁移跳过暂存文件，空库不覆盖同日的本地和云端快照', async t => {
+  const { createDatabaseBackupSnapshot, closeDatabase, kvDelete, kvListKeys } = await import('../db.mjs')
+  const customDir = await mkdtemp(join(tmpdir(), 'workbench-empty-'))
+  t.after(async () => {
+    closeDatabase(customDir)
+    await rm(customDir, { recursive: true, force: true })
+  })
+  const opts = { date: '2026-12-21', customDir }
+  for (const name of ['skill-staging', 'local-codex-skills', 'local-gemini-skills', 'tmp']) {
+    await mkdir(join(customDir, name))
+    await writeFile(join(customDir, name, 'meta.json'), '{')
+  }
+  await writeFile(join(customDir, 'draft.tmp.json'), '{')
+  assert.equal((await createDatabaseBackupSnapshot(opts)).skipped, true)
+  assert.deepEqual(await readdir(customDir).then(names => names.filter(n => n.endsWith('.sqlite'))), [])
+  await writeFile(join(customDir, 'workbench.json'), '{"revision":9}')
+  assert.deepEqual(kvListKeys('', customDir), ['workbench.json'])
+  const { objectKey } = await createDatabaseBackupSnapshot(opts)
+  const path = join(customDir, objectKey)
+  const original = await readFile(path)
+  kvDelete('workbench.json', customDir)
+  assert.equal((await createDatabaseBackupSnapshot(opts)).skipped, true)
+  assert.deepEqual(await readFile(path), original)
+  const storageAdapter = { isEnabled: () => true, putObject: () => assert.fail('空库不应上传') }
+  assert.equal((await createDatabaseBackupSnapshot({ ...opts, storageAdapter })).skipped, true)
+  assert.equal(await readFile(join(customDir, 'skill-staging', 'meta.json'), 'utf8'), '{')
+})
+
+test('每日备份按技能保留最近三个不同版本，重复备份不重传，上传失败不删旧版', async t => {
+  const { createHash } = await import('node:crypto')
+  const { createDatabaseBackupSnapshot, closeDatabase, kvWrite } = await import('../db.mjs')
+  const customDir = await mkdtemp(join(tmpdir(), 'workbench-packages-'))
+  t.after(async () => {
+    closeDatabase(customDir)
+    await rm(customDir, { recursive: true, force: true })
+  })
+  const root = join(customDir, 'skill-packages')
+  const versions = join(root, 'versions', 'demo')
+  await mkdir(versions, { recursive: true })
+  kvWrite('skills.json', { items: [{ id: 'demo' }] }, null, customDir)
+  const name = i => `270000000000${i}-${createHash('sha256').update(String(i)).digest('hex')}.zip`
+  for (const i of [1, 2, 3]) await writeFile(join(versions, name(i)), String(i))
+  await writeFile(join(root, 'demo.zip'), '4')
+  await writeFile(join(root, 'demo.xxx.tmp.zip'), 'temp')
+  const old = 'backups/skills/demo/' + name(1)
+  const bucket = new Map([[old, Buffer.from('1')], ['backups/skills/demo/readme.txt', '保留']])
+  let uploads = 0
+  const storageAdapter = {
+    isEnabled: () => true,
+    listObjects: prefix => [...bucket.keys()].filter(k => k.startsWith(prefix)).map(key => ({ key })),
+    putObject(key, bytes) {
+      if (key.endsWith('.zip')) uploads++
+      bucket.set(key, bytes)
+    },
+    deleteObjects: keys => keys.forEach(k => bucket.delete(k)),
+  }
+  const run = () => createDatabaseBackupSnapshot({ customDir, storageAdapter })
+  const { skillBackup } = await run()
+  assert.deepEqual(skillBackup.keys.map(key => bucket.get(key).toString()), ['4', '3', '2'])
+  assert.deepEqual(skillBackup.keys, [...skillBackup.keys].sort().reverse())
+  assert.deepEqual(skillBackup.removedKeys, [old])
+  assert.equal(bucket.has(old), false)
+  assert.equal(bucket.get('backups/skills/demo/readme.txt'), '保留')
+  await run()
+  assert.equal(uploads, 3)
+  await writeFile(join(root, 'demo.zip'), '5')
+  storageAdapter.putObject = () => { throw new Error('上传失败') }
+  await assert.rejects(run, /上传失败/)
+  assert.ok(skillBackup.keys.every(k => bucket.has(k)))
+})

@@ -17,7 +17,7 @@ import { topicDecisions } from './src/model.js'
 import {
   MAX_TOPIC_VIDEO_BYTES, cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
   favoriteCoverURL, fetchFavoriteCover, imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
-  parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts,
+  parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
 
@@ -81,47 +81,53 @@ export async function cacheTopicVideoById(topicId, { force = false, expectedDir 
   if (!target || !target.url || target.mediaType === 'image') return null
   if (!force && target.mediaStatus === 'ready' && target.mediaKey) return target
 
-  const isProtected = isTopicProjectProtected(target)
+  const commit = commitTopicVideo(target, { expectedDir })
   const cached = await cacheRemoteTopicVideo(id, {
     pageUrl: target.resolvedUrl || target.url,
     videoUrl: target.videoUrl || '',
-    isProtected,
     needThumb: !target.hasThumb,
+    commit,
   })
+  return cached || commit(null)
+}
 
-  if (expectedDir && (!existsSync(join(expectedDir, 'workbench.sqlite')) || expectedDir !== getDataDirectory())) {
-    return null
-  }
-
-  let updatedItem = null
-  await runWrite(async () => {
+// 下载、转码期间可能已立项、删卡或手动补档，落盘前按最新记录确定目标目录。
+function commitTopicVideo(target, { actor, expectedDir } = {}) {
+  return save => runWrite(async () => {
+    if (expectedDir && (!existsSync(join(expectedDir, 'workbench.sqlite')) || expectedDir !== getDataDirectory())) return null
     const { data, etag } = await readJson(path, empty, true)
-    const item = data.items.find(row => row.id === id)
-    if (!item || item.deletedAt) return
-    if (cached?.mediaKey) {
-      item.mediaKey = cached.mediaKey
-      item.mediaSize = cached.sizeBytes
+    const item = data.items.find(row => row.id === target.id && !row.deletedAt)
+    if (!item) {
+      if (actor) fail('找不到这条选题记录', 404)
+      return null
+    }
+    if (!actor && (item.mediaCachedAt !== target.mediaCachedAt || item.url !== target.url)) return item
+    if (save) {
+      const protectedNow = isTopicProjectProtected(item) || (await projectSourceIds()).has(item.id)
+      const stored = await save(protectedNow)
+      item.mediaKey = stored.mediaKey
+      item.mediaSize = stored.sizeBytes
       item.mediaStatus = 'ready'
       item.mediaCachedAt = new Date().toISOString()
-      if (isTopicProjectProtected(item)) item.mediaProtected = true
-      if (cached.duration && !item.duration) item.duration = cached.duration
-      if (cached.hasThumb) {
+      item.mediaProtected = protectedNow
+      if (actor) {
+        if (item.mediaType === 'image') delete item.mediaType
+        item.mediaUploadedBy = { id: actor.id, name: actor.name }
+        item.itemRevision = (item.itemRevision || 1) + 1
+      }
+      if (stored.duration && !item.duration) item.duration = stored.duration
+      if (stored.hasThumb) {
         item.hasThumb = true
-        if (cached.thumbKey) item.thumbKey = cached.thumbKey
+        if (stored.thumbKey) item.thumbKey = stored.thumbKey
         item.thumbUpdatedAt = Date.now()
       }
-    } else if (!item.mediaKey) {
-      item.mediaStatus = 'link_only'
+    } else {
+      item.mediaStatus = item.mediaKey ? 'ready' : 'link_only'
     }
-    updatedItem = item
     data.revision++
     await writeJson(path, data, etag)
+    return actor ? { ...libraryView(data), topic: item } : item
   })
-
-  if (updatedItem && updatedItem.deletedAt) {
-    await removeTopicMediaArtifacts(id, { keepThumb: true, mediaKey: cached?.mediaKey }).catch(() => {})
-  }
-  return updatedItem
 }
 
 const cleanText = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
@@ -203,19 +209,56 @@ export async function readTopics() {
   return { revision: data.revision, items: check.items }
 }
 
-export async function cleanupTopicMedia() {
-  const { data } = await readJson(path, empty)
-  const thumbKeepIds = new Set()
-  const activeVideoKeepIds = new Set()
-  // 回收站中的记录保留小封面以便恢复，但非立项保护的已删卡片立即释放大视频空间；已彻底排除或不存在的孤儿媒体全部清理
-  for (const item of data.items || []) {
-    if (!item?.id) continue
-    thumbKeepIds.add(item.id)
-    if (!item.deletedAt || isTopicProjectProtected(item)) {
-      activeVideoKeepIds.add(item.id)
+async function projectSourceIds() {
+  const { data } = await readJson(storagePrefix + 'workbench.json', () => ({ projects: [] }))
+  return new Set((data.projects || []).flatMap(p => [p.sourceTopicId, ...(p.sourceTopicIds || [])]).filter(Boolean))
+}
+
+function retainedMediaKeys(data) {
+  return new Set(data.items.map(row => row.mediaKey).filter(Boolean))
+}
+
+async function saveWithProtection(data, etag, items) {
+  const oldKeys = new Set()
+  for (const item of items) {
+    if (!item.mediaKey) continue
+    const source = item.mediaKey
+    const key = await promoteTopicVideoProtection(item.id, source).catch(() => '')
+    item.mediaProtected = Boolean(key)
+    if (key) {
+      item.mediaKey = key
+      if (source !== key && source.startsWith('topic-media/videos/')) oldKeys.add(source)
     }
   }
-  return cleanupOrphanTopicThumbs(thumbKeepIds, { activeVideoKeepIds })
+  await writeJson(path, data, etag)
+  if (oldKeys.size) {
+    const retained = retainedMediaKeys(data)
+    await removeTopicVideoKeys([...oldKeys].filter(key => !retained.has(key))).catch(() => {})
+  }
+}
+
+export function cleanupTopicMedia() {
+  return runWrite(async () => {
+    const { data, etag } = await readJson(path, empty, true)
+    const linked = await projectSourceIds()
+    const pending = data.items.filter(item => item.mediaKey && item.mediaKey !== topicVideoKey(item.id, true)
+      && (isTopicProjectProtected(item) || linked.has(item.id)))
+    if (pending.length && !cloud) {
+      data.revision++
+      await saveWithProtection(data, etag, pending)
+    }
+    const thumbKeepIds = new Set()
+    const activeVideoKeepIds = new Set()
+    for (const item of data.items) {
+      if (!item?.id) continue
+      thumbKeepIds.add(item.id)
+      if (!item.deletedAt || isTopicProjectProtected(item) || linked.has(item.id)) activeVideoKeepIds.add(item.id)
+      // 合并后的卡片可能仍使用原卡片编号命名的视频。
+      const owner = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(item.mediaKey || '')
+      if (owner) activeVideoKeepIds.add(owner[1])
+    }
+    return cleanupOrphanTopicThumbs(thumbKeepIds, { activeVideoKeepIds })
+  })
 }
 
 export async function findTopicById(topicId) {
@@ -641,9 +684,11 @@ export async function enrichTopic(input) {
   const resultView = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id)
-    if (!item) return libraryView(data)
+    if (!item || item.deletedAt) return libraryView(data)
+    const linked = await projectSourceIds()
+    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
     delete item.parsingStartedAt
-    if (excluded) {
+    if (excluded && !protectedTopic) {
       cleanupArtifactsForId = id
       cleanupMediaKey = item.mediaKey || ''
       item.sourcePostId = postKey(resolved) || item.sourcePostId
@@ -659,7 +704,7 @@ export async function enrichTopic(input) {
     // 短链解开后若发现库内已有同一原帖卡片，自动合并推荐理由与评论，消除短链重复卡
     if (resolvedKey) {
       const existingSame = data.items.find(row => row.id !== id && !row.deletedAt && canonicalPostKey(row) === resolvedKey)
-      if (existingSame) {
+      if (existingSame && !protectedTopic) {
         const adoptedMedia = !existingSame.mediaKey && Boolean(item.mediaKey)
         mergeDuplicateItems(existingSame, item)
         if (!existingSame.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(existingSame.url || '')) {
@@ -671,7 +716,8 @@ export async function enrichTopic(input) {
         }
         data.items = data.items.filter(row => row.id !== id)
         data.revision++
-        await writeJson(path, data, etag)
+        const protectMerged = isTopicProjectProtected(existingSame) || linked.has(existingSame.id)
+        await saveWithProtection(data, etag, protectMerged ? [existingSame] : [])
         return { ...libraryView(data), mergedIntoId: existingSame.id }
       }
     }
@@ -718,7 +764,10 @@ export async function enrichTopic(input) {
   })
 
   if (cleanupArtifactsForId) {
-    await removeTopicMediaArtifacts(cleanupArtifactsForId, { keepThumb: false, mediaKey: cleanupMediaKey }).catch(() => {})
+    await runWrite(async () => {
+      const { data } = await readJson(path, empty)
+      await removeTopicMediaArtifacts(cleanupArtifactsForId, { mediaKey: cleanupMediaKey, retainedKeys: retainedMediaKeys(data) }).catch(() => {})
+    })
   } else if (shouldQueueVideoCache && !cloud) {
     void enqueueTopicVideoCache(id, { force })
   }
@@ -777,12 +826,15 @@ export function updateTopic(input, actor) {
     const item = data.items.find(row => row.id === id && !row.deletedAt)
     if (!item) fail('找不到这条记录', 404)
     if (input.instagram) {
+      if (isOwnAuthor(input.instagram.author, '', 'instagram') && (isTopicProjectProtected(item) || (await projectSourceIds()).has(id))) {
+        fail('该记录仍关联项目，无法自动排除', 409)
+      }
       const prevMediaKey = item.mediaKey || ''
       const igRes = await applyInstagramPost(data, item, input.instagram)
       data.revision++
       await writeJson(path, data, etag)
       if (igRes.excludedOwn) {
-        await removeTopicMediaArtifacts(id, { keepThumb: false, mediaKey: prevMediaKey }).catch(() => {})
+        await removeTopicMediaArtifacts(id, { keepThumb: false, mediaKey: prevMediaKey, retainedKeys: retainedMediaKeys(data) }).catch(() => {})
       }
       return igRes.excludedOwn ? { ...libraryView(data), excludedOwn: true, excludedId: id } : libraryView(data)
     }
@@ -817,13 +869,6 @@ export function updateTopic(input, actor) {
       if (input.detach) ids.delete(input.projectId)
       else ids.add(input.projectId)
       item.projectIds = [...ids]
-      if (!input.detach && item.projectIds.length > 0) {
-        item.mediaProtected = true
-        if (item.mediaKey) {
-          const protectedKey = await promoteTopicVideoProtection(id, item.mediaKey).catch(() => '')
-          if (protectedKey) item.mediaKey = protectedKey
-        }
-      }
     }
     if (input.detachPromotedProjectId) {
       const removeId = cleanText(input.detachPromotedProjectId, 80)
@@ -872,7 +917,7 @@ export function updateTopic(input, actor) {
     }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
-    await writeJson(path, data, etag)
+    await saveWithProtection(data, etag, isTopicProjectProtected(item) ? [item] : [])
     return libraryView(data)
   })
 }
@@ -898,11 +943,6 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
     item.promotedProjectIds = [...new Set([...prevPromoted, projectId])]
     item.promotedProjectId = projectId
     item.projectIds = [...new Set([...(item.projectIds || []), projectId])]
-    item.mediaProtected = true
-    if (item.mediaKey) {
-      const protectedKey = await promoteTopicVideoProtection(id, item.mediaKey).catch(() => '')
-      if (protectedKey) item.mediaKey = protectedKey
-    }
     if (options.hasMeetingNote) {
       item.meetingNote = cleanText(meetingNote, 2000)
     } else if (meetingNote && (!options.preserveExistingNote || !item.meetingNote)) {
@@ -912,7 +952,11 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
     if (actor) item.decidedBy = { id: actor.id, name: actor.name }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
-    await writeJson(path, data, etag)
+    await saveWithProtection(data, etag, [item])
+    if (snapshot.mediaKey && item.mediaProtected) {
+      snapshot.mediaKey = item.mediaKey
+      snapshot.mediaProtected = true
+    }
 
     const rollback = () => runWrite(async () => {
       const latest = await readJson(path, empty, true)
@@ -1011,7 +1055,10 @@ export function setTopicDeleted(input, actor) {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id)
     if (!item) fail('找不到这条记录', 404)
+    const linked = await projectSourceIds()
+    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
     let mediaToClean = null
+    const toProtect = []
     if (restore) {
       delete item.deletedAt
       delete item.deletedBy
@@ -1022,19 +1069,22 @@ export function setTopicDeleted(input, actor) {
           (item.url && (other.url === item.url || (key && canonicalPostKey(other) === key)))
         )
       )
-      if (duplicateActive) {
+      if (duplicateActive && !protectedTopic) {
         const adoptedMedia = !duplicateActive.mediaKey && Boolean(item.mediaKey)
         mergeDuplicateItems(duplicateActive, item)
+        if (isTopicProjectProtected(duplicateActive) || linked.has(duplicateActive.id)) toProtect.push(duplicateActive)
         if (!adoptedMedia) mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
         data.items = data.items.filter(other => other.id !== id)
       }
     } else if (purge) {
+      if (protectedTopic) fail('该记录仍关联项目，请先解除关联再彻底删除', 409)
+      if (!item.deletedAt) fail('请先将记录移入回收站', 409)
       mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
       data.items = data.items.filter(other => other.id !== id)
     } else {
       item.deletedAt = new Date().toISOString()
       if (actor) item.deletedBy = { id: actor.id, name: actor.name }
-      if (!isTopicProjectProtected(item) && item.mediaKey) {
+      if (!protectedTopic && item.mediaKey) {
         mediaToClean = { id, keepThumb: true, mediaKey: item.mediaKey }
         delete item.mediaKey
         delete item.mediaSize
@@ -1043,11 +1093,12 @@ export function setTopicDeleted(input, actor) {
       }
     }
     data.revision++
-    await writeJson(path, data, etag)
+    await saveWithProtection(data, etag, toProtect)
     if (mediaToClean) {
       await removeTopicMediaArtifacts(mediaToClean.id, {
         keepThumb: mediaToClean.keepThumb,
         mediaKey: mediaToClean.mediaKey,
+        retainedKeys: retainedMediaKeys(data),
       }).catch(() => {})
     }
     return libraryView(data)
@@ -1084,36 +1135,9 @@ export async function uploadTopicLocalVideo(request, query, actor) {
     await pipeline(request, limiter, createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 }))
     if (received !== size) fail('视频上传未完成，请重试')
 
-    const isProtected = isTopicProjectProtected(existing)
-    const stored = await normalizeAndStoreTopicVideoFile(id, tmpPath, {
-      isProtected,
+    return await normalizeAndStoreTopicVideoFile(id, tmpPath, {
       needThumb: !existing.hasThumb,
-    })
-
-    return await runWrite(async () => {
-      const { data, etag } = await readJson(path, empty, true)
-      const item = data.items.find(row => row.id === id && !row.deletedAt)
-      if (!item) {
-        await removeTopicMediaArtifacts(id, { keepThumb: true, mediaKey: stored.mediaKey }).catch(() => {})
-        fail('找不到这条选题记录', 404)
-      }
-      if (item.mediaType === 'image') delete item.mediaType
-      item.mediaKey = stored.mediaKey
-      item.mediaSize = stored.sizeBytes
-      item.mediaStatus = 'ready'
-      item.mediaCachedAt = new Date().toISOString()
-      item.mediaUploadedBy = { id: actor.id, name: actor.name }
-      if (isProtected) item.mediaProtected = true
-      if (stored.duration && !item.duration) item.duration = stored.duration
-      if (stored.hasThumb) {
-        item.hasThumb = true
-        if (stored.thumbKey) item.thumbKey = stored.thumbKey
-        item.thumbUpdatedAt = Date.now()
-      }
-      item.itemRevision = (item.itemRevision || 1) + 1
-      data.revision++
-      await writeJson(path, data, etag)
-      return { ...libraryView(data), topic: item }
+      commit: commitTopicVideo(existing, { actor }),
     })
   } finally {
     await unlink(tmpPath).catch(() => {})
@@ -1131,9 +1155,13 @@ export function getTopicsAgentIndex(searchParams) {
   const hasCachedVideo = rawCached === '1' || rawCached === 'true'
     ? true
     : (rawCached === '0' || rawCached === 'false' ? false : undefined)
-  const limit = Number(getParam('limit') || 5000)
+  const limit = Math.max(1, Math.min(Math.trunc(Number(getParam('limit'))) || 5000, 20000))
+  const start = Number(getParam('offset'))
+  const offset = Number.isSafeInteger(start) && start > 0 ? start : 0
 
-  const rows = queryTopicsIndex({
+  const { rows, total } = queryTopicsIndex({
+    paginate: true,
+    offset,
     libraryKind,
     month,
     member,
@@ -1143,8 +1171,10 @@ export function getTopicsAgentIndex(searchParams) {
     limit,
   })
 
+  const hasMore = offset + rows.length < total
   return {
-    total: rows.length,
+    total, offset, limit, hasMore,
+    nextOffset: hasMore ? offset + rows.length : null,
     generatedAt: new Date().toISOString(),
     items: rows.map(row => ({
       id: row.id,

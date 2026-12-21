@@ -79,8 +79,8 @@ export function tosConfig() {
   const secretAccessKey = process.env.VOLC_TOS_SECRET_ACCESS_KEY?.trim() || ''
   if (!bucket || !accessKeyId || !secretAccessKey) return null
 
-  const publicRaw = process.env.VOLC_TOS_PUBLIC_ENDPOINT?.trim() || 'tos-s3-cn-shanghai.ivolces.com'
-  const internalRaw = process.env.VOLC_TOS_INTERNAL_ENDPOINT?.trim() || publicRaw
+  const publicRaw = process.env.VOLC_TOS_PUBLIC_ENDPOINT?.trim() || 'tos-s3-cn-shanghai.volces.com'
+  const internalRaw = process.env.VOLC_TOS_INTERNAL_ENDPOINT?.trim() || (process.env.VOLC_TOS_PUBLIC_ENDPOINT?.trim() ? publicRaw : 'tos-s3-cn-shanghai.ivolces.com')
   const forcePathStyle = process.env.VOLC_TOS_FORCE_PATH_STYLE === '1'
 
   return {

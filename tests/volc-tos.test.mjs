@@ -82,16 +82,17 @@ test('Step 2：火山云上海 TOS S3 V4 双端点签名、大文件分片直传
   await t.test('2. 正式上海虚拟主机域名生成标准 Virtual-Hosted S3 V4 预签名 URL', async () => {
     process.env.VOLC_TOS_REGION = 'cn-shanghai'
     process.env.VOLC_TOS_BUCKET = 'vf-workbench-prod'
-    process.env.VOLC_TOS_PUBLIC_ENDPOINT = 'tos-s3-cn-shanghai.ivolces.com'
-    process.env.VOLC_TOS_INTERNAL_ENDPOINT = 'tos-s3-cn-shanghai.ivolces.com'
+    delete process.env.VOLC_TOS_PUBLIC_ENDPOINT
+    delete process.env.VOLC_TOS_INTERNAL_ENDPOINT
     process.env.VOLC_TOS_ACCESS_KEY_ID = 'AK_PROD'
     process.env.VOLC_TOS_SECRET_ACCESS_KEY = 'SK_PROD'
 
     const cfg = tosConfig()
-    assert.equal(cfg.publicEndpoint.host, 'vf-workbench-prod.tos-s3-cn-shanghai.ivolces.com')
+    assert.equal(cfg.internalEndpoint.host, 'vf-workbench-prod.tos-s3-cn-shanghai.ivolces.com')
+    assert.equal(cfg.publicEndpoint.host, 'vf-workbench-prod.tos-s3-cn-shanghai.volces.com')
     const signedUrl = presignGetUrl('review-videos/smooth/stage-1/clip.mp4', { expiresIn: 1800 })
     const parsed = new URL(signedUrl)
-    assert.equal(parsed.origin, 'https://vf-workbench-prod.tos-s3-cn-shanghai.ivolces.com')
+    assert.equal(parsed.origin, 'https://vf-workbench-prod.tos-s3-cn-shanghai.volces.com')
     assert.equal(parsed.pathname, '/review-videos/smooth/stage-1/clip.mp4')
     assert.equal(parsed.searchParams.get('X-Amz-Algorithm'), 'AWS4-HMAC-SHA256')
     assert.match(parsed.searchParams.get('X-Amz-Credential'), /^AK_PROD\/\d{8}\/cn-shanghai\/s3\/aws4_request$/)
@@ -150,6 +151,8 @@ test('Step 2：火山云上海 TOS S3 V4 双端点签名、大文件分片直传
     await abortMultipartUpload('review-videos/raw/st-9/aborted.mp4', aborted.uploadId)
     assert.equal(mockPub.uploads.has(aborted.uploadId), false)
 
+    const { kvWrite } = await import('../db.mjs')
+    kvWrite('workbench.json', { projects: [] })
     for (let d = 1; d <= 15; d++) {
       await createDatabaseBackupSnapshot({
         date: `2026-12-${String(d).padStart(2, '0')}`,

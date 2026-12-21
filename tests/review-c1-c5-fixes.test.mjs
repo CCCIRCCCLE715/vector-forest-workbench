@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { reviewSelection, teamReviewVideos } from '../src/review-list.js'
 import { reviewChecks } from '../src/studio-model.js'
 
-test('C1～C5 全量核验：版本号永久递增、新版替代旧待审、过审3天只清视频永久留批注、本地磁盘监控、并发防覆盖与飞书闭环', async t => {
+test('C1～C5 全量核验：版本号永久递增、新版替代旧待审、过审3天清理视频和批注、本地磁盘监控、并发防覆盖与飞书闭环', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'workbench-review-c1c5-'))
   const prevData = process.env.WORKBENCH_DATA
   const prevCleanup = process.env.WORKBENCH_REVIEW_CLEANUP_MS
@@ -145,7 +145,7 @@ test('C1～C5 全量核验：版本号永久递增、新版替代旧待审、过
     assert.match(selGone.missingNotice, /已被移除/)
   })
 
-  await t.test('2. 批注并发新增不互卡、编辑改时间点、防并发静默覆盖、安卓单次签名 CSV 导出与 C2 过审3天只清视频永久留批注', async () => {
+  await t.test('2. 批注并发新增不互卡、编辑改时间点、防并发静默覆盖、安卓单次签名 CSV 导出与 C2 过审3天清理视频和批注', async () => {
     const curWs = (await get('', cookieA)).data
     const st = curWs.stages.find(s => s.id === fineStage.id)
     const v4 = st.videos.at(-1)
@@ -231,13 +231,13 @@ test('C1～C5 全量核验：版本号永久递增、新版替代旧待审、过
 
     // 推进时间超过 3 天保留期执行清理：按最新规则「只存3天，视频也删，批注也不用留」，原片文件与批注 JSON 一并彻底清理！
     const rawFile = join(dir, 'review-videos', st.id, `${v4.id}.mp4`)
-    const commentFile = join(dir, 'review-comments', `${v4.id}.json`)
+    const commentFile = `review-comments/${v4.id}.json`
     await assert.doesNotReject(() => stat(rawFile))
-    await assert.doesNotReject(() => stat(commentFile))
+    assert.equal((await readJson(commentFile)).exists, true)
     const cleaned = await runMediaCleanup(Date.now() + 5000)
     assert.ok(cleaned.reviewCleaned >= 1)
     await assert.rejects(() => stat(rawFile), { code: 'ENOENT' })
-    await assert.rejects(() => stat(commentFile), { code: 'ENOENT' })
+    assert.equal((await readJson(commentFile)).exists, false)
 
     const afterCleanNotes = await get(`?comments=1&stage=${st.id}&video=${v4.id}`, cookieA)
     assert.equal(afterCleanNotes.status, 200)
