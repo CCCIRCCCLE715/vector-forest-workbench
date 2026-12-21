@@ -757,12 +757,15 @@ function App() {
         ? data?.projects.find(p => p.id === contextId) || null
         : null
 
-  // 仅在真正与单项目关联的栏目传递 projectId，报销/请假/Skill 库等无关页面不再误传默认项目
+  // 仅在真正与单项目关联的栏目传递 projectId，选题中台/报销/请假/Skill 库等独立页面不再误传默认项目
   const agentContext = {
     page,
     pageTitle: activePage[1],
     projectId: activeContextProject?.id || '',
     projectName: activeContextProject?.name || '',
+    ...(page === 'topics' && topicPanel?.partition ? {
+      topicPartition: topicPanel.partition,
+    } : {}),
     ...(page === 'review' && activeReviewCtx ? {
       stageId: activeReviewCtx.stageId,
       stageKind: activeReviewCtx.stageKind,
@@ -771,6 +774,7 @@ function App() {
     } : {}),
     summary: [
       activePage[1],
+      page === 'topics' && topicPanel?.partition ? (topicPanel.partition === '选题' ? '选题库' : '参考视频库') : '',
       activeContextProject?.name ? `项目「${activeContextProject.name}」` : '',
       page === 'review' && activeReviewCtx?.videoName ? `视频「${activeReviewCtx.videoName}」` : '',
       month && ['overview', 'timeline', 'tasks'].includes(page) ? `月份 ${month}` : '',
@@ -912,7 +916,7 @@ function App() {
             <DealsBoard projects={data.projects} members={data.members} onWorkspaceUpdated={updateData} refreshAuth={refresh}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'topics'}>
-            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} onProjectChange={id => selectProject(id, 'topics')} project={data.projects.find(item => item.id === reviewStageId)} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
+            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'cover'}>
             <CoverWorkspace projects={data.projects} refreshAuth={refresh}

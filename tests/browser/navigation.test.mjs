@@ -26,6 +26,10 @@ async function handle(req, res, files) {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost')
   res.setHeader('Cache-Control', 'no-store')
   if (pathname !== '/api/workbench') {
+    if (pathname.startsWith('/downloads/')) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end()
+      return
+    }
     const file = files.get(pathname === '/' ? 'index.html' : pathname.slice(1))
     if (!file) { res.writeHead(404).end(); return }
     res.setHeader('Content-Type', pathname.endsWith('.js') ? 'application/javascript' :
@@ -39,6 +43,7 @@ async function handle(req, res, files) {
   }
   res.setHeader('Content-Type', 'application/json')
   if (req.method === 'POST') return res.end('{}')
+  if (searchParams.has('account')) return res.end(JSON.stringify({ user, policy: { inviteOnly: false, inviteRequired: false } }))
   if (searchParams.has('topics')) return res.end(JSON.stringify({ items, revision: 1 }))
   if (searchParams.has('studioProgress')) return res.end(JSON.stringify({ projectId: 'p', topics: [] }))
   if (searchParams.size) return res.end('{"items":[]}')

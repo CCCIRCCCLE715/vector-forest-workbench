@@ -505,7 +505,10 @@ export default function VideoReview({
         : `${api}?comments=1&includeProposals=1&${q}`
       const result = await fetch(endpoint, { signal }).then(parse)
       setComments(cur => {
-        if (cur && cur.revision >= result.revision && cur.items?.length === result.items?.length) return cur
+        // 严格单调版本号保护：慢网络下早先发出的旧轮询若晚于刚提交的新版本返回，绝不回滚覆盖刚提交的批注
+        if (cur && Number.isFinite(cur.revision) && Number.isFinite(result.revision) && cur.revision >= result.revision) {
+          return cur
+        }
         if (cur && Array.isArray(result.items) && result.items.length > (cur.items?.length || 0)) {
           const prevIds = new Set((cur.items || []).map(i => i.id))
           const peerAdded = result.items.filter(i => !prevIds.has(i.id) && i.accountId && i.accountId !== user?.id)
@@ -607,7 +610,9 @@ export default function VideoReview({
           expectedRevision: comments?.revision ?? proposal.baseRevision,
         } : {}),
       })
-      if (res.comments) setComments(res.comments)
+      if (res.comments) {
+        setComments(cur => cur && cur.revision > res.comments.revision ? cur : res.comments)
+      }
       if (Array.isArray(res.proposals)) {
         if (Number.isInteger(res.proposalsRevision)) proposalsRevRef.current = res.proposalsRevision
         setProposals(res.proposals)

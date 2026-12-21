@@ -653,6 +653,16 @@ function parseGitUploadPackRefs(rawText) {
 
 const ORIGINAL_FETCH = globalThis.fetch
 const isMockedFetch = () => globalThis.fetch !== ORIGINAL_FETCH
+const OFFICIAL_GITHUB_HOSTS = new Set(['github.com', 'api.github.com', 'codeload.github.com', 'raw.githubusercontent.com'])
+
+export function shouldSendGithubAuth(targetUrl) {
+  try {
+    const parsed = new URL(targetUrl)
+    return parsed.protocol === 'https:' && OFFICIAL_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
 
 function extractCodeloadCommit(etagHeader) {
   const cleanTag = String(etagHeader || '').replace(/^W\//i, '').replace(/"/g, '').trim()
@@ -677,19 +687,31 @@ async function detectMacSystemProxy() {
   return cachedMacProxy
 }
 
-async function curlDownloadBuffer(targetUrl, proxyUrl = '') {
+export function buildCurlDownloadArgs(targetUrl, proxyUrl = '', token = process.env.GITHUB_TOKEN?.trim() || '') {
   const args = ['-fsSL', '--max-time', '90', '-A', 'VectorForest-Workbench/1.0']
-  if (process.env.GITHUB_TOKEN?.trim()) {
-    args.push('-H', `Authorization: Bearer ${process.env.GITHUB_TOKEN.trim()}`)
+  // 安全约束：仅向官方 GitHub HTTPS 域名发送 GITHUB_TOKEN，绝不向第三方镜像泄露密钥
+  if (token && shouldSendGithubAuth(targetUrl)) {
+    args.push('-H', `Authorization: Bearer ${token}`)
   }
   if (proxyUrl) args.push('-x', proxyUrl)
   args.push(targetUrl)
+  return args
+}
+
+async function curlDownloadBuffer(targetUrl, proxyUrl = '') {
+  const args = buildCurlDownloadArgs(targetUrl, proxyUrl)
   return new Promise((resolve, reject) => {
     execFile('/usr/bin/curl', args, { encoding: 'buffer', maxBuffer: maxPackageBytes + 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout?.length) return reject(err || new Error('curl empty'))
       resolve(Buffer.from(stdout))
     })
   })
+}
+
+export const githubDownloadTransport = {
+  downloadFallback: curlDownloadBuffer,
+  detectProxy: detectMacSystemProxy,
+  allowFallback: () => !isMockedFetch(),
 }
 
 async function fetchGithubSmartRefs(owner, repo) {
@@ -822,11 +844,21 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
       headers,
       signal: AbortSignal.timeout(3500),
     })
+    if (commitRes.status === 404) fail('找不到该 GitHub 仓库或分支（请确认仓库公开且分支名正确）', 404)
+    if (commitRes.status === 403 || commitRes.status === 429) fail('GitHub 接口请求过于频繁（触发匿名限流），请稍后重试或配置 GITHUB_TOKEN', 429)
     if (commitRes.ok) {
       const commitData = await commitRes.json().catch(() => null)
       commit = typeof commitData?.sha === 'string' ? commitData.sha.slice(0, 7) : ''
     }
-  } catch {}
+  } catch (err) {
+    if (err?.status) throw err
+  }
+  if (!commit) {
+    if (smart?.notFound || codeloadProbe?.notFound) {
+      fail('找不到该 GitHub 仓库或分支（请确认仓库存在且为公开仓库）', 404)
+    }
+    fail('无法连接 GitHub 获取仓库最新版本', 502)
+  }
   return { branch: targetBranch, subpath: parsed.subpath, canonicalUrl: parsed.canonicalUrl, commit }
 }
 
@@ -898,6 +930,7 @@ async function fetchGithubSkillPackage(rawUrl) {
   for (const candidate of branchCandidates) {
     const codeloadUrl = `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`
     let res = null
+    let streamErr = false
     try {
       res = await fetch(codeloadUrl, {
         headers: {
@@ -906,36 +939,38 @@ async function fetchGithubSkillPackage(rawUrl) {
         },
         signal: AbortSignal.timeout(60000),
       })
-    } catch {
+      if (res?.ok) {
+        const declaredLen = Number(res.headers.get('content-length') || 0)
+        if (declaredLen > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
+        const arr = await res.arrayBuffer()
+        if (arr.byteLength > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
+        zipBytes = Buffer.from(arr)
+        resolvedBranch = candidate
+        if (!githubCommit) githubCommit = extractCodeloadCommit(res.headers.get('etag'))
+        break
+      }
+    } catch (err) {
+      if (err?.status) throw err
       lastNetworkErr = true
+      streamErr = true
     }
-    if (res?.ok) {
-      const declaredLen = Number(res.headers.get('content-length') || 0)
-      if (declaredLen > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
-      const arr = await res.arrayBuffer()
-      if (arr.byteLength > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
-      zipBytes = Buffer.from(arr)
-      resolvedBranch = candidate
-      if (!githubCommit) githubCommit = extractCodeloadCommit(res.headers.get('etag'))
-      break
-    }
-    if (res && (res.status === 429 || res.status === 403)) {
+    if (!streamErr && res && (res.status === 429 || res.status === 403)) {
       fail('GitHub 下载请求过于频繁，请稍后重试', 429)
     }
-    if (res && res.status === 404 && branchCandidates.length === 1) {
+    if (!streamErr && res && res.status === 404 && branchCandidates.length === 1) {
       fail('找不到该 GitHub 仓库或分支，请核对仓库地址与公开权限', 404)
     }
 
-    // 真实运行环境下若 Node 内置 fetch 因系统代理或国区抖动失败，自动走系统 curl 与镜像加速兜底
-    if (!isMockedFetch() && (!res || res.status >= 500)) {
-      const proxy = await detectMacSystemProxy()
+    // 真实运行环境下若 Node 内置 fetch 连接失败或下载中途断网，自动走系统 curl 与无密钥镜像加速兜底
+    if (githubDownloadTransport.allowFallback() && (!res || res.status >= 500 || streamErr)) {
+      const proxy = await githubDownloadTransport.detectProxy()
       const fallbackUrls = [
         codeloadUrl,
         `https://ghfast.top/https://github.com/${parsed.owner}/${parsed.repo}/archive/refs/heads/${encodeURIComponent(candidate)}.zip`,
       ]
       for (const fbUrl of fallbackUrls) {
         try {
-          const buf = await curlDownloadBuffer(fbUrl, fbUrl === codeloadUrl ? proxy : '')
+          const buf = await githubDownloadTransport.downloadFallback(fbUrl, fbUrl === codeloadUrl ? proxy : '')
           if (buf.length > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
           if (buf.length > 22 && buf[0] === 0x50 && buf[1] === 0x4b) {
             zipBytes = buf
@@ -1391,7 +1426,8 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
   const nowMs = Date.now()
   if (!force && nowMs - lastGithubCheckAt < githubCheckCooldownMs) {
     const current = await ensureSkillsInitialized()
-    return { checked: 0, updatedCount: 0, updatedNames: [], revision: current.revision || 0, items: current.items || [] }
+    const total = (current.items || []).filter(item => item.githubUrl).length
+    return { total, checked: 0, failedCount: 0, failedNames: [], errors: [], updatedCount: 0, updatedNames: [], revision: current.revision || 0, items: current.items || [] }
   }
   if (activeGithubCheck) return activeGithubCheck
 
@@ -1400,6 +1436,9 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
     const current = await ensureSkillsInitialized()
     const candidates = (current.items || []).filter(item => item.githubUrl)
     let checked = 0
+    let failedCount = 0
+    const failedNames = []
+    const errors = []
     const updates = []
 
     for (let i = 0; i < candidates.length; i += 4) {
@@ -1407,8 +1446,12 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
       await Promise.all(batch.map(async item => {
         try {
           const remote = await fetchGithubLatestCommitInfo(item.githubUrl)
-          checked++
-          if (!remote.commit) return
+          if (!remote.commit) {
+            failedCount++
+            failedNames.push(item.name)
+            errors.push(`${item.name}：未获取到版本信息`)
+            return
+          }
           const hadCommit = Boolean(item.githubCommit)
           const commitChanged = hadCommit && item.githubCommit !== remote.commit
           if (commitChanged) {
@@ -1434,15 +1477,28 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
               githubCommit: remote.commit,
             })
           }
-        } catch {
-          // Ignore single repo transient network errors during background sync
+          checked++
+        } catch (err) {
+          failedCount++
+          failedNames.push(item.name)
+          if (errors.length < 3) errors.push(`${item.name}：${err?.message || '连接失败'}`)
         }
       }))
     }
 
     if (!updates.length) {
       const latest = await ensureSkillsInitialized()
-      return { checked, updatedCount: 0, updatedNames: [], revision: latest.revision || 0, items: latest.items || [] }
+      return {
+        total: candidates.length,
+        checked,
+        failedCount,
+        failedNames,
+        errors,
+        updatedCount: 0,
+        updatedNames: [],
+        revision: latest.revision || 0,
+        items: latest.items || [],
+      }
     }
 
     return queueWrite(async () => {
@@ -1475,7 +1531,11 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
       data.revision = (data.revision || 0) + 1
       await writeJson(skillsFile, data, etag)
       return {
+        total: candidates.length,
         checked,
+        failedCount,
+        failedNames,
+        errors,
         updatedCount: updatedNames.length,
         updatedNames,
         revision: data.revision,

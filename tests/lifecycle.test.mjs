@@ -17,18 +17,26 @@ test.after(async () => {
   await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
 })
 
-test('审片视频全部修改完成后 3 天自动清理文件，切回待修改则取消清理', async () => {
+test('审片视频过审且全部修改完成后 3 天自动清理文件，切回待修改则取消清理', async () => {
   const stageId = 'stage-1'
   const videoId = 'vid-1'
   const videoFile = join(tempDir, 'review-videos', stageId, `${videoId}.mp4`)
   await mkdir(join(tempDir, 'review-videos', stageId), { recursive: true })
   await writeFile(videoFile, Buffer.from('fake-mp4'))
 
+  const nowIso = new Date().toISOString()
   const data = {
     stages: [{
       id: stageId,
       kind: '粗剪',
-      videos: [{ id: videoId, name: 'v1.mp4', extension: 'mp4', size: 8, createdAt: new Date().toISOString() }],
+      videos: [{
+        id: videoId,
+        name: 'v1.mp4',
+        extension: 'mp4',
+        size: 8,
+        createdAt: nowIso,
+        review: { status: 'approved', decidedAt: nowIso },
+      }],
     }],
   }
 

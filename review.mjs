@@ -106,14 +106,28 @@ export const videoStorage = {
     return stat(join(directory, relPath))
   },
 
-  async removeMedia(relPaths) {
+  async removeMedia(relPaths, { throwOnError = false } = {}) {
     const valid = relPaths.filter(Boolean)
     if (!valid.length) return
     if (cloud) {
-      await del(valid).catch(() => {})
+      try {
+        await del(valid)
+      } catch (error) {
+        if (error instanceof BlobNotFoundError) return
+        if (throwOnError) throw error
+      }
       return
     }
-    await Promise.all(valid.map(rel => unlink(join(directory, rel)).catch(() => {})))
+    const failures = []
+    await Promise.all(valid.map(async rel => {
+      try {
+        await unlink(join(directory, rel))
+      } catch (error) {
+        if (error.code === 'ENOENT') return
+        if (throwOnError) failures.push(error)
+      }
+    }))
+    if (failures.length) throw failures[0]
   },
 
   async openCloudStream(relPath, { start, end, hasRange, signal }) {
@@ -237,16 +251,14 @@ function cancelPlaybackTranscode(videoId) {
 }
 
 // C2：删除或过审满 3 天清理视频时，连同原片、流畅版、批注记录及未确认草稿一并彻底删除，不留冗余文件。
-export async function removeVideoFiles(stageId, video, { removeComments = true } = {}) {
+export async function removeVideoFiles(stageId, video, { removeComments = true, strict = false } = {}) {
   cancelPlaybackTranscode(video.id)
   const mediaPath = videoPath(stageId, video.id, video.extension)
   const playPath = playbackPath(stageId, video.id)
   const targets = [mediaPath, playPath]
   if (removeComments) targets.push(commentPath(video.id))
-  await Promise.all([
-    videoStorage.removeMedia(targets),
-    removeVideoProposalsAndTokens(video.id).catch(() => {}),
-  ])
+  await videoStorage.removeMedia(targets, { throwOnError: strict })
+  await removeVideoProposalsAndTokens(video.id).catch(() => {})
   invalidateStorageStatsCache()
 }
 
@@ -704,7 +716,24 @@ export function syncVideoCompletion(stage, videoId, completed, now = Date.now())
   return true
 }
 
+function approvedAfterVideo(approvedRecord, candidateVideo) {
+  // 若初稿的返修工单明确指向了这一版过审修改稿，直接认定存在前后因果关系
+  if (candidateVideo?.review?.rework?.resubmittedVideoId &&
+      candidateVideo.review.rework.resubmittedVideoId === approvedRecord?.id) {
+    return true
+  }
+  const candidateMs = Date.parse(candidateVideo?.createdAt || '')
+  const decidedMs = Date.parse(approvedRecord?.review?.decidedAt || '')
+  const createdMs = Date.parse(approvedRecord?.createdAt || '')
+  const approvedMs = Math.max(
+    Number.isFinite(decidedMs) ? decidedMs : -Infinity,
+    Number.isFinite(createdMs) ? createdMs : -Infinity,
+  )
+  return Number.isFinite(candidateMs) && Number.isFinite(approvedMs) && approvedMs > candidateMs
+}
+
 // C2：本版或同阶段/前序初稿的后续版本审核通过后，才启动 3 天自动清理倒计时
+// 严格校验版本与时间顺序：绝不把“早先过审之后才上传的新初稿/新未审版本”误判为可自动清理。
 export function isVideoEligibleForApprovalCleanup(data, stage, video) {
   if (!stage || !video) return false
   if (video.review?.status === 'approved') return true
@@ -713,20 +742,20 @@ export function isVideoEligibleForApprovalCleanup(data, stage, video) {
   const sameStageHasLaterApproved = (stage.videos || []).some(other =>
     other.id !== video.id &&
     other.review?.status === 'approved' &&
-    (videoVersion(stage, other) > myVersion || (other.createdAt || '') >= (video.createdAt || ''))
+    videoVersion(stage, other) > myVersion
   ) || (stage.archivedVideos || []).some(arch =>
     arch.reason === 'auto_cleanup_3d' &&
     arch.review?.status === 'approved' &&
-    ((Number(arch.version) || 0) > myVersion || (arch.createdAt || '') >= (video.createdAt || ''))
+    (Number(arch.version) || 0) > myVersion
   )
   if (sameStageHasLaterApproved) return true
   if (stage.kind === '视频初稿' && Array.isArray(data?.stages)) {
     const modStages = data.stages.filter(s => s.projectId === stage.projectId && s.kind === '视频修改')
-    const modApproved = modStages.some(s =>
-      (s.videos || []).some(v => v.review?.status === 'approved') ||
-      (s.archivedVideos || []).some(v => v.reason === 'auto_cleanup_3d' && v.review?.status === 'approved')
+    const modApprovedAfterDraft = modStages.some(s =>
+      (s.videos || []).some(v => v.review?.status === 'approved' && approvedAfterVideo(v, video)) ||
+      (s.archivedVideos || []).some(v => v.reason === 'auto_cleanup_3d' && v.review?.status === 'approved' && approvedAfterVideo(v, video))
     )
-    if (modApproved) return true
+    if (modApprovedAfterDraft) return true
   }
   return false
 }
@@ -740,6 +769,7 @@ export function syncApprovedStageCleanups(data, stage, approvedVideo, now = Date
     for (const candidate of st.videos || []) {
       if (candidate.id === approvedVideo.id) continue
       if (candidate.review?.status === 'submitted' || candidate.review?.rework?.state === 'open') continue
+      if (!isVideoEligibleForApprovalCleanup(data, st, candidate)) continue
       if (!candidate.cleanupAt) {
         if (syncVideoCompletion(st, candidate.id, true, now)) changed = true
       }
@@ -764,6 +794,8 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
     }
   }
   let cleanedCount = 0
+  let repairedCount = 0
+  let failedCount = 0
   const removals = []
   const pending = new Set((data.stages || []).flatMap(stage => Array.isArray(stage.videos)
     ? stage.videos.filter(video => video.review?.status === 'submitted').map(video => video.id) : []))
@@ -776,8 +808,19 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
     for (const video of stage.videos) {
       const dueAt = video.cleanupAt ? Date.parse(video.cleanupAt) : NaN
       const rework = video.review?.rework
-      if (!Number.isFinite(dueAt) || dueAt > now || pending.has(video.id) ||
-          rework?.state === 'open' || pending.has(rework?.resubmittedVideoId)) {
+      if (pending.has(video.id) || rework?.state === 'open' || pending.has(rework?.resubmittedVideoId)) {
+        kept.push(video)
+        continue
+      }
+      // 安全护栏：任何不在审核流转中、且不符合过审清理资格的视频，即使残留了旧 cleanupAt 也绝不删除，并自动清除错误倒计时
+      if ((video.cleanupAt || video.completedAt) && !isVideoEligibleForApprovalCleanup(data, stage, video)) {
+        delete video.cleanupAt
+        delete video.completedAt
+        repairedCount++
+        kept.push(video)
+        continue
+      }
+      if (!Number.isFinite(dueAt) || dueAt > now) {
         kept.push(video)
         continue
       }
@@ -786,23 +829,33 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
         kept.push(video)
         continue
       }
+      if (!deferFileRemoval) {
+        // 先严格删除物理文件；若磁盘/对象存储删除失败则保留在 stage.videos，不标记为已清理，等待下次自动重试
+        try {
+          await removeVideoFiles(stage.id, video, { removeComments: true, strict: true })
+        } catch {
+          failedCount++
+          kept.push(video)
+          continue
+        }
+      } else {
+        removals.push([stage.id, video])
+      }
       video.hasComments = false
       archiveVideoRecord(stage, video, 'auto_cleanup_3d', null, { commentsRetained: false })
-      removals.push([stage.id, video])
       cleanedCount++
     }
     stage.videos = kept
   }
   const removeFilesNow = async () => {
     if (removals.length) {
-      await Promise.all(removals.map(([stageId, video]) => removeVideoFiles(stageId, video, { removeComments: true })))
+      await Promise.all(removals.map(([stageId, video]) => removeVideoFiles(stageId, video, { removeComments: true, strict: true })))
     }
   }
   if (!deferFileRemoval) {
-    await removeFilesNow()
-    return { cleanedCount }
+    return { cleanedCount, repairedCount, failedCount }
   }
-  return { cleanedCount, removeFilesNow }
+  return { cleanedCount, repairedCount, failedCount, removeFilesNow }
 }
 
 export function lookupVideo(data, stageId, videoId) {

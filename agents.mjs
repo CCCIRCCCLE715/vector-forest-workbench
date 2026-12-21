@@ -126,11 +126,12 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'list_topics',
-    description: '查看选题中台已收集的参考视频与选题列表。',
+    description: '查看选题中台已收集的选题库或参考视频库列表。',
     parameters: {
       type: 'object',
       properties: {
         limit: { type: 'number', description: '返回条数上限，默认 20' },
+        category: { type: 'string', description: '可选分库过滤：选题 或 参考' },
       },
     },
   },
@@ -393,7 +394,7 @@ function resolveStageUpdateTarget(data, stage, args = {}) {
   }
 }
 
-export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments, proposeOnly = false }) {
+export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments, proposeOnly = false, context = null }) {
   if (name === 'list_projects') {
     const { data } = await loadData()
     const month = clean(args.month, 20)
@@ -595,9 +596,14 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
 
   if (name === 'list_topics') {
     const result = await readTopics()
-    const items = result.items.filter(item => !item.deletedAt)
+    const explicitCategory = args.category === '选题' || args.category === '参考' ? args.category : ''
+    const contextCategory = context?.page === 'topics' && (context.topicPartition === '选题' || context.topicPartition === '参考')
+      ? context.topicPartition
+      : ''
+    const filterCategory = explicitCategory || contextCategory
+    const items = result.items.filter(item => !item.deletedAt && (!filterCategory || item.category === filterCategory))
     const limit = Math.min(50, Math.max(1, Number(args.limit) || 20))
-    return { result: { total: items.length, items: items.slice(0, limit) }, dataChanged: false }
+    return { result: { total: items.length, ...(filterCategory ? { category: filterCategory } : {}), items: items.slice(0, limit) }, dataChanged: false }
   }
 
   if (name === 'add_topic') {
@@ -841,7 +847,7 @@ async function runCloudAgent({ agent, message, history, context, actor, origin }
   }
 }
 
-async function buildWorkbenchSnapshot(loadData) {
+async function buildWorkbenchSnapshot(loadData, context = null) {
   try {
     const [{ data }, topics] = await Promise.all([loadData(), readTopics()])
     const memberName = id => data.members.find(m => m.id === id)?.name || '待分配'
@@ -867,20 +873,24 @@ async function buildWorkbenchSnapshot(loadData) {
         })),
       }
     })
-    const activeTopics = (topics.items || []).filter(t => !t.deletedAt)
+    const partition = context?.page === 'topics' && (context.topicPartition === '选题' || context.topicPartition === '参考')
+      ? context.topicPartition
+      : ''
+    const activeTopics = (topics.items || []).filter(t => !t.deletedAt && (!partition || t.category === partition))
     const recentTopics = activeTopics.slice(0, 25).map(t => ({
-      title: t.title, kind: topicCategoryLabel(t.category), platform: sourceLabel(t.url),
+      id: t.id, title: t.title, kind: topicCategoryLabel(t.category), platform: sourceLabel(t.url),
       author: t.owner?.name || t.recommendations?.[0]?.author, likes: t.likes, url: t.url,
       reasons: (t.recommendations || []).slice(0, 2).map(r => `${r.author}:${r.text}`),
     }))
-    return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n选题中台（共 ${activeTopics.length} 条，展示最近 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
+    const topicLabel = partition === '选题' ? '当前选题库（仅限选题库）' : partition === '参考' ? '当前参考视频库（仅限参考视频库）' : '选题中台'
+    return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n${topicLabel}（共 ${activeTopics.length} 条，展示最近 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
   } catch {
     return ''
   }
 }
 
 async function runLocalCliAgent({ agent, message, history, context, actor, loadData, toolRunner }) {
-  const snapshot = await buildWorkbenchSnapshot(loadData)
+  const snapshot = await buildWorkbenchSnapshot(loadData, context)
   const toolGuide = [
     '\n【中台可执行工具】只有当用户明确要求创建/修改中台数据或读取飞书文档时，才输出一个或多个工具标签（格式严格为 <workbench_tool>{"name":"工具名","args":{...}}</workbench_tool>）；若仅询问或汇总已有项目与选题快照，请直接用中文回答，不要输出工具标签。',
     JSON.stringify(workbenchToolSpecs),
@@ -996,7 +1006,7 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   const scope = agentScopeFor(agent.provider)
   // 本机与云端聊天历史严格隔离：切换云端助手时绝不携带此前的本机对话记录
   const history = allRuns.filter(item => normalizeRunScope(item) === scope)
-  const toolRunner = (name, args, opts = {}) => executeWorkbenchTool(name, args, { actor, loadData, mutateData, saveReviewComments, ...opts })
+  const toolRunner = (name, args, opts = {}) => executeWorkbenchTool(name, args, { actor, loadData, mutateData, saveReviewComments, context: input.context, ...opts })
   let outcome
   if (LOCAL_CLI_PROVIDERS.has(agent.provider)) {
     outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor, loadData, toolRunner })

@@ -106,7 +106,7 @@ export function ProjectLinks({ project, drafts, syncSource, progress }) {
   }
   return <>
     <div className="project-links" aria-label="项目联动">
-      {entry(<BookOpen size={16}/>, '选题中台', topics, 'brief', '#topics/' + project.id, '按项目资料推荐选题')}
+      {entry(<BookOpen size={16}/>, '选题中台', topics, 'brief', '#topics', '打开独立选题中台')}
       {entry(<Image size={16}/>, '封面与文案', cover, 'script', '#cover/' + project.id, '从项目文档读取脚本')}
     </div>
     {(error || problem) && <p role="alert" className="form-error">{problem || error}</p>}

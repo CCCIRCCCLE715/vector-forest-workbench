@@ -232,7 +232,7 @@ function TopicCommentsPanel({ item, user, postAction, dark = false }) {
   </div>
 }
 
-export default function TopicLibrary({ onPanel, members = [], refreshAuth, project, projects = [], onProjectChange, onWorkspaceUpdated }) {
+export default function TopicLibrary({ onPanel, members = [], refreshAuth, projects = [], onWorkspaceUpdated }) {
   const { user } = useAccount()
   const [nowTick, setNowTick] = useState(() => Date.now())
   const currentWeek = useMemo(() => topicWeekStart(new Date(nowTick)), [nowTick])
@@ -302,15 +302,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       if (selectedWeek === prevWeek) setSelectedWeek(currentWeek)
     }
   }, [currentWeek, selectedWeek])
-
-  // G3：检测 URL 中指向的关联项目是否已失效或被删除
-  const routeProjectId = (() => {
-    const raw = typeof window !== 'undefined' ? window.location.hash.slice(1) : ''
-    const parts = raw.split('/')
-    if (parts[0] === 'topics' && parts[1] && parts[1] !== 'sync') return parts[1]
-    return ''
-  })()
-  const missingRouteProject = Boolean(routeProjectId && !project)
 
   async function refresh(signal) {
     try {
@@ -423,6 +414,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       ? '选题'
       : (totalTopicsCount > 0 || totalRefsCount === 0 ? '选题' : '参考')
 
+  const partitionActiveItems = useMemo(
+    () => activeItems.filter(item => item.category === activePartition),
+    [activeItems, activePartition],
+  )
+
   // 默认收集类型与当前所在的主库保持同步（未展开填写时自动跟随）
   useEffect(() => {
     if (!collectOpen && !url && !title && !topicDesc && !reason) {
@@ -432,9 +428,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   useEffect(() => {
     if (!library || !onPanel) return
-    onPanel({ items: activeItems, show: setAgentResult })
+    // 智能搜索严格限定在当前分库（选题库 / 参考视频库），绝不跨库混排
+    onPanel({ items: partitionActiveItems, partition: activePartition, show: setAgentResult })
     return () => onPanel(null)
-  }, [activeItems, library, onPanel])
+  }, [partitionActiveItems, activePartition, library, onPanel])
 
   useEffect(() => {
     if (!agentResult) return
@@ -552,7 +549,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   const shown = useMemo(() => {
     if (agentResult) {
-      const byId = new Map(activeItems.map(item => [item.id, item]))
+      if (agentResult.partition && agentResult.partition !== activePartition) return []
+      const byId = new Map(partitionActiveItems.map(item => [item.id, item]))
       return agentResult.ids.map(id => byId.get(id)).filter(Boolean)
     }
     const q = query.trim().toLowerCase()
@@ -594,7 +592,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       return [...filtered].sort((a, b) => (b.recommendations?.length || 0) - (a.recommendations?.length || 0))
     }
     return filtered
-  }, [agentResult, activeItems, partitionScoped, hideAutoSynced, platformFilter, decisionFilter, activePartition, query, sortBy])
+  }, [agentResult, partitionActiveItems, partitionScoped, hideAutoSynced, platformFilter, decisionFilter, activePartition, query, sortBy])
 
   useEffect(() => {
     setVisibleLimit(PAGE_BATCH_SIZE)
@@ -655,7 +653,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           recommendation: reason.trim(),
         }),
         category: draftCategory,
-        projectId: project?.id,
         upsertOwnRecommendation: true,
       }
       const result = await postAction('topics.add', payload)
@@ -867,21 +864,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       )
     } catch (err) {
       setPromoteError(err.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const [linkError, setLinkError] = useState('')
-  async function toggleProjectReference(targetItem) {
-    if (!project || !targetItem) return
-    const isLinked = targetItem.projectIds?.includes(project.id)
-    setBusy(true)
-    setLinkError('')
-    try {
-      await postAction('topics.update', { id: targetItem.id, projectId: project.id, detach: isLinked })
-    } catch (error) {
-      setLinkError(error.message)
     } finally {
       setBusy(false)
     }
@@ -1115,7 +1097,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       <div className="topic-board-main">
         {agentResult ? <div className="topic-agent-results" ref={resultHeader}>
           <div role="status">
-            <strong><Search size={14}/> {agentResult.related ? '相关选题与参考' : 'Agent 搜索结果'} · {shown.length} 条</strong>
+            <strong><Search size={14}/> {activePartition === '选题' ? (agentResult.related ? '相关选题' : '选题库智能搜索结果') : (agentResult.related ? '相关参考视频' : '参考视频库智能搜索结果')} · {shown.length} 条</strong>
             <span title={agentResult.prompt}>{agentResult.prompt}</span>
           </div>
           <Button type="button" size="sm" variant="outline" onClick={() => setAgentResult(null)}><RotateCcw size={13}/>恢复原筛选</Button>

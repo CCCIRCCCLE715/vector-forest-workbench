@@ -188,7 +188,7 @@ export function StudioInputs({ compact, project, step, current, draft, update, a
       <div className="studio-AI-tools">
         <Button type="button" size="sm" variant="outline" onClick={() => act('find', () => search(false))}><Search/>{work === 'find' ? '正在搜索…' : '一键搜相似选题'}</Button>
         {hasNativeCliBridge() && <Button type="button" size="sm" variant="outline" onClick={() => act('idea', () => search(true))}><Sparkles/>{work === 'idea' ? '正在找选题…' : '本机 AI 找选题'}</Button>}
-        <a className="studio-source" href={'#topics/' + projectId}>打开选题中台<ArrowUpRight size={14}/></a>
+        <a className="studio-source" href="#topics">打开选题中台<ArrowUpRight size={14}/></a>
       </div>
       {result && <div className="studio-assist" aria-live="polite">
         {result.problem && <small role="alert">{result.problem}</small>}

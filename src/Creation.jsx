@@ -157,6 +157,25 @@ export function CoverWorkspace({ projects, refreshAuth, workspaceProjectId, onPr
   </div>
 }
 
+function sanitizeLoadedCoverDraft(draft) {
+  // 精简表单后，强制清除本地历史草稿中残留的隐藏旧字段（副标、视觉主体、视频看点、构图方向），避免它们悄悄参与生成
+  return {
+    ...draft,
+    subtitle: '',
+    focus: '',
+    highlight: '',
+    directions: [],
+  }
+}
+
+function summarizeConceptIdea(concept) {
+  return [concept?.firstSight, concept?.highlight, concept?.idea]
+    .map(part => (typeof part === 'string' ? part.trim() : ''))
+    .filter(Boolean)
+    .join('；')
+    .slice(0, 240)
+}
+
 function planDraft(plan, concept, script) {
   return {
     planId: plan.id,
@@ -165,10 +184,11 @@ function planDraft(plan, concept, script) {
     scriptEdited: false,
     baseProjectScript: script,
     coverTitle: concept.title || '',
-    focus: concept.firstSight,
-    highlight: concept.highlight,
-    creativeIdea: concept.idea,
-    directions: concept.directions,
+    subtitle: '',
+    focus: '',
+    highlight: '',
+    creativeIdea: summarizeConceptIdea(concept),
+    directions: [],
     titles: (plan.titles || []).map((text, idx) => ({ angle: `推荐 ${idx + 1}`, text })),
     selectedTitleIndex: -1,
     copies: plan.post ? [{ label: '推荐正文', text: plan.post }] : [],
@@ -189,7 +209,7 @@ function AICoverWorkspace({
   const draftKey = coverDraftKey(projectId, shownLink, accountId)
 
   const [draft, setDraft] = useState(() => {
-    const loaded = readAccountDraft(accountId, draftKey, initialDraft)
+    const loaded = sanitizeLoadedCoverDraft(readAccountDraft(accountId, draftKey, initialDraft))
     if (loaded.faceMode === 'custom' && !loadSessionCustomFace(accountId, draftKey)) {
       return { ...loaded, faceMode: 'default', facePreset: loaded.facePreset || 'portrait' }
     }
@@ -289,11 +309,12 @@ function AICoverWorkspace({
     draft.baseProjectScript !== latestWorkflowScript
   )
 
+  // 仅使用界面上可见且用户可编辑的「补充要求」，绝不带入已移除的隐藏字段
   const { creative, directions } = coverCreative({
-    firstSight: draft.focus,
-    highlight: draft.highlight,
+    firstSight: '',
+    highlight: '',
     idea: draft.creativeIdea,
-  }, draft.directions, { optional: true })
+  }, [], { optional: true })
 
   const pending = busy || saving || finalizing || packaging || fillingCreative
   const titles = Array.isArray(draft.titles) ? draft.titles : []
@@ -322,13 +343,13 @@ function AICoverWorkspace({
     onBridgeStateChange?.({
       latestAiCover: result || null,
       defaultTitle: draft.coverTitle || result?.coverTitle || confirmedTitle.slice(0, 16) || '',
-      defaultSubtitle: draft.subtitle || result?.subtitle || '',
+      defaultSubtitle: result?.subtitle || '',
       titles: confirmedTitle ? [confirmedTitle] : titles.map(t => t.text).filter(Boolean),
       post: confirmedCopy || copies[0]?.text || result?.post || '',
       docUrl,
       docTitle: documentData?.title || project?.name || '',
     })
-  }, [onBridgeStateChange, result, draft.coverTitle, draft.subtitle, confirmedTitle, confirmedCopy, titles, copies, docUrl, documentData?.title, project?.name])
+  }, [onBridgeStateChange, result, draft.coverTitle, confirmedTitle, confirmedCopy, titles, copies, docUrl, documentData?.title, project?.name])
 
   // Sync refine title defaults when selected cover changes
   useEffect(() => {
@@ -370,8 +391,8 @@ function AICoverWorkspace({
     if (plan?.pending || !plan?.concepts?.length || docUrl !== projectUrl || pending) return
     setDraft(prev => {
       if (prev.planId === plan.id || prev.planEdited) return prev
-      if (!prev.planId && (prev.scriptEdited || prev.focus || prev.highlight || prev.creativeIdea ||
-        prev.directions.length || prev.titles.length || prev.copies.length)) return prev
+      if (!prev.planId && (prev.scriptEdited || prev.coverTitle || prev.creativeIdea ||
+        prev.titles.length || prev.copies.length)) return prev
       return { ...prev, ...planDraft(plan, plan.concepts[0], latestWorkflowScript) }
     })
   }, [plan, planLoading, planError, latestWorkflowScript, docUrl, projectUrl, pending, draft.planId, draft.planEdited])
@@ -380,13 +401,14 @@ function AICoverWorkspace({
     if (draft.planId === plan.id) {
       patchDraft({
         coverTitle: concept.title || draft.coverTitle,
-        focus: concept.firstSight,
-        highlight: concept.highlight,
-        creativeIdea: concept.idea,
-        directions: concept.directions,
+        subtitle: '',
+        focus: '',
+        highlight: '',
+        creativeIdea: summarizeConceptIdea(concept),
+        directions: [],
       })
     } else {
-      if ((draft.scriptEdited || draft.focus || draft.highlight || draft.creativeIdea || hasCandidates) &&
+      if ((draft.scriptEdited || draft.coverTitle || draft.creativeIdea || hasCandidates) &&
         !confirm('将当前编辑区换成本次脚本和推荐方案？已保存到项目的内容会保留。')) return
       lastRead.current?.abort()
       setDocumentData(null)
@@ -411,7 +433,7 @@ function AICoverWorkspace({
     // Clear previous document's custom face in memory to avoid cross-doc face mismatch!
     const nextFaceData = loadSessionCustomFace(accountId, nextKey)
     setCustomFaceDataUrl(nextFaceData)
-    const nextDraft = readAccountDraft(accountId, nextKey, initialDraft)
+    const nextDraft = sanitizeLoadedCoverDraft(readAccountDraft(accountId, nextKey, initialDraft))
     if (nextDraft.faceMode === 'custom' && !nextFaceData) {
       nextDraft.faceMode = 'default'
       nextDraft.facePreset = nextDraft.facePreset || 'portrait'
@@ -520,7 +542,7 @@ function AICoverWorkspace({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               action: 'content.creative',
-              input: { script: clean, style: draft.style, coverTitle: draft.coverTitle, subtitle: draft.subtitle, promptOnly: true },
+              input: { script: clean, style: draft.style, coverTitle: draft.coverTitle, subtitle: '', promptOnly: true },
             }),
           })
           const promptPayload = promptRes.ok ? await promptRes.json() : null
@@ -544,7 +566,7 @@ function AICoverWorkspace({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'content.creative',
-            input: { script: clean, style: draft.style, coverTitle: draft.coverTitle, subtitle: draft.subtitle },
+            input: { script: clean, style: draft.style, coverTitle: draft.coverTitle, subtitle: '' },
           }),
         })
         data = await response.json().catch(() => ({}))
@@ -553,12 +575,12 @@ function AICoverWorkspace({
       }
       patchDraft({
         coverTitle: draft.coverTitle || data.coverTitle || '',
-        subtitle: draft.subtitle || data.subtitle || '',
+        subtitle: '',
         style: draft.style && draft.style !== 'auto' ? draft.style : (data.style || 'auto'),
-        focus: data.firstSight || draft.focus,
-        highlight: data.highlight || draft.highlight,
-        creativeIdea: data.idea || draft.creativeIdea,
-        directions: data.directions?.length ? data.directions : draft.directions,
+        focus: '',
+        highlight: '',
+        creativeIdea: summarizeConceptIdea(data) || draft.creativeIdea,
+        directions: [],
       })
       setFeedback(`已根据脚本自动填入画面主标题与构图创意${data.provider ? ' · ' + data.provider : ''}，可微调后直接生图。`)
     } catch (error) {
@@ -566,7 +588,7 @@ function AICoverWorkspace({
     } finally {
       setFillingCreative(false)
     }
-  }, [sourceText, draft.style, draft.coverTitle, draft.subtitle, draft.focus, draft.highlight, draft.creativeIdea, draft.directions, patchDraft])
+  }, [sourceText, draft.style, draft.coverTitle, draft.creativeIdea, patchDraft])
 
   const syncDocument = useCallback(async (rawLink, useCache, autoAnalyze) => {
     const url = rawLink.trim()
@@ -779,7 +801,7 @@ function AICoverWorkspace({
       docTitle: documentData?.title || project?.name || '',
       projectId: projectId === generalKey ? '' : projectId,
       coverTitle: draft.coverTitle,
-      subtitle: draft.subtitle,
+      subtitle: '',
       style: draft.style || 'auto',
       confirmedTitle,
       creative,
@@ -812,14 +834,10 @@ function AICoverWorkspace({
       prepared = await prepRes.json().catch(() => ({}))
       if (prepRes.status === 401) await refreshAuth?.()
       if (!prepRes.ok) throw new Error(prepared.error || '未能生成封面规范提示词')
-      // Backfill inferred coverTitle & creative into draft if user left them blank
-      const backfill = {}
-      if (!draft.coverTitle && prepared.coverTitle) backfill.coverTitle = prepared.coverTitle
-      if (!draft.focus && prepared.creative?.firstSight) backfill.focus = prepared.creative.firstSight
-      if (!draft.highlight && prepared.creative?.highlight) backfill.highlight = prepared.creative.highlight
-      if (!draft.creativeIdea && prepared.creative?.idea) backfill.creativeIdea = prepared.creative.idea
-      if (!draft.directions.length && prepared.directions?.length) backfill.directions = prepared.directions
-      if (Object.keys(backfill).length) patchDraft(backfill)
+      // 仅按需回填用户界面上可见可改的画面大字，绝不向已隐藏的旧字段（副标/视觉主体/看点/构图方向）写入值
+      if (!draft.coverTitle && prepared.coverTitle) {
+        patchDraft({ coverTitle: prepared.coverTitle })
+      }
     } catch (err) {
       setBusy(false)
       setStage('')
@@ -842,7 +860,7 @@ function AICoverWorkspace({
         docTitle: documentData?.title || project?.name || '',
         projectId: projectId === generalKey ? '' : projectId,
         coverTitle: prepared.coverTitle || draft.coverTitle,
-        subtitle: prepared.subtitle ?? draft.subtitle,
+        subtitle: '',
         styleId: prepared.styleId,
         style: prepared.style,
         creative: prepared.creative,
@@ -1508,7 +1526,7 @@ function AICoverWorkspace({
                 onClick={() => onOpenInLayout?.({
                   imageUrl: result.imageUrl,
                   coverTitle: result.coverTitle || draft.coverTitle || confirmedTitle.slice(0, 16),
-                  subtitle: result.subtitle || draft.subtitle || '',
+                  subtitle: result.subtitle || '',
                   label: `第 ${results.length - results.findIndex(i => i.id === result.id)} 版封面`,
                 })}>
                 <Layers size={14}/>带入图片排版
