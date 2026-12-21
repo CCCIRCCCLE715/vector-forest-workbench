@@ -18,12 +18,19 @@ export function projectOwnerIds(project) {
     : (project.ownerId ? [project.ownerId] : [])
   return [...new Set(list.filter(Boolean))]
 }
-export const projectStates = ['未排期', '暂定', '已排期', '已完成', '已取消']
-export const stageStates = ['未开始', '进行中', '已完成', '已停滞']
+
+export function assignableMembers(members = [], keepIds = []) {
+  const keep = new Set((Array.isArray(keepIds) ? keepIds : [keepIds]).filter(Boolean))
+  return (members || []).filter(member => member && (!member.disabled || keep.has(member.id)))
+}
+
+export const projectStates = ['未排期', '暂定', '已排期', '进行中', '已完成', '已取消']
+export const stageStates = ['未开始', '进行中', '已完成', '已停滞', '已跳过']
 export const dealStates = ['待提案', '已发提案', '客户反馈中', '已定题', '已交付', '已终止']
 export const topicDecisions = ['候选', '已定题', '暂缓', '放弃']
 export const platforms = ['抖音', '小红书', 'B 站', '视频号', '全平台', '其他']
 export const kinds = ['选题', '大纲审核', '脚本审核', roughKind, ...fineKinds, '发布／发稿']
+export const defaultStageKinds = ['选题', '大纲审核', '脚本审核', roughKind, '视频初稿', '发布／发稿']
 export const release = kinds.at(-1)
 export const colors = categories.map((_, index) => 'var(--chart-' + (index + 1) + ')')
 export const stageColors = [...colors, 'var(--primary)']
@@ -32,6 +39,7 @@ export const dayNumber = date => Date.parse(date + 'T00:00:00Z') / msPerDay
 export const dayFromNumber = number => new Date(number * msPerDay).toISOString().slice(0, 10)
 export const addDays = (date, days) => dayFromNumber(dayNumber(date) + days)
 export const monthLabel = month => {
+  if (!month || !month.includes('-')) return '未分月'
   const [year, number] = month.split('-')
   return year + ' 年 ' + Number(number) + ' 月'
 }
@@ -43,113 +51,409 @@ export const dateRange = (start, end, startPeriod, endPeriod) => {
     ? format(start, startPeriod) + ' – ' + format(end, endPeriod)
     : format(end || start, end ? endPeriod : startPeriod)
 }
-export const stageEnd = (stage, project) => stage.kind === release ? project.end : stage.end || stage.start
-export const stageStart = (stage, project) => stage.kind === release ? project.end : stage.start || stage.end
-export const todayDate = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit'}).format(new Date())
+export const stageEnd = (stage, project) => stage.kind === release ? project?.end : stage.end || stage.start
+export const stageStart = (stage, project) => stage.kind === release ? project?.end : stage.start || stage.end
+export const todayDate = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+
+export function stageLabel(stage) {
+  if (!stage) return ''
+  const name = (stage.name || '').trim()
+  const kind = (stage.kind || '').trim()
+  if (!name || name === kind) return kind || name
+  if (!kinds.includes(kind)) return name
+  return `${name}（${kind}）`
+}
+
+export function isProjectOverdue(project, today = todayDate()) {
+  return Boolean(
+    project &&
+    project.end &&
+    !['已完成', '已取消'].includes(project.status) &&
+    project.end < today
+  )
+}
+
+export function isStageOverdue(stage, project, today = todayDate()) {
+  if (!stage || ['已完成', '已跳过'].includes(stage.status)) return false
+  if (project && ['已完成', '已取消'].includes(project.status)) return false
+  const due = stageEnd(stage, project)
+  return Boolean(due && due < today)
+}
+
+export function isCarryoverProject(project, month) {
+  return Boolean(
+    month &&
+    project?.month &&
+    project.month < month &&
+    !['已完成', '已取消'].includes(project.status)
+  )
+}
+
+export function countCarryoverProjects(projects = [], month = '') {
+  if (!month) return 0
+  return (projects || []).filter(p => isCarryoverProject(p, month)).length
+}
+
+export function filterCollabProjects(projects = [], { month = '', includeCarryover = true, filters = {} } = {}) {
+  const query = (filters.query || '').trim().toLowerCase()
+  return (projects || []).filter(project => {
+    const inMonth = !month || project.month === month || (includeCarryover && isCarryoverProject(project, month))
+    if (!inMonth) return false
+    if (filters.type && !projectCategories(project).includes(filters.type)) return false
+    if (filters.status && project.status !== filters.status) return false
+    if (filters.owner) {
+      const ids = projectOwnerIds(project)
+      if (filters.owner === 'unassigned' ? ids.length > 0 : !ids.includes(filters.owner)) return false
+    }
+    if (query) {
+      const hay = [project.name, project.note, ...(project.platforms || []), ...projectCategories(project)].join(' ').toLowerCase()
+      if (!hay.includes(query)) return false
+    }
+    return true
+  }).sort((first, second) => (first.end || '9999').localeCompare(second.end || '9999'))
+}
+
+export function stageEffectiveOwnerIds(stage, project) {
+  if (stage?.ownerId) return [stage.ownerId]
+  return projectOwnerIds(project)
+}
+
+export function filterTaskPairs(stages = [], allProjects = [], { month = '', includeCarryover = true, filters = {}, stageStatus = '', onlyMineId = '' } = {}) {
+  const query = (filters?.query || '').trim().toLowerCase()
+  const candidateProjects = (allProjects || []).filter(project => {
+    const inMonth = !month || project.month === month || (includeCarryover && isCarryoverProject(project, month))
+    if (!inMonth) return false
+    if (filters.type && !projectCategories(project).includes(filters.type)) return false
+    if (filters.status && project.status !== filters.status) return false
+    return true
+  }).sort((first, second) => (first.end || '9999').localeCompare(second.end || '9999'))
+
+  const projectById = new Map(candidateProjects.map(project => [project.id, project]))
+  const pairs = (stages || [])
+    .filter(stage => projectById.has(stage.projectId))
+    .map(stage => [stage, projectById.get(stage.projectId)])
+    .filter(([stage, project]) => {
+      const execIds = stageEffectiveOwnerIds(stage, project)
+      if (onlyMineId && !execIds.includes(onlyMineId)) return false
+      if (filters.owner) {
+        if (filters.owner === 'unassigned' ? execIds.length > 0 : !execIds.includes(filters.owner)) return false
+      }
+      if (query) {
+        const hay = [project.name, project.note, stage.name, stage.kind, ...(project.platforms || []), ...projectCategories(project)].filter(Boolean).join(' ').toLowerCase()
+        if (!hay.includes(query)) return false
+      }
+      return true
+    })
+
+  pairs.sort(([a, pa], [b, pb]) => {
+    const pDiff = candidateProjects.indexOf(pa) - candidateProjects.indexOf(pb)
+    if (pDiff !== 0) return pDiff
+    const ka = kinds.indexOf(a.kind)
+    const kb = kinds.indexOf(b.kind)
+    return (ka >= 0 ? ka : 99) - (kb >= 0 ? kb : 99)
+  })
+
+  const visible = pairs.filter(([stage]) => !stageStatus || stage.status === stageStatus)
+  return { pairs, visible }
+}
 
 export const periodName = period => period === 'am' ? '上午' : '下午'
-export const halfNumber = (date, period) => date ? dayNumber(date)*2 + (period === 'pm' ? 1 : 0) : null
-export const halfDate = slot => dayFromNumber(Math.floor(slot/2))
+export const halfNumber = (date, period) => date ? dayNumber(date) * 2 + (period === 'pm' ? 1 : 0) : null
+export const halfDate = slot => dayFromNumber(Math.floor(slot / 2))
 export const halfPeriod = slot => slot % 2 === 0 ? 'am' : 'pm'
 export const halfLabel = (slot, short = false) => (short ? shortDate(halfDate(slot)) : halfDate(slot)) + ' ' + periodName(halfPeriod(slot))
 export const projectFirst = project => project.start ? halfNumber(project.start, project.startPeriod || 'am') : projectLast(project)
 export const projectLast = project => project.end ? halfNumber(project.end, project.endPeriod || 'pm') : halfNumber(project.start, project.startPeriod || 'am')
-export const stagePoint = (stage, project) => stage.kind === release ? halfNumber(project.end,project.endPeriod || 'pm') : stage.end ? halfNumber(stage.end,stage.endPeriod || 'pm') : halfNumber(stage.start,stage.startPeriod || 'am')
+export const stagePoint = (stage, project) => stage.kind === release ? halfNumber(project?.end, project?.endPeriod || 'pm') : stage.end ? halfNumber(stage.end, stage.endPeriod || 'pm') : halfNumber(stage.start, stage.startPeriod || 'am')
 export const stagePeriod = (stage, project, atStart) => {
-  if (stage.kind === release) return project.endPeriod
+  if (stage.kind === release) return project?.endPeriod
   if (atStart) return stage.start ? stage.startPeriod : stage.endPeriod
   return stage.end ? stage.endPeriod : stage.startPeriod
 }
 
-export function analyzeScheduleImpact(data, projectId, nextEnd, nextEndPeriod = 'pm', nextOwnerIds) {
-  const project = (data?.projects || []).find(item => item.id === projectId)
-  if (!project || !nextEnd) {
+export function stageSlotRange(stage, project) {
+  if (!stage) return null
+  if (stage.kind === release) {
+    const pt = halfNumber(project?.end, project?.endPeriod || 'pm')
+    return pt === null ? null : [pt, pt]
+  }
+  const first = stage.start ? halfNumber(stage.start, stage.startPeriod || 'am') : null
+  const last = stage.end ? halfNumber(stage.end, stage.endPeriod || 'pm') : null
+  if (first === null && last === null) return null
+  const a = first ?? last
+  const b = last ?? first
+  return [Math.min(a, b), Math.max(a, b)]
+}
+
+function rangesOverlap(a, b) {
+  return Boolean(a && b && a[0] <= b[1] && b[0] <= a[1])
+}
+
+function formatSlotRange(range) {
+  if (!range) return '待排期'
+  return range[0] === range[1]
+    ? `${halfDate(range[0])} ${periodName(halfPeriod(range[0]))}`
+    : `${halfDate(range[0])} ${periodName(halfPeriod(range[0]))} – ${halfDate(range[1])} ${periodName(halfPeriod(range[1]))}`
+}
+
+export function shiftStageSlots(stage, delta) {
+  if (!delta || !stage || stage.kind === release) return stage
+  const first = stage.start ? halfNumber(stage.start, stage.startPeriod || 'am') : null
+  const last = stage.end ? halfNumber(stage.end, stage.endPeriod || 'pm') : null
+  if (first === null && last === null) return stage
+  return {
+    ...stage,
+    ...(first === null ? {} : { start: halfDate(first + delta), startPeriod: halfPeriod(first + delta) }),
+    ...(last === null ? {} : { end: halfDate(last + delta), endPeriod: halfPeriod(last + delta) }),
+  }
+}
+
+export function analyzeScheduleImpact(
+  data,
+  projectId,
+  nextEnd,
+  nextEndPeriod = 'pm',
+  nextOwnerIds,
+  nextStart,
+  nextStartPeriod = 'am',
+  options = {}
+) {
+  const project = projectId ? (data?.projects || []).find(item => item.id === projectId) : null
+  const effStart = nextStart !== undefined ? (nextStart || '') : (project?.start || '')
+  const effStartPeriod = nextStart !== undefined ? (nextStartPeriod || 'am') : (project?.startPeriod || 'am')
+  const effEnd = nextEnd || ''
+  const effEndPeriod = nextEndPeriod || 'pm'
+
+  if (!effEnd && !effStart) {
     return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
   }
-  const prevEnd = project.end || ''
-  const prevPeriod = project.endPeriod || 'pm'
-  const releaseChanged = Boolean(prevEnd) && (prevEnd !== nextEnd || prevPeriod !== nextEndPeriod)
-  if (!releaseChanged) {
-    return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
-  }
-  const memberName = id => (data?.members || []).find(m => m.id === id)?.name || '待分配'
-  const memberNames = ids => ids.length ? ids.map(memberName).join('、') : '待分配'
+
+  const prevEnd = project?.end || ''
+  const prevEndPeriod = project?.endPeriod || 'pm'
+  const prevStart = project?.start || ''
+  const prevStartPeriod = project?.startPeriod || 'am'
   const effectiveProjectOwners = nextOwnerIds !== undefined
     ? (Array.isArray(nextOwnerIds) ? [...new Set(nextOwnerIds.filter(Boolean))] : (nextOwnerIds ? [nextOwnerIds] : []))
     : projectOwnerIds(project)
-  const effectiveProjectOwner = effectiveProjectOwners[0] || ''
-  const nextEndSlot = halfNumber(nextEnd, nextEndPeriod)
-  const projectStages = (data?.stages || []).filter(stage => stage.projectId === projectId)
+  const prevOwners = projectOwnerIds(project)
+
+  const releaseChanged = Boolean(effEnd) && (prevEnd !== effEnd || prevEndPeriod !== effEndPeriod)
+  const startChanged = prevStart !== effStart || (Boolean(effStart) && prevStartPeriod !== effStartPeriod)
+  const ownersChanged = nextOwnerIds !== undefined && (
+    prevOwners.length !== effectiveProjectOwners.length ||
+    prevOwners.some(id => !effectiveProjectOwners.includes(id))
+  )
+
+  if (project && !releaseChanged && !startChanged && !ownersChanged && !options.shiftStagesDelta) {
+    return { releaseChanged: false, requiresConfirm: false, affectedStages: [], outOfRangeStages: [], ownerConflicts: [] }
+  }
+
+  const memberName = id => (data?.members || []).find(m => m.id === id)?.name || '待分配'
+  const memberNames = ids => ids.length ? ids.map(memberName).join('、') : '待分配'
+  const nextStartSlot = effStart ? halfNumber(effStart, effStartPeriod) : null
+  const nextEndSlot = effEnd ? halfNumber(effEnd, effEndPeriod) : null
+  const delta = Number(options.shiftStagesDelta) || 0
+
+  const rawStages = project ? (data?.stages || []).filter(stage => stage.projectId === projectId) : []
+  const projectStages = rawStages.map(stage => (
+    delta && stage.kind !== release && !['已完成', '已跳过'].includes(stage.status)
+      ? shiftStageSlots(stage, delta)
+      : stage
+  ))
+
+  const virtualProject = {
+    ...(project || {}),
+    start: effStart,
+    startPeriod: effStartPeriod,
+    end: effEnd,
+    endPeriod: effEndPeriod,
+  }
 
   const affectedStages = projectStages
-    .filter(stage => stage.status !== '已完成')
+    .filter(stage => !['已完成', '已跳过'].includes(stage.status))
     .map(stage => {
       const assignedIds = stage.ownerId ? [stage.ownerId] : effectiveProjectOwners
       const assignedId = assignedIds[0] || ''
       return {
         id: stage.id,
         kind: stage.kind,
-        name: stage.name || stage.kind,
+        name: stageLabel(stage),
         status: stage.status,
         ownerId: assignedId,
         ownerIds: assignedIds,
         ownerName: memberNames(assignedIds),
-        end: stage.kind === release ? nextEnd : (stage.end || stage.start || ''),
-        endPeriod: stage.kind === release ? nextEndPeriod : (stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am')),
+        end: stage.kind === release ? effEnd : (stage.end || stage.start || ''),
+        endPeriod: stage.kind === release ? effEndPeriod : (stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am')),
       }
     })
 
   const outOfRangeStages = projectStages
-    .filter(stage => stage.kind !== release && (stage.end || stage.start))
-    .map(stage => {
-      const slot = stagePoint(stage, project)
-      return { stage, slot }
+    .filter(stage => stage.kind !== release && !['已完成', '已跳过'].includes(stage.status) && (stage.end || stage.start))
+    .flatMap(stage => {
+      const range = stageSlotRange(stage, virtualProject)
+      if (!range) return []
+      const beforeStart = nextStartSlot !== null && range[0] < nextStartSlot
+      const afterEnd = nextEndSlot !== null && range[1] > nextEndSlot
+      if (!beforeStart && !afterEnd) return []
+      return [{
+        id: stage.id,
+        kind: stage.kind,
+        name: stageLabel(stage),
+        date: stage.end || stage.start,
+        period: stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am'),
+        ownerName: memberNames(stage.ownerId ? [stage.ownerId] : effectiveProjectOwners),
+        reason: beforeStart ? '早于项目开始时间' : '晚于项目发布时间',
+      }]
     })
-    .filter(({ slot }) => slot !== null && nextEndSlot !== null && slot > nextEndSlot)
-    .map(({ stage }) => ({
-      id: stage.id,
-      kind: stage.kind,
-      name: stage.name || stage.kind,
-      date: stage.end || stage.start,
-      period: stage.end ? (stage.endPeriod || 'pm') : (stage.startPeriod || 'am'),
-      ownerName: memberNames(stage.ownerId ? [stage.ownerId] : effectiveProjectOwners),
-    }))
 
-  const involvedOwnerIds = new Set(affectedStages.flatMap(item => item.ownerIds || (item.ownerId ? [item.ownerId] : [])).filter(Boolean))
-  for (const id of effectiveProjectOwners) involvedOwnerIds.add(id)
+  // Check interval overlaps per stage's actual responsible owners (including the release milestone).
+  const checkWindows = []
+  const activeStagesWithDates = projectStages.filter(st => !['已完成', '已跳过'].includes(st.status) && stageSlotRange(st, virtualProject))
+  if (activeStagesWithDates.length > 0) {
+    for (const st of activeStagesWithDates) {
+      const range = stageSlotRange(st, virtualProject)
+      const owners = (st.ownerId ? [st.ownerId] : effectiveProjectOwners).filter(Boolean)
+      if (range && owners.length) checkWindows.push({ kind: st.kind, range, owners })
+    }
+  } else if (effectiveProjectOwners.length) {
+    const fallbackRange = nextEndSlot !== null
+      ? [nextStartSlot ?? nextEndSlot, nextEndSlot]
+      : (nextStartSlot !== null ? [nextStartSlot, nextStartSlot] : null)
+    if (fallbackRange) checkWindows.push({ kind: release, range: fallbackRange, owners: effectiveProjectOwners })
+  }
 
   const ownerConflicts = []
+  const seenConflictKeys = new Set()
   for (const otherProject of (data?.projects || [])) {
-    if (otherProject.id === projectId || ['已完成', '已取消'].includes(otherProject.status)) continue
-    const otherStages = (data?.stages || []).filter(s => s.projectId === otherProject.id && s.status !== '已完成')
+    if ((projectId && otherProject.id === projectId) || ['已完成', '已取消'].includes(otherProject.status)) continue
+    const otherStages = (data?.stages || []).filter(s => s.projectId === otherProject.id && !['已完成', '已跳过'].includes(s.status))
     const otherProjectOwners = projectOwnerIds(otherProject)
     for (const st of otherStages) {
-      const stOwners = st.ownerId ? [st.ownerId] : otherProjectOwners
-      const slot = stagePoint(st, otherProject)
-      if (slot === null || slot !== nextEndSlot) continue
-      for (const stOwner of stOwners) {
-        if (!stOwner || !involvedOwnerIds.has(stOwner)) continue
-        ownerConflicts.push({
-          projectId: otherProject.id,
-          projectName: otherProject.name,
-          stageKind: st.kind,
-          ownerId: stOwner,
-          ownerName: memberName(stOwner),
-          date: nextEnd,
-          period: nextEndPeriod,
-        })
+      const otherRange = stageSlotRange(st, otherProject)
+      if (!otherRange) continue
+      const stOwners = (st.ownerId ? [st.ownerId] : otherProjectOwners).filter(Boolean)
+      for (const win of checkWindows) {
+        if (!rangesOverlap(win.range, otherRange)) continue
+        const overlapStart = Math.max(win.range[0], otherRange[0])
+        for (const stOwner of stOwners) {
+          if (!win.owners.includes(stOwner)) continue
+          const dedupeKey = `${otherProject.id}:${st.id || st.kind}:${stOwner}`
+          if (seenConflictKeys.has(dedupeKey)) continue
+          seenConflictKeys.add(dedupeKey)
+          ownerConflicts.push({
+            projectId: otherProject.id,
+            projectName: otherProject.name,
+            stageKind: stageLabel(st),
+            myStageKind: win.kind,
+            ownerId: stOwner,
+            ownerName: memberName(stOwner),
+            date: halfDate(overlapStart),
+            period: halfPeriod(overlapStart),
+            rangeText: formatSlotRange(otherRange),
+          })
+        }
+      }
+    }
+  }
+
+  const hadPreviousRelease = Boolean(prevEnd)
+  const requiresConfirm = outOfRangeStages.length > 0 ||
+    ownerConflicts.length > 0 ||
+    (hadPreviousRelease && releaseChanged && affectedStages.some(s => s.kind !== release && s.end))
+
+  return {
+    releaseChanged: releaseChanged || (!hadPreviousRelease && Boolean(effEnd)),
+    previousRelease: prevEnd ? `${prevEnd} ${periodName(prevEndPeriod)}` : '未排期',
+    nextRelease: effEnd ? `${effEnd} ${periodName(effEndPeriod)}` : '待排期',
+    affectedStages,
+    outOfRangeStages,
+    ownerConflicts,
+    requiresConfirm,
+  }
+}
+
+export function analyzeStageImpact(data, project, stageId, stageInput) {
+  if (!project || !stageInput || ['已完成', '已跳过'].includes(stageInput.status)) {
+    return { requiresConfirm: false, outOfRangeStages: [], ownerConflicts: [], affectedStages: [] }
+  }
+  if (stageInput.kind === release) {
+    const end = stageInput.end || stageInput.start || ''
+    const endPeriod = stageInput.end ? (stageInput.endPeriod || 'pm') : (stageInput.startPeriod || 'pm')
+    return analyzeScheduleImpact(data, project.id, end, endPeriod)
+  }
+  const range = stageSlotRange(stageInput, project)
+  if (!range) {
+    return { requiresConfirm: false, outOfRangeStages: [], ownerConflicts: [], affectedStages: [] }
+  }
+  const memberName = id => (data?.members || []).find(m => m.id === id)?.name || '待分配'
+  const memberNames = ids => ids.length ? ids.map(memberName).join('、') : '待分配'
+  const projectOwners = projectOwnerIds(project)
+  const assignedOwners = (stageInput.ownerId ? [stageInput.ownerId] : projectOwners).filter(Boolean)
+
+  const outOfRangeStages = []
+  const projStartSlot = project.start ? halfNumber(project.start, project.startPeriod || 'am') : null
+  const projEndSlot = project.end ? halfNumber(project.end, project.endPeriod || 'pm') : null
+  const beforeStart = projStartSlot !== null && range[0] < projStartSlot
+  const afterEnd = projEndSlot !== null && range[1] > projEndSlot
+  if (beforeStart || afterEnd) {
+    outOfRangeStages.push({
+      id: stageId || '',
+      kind: stageInput.kind,
+      name: stageLabel(stageInput),
+      date: stageInput.end || stageInput.start,
+      period: stageInput.end ? (stageInput.endPeriod || 'pm') : (stageInput.startPeriod || 'am'),
+      ownerName: memberNames(assignedOwners),
+      reason: beforeStart ? '早于项目开始时间' : '晚于项目发布时间',
+    })
+  }
+
+  const ownerConflicts = []
+  const seen = new Set()
+  if (assignedOwners.length) {
+    for (const otherProject of (data?.projects || [])) {
+      if (['已完成', '已取消'].includes(otherProject.status)) continue
+      const otherProjectOwners = projectOwnerIds(otherProject)
+      const stages = (data?.stages || []).filter(s =>
+        s.projectId === otherProject.id &&
+        s.id !== stageId &&
+        !['已完成', '已跳过'].includes(s.status) &&
+        // Within the same project, only flag distinct non-release stages assigned to the same person overlapping
+        (otherProject.id !== project.id || s.kind !== release)
+      )
+      for (const st of stages) {
+        if (otherProject.id === project.id) continue
+        const otherRange = stageSlotRange(st, otherProject)
+        if (!rangesOverlap(range, otherRange)) continue
+        const stOwners = (st.ownerId ? [st.ownerId] : otherProjectOwners).filter(Boolean)
+        const overlapStart = Math.max(range[0], otherRange[0])
+        for (const ownerId of stOwners) {
+          if (!assignedOwners.includes(ownerId)) continue
+          const key = `${otherProject.id}:${st.id || st.kind}:${ownerId}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          ownerConflicts.push({
+            projectId: otherProject.id,
+            projectName: otherProject.name,
+            stageKind: stageLabel(st),
+            ownerId,
+            ownerName: memberName(ownerId),
+            date: halfDate(overlapStart),
+            period: halfPeriod(overlapStart),
+            rangeText: formatSlotRange(otherRange),
+          })
+        }
       }
     }
   }
 
   return {
-    releaseChanged: true,
-    previousRelease: `${prevEnd} ${periodName(prevPeriod)}`,
-    nextRelease: `${nextEnd} ${periodName(nextEndPeriod)}`,
-    affectedStages,
+    releaseChanged: false,
+    previousRelease: formatSlotRange(stageId ? stageSlotRange((data?.stages || []).find(s => s.id === stageId), project) : null),
+    nextRelease: formatSlotRange(range),
+    affectedStages: [],
     outOfRangeStages,
     ownerConflicts,
-    requiresConfirm: outOfRangeStages.length > 0 || ownerConflicts.length > 0 || affectedStages.some(s => s.kind !== release && s.end),
+    requiresConfirm: outOfRangeStages.length > 0 || ownerConflicts.length > 0,
   }
 }
 

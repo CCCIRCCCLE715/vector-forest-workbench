@@ -2,30 +2,42 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, rename, rm, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { cloud, directory, fail, readJson, writeJson } from './storage.mjs'
 
 const runFile = promisify(execFile)
 const folder = join(directory, 'studio-files')
+const previews = join(directory, 'studio-previews')
 const video = /\.(mp4|mov|m4v|webm|avi|mkv|mpg|mpeg|wmv|flv|3gp|ts)$/i
+
+export const studioCleanupMs = () => {
+  const raw = Number(process.env.WORKBENCH_STUDIO_CLEANUP_MS)
+  return Number.isFinite(raw) && raw > 0 ? raw : 7 * 24 * 60 * 60 * 1000
+}
+
+export const studioOrphanMs = () => {
+  const raw = Number(process.env.WORKBENCH_STUDIO_ORPHAN_MS)
+  return Number.isFinite(raw) && raw > 0 ? raw : 24 * 60 * 60 * 1000
+}
 
 export async function uploadStudioFile(request, project, query, actor) {
   if (cloud) fail('请在团队服务器上传附件', 501)
   const key = query.get('key')
   const name = (query.get('name') || '').replace(/[\x00-\x1f/\\]/g, '').trim()
   const size = Number(request.headers['content-length'])
-  if (!['topic','demo'].includes(key) || !name || name.length > 240) fail('请选择有效的项目文件')
+  if (!['topic', 'demo'].includes(key) || !name || name.length > 240) fail('请选择有效的项目文件')
   if (key === 'topic' && !video.test(name)) fail('选题请上传视频文件')
   if (!Number.isInteger(size) || size < 1 || size > 500 * 1024 * 1024) fail('文件不能为空，单个文件最大 500 MB', 413)
   const id = randomUUID()
   await mkdir(folder, { recursive: true, mode: 0o700 })
   const path = join(folder, id)
   const file = { id, name, size }
+  const uploadedAt = new Date().toISOString()
   try {
     await pipeline(request, createWriteStream(path, { flags: 'wx', mode: 0o600 }))
-    await writeJson('studio-files/' + id + '.json', { projectId: project.id, key, by: actor.id, file })
+    await writeJson('studio-files/' + id + '.json', { projectId: project.id, key, by: actor.id, file, uploadedAt })
   } catch (error) {
     if (error.code !== 'EEXIST') await unlink(path).catch(e => { if (e.code !== 'ENOENT') throw e })
     throw error
@@ -34,19 +46,153 @@ export async function uploadStudioFile(request, project, query, actor) {
 }
 
 export async function checkedFiles(project, key, files, actor) {
-  if (!['topic','demo'].includes(key) || !Array.isArray(files) || files.length > 30) fail('每个节点最多添加 30 个文件')
+  if (!['topic', 'demo'].includes(key) || !Array.isArray(files) || files.length > 30) fail('每个节点最多添加 30 个文件')
   const existing = project.workflow?.steps?.[key]?.files || []
-  return Promise.all([...new Set(files.map(item => item?.id))].map(async id => {
+  const nowIso = new Date().toISOString()
+  const nextIds = new Set()
+  const validated = await Promise.all([...new Set(files.map(item => item?.id))].map(async id => {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) fail('附件编号无效')
+    nextIds.add(id)
     const saved = existing.find(file => file.id === id)
     if (saved) return saved
-    const { data } = await readJson('studio-files/' + id + '.json', () => null)
+    const { data, etag } = await readJson('studio-files/' + id + '.json', () => null, true)
     if (data?.projectId !== project.id || data.key !== key || data.by !== actor.id) fail('附件未上传至这个项目节点', 403)
+    if (!cloud) {
+      await writeJson('studio-files/' + id + '.json', { ...data, attachedAt: data.attachedAt || nowIso, detachedAt: '' }, etag).catch(() => {})
+    }
     return data.file
   }))
+
+  // Mark removed attachments with detachedAt so they expire after 7 days if unused.
+  if (!cloud) {
+    for (const old of existing) {
+      if (!old?.id || nextIds.has(old.id)) continue
+      const { data, etag } = await readJson('studio-files/' + old.id + '.json', () => null, true).catch(() => ({ data: null }))
+      if (data && !data.detachedAt) {
+        await writeJson('studio-files/' + old.id + '.json', { ...data, detachedAt: nowIso }, etag).catch(() => {})
+      }
+    }
+  }
+  return validated
 }
 
-const previews = join(directory, 'studio-previews')
+export async function markProjectFilesDetached(project, nowIso = new Date().toISOString()) {
+  if (cloud || !project?.workflow?.steps) return
+  const ids = Object.values(project.workflow.steps).flatMap(step => (step?.files || []).map(f => f?.id)).filter(Boolean)
+  for (const id of new Set(ids)) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) continue
+    const { data, etag } = await readJson('studio-files/' + id + '.json', () => null, true).catch(() => ({ data: null }))
+    if (data && !data.detachedAt) {
+      await writeJson('studio-files/' + id + '.json', { ...data, detachedAt: nowIso }, etag).catch(() => {})
+    }
+  }
+}
+
+async function removeStudioFileArtifacts(id) {
+  await Promise.all([
+    rm(join(folder, id), { force: true }),
+    rm(join(folder, id + '.json'), { force: true }),
+    rm(join(previews, id + '.jpg'), { force: true }),
+    rm(join(previews, id + '.mp4'), { force: true }),
+  ])
+}
+
+export async function cleanupExpiredStudioFiles(data, now = Date.now()) {
+  if (cloud) return { cleanedCount: 0 }
+  const activeIds = new Set()
+  for (const project of (data?.projects || [])) {
+    for (const step of Object.values(project?.workflow?.steps || {})) {
+      for (const file of (step?.files || [])) {
+        if (file?.id) activeIds.add(file.id)
+      }
+    }
+  }
+  const deletedProjectTimes = new Map()
+  for (const entry of (data?.deletedProjects || [])) {
+    if (entry?.project?.id && entry.deletedAt) {
+      deletedProjectTimes.set(entry.project.id, Date.parse(entry.deletedAt) || now)
+    }
+  }
+
+  let entries = []
+  try {
+    entries = await readdir(folder)
+  } catch (error) {
+    if (error.code === 'ENOENT') return { cleanedCount: 0 }
+    throw error
+  }
+
+  const retentionMs = studioCleanupMs()
+  const orphanMs = studioOrphanMs()
+  const rawGraceMs = Math.min(3600 * 1000, orphanMs)
+  const jsonIds = new Set()
+  let cleanedCount = 0
+
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue
+    const id = name.slice(0, -5)
+    if (!/^[a-f0-9-]{36}$/.test(id)) continue
+    jsonIds.add(id)
+    if (activeIds.has(id)) continue
+
+    const loaded = await readJson('studio-files/' + name, () => null, true).catch(() => ({ data: null }))
+    const meta = loaded.data
+    if (!meta) continue
+
+    const deletedTime = deletedProjectTimes.get(meta.projectId)
+    const detachedTime = Date.parse(meta.detachedAt || '') || deletedTime || 0
+    if (detachedTime > 0) {
+      if (now - detachedTime >= retentionMs) {
+        await removeStudioFileArtifacts(id)
+        cleanedCount++
+      }
+      continue
+    }
+
+    if (meta.attachedAt) {
+      // Previously attached but no longer in active projects: begin 7-day countdown.
+      await writeJson('studio-files/' + name, { ...meta, detachedAt: new Date(now).toISOString() }, loaded.etag).catch(() => {})
+      continue
+    }
+
+    // Never attached to any project (interrupted multi-file upload orphan).
+    let uploadedTime = Date.parse(meta.uploadedAt || '') || 0
+    if (!uploadedTime) {
+      const st = await stat(join(folder, name)).catch(() => null)
+      uploadedTime = st?.mtimeMs || now
+    }
+    if (now - uploadedTime >= orphanMs) {
+      await removeStudioFileArtifacts(id)
+      cleanedCount++
+    }
+  }
+
+  // Clean raw stream residue without matching metadata json.
+  for (const name of entries) {
+    if (name.endsWith('.json') || name.endsWith('.tmp')) continue
+    if (!/^[a-f0-9-]{36}$/.test(name) || activeIds.has(name) || jsonIds.has(name)) continue
+    const st = await stat(join(folder, name)).catch(() => null)
+    if (st && now - st.mtimeMs >= rawGraceMs) {
+      await removeStudioFileArtifacts(name)
+      cleanedCount++
+    }
+  }
+
+  // Clean orphaned preview files whose source file was already deleted.
+  const previewEntries = await readdir(previews).catch(() => [])
+  for (const pName of previewEntries) {
+    const match = /^([a-f0-9-]{36})\.(jpg|mp4)$/.exec(pName)
+    if (!match) continue
+    const id = match[1]
+    if (!activeIds.has(id) && !jsonIds.has(id)) {
+      const existsRaw = await stat(join(folder, id)).catch(() => null)
+      if (!existsRaw) await rm(join(previews, pName), { force: true })
+    }
+  }
+
+  return { cleanedCount }
+}
+
 const preparing = new Map()
 const localMedia = ['-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm,avi,mpeg,mpegts,flv,asf']
 
@@ -83,7 +229,7 @@ async function preparePreview(file, poster, path) {
 export async function topicPreview(project, id, kind) {
   const file = project.workflow?.steps?.topic?.files?.find(item => item.id === id)
   if (!file || !/^[a-f0-9-]{36}$/.test(id) || !video.test(file.name)) fail('项目中没有这个参考视频', 404)
-  if (!['poster','video'].includes(kind)) fail('未知的预览类型')
+  if (!['poster', 'video'].includes(kind)) fail('未知的预览类型')
   const poster = kind === 'poster'
   const path = join(previews, id + (poster ? '.jpg' : '.mp4'))
   // Browsers may request several ranges of the same clip while it is being prepared.
@@ -119,7 +265,7 @@ async function sendPreview(request, response, project, id, kind) {
 
 export async function downloadStudioFile(response, project, id, request, preview) {
   if (preview) return sendPreview(request, response, project, id, preview)
-  const file = ['topic','demo'].flatMap(key => project.workflow?.steps?.[key]?.files || []).find(item => item.id === id)
+  const file = ['topic', 'demo'].flatMap(key => project.workflow?.steps?.[key]?.files || []).find(item => item.id === id)
   if (!file) fail('项目中没有这个附件', 404)
   response.writeHead(200, {
     'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.name),

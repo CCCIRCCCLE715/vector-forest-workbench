@@ -17,7 +17,15 @@ export function workUrl(value) {
 }
 
 function stepUrls(step) {
-  return [step?.link, ...(step?.links || []), ...(step?.text?.match(/https?:\/\/[^\s，。；！？）】]+/ig) || [])]
+  const refUrls = Array.isArray(step?.topicRefs) ? step.topicRefs.map(ref => ref?.url).filter(Boolean) : []
+  return [step?.link, ...(step?.links || []), ...refUrls, ...(step?.text?.match(/https?:\/\/[^\s，。；！？）】]+/ig) || [])]
+}
+
+export function topicReferenceIds(project) {
+  const refs = project?.workflow?.steps?.topic?.topicRefs
+  const ids = new Set(Array.isArray(refs) ? refs.map(ref => ref?.id).filter(Boolean) : [])
+  if (project?.sourceTopicId) ids.add(project.sourceTopicId)
+  return ids
 }
 
 export function topicReferences(project) {

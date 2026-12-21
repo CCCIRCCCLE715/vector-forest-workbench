@@ -15,19 +15,19 @@ import {
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
 import { assistProjectStep, generateVideoPackaging, readProjectDocument } from './content-sources.mjs'
-import { findStudioProject, saveStudioCover, saveStudioStep, studioSources } from './studio.mjs'
+import { acknowledgeStudioUpstream, composeStudioAssistPrompt, findStudioProject, saveStudioCover, saveStudioStep, studioSources, toggleStudioStepSkip } from './studio.mjs'
 import { finishLocalPlan, planForChange, readPlans, runPlan } from './project-plans.mjs'
 import { importWriting, syncWriting, writePrompt } from './studio-writing.mjs'
-import { checkedFiles, downloadStudioFile, uploadStudioFile } from './studio-files.mjs'
+import { checkedFiles, cleanupExpiredStudioFiles, downloadStudioFile, markProjectFilesDetached, uploadStudioFile } from './studio-files.mjs'
 import { linkWork, readSnapshot, studioProgress, studioMetrics, studioTopics } from './studio-progress.mjs'
 import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
-import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
+import { analyzeScheduleImpact, analyzeStageImpact, categories, defaultStageKinds, projectOwnerIds, projectStates, shiftStageSlots, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import { importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
 import { proxyTopicMedia, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
-import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
+import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal, syncDealFromProject, unlinkProjectFromDeals } from './deals.mjs'
 import { decideReviewProposal, issueReviewTaskToken, listReviewProposals, proposeScopedComment, readScopedReview, verifyReviewTaskToken } from './orca-review.mjs'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
@@ -132,16 +132,20 @@ function dateFields(input) {
   return { start, end, startPeriod, endPeriod }
 }
 
-function ownerId(data, value) {
-  if (value && !data.members.some(member => member.id === value)) fail('请从团队成员中选择负责人')
-  return value || ''
+function ownerId(data, value, existingAllowed = []) {
+  if (!value) return ''
+  const member = data.members.find(item => item.id === value)
+  if (!member) fail('请从团队成员中选择负责人')
+  const allowed = new Set(Array.isArray(existingAllowed) ? existingAllowed : [existingAllowed])
+  if (member.disabled && !allowed.has(value)) fail('该成员已停用，请选择其他在职成员')
+  return value
 }
 
-function ownerIds(data, input) {
+function ownerIds(data, input, existingAllowed = []) {
   if (Array.isArray(input.ownerIds)) {
-    return [...new Set(input.ownerIds.map(id => ownerId(data, id)).filter(Boolean))]
+    return [...new Set(input.ownerIds.map(id => ownerId(data, id, existingAllowed)).filter(Boolean))]
   }
-  const single = ownerId(data, input.ownerId)
+  const single = ownerId(data, input.ownerId, existingAllowed)
   return single ? [single] : []
 }
 
@@ -154,18 +158,19 @@ function normalizedCategories(input) {
   return list
 }
 
-function normalizeProject(input, data) {
+function normalizeProject(input, data, existing = null) {
   const name = string(input.name)
   if (!name) fail('请填写项目名称')
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.month)) fail('请选择归属月份')
   if (!projectStates.includes(input.status)) fail('请选择类型和排期状态')
   const projectCats = normalizedCategories(input)
-  const projectOwners = ownerIds(data, input)
+  const prevOwners = existing ? projectOwnerIds(existing) : []
+  const projectOwners = ownerIds(data, input, prevOwners)
   if (!Array.isArray(input.platforms)) fail('请选择分发平台')
   return {
     name, month: input.month, category: projectCats[0], categories: projectCats, status: input.status,
     ownerId: projectOwners[0] || '', ownerIds: projectOwners,
-    ...(input.reviewerId !== undefined ? { reviewerId: ownerId(data, input.reviewerId) } : {}),
+    ...(input.reviewerId !== undefined ? { reviewerId: ownerId(data, input.reviewerId, existing?.reviewerId ? [existing.reviewerId] : []) } : {}),
     ...(input.sourceTopicId !== undefined ? { sourceTopicId: string(input.sourceTopicId, 80) } : {}),
     ...(input.dealId !== undefined ? { dealId: string(input.dealId, 80) } : {}),
     ...dateFields(input),
@@ -183,9 +188,17 @@ function workspaceView({ deletedProjects, projects, ...active }, actor) {
 }
 
 function changeData(data, { action, id, input, revision }, actor, source) {
-  if (revision !== data.revision) fail('数据已更新，已刷新，请确认后再保存', 409)
+  const hasRecordVersion = input && typeof input === 'object' && Object.hasOwn(input, 'baseUpdatedAt')
+  if ((!hasRecordVersion || action === 'project.delete') && revision !== data.revision) {
+    fail('数据已更新，已刷新，请确认后再保存', 409)
+  }
+  const now = new Date().toISOString()
   if (action === 'workflow.step') {
     saveStudioStep(data, findStudioProject(data, id), input, checkedLink, source, actor.name)
+  } else if (action === 'workflow.skip') {
+    toggleStudioStepSkip(data, findStudioProject(data, id), input)
+  } else if (action === 'workflow.ackUpstream') {
+    acknowledgeStudioUpstream(findStudioProject(data, id), input)
   } else if (action === 'workflow.sync') {
     if (!['brief', 'script', 'start'].includes(input.key)) fail('请指定要同步的项目资料')
     findStudioProject(data, id)
@@ -199,54 +212,95 @@ function changeData(data, { action, id, input, revision }, actor, source) {
     if (input.name !== project.name) fail('项目名称已变更，请重新打开项目后确认', 409)
     const stages = data.stages.filter(stage => stage.projectId === id)
     data.deletedProjects ??= []
-    data.deletedProjects.push({ project, stages, deletedById: actor.id, deletedAt: new Date().toISOString() })
+    data.deletedProjects.push({ project, stages, deletedById: actor.id, deletedAt: now })
     data.projects = data.projects.filter(item => item.id !== id)
     data.stages = data.stages.filter(stage => stage.projectId !== id)
   } else if (action === 'project.save') {
-    const project = normalizeProject(input, data)
-    const existing = data.projects.find(record => record.id === id)
+    const existing = id ? data.projects.find(record => record.id === id) : null
     if (id && !existing) fail('项目已找不到', 404)
+    if (existing && hasRecordVersion && (existing.updatedAt || '') !== (input.baseUpdatedAt || '')) {
+      fail('该项目刚才已被同事修改，已刷新最新数据，请核对后再保存', 409)
+    }
+    const project = normalizeProject(input, data, existing)
+    const shiftDelta = Number(input.shiftStagesDelta) || 0
+    if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
+      const impact = analyzeScheduleImpact(
+        data,
+        existing?.id || '',
+        project.end,
+        project.endPeriod,
+        project.ownerIds,
+        project.start,
+        project.startPeriod,
+        { shiftStagesDelta: shiftDelta }
+      )
+      if (impact.requiresConfirm) {
+        throw Object.assign(new Error('项目排期会影响现有阶段或产生负责人时间冲突，请核对后再确认保存'), {
+          status: 409,
+          code: 'SCHEDULE_IMPACT_CONFIRM_REQUIRED',
+          scheduleImpact: impact,
+        })
+      }
+    }
     if (existing) {
-      if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
-        const impact = analyzeScheduleImpact(data, existing.id, project.end, project.endPeriod, project.ownerIds)
-        if (impact.requiresConfirm) {
-          throw Object.assign(new Error('修改发布日期会影响现有阶段或产生负责人时间冲突，请核对后再确认保存'), {
-            status: 409,
-            code: 'SCHEDULE_IMPACT_CONFIRM_REQUIRED',
-            scheduleImpact: impact,
-          })
+      Object.assign(existing, project, { updatedAt: now })
+      if (shiftDelta) {
+        for (const st of data.stages) {
+          if (st.projectId !== existing.id || st.kind === release || ['已完成', '已跳过'].includes(st.status)) continue
+          if (!st.start && !st.end) continue
+          Object.assign(st, shiftStageSlots(st, shiftDelta), { updatedAt: now })
         }
       }
-      Object.assign(existing, project)
     } else {
       const projectId = randomUUID()
-      data.projects.push({ id: projectId, createdById: actor.id, ...project })
-      data.stages.push(...kinds.map(kind => ({
+      data.projects.push({ id: projectId, createdById: actor.id, updatedAt: now, ...project })
+      data.stages.push(...defaultStageKinds.map(kind => ({
         id: randomUUID(), projectId, kind, name: kind, status: '未开始',
-        start: '', end: '', ownerId: '', link: '', reviewUrl: '',
+        start: '', end: '', ownerId: '', link: '', reviewUrl: '', updatedAt: now,
       })))
       if (input.materialText || (project.link && ['brief', 'script'].includes(input.materialType))) {
         const key = ['brief', 'script'].includes(input.materialType) ? input.materialType : materialKind(input.materialName, input.materialText)
         saveStudioStep(data, data.projects.at(-1), { key, text: input.materialText, link: input.materialText ? '' : project.link }, checkedLink)
       }
     }
-  } else if (action === 'stage.save') {
+  } else if (action === 'stage.delete') {
     const existing = data.stages.find(record => record.id === id)
+    if (!existing) fail('阶段已找不到', 404)
+    if (existing.kind === release) fail('发布节点与项目结束日期联动，不能单独删除', 422)
+    const { kindLocked } = stageReviewLocks(existing)
+    if (kindLocked || existing.videos?.length || existing.archivedVideos?.length) {
+      fail('该阶段已有审片视频或审核记录，不能删除', 422)
+    }
+    data.stages = data.stages.filter(record => record.id !== id)
+  } else if (action === 'stage.save') {
+    let existing = id ? data.stages.find(record => record.id === id) : null
     if (id && !existing) fail('阶段已找不到', 404)
+    if (existing && hasRecordVersion && (existing.updatedAt || '') !== (input.baseUpdatedAt || '')) {
+      fail('该阶段刚才已被同事修改，已刷新最新数据，请核对后再保存', 409)
+    }
     const projectId = existing?.projectId || input.projectId
     const project = data.projects.find(record => record.id === projectId)
     if (!project) fail('请先选择一个项目')
     const kind = existing?.kind === release ? release : string(input.kind, 45)
+    // A5: When adding a default stage without id, update an existing unscheduled stage of the same kind instead of duplicating.
+    if (!existing && kind !== release && kinds.includes(kind) && !input.allowDuplicateKind) {
+      const unscheduled = data.stages.find(st => st.projectId === projectId && st.kind === kind && !st.start && !st.end)
+      if (unscheduled) existing = unscheduled
+    }
     const { kindLocked, statusLocked } = stageReviewLocks(existing)
     if (kindLocked && kind !== existing.kind) fail('已有审片视频或保留审核结果的节点不能更换类型')
     const name = string(input.name || kind)
     if (!kind || !name || !stageStates.includes(input.status)) fail('请填写阶段名称和状态')
     const dates = dateFields(input)
-    if (kind === release && data.stages.some(stage => stage.projectId === projectId && stage.kind === release && stage.id !== id)) fail('此项目已有发布节点')
+    if (kind === release && data.stages.some(stage => stage.projectId === projectId && stage.kind === release && stage.id !== existing?.id)) fail('此项目已有发布节点')
+    const checkedOwnerId = ownerId(data, input.ownerId, existing?.ownerId ? [existing.ownerId] : [])
+    const checkedReviewerId = input.reviewerId !== undefined
+      ? ownerId(data, input.reviewerId, existing?.reviewerId ? [existing.reviewerId] : [])
+      : existing?.reviewerId
     if (kind === release) {
       const end = dates.end || dates.start
       const endPeriod = dates.end ? dates.endPeriod : dates.startPeriod
-      if (project.start && end && halfNumber(project.start,project.startPeriod || 'am') > halfNumber(end,endPeriod)) fail('发布时间应在项目开始时间之后')
+      if (project.start && end && halfNumber(project.start, project.startPeriod || 'am') > halfNumber(end, endPeriod)) fail('发布时间应在项目开始时间之后')
       if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
         const impact = analyzeScheduleImpact(data, project.id, end || '', endPeriod)
         if (impact.requiresConfirm) {
@@ -259,18 +313,38 @@ function changeData(data, { action, id, input, revision }, actor, source) {
       }
       project.end = end || ''
       project.endPeriod = endPeriod
+      project.updatedAt = now
       dates.start = ''
       dates.end = ''
+    } else if (input.checkScheduleImpact && !input.confirmScheduleImpact) {
+      const impact = analyzeStageImpact(data, project, existing?.id || '', {
+        ...existing,
+        projectId,
+        kind,
+        name,
+        status: input.status,
+        ownerId: checkedOwnerId,
+        ...dates,
+      })
+      if (impact.requiresConfirm) {
+        throw Object.assign(new Error('阶段排期超出项目起止范围或存在执行人时间冲突，请核对后再确认保存'), {
+          status: 409,
+          code: 'SCHEDULE_IMPACT_CONFIRM_REQUIRED',
+          scheduleImpact: impact,
+        })
+      }
     }
-    const managed = project.workflow?.steps?.[linkedStepKey(kind)]
-    const statusManaged = (managed && !['topic','publish'].includes(linkedStepKey(kind))) || statusLocked
+    const stepKey = linkedStepKey(kind)
+    const managed = project.workflow?.steps?.[stepKey]
+    const statusManaged = (managed && !['topic', 'publish', 'aroll', 'fine'].includes(stepKey)) || statusLocked
     const stage = {
       projectId, kind, name, ...dates, status: statusManaged && existing ? existing.status : input.status,
-      ownerId: ownerId(data, input.ownerId),
-      ...(input.reviewerId !== undefined ? { reviewerId: ownerId(data, input.reviewerId) } : {}),
+      ownerId: checkedOwnerId,
+      ...(checkedReviewerId !== undefined ? { reviewerId: checkedReviewerId } : {}),
       link: checkedLink(input.link), reviewUrl: checkedLink(input.reviewUrl),
+      updatedAt: now,
     }
-    if (managed) managed.ownerId = stage.ownerId
+    if (managed && !['aroll', 'fine'].includes(stepKey)) managed.ownerId = stage.ownerId
     if (existing) Object.assign(existing, stage)
     else data.stages.push({ id: randomUUID(), ...stage })
   } else fail('找不到该操作', 404)
@@ -498,12 +572,50 @@ export async function api(request, response) {
     if (body.action === 'deals.save') {
       const { data } = await loadData()
       const result = await saveDeal(body.input, actor, data.members)
+      let workspace
+      if (body.input.syncProjectEnd && result.deal?.projectId) {
+        const syncOp = writes.then(async () => {
+          const loaded = await loadData(true)
+          const proj = loaded.data.projects.find(p => p.id === result.deal.projectId)
+          if (!proj) return null
+          proj.end = result.deal.deliveryDate || ''
+          proj.endPeriod = result.deal.deliveryPeriod || 'pm'
+          if (proj.end && proj.status === '未排期') proj.status = '已排期'
+          proj.updatedAt = new Date().toISOString()
+          loaded.data.revision++
+          await persist(loaded.data, loaded.etag)
+          return loaded.data
+        })
+        writes = syncOp.catch(() => {})
+        const syncedData = await syncOp
+        if (syncedData) workspace = workspaceView(syncedData, actor)
+      }
       activityTarget = result.deal?.client || ''
-      return await success(result)
+      return await success(workspace ? { ...result, workspace } : result)
     }
     if (body.action === 'deals.delete') {
       const result = await deleteDeal(body.input, actor)
-      return await success(result)
+      let workspace
+      const cleanOp = writes.then(async () => {
+        const loaded = await loadData(true)
+        let changed = false
+        const now = new Date().toISOString()
+        for (const proj of loaded.data.projects) {
+          if (proj.dealId === result.deletedId || (result.linkedProjectId && proj.id === result.linkedProjectId && proj.dealId === result.deletedId)) {
+            delete proj.dealId
+            proj.updatedAt = now
+            changed = true
+          }
+        }
+        if (!changed) return null
+        loaded.data.revision++
+        await persist(loaded.data, loaded.etag)
+        return loaded.data
+      })
+      writes = cleanOp.catch(() => {})
+      const cleanedData = await cleanOp
+      if (cleanedData) workspace = workspaceView(cleanedData, actor)
+      return await success(workspace ? { ...result, workspace } : result)
     }
     if (body.action === 'topic.promote') {
       const topic = await findTopicById(body.input.topicId)
@@ -599,73 +711,111 @@ export async function api(request, response) {
     if (body.action === 'deals.promote') {
       const deal = await findDealById(body.input.dealId)
       if (!deal) fail('找不到这条商单', 404)
+      if (deal.status === '已终止') fail('已终止的商单不能直接立项，请先调整商单状态', 422)
+      const allDeals = await readDeals()
       let created = false
       let targetProject = null
       const dealPromoteOp = writes.then(async () => {
         const { data, etag } = await loadData(true)
+        const now = new Date().toISOString()
         const existingId = string(body.input.existingProjectId, 80)
         const existing = existingId
           ? findStudioProject(data, existingId)
           : data.projects.find(p => p.dealId === deal.id || (deal.projectId && p.id === deal.projectId))
         if (existing) {
+          const otherDeal = allDeals.items.find(d => d.id !== deal.id && d.projectId === existing.id)
+          if ((existing.dealId && existing.dealId !== deal.id) || otherDeal) {
+            fail(`该项目已绑定商单「${otherDeal?.client || '其他商单'}」，商单与项目为一对一关联`, 409)
+          }
           targetProject = existing
           existing.dealId = deal.id
-          if (deal.brief || deal.briefLink) {
+          existing.updatedAt = now
+          const incomingBriefText = [
+            `客户：${deal.client}`,
+            deal.brief ? `需求与卖点：${deal.brief}` : '',
+            deal.proposal ? `提案结论：${deal.proposal}` : '',
+            deal.feedback ? `客户反馈：${deal.feedback}` : '',
+          ].filter(Boolean).join('\n')
+          const existingBrief = existing.workflow?.steps?.brief
+          const hasExistingBrief = Boolean(existingBrief?.text?.trim() || existingBrief?.link?.trim())
+          const briefMode = body.input.briefMode || (hasExistingBrief ? 'merge' : 'replace')
+          if ((deal.brief || deal.briefLink) && briefMode !== 'keep') {
+            const nextText = briefMode === 'merge' && existingBrief?.text?.trim()
+              ? [existingBrief.text.trim(), incomingBriefText].filter(Boolean).join('\n\n')
+              : incomingBriefText
+            const nextLink = briefMode === 'merge'
+              ? (existingBrief?.link || deal.briefLink || '')
+              : (deal.briefLink || existingBrief?.link || '')
             saveStudioStep(data, existing, {
               key: 'brief',
-              ownerId: existing.ownerId || deal.ownerId,
-              text: [
-                `客户：${deal.client}`,
-                deal.brief ? `需求与卖点：${deal.brief}` : '',
-                deal.proposal ? `提案结论：${deal.proposal}` : '',
-                deal.feedback ? `客户反馈：${deal.feedback}` : '',
-              ].filter(Boolean).join('\n'),
-              link: deal.briefLink || '',
+              ownerId: existingBrief?.ownerId || '',
+              text: nextText,
+              link: nextLink,
             }, checkedLink, null, actor.name)
           }
         } else {
           created = true
-          const end = validDate(body.input.end || deal.deliveryDate)
+          const hasEndInput = Object.hasOwn(body.input, 'end')
+          const end = validDate(hasEndInput ? body.input.end : deal.deliveryDate)
           const endPeriod = checkedPeriod(body.input.endPeriod || deal.deliveryPeriod, 'pm')
-          const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.input.month) ? body.input.month : (end || todayDate()).slice(0, 7)
+          const start = validDate(body.input.start)
+          const startPeriod = checkedPeriod(body.input.startPeriod, 'am')
+          if (start && end && halfNumber(start, startPeriod) > halfNumber(end, endPeriod)) {
+            fail('结束时间应在开始时间之后')
+          }
+          const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.input.month) ? body.input.month : (end || start || todayDate()).slice(0, 7)
           const projectCats = Array.isArray(body.input.categories)
             ? [...new Set(body.input.categories.filter(c => categories.includes(c)))]
             : (categories.includes(body.input.category) ? [body.input.category] : [])
           const finalCats = projectCats.length ? projectCats : [categories[0]]
-          const rawOwners = ownerIds(data, Array.isArray(body.input.ownerIds) ? body.input : { ownerId: body.input.ownerId || deal.ownerId })
-          const finalOwners = rawOwners.length ? rawOwners : [actor.id]
+          const hasOwnerInput = Object.hasOwn(body.input, 'ownerIds') || Object.hasOwn(body.input, 'ownerId')
+          const finalOwners = hasOwnerInput
+            ? ownerIds(data, body.input)
+            : (deal.ownerId ? ownerIds(data, { ownerId: deal.ownerId }, [deal.ownerId]) : [actor.id])
+          if (body.input.checkScheduleImpact && !body.input.confirmScheduleImpact && (start || end)) {
+            const impact = analyzeScheduleImpact(data, '', end, endPeriod, finalOwners, start, startPeriod)
+            if (impact.requiresConfirm) {
+              throw Object.assign(new Error('立项排期存在负责人时间冲突，请核对后再确认立项'), {
+                status: 409,
+                code: 'SCHEDULE_IMPACT_CONFIRM_REQUIRED',
+                scheduleImpact: impact,
+              })
+            }
+          }
           const projectName = string(body.input.name) || deal.title || `${deal.client}商单项目`
           const projectId = randomUUID()
           const sourceTopicId = string(body.input.topicId || deal.topicIds?.[0] || '', 80)
           targetProject = {
             id: projectId,
             createdById: actor.id,
+            updatedAt: now,
             name: projectName,
             month,
             category: finalCats[0],
             categories: finalCats,
-            status: end ? '已排期' : '未排期',
+            status: (end || start) ? '已排期' : '未排期',
             ownerId: finalOwners[0] || '',
             ownerIds: finalOwners,
             reviewerId: ownerId(data, body.input.reviewerId),
             dealId: deal.id,
             ...(sourceTopicId ? { sourceTopicId } : {}),
-            start: '',
+            start,
             end,
-            startPeriod: 'am',
+            startPeriod,
             endPeriod,
             platforms: Array.isArray(body.input.platforms) ? [...new Set(body.input.platforms.map(p => string(p, 45)).filter(Boolean))] : [],
-            link: checkedLink(body.input.link || deal.briefLink),
+            // A2: Client briefLink stays strictly inside the brief reference step, never auto-assigned as internal writing project.link.
+            link: checkedLink(body.input.link),
             note: string(body.input.note || `客户：${deal.client}${deal.contact ? ' · 对接人：' + deal.contact : ''}`, 6000),
           }
           data.projects.push(targetProject)
-          data.stages.push(...kinds.map(kind => ({
+          data.stages.push(...defaultStageKinds.map(kind => ({
             id: randomUUID(), projectId, kind, name: kind, status: '未开始',
-            start: '', end: '', ownerId: targetProject.ownerId, reviewerId: targetProject.reviewerId || '', link: '', reviewUrl: '',
+            start: '', end: '', ownerId: '', reviewerId: '', link: '', reviewUrl: '', updatedAt: now,
           })))
           saveStudioStep(data, targetProject, {
             key: 'brief',
-            ownerId: targetProject.ownerId,
+            ownerId: '',
             text: [
               `客户：${deal.client}`,
               deal.brief ? `需求与卖点：${deal.brief}` : '',
@@ -732,9 +882,8 @@ export async function api(request, response) {
       const project = findStudioProject(data, body.input.projectId)
       if (body.action === 'studio.search') return await success(await topicSearch(project, body.input))
       if (!['outline','script'].includes(body.input.key)) fail('请选择大纲或脚本')
-      if (body.action === 'studio.import') return await success(await importWriting(project, body.input.key))
+      if (body.action === 'studio.import') return await success(await importWriting(project, body.input.key, body.input.link))
       if (body.action === 'studio.sync') {
-        if (!isTeamAccount(actor)) fail('仅团队账号可以写入飞书项目文档', 403)
         return await success(await syncWriting(project, body.input))
       }
       const topics = body.input.key === 'outline' ? studioTopics(project, (await readTopics()).items) : []
@@ -753,6 +902,7 @@ export async function api(request, response) {
         const metrics = studioMetrics(data, project, await readSnapshot())
         if (metrics.rows.length) sources.unshift({ label: '数据看板 · 关联作品累计表现，缺失数值不可当作零', text: JSON.stringify(metrics) })
       }
+      if (input.local) return await success(composeStudioAssistPrompt({ key: input.key, projectName: project.name, sources, instruction: input.instruction }))
       return await success(await assistProjectStep({ key: input.key, projectName: project.name, sources, instruction: input.instruction }))
     }
     if (body.action === 'plan.local' || body.action === 'plan.complete') {
@@ -782,10 +932,12 @@ export async function api(request, response) {
       return await success(comments)
     }
     let task
+    let deletedProjectSnapshot = null
     const operation = writes.then(async () => {
       const { data, etag } = await loadData(true)
       const stage = data.stages.find(item => item.id === (body.input.stageId || body.id))
       const project = data.projects.find(item => item.id === (body.input.projectId || stage?.projectId || body.id))
+      if (body.action === 'project.delete' && project) deletedProjectSnapshot = structuredClone(project)
       activityTarget = [project?.name, stage?.kind].filter(Boolean).join(' / ') || activityTarget
       if (['review.submit', 'review.decide', 'review.sync', 'review.withdraw'].includes(body.action)) {
         const { input, action } = body
@@ -849,24 +1001,45 @@ export async function api(request, response) {
       }
       let source
       if (body.action === 'workflow.work') source = await readSnapshot()
-      if (body.action === 'workflow.step' && body.input.confirm && ['topic','cover','publish'].includes(body.input.key)) {
+      if (body.action === 'workflow.step' && body.input.confirm && ['topic', 'cover', 'publish', 'retrospective'].includes(body.input.key)) {
         source = await studioProgress(data, findStudioProject(data, body.id))
       }
       const updated = changeData(data, body, actor, source)
       if (body.action === 'project.delete') activityTarget = body.input.name
-      if (body.action === 'workflow.sync' || (body.action === 'workflow.step' && !body.input.fromWriting && ['script','brief'].includes(body.input.key))) {
+      if (body.action === 'workflow.sync' || (body.action === 'workflow.step' && !body.input.fromWriting && ['script', 'brief'].includes(body.input.key))) {
         task = planForChange(findStudioProject(updated, body.id), body.input.key, actor.id, body.action === 'workflow.sync')
+      } else if (body.action === 'workflow.step' && body.input.fromWriting && body.input.key === 'script') {
+        const savedProj = findStudioProject(updated, body.id)
+        if (savedProj.workflow?.plans) {
+          delete savedProj.workflow.plans.script
+          if (savedProj.workflow.plans.start?.kind === 'cover') delete savedProj.workflow.plans.start
+        }
       } else if (sourceChanged) {
         const saved = body.id ? findStudioProject(updated, body.id) : updated.projects.at(-1)
         const steps = saved.workflow?.steps
         const key = !body.id && steps?.script ? 'script' : !body.id && steps?.brief ? 'brief' : 'start'
         if (!body.id || (!steps?.script && !steps?.brief)) task = planForChange(saved, key, actor.id)
       }
-      await persist(updated,etag)
+      await persist(updated, etag)
       return updated
     })
     writes = operation.catch(() => {})
     const updated = await operation
+    if (body.action === 'project.delete') {
+      if (deletedProjectSnapshot) await markProjectFilesDetached(deletedProjectSnapshot).catch(() => {})
+      await unlinkProjectFromDeals(body.id, actor).catch(() => {})
+    }
+    if (body.action === 'project.save' || (body.action === 'stage.save' && body.input?.syncDealDelivery)) {
+      const targetProj = body.action === 'project.save'
+        ? (body.id ? updated.projects.find(p => p.id === body.id) : updated.projects.at(-1))
+        : updated.projects.find(p => p.id === (body.input?.projectId || updated.stages.find(s => s.id === body.id)?.projectId))
+      if (targetProj?.dealId && (targetProj.status === '已完成' || body.input?.syncDealDelivery)) {
+        await syncDealFromProject(targetProj.dealId, {
+          completed: targetProj.status === '已完成',
+          ...(body.input?.syncDealDelivery ? { deliveryDate: targetProj.end, deliveryPeriod: targetProj.endPeriod } : {}),
+        }, actor).catch(() => {})
+      }
+    }
     if (task) {
       if (body.localPlan === true) return await success({ ...workspaceView(updated, actor), localPlan: task })
       void runPlan(findStudioProject(updated, task.projectId), task, actor.id, false)
@@ -916,8 +1089,10 @@ const mime = {
 }
 
 export async function runMediaCleanup(now = Date.now()) {
+  let latestDataSnapshot = null
   const reviewOp = writes.then(async () => {
     const { data, etag } = await loadData(true)
+    latestDataSnapshot = data
     // 归档不改变审片文件已有的清理期限。
     const archivedStages = (data.deletedProjects || []).flatMap(entry => entry.stages)
     const { cleanedCount } = await cleanupExpiredReviewVideos({ stages: [...data.stages, ...archivedStages] }, now)
@@ -932,7 +1107,8 @@ export async function runMediaCleanup(now = Date.now()) {
     reviewOp.catch(() => 0),
     cleanupExpiredCoverHistory(now).catch(() => ({ cleanedCount: 0 })),
   ])
-  return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0 }
+  const studioRes = await cleanupExpiredStudioFiles(latestDataSnapshot || (await loadData()).data, now).catch(() => ({ cleanedCount: 0 }))
+  return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0, studioCleaned: studioRes.cleanedCount || 0 }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

@@ -29,16 +29,24 @@ export function useProjectPlans(project) {
     if (!active) return
     const controller = new AbortController()
     let timer
+    let retries = 0
     async function read() {
       try {
         const response = await fetch('/api/workbench?projectPlans=' + encodeURIComponent(projectId), { signal: controller.signal })
         if (!response.ok) throw new Error('未能读取项目方案')
         const plans = await response.json()
         if (controller.signal.aborted) return
+        retries = 0
         setResult({ version, plans })
         if (Object.values(plans).some(plan => plan.pending)) timer = setTimeout(read, 1800)
       } catch (error) {
-        if (!controller.signal.aborted) setResult({ version, error: error.message })
+        if (controller.signal.aborted) return
+        if (retries < 3) {
+          retries++
+          timer = setTimeout(read, 2500 * retries)
+          return
+        }
+        setResult({ version, error: error.message })
       }
     }
     read()
