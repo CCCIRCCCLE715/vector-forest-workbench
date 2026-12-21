@@ -108,6 +108,16 @@ export function AccountProvider({ children }) {
     setOpen(true)
   }
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onOpenSettings = () => {
+      setMode(user ? 'profile' : 'login')
+      setOpen(true)
+    }
+    window.addEventListener('workbench:open-settings', onOpenSettings)
+    return () => window.removeEventListener('workbench:open-settings', onOpenSettings)
+  }, [user])
+
   const dialogTitle = mode === 'activity'
     ? '操作记录'
     : mode === 'team'

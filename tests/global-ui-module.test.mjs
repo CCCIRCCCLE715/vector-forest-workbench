@@ -280,4 +280,27 @@ test('全局UI模块：管理员权限边界、角色保留、资料修改、AI�
     assert.doesNotMatch(mobileconfig, /http:\/\/118\.196\.95\.140:4173/)
     assert.match(androidJava, /WORKBENCH_URL = "https:\/\/work\.huangbai\.online\/"/)
   })
+
+  await t.test('5. Mac 客户端顶部状态栏模板图标、下拉快捷菜单、主菜单退出项（⌘Q）与新版实心 AppIcon.svg', async () => {
+    const statusBarHeader = await readFile(join(root, 'macos-app', 'StatusBar.h'), 'utf8')
+    const mainM = await readFile(join(root, 'macos-app', 'main.m'), 'utf8')
+    const appIconSvg = await readFile(join(root, 'macos-app', 'AppIcon.svg'), 'utf8')
+
+    // 状态栏图标为 18x18pt 单色模板图标（template = YES），菜单分组齐全
+    assert.match(statusBarHeader, /\[image setTemplate:YES\]/)
+    assert.match(statusBarHeader, /statusItemWithLength:NSSquareStatusItemLength/)
+    for (const label of ['打开工作台', '设置', '刷新工作台', '检查更新…', '退出工作台']) {
+      assert.ok(statusBarHeader.includes(`@"${label}"`), `状态栏菜单缺少「${label}」`)
+    }
+    assert.match(statusBarHeader, /workbench:open-settings/)
+    assert.match(statusBarHeader, /\[NSApp terminate:/)
+
+    // 主菜单包含设置（⌘,）与彻底退出项（⌘Q），且通过独立头文件接入
+    assert.match(mainM, /#import "StatusBar\.h"/)
+    assert.match(mainM, /keyEquivalent:@","/)
+    assert.match(mainM, /action:@selector\(terminate:\)\s+keyEquivalent:@"q"/)
+
+    // AppIcon.svg 已升级为新版实心三圆树枝造型（不再是旧版空心圆线框）
+    assert.match(appIconSvg, /<g fill="#fafafa">\s*<circle/)
+  })
 })

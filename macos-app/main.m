@@ -6,6 +6,7 @@
 #import "FavoriteReader.h"
 #import "InstagramReader.h"
 #import "CoverCodex.h"
+#import "StatusBar.h"
 #ifdef WORKBENCH_SPARKLE
 #import <Sparkle/Sparkle.h>
 #endif
@@ -25,6 +26,7 @@
 @property (strong) NSURL *targetURL;
 @property (copy) NSString *bundledUI;
 @property (strong) NSDictionary<NSString *, NSString *> *bundledEnv;
+@property (strong) WorkbenchStatusBarController *statusBar;
 @end
 
 @implementation AppDelegate
@@ -177,6 +179,8 @@
 
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"向量森林工作台"];
+    [appMenu addItemWithTitle:@"设置…" action:@selector(openSettingsFromMenu:) keyEquivalent:@","];
+    [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"刷新工作台" action:@selector(reloadPage) keyEquivalent:@"r"];
 #ifdef WORKBENCH_SPARKLE
     NSMenuItem *check = [appMenu addItemWithTitle:@"检查更新…" action:@selector(checkForUpdates:) keyEquivalent:@""];
@@ -186,6 +190,8 @@
 #endif
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"退出向量森林工作台" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = appMenu;
     [mainMenu addItem:appItem];
 
@@ -207,6 +213,10 @@
 - (void)reloadPage {
     if (self.bundledUI.length) [self loadWorkbenchWithAttempt:0];
     else [self.webView reload];
+}
+
+- (void)openSettingsFromMenu:(id)sender {
+    [self.statusBar openSettings:sender];
 }
 
 #ifndef WORKBENCH_SPARKLE
@@ -321,6 +331,18 @@
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self loadWorkbenchWithAttempt:0];
+    self.statusBar = [[WorkbenchStatusBarController alloc] initWithWindow:self.window
+                                                                  webView:self.webView
+                                                             reloadTarget:self
+                                                             reloadAction:@selector(reloadPage)
+#ifdef WORKBENCH_SPARKLE
+                                                             updateTarget:self.updaterController
+                                                             updateAction:@selector(checkForUpdates:)
+#else
+                                                             updateTarget:self
+                                                             updateAction:@selector(checkForUpdatesManual)
+#endif
+    ];
 #ifndef WORKBENCH_SPARKLE
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self checkForUpdatesInteractive:NO];

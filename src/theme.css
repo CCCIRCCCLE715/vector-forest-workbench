@@ -85,8 +85,10 @@
   /* 浮层统一层级 */
   --z-sticky: 20;
   --z-agent-inline: 25;
+  --z-persistent-toast: 45;
   --z-agent-drawer: 50;
   --z-mobile-sheet: 55;
+  --z-notify-drawer: 65;
   --z-dialog: 70;
   --z-account-dialog: 75;
   --z-review-alert: 85;

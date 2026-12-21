@@ -30,6 +30,24 @@ import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
 import DealsBoard from './DealsBoard.jsx'
+import {
+  MobileNotificationButton,
+  NotificationCenter,
+  PersistentToastStack,
+  SidebarNotificationButton,
+} from './Notifications.jsx'
+import {
+  countUnreadNotifications,
+  deriveNotifications,
+  dismissAllToastNotifications,
+  dismissToastNotification,
+  emptyNotificationState,
+  loadNotificationState,
+  markAllNotificationsRead,
+  markNotificationRead,
+  reconcileNotificationState,
+  saveNotificationState,
+} from './notifications.js'
 
 const pages = [
   ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
@@ -350,12 +368,29 @@ function App() {
   })
   const [reviewContext, setReviewContext] = useState(null)
   const [reviewTarget, setReviewTarget] = useState(null)
-  const [reviewAlert, setReviewAlert] = useState(null)
+  const [notifyOpen, setNotifyOpen] = useState(false)
+  const [notifyState, setNotifyState] = useState(emptyNotificationState)
+  const notifyStateRef = useRef({ userId: '', state: emptyNotificationState() })
   const writing = useRef(false)
-  const seenReviews = useRef(null)
   const lastUserIdRef = useRef(undefined)
   const search = useRef()
   const monthOnce = useRef(null)
+
+  function getActiveNotifyState(userId) {
+    if (!userId) return emptyNotificationState()
+    if (notifyStateRef.current.userId !== userId) {
+      const loaded = loadNotificationState(userId)
+      notifyStateRef.current = { userId, state: loaded }
+    }
+    return notifyStateRef.current.state
+  }
+
+  function commitNotifyState(userId, nextState) {
+    if (!userId) return
+    notifyStateRef.current = { userId, state: nextState }
+    saveNotificationState(userId, nextState)
+    setNotifyState(nextState)
+  }
 
   function updateData(next) {
     setData(current => current && current.revision > next.revision ? current : next)
@@ -577,12 +612,13 @@ function App() {
     return () => controller.abort()
   }, [installOpen])
 
-  // 账号退出或切换时完整重置筛选、月份、选中项目与旧账号数据缓存
+  // 账号退出或切换时完整重置筛选、月份、选中项目与旧账号数据缓存，并加载当前账号通知已读/关闭状态
   useEffect(() => {
     setEditor(null)
-    seenReviews.current = null
-    setReviewAlert(null)
+    setNotifyOpen(false)
     if (!user) {
+      notifyStateRef.current = { userId: '', state: emptyNotificationState() }
+      setNotifyState(emptyNotificationState())
       lastUserIdRef.current = null
       monthOnce.current = null
       setData(null)
@@ -594,6 +630,7 @@ function App() {
       setReviewTarget(null)
       setProblem('')
     } else if (user?.id) {
+      setNotifyState(getActiveNotifyState(user.id))
       if (lastUserIdRef.current && lastUserIdRef.current !== user.id) {
         monthOnce.current = null
         setFilters(emptyFilters)
@@ -627,58 +664,46 @@ function App() {
     return () => { controller.abort(); stop() }
   }, [user?.id, reviewing])
 
-  // 待审视频提醒：修复同批多条送审漏报、同名成员误判，且视频已审/撤回/删除后自动收起提醒
+  const notifications = useMemo(
+    () => (user && data ? deriveNotifications(data) : []),
+    [data, user?.id]
+  )
+  const effectiveNotifyState = user?.id
+    ? (notifyStateRef.current.userId === user.id ? notifyState : getActiveNotifyState(user.id))
+    : emptyNotificationState()
+  const activeToasts = useMemo(() => {
+    if (!notifications.length || !effectiveNotifyState.activeToastKeys?.length) return []
+    const byKey = new Map(notifications.map(item => [item.key, item]))
+    return effectiveNotifyState.activeToastKeys
+      .map(key => byKey.get(key))
+      .filter(item => item && item.isToastValid && !item.superseded)
+  }, [notifications, effectiveNotifyState.activeToastKeys])
+  const unreadNotifyCount = useMemo(
+    () => countUnreadNotifications(notifications, effectiveNotifyState.readKeys, user),
+    [notifications, effectiveNotifyState.readKeys, user]
+  )
+
+  // 站内常驻 Toast 与通知中心对账：支持提审/退回修改/审核通过多条并行队列，已处理或撤回自动移除
   useEffect(() => {
-    if (!data || !user) return
-    const submitted = data.stages.flatMap(stage => {
-      const project = data.projects.find(p => p.id === stage.projectId)
-      if (!project) return []
-      return (stage.videos || [])
-        .filter(v => v.review?.status === 'submitted')
-        .map(v => ({
-          key: `${v.id}:${v.review.submittedAt || ''}`,
-          projectId: project.id,
-          projectName: project.name,
-          stageId: stage.id,
-          stageKind: stage.kind,
-          videoId: v.id,
-          videoName: v.name,
-          submitter: v.review.submitter || '',
-          submittedById: v.review.submittedBy?.id || '',
-        }))
-    })
-
-    // 若当前弹窗对应的视频已被他人审核、撤回或删除，自动关闭提醒弹窗
-    setReviewAlert(current => {
-      if (!current) return null
-      const stillPending = submitted.some(item => item.stageId === current.stageId && item.videoId === current.videoId)
-      return stillPending ? current : null
-    })
-
-    if (seenReviews.current === null) {
-      seenReviews.current = new Set(submitted.map(item => item.key))
-      return
+    if (!data || !user?.id) return
+    const current = getActiveNotifyState(user.id)
+    const reconciled = reconcileNotificationState(current, notifications, user)
+    if (reconciled.changed) {
+      commitNotifyState(user.id, reconciled.state)
     }
-    const freshList = submitted.filter(item => !seenReviews.current.has(item.key))
-    for (const item of submitted) seenReviews.current.add(item.key)
-    const othersFresh = freshList.filter(item => item.submittedById ? item.submittedById !== user.id : item.submitter !== user.name)
-    if (othersFresh.length > 0) {
-      const primary = othersFresh[0]
-      setReviewAlert({ ...primary, batchCount: othersFresh.length })
-      const title = othersFresh.length > 1 ? `有 ${othersFresh.length} 条新视频待审` : '有一条视频待审'
-      const body = `${primary.submitter ? primary.submitter + ' 提交了 ' : ''}「${primary.projectName} · ${primary.stageKind}」${othersFresh.length > 1 ? ` 等 ${othersFresh.length} 条` : ''}`
+    if (reconciled.newlyArrived.length > 0) {
+      const primary = reconciled.newlyArrived[0]
+      const total = reconciled.newlyArrived.length
+      const title = total > 1 ? `有 ${total} 条新审片动态` : primary.title
+      const body = `${primary.actorName ? primary.actorName + ' ' : ''}${primary.actionVerb}「${primary.projectName} · ${primary.stageKind}」${total > 1 ? ` 等 ${total} 条` : ''}`
       try {
         window.webkit?.messageHandlers?.notify?.postMessage({ title, body })
       } catch {}
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        new Notification(title, { body })
-      } else if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-        Notification.requestPermission().then(perm => {
-          if (perm === 'granted') new Notification(title, { body })
-        }).catch(() => {})
+        try { new Notification(title, { body }) } catch {}
       }
     }
-  }, [data?.revision, user?.id])
+  }, [data?.revision, user?.id, notifications])
 
   useEffect(() => {
     if (!toast) return
@@ -791,6 +816,48 @@ function App() {
   function triggerInstall() {
     closeMobileSheet()
     setInstallOpen(true)
+  }
+
+  function openNotificationTarget(item) {
+    if (!item || !user?.id) return
+    commitNotifyState(user.id, markNotificationRead(getActiveNotifyState(user.id), item.key))
+    setNotifyOpen(false)
+    closeMobileSheet()
+    const liveStage = data?.stages?.find(entry => entry.id === item.stageId)
+    const hasLiveVideo = Boolean(liveStage?.videos?.some(entry => entry.id === item.videoId))
+    if (hasLiveVideo) {
+      setStudioProjectId(item.projectId)
+      setReviewTarget({ projectId: item.projectId, stageId: item.stageId, videoId: item.videoId })
+      navigate('review')
+      return
+    }
+    if (data?.projects?.some(entry => entry.id === item.projectId)) {
+      setStudioProjectId(item.projectId)
+      const step = stageTypesFor('aroll').includes(item.stageKind)
+        ? '/aroll'
+        : stageTypesFor('fine').includes(item.stageKind)
+          ? '/fine'
+          : ''
+      navigate('studio/' + item.projectId + step)
+      return
+    }
+    navigate('review')
+  }
+
+  function openNotificationStudio(item) {
+    if (!item || !user?.id) return
+    commitNotifyState(user.id, markNotificationRead(getActiveNotifyState(user.id), item.key))
+    setNotifyOpen(false)
+    closeMobileSheet()
+    if (data?.projects?.some(entry => entry.id === item.projectId)) {
+      setStudioProjectId(item.projectId)
+      const step = stageTypesFor('aroll').includes(item.stageKind)
+        ? '/aroll'
+        : stageTypesFor('fine').includes(item.stageKind)
+          ? '/fine'
+          : ''
+      navigate('studio/' + item.projectId + step)
+    }
   }
 
   async function confirmNativeInstall() {
@@ -943,6 +1010,14 @@ function App() {
           </a>)}
         </React.Fragment>)}
       </nav>
+      {user && (
+        <SidebarNotificationButton
+          unreadCount={unreadNotifyCount}
+          open={notifyOpen}
+          compact={compactNav}
+          onClick={() => setNotifyOpen(value => !value)}
+        />
+      )}
       {!standalone && <button type="button" className="sidebar-download-entry" aria-label="下载客户端" title="下载客户端" onClick={triggerInstall}>
         <Smartphone size={16}/><span>下载客户端</span>
       </button>}
@@ -966,6 +1041,13 @@ function App() {
             </button>
           )}
           <ThemeQuickToggle/>
+          {user && (
+            <MobileNotificationButton
+              unreadCount={unreadNotifyCount}
+              open={notifyOpen}
+              onClick={() => setNotifyOpen(value => !value)}
+            />
+          )}
           {user && (
             <Button aria-pressed={agentOpen} variant={agentOpen ? 'secondary' : 'ghost'} size="sm" className="topbar-agent-btn"
               onClick={() => setAgentOpen(value => !value)} aria-label="AI 助手" title="打开 AI 助手 (⌘⇧K)">
@@ -1110,6 +1192,12 @@ function App() {
           <span>{user ? `${user.name} · 账号与记录` : '登录账号'}</span>
         </button>
         {user && (
+          <button type="button" className="mobile-sheet-action" onClick={() => { closeMobileSheet(); setNotifyOpen(true) }}>
+            <Bell size={15}/>
+            <span>通知中心{unreadNotifyCount > 0 ? ` (${unreadNotifyCount})` : ''}</span>
+          </button>
+        )}
+        {user && (
           <button type="button" className="mobile-sheet-action" onClick={() => { closeMobileSheet(); setAgentOpen(true) }}>
             <Bot size={15}/><span>AI 助手</span>
           </button>
@@ -1227,22 +1315,29 @@ function App() {
       </Dialog.Portal>
     </Dialog.Root>
 
-    {reviewAlert && <div className="review-alert-popup" role="alertdialog" aria-label="新视频待审提醒">
-      <div className="review-alert-head">
-        <Bell size={16}/>
-        <strong>{reviewAlert.batchCount > 1 ? `有 ${reviewAlert.batchCount} 条视频待审` : '有一条视频待审'}</strong>
-        <button type="button" className="icon-button" aria-label="关闭提醒" onClick={() => setReviewAlert(null)}><X size={15}/></button>
-      </div>
-      <p>{reviewAlert.submitter ? `${reviewAlert.submitter} 提交了 ` : ''}「{reviewAlert.projectName} · {reviewAlert.stageKind}」{reviewAlert.batchCount > 1 ? ` 等 ${reviewAlert.batchCount} 条` : ''}</p>
-      <div className="review-alert-actions">
-        <Button size="sm" variant="ghost" onClick={() => setReviewAlert(null)}>稍后</Button>
-        <Button size="sm" onClick={() => {
-          setReviewTarget({ projectId: reviewAlert.projectId, stageId: reviewAlert.stageId, videoId: reviewAlert.videoId })
-          setReviewAlert(null)
-          navigate('review')
-        }}>立即去审片</Button>
-      </div>
-    </div>}
+    {user && (
+      <NotificationCenter
+        open={notifyOpen}
+        onOpenChange={setNotifyOpen}
+        compact={compactNav}
+        notifications={notifications}
+        readKeys={effectiveNotifyState.readKeys}
+        currentUser={user}
+        onOpenItem={openNotificationTarget}
+        onOpenStudio={openNotificationStudio}
+        onMarkRead={key => commitNotifyState(user.id, markNotificationRead(getActiveNotifyState(user.id), key))}
+        onMarkAllRead={() => commitNotifyState(user.id, markAllNotificationsRead(getActiveNotifyState(user.id), notifications))}
+      />
+    )}
+
+    {user && !standaloneReview && (
+      <PersistentToastStack
+        items={activeToasts}
+        onOpenItem={openNotificationTarget}
+        onDismiss={key => commitNotifyState(user.id, dismissToastNotification(getActiveNotifyState(user.id), key))}
+        onDismissAll={keys => commitNotifyState(user.id, dismissAllToastNotifications(getActiveNotifyState(user.id), keys))}
+      />
+    )}
 
     {toast && <div className={'toast' + (toast.danger ? ' alert' : '')} role="status">{toast.danger ? <X size={16}/> : <Check size={16}/>} {toast.message}</div>}
   </div>
