@@ -1,17 +1,31 @@
 // 原帖信息和播放共用本机固定脚本入口，不传递登录凭据。
+static inline NSInteger vfTopicResolvedPort(NSURL *url) {
+    if (!url) return -1;
+    if (url.port) return url.port.integerValue;
+    if ([url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) return 443;
+    if ([url.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame) return 80;
+    return -1;
+}
+
 @interface InstagramReader : NSObject <WKScriptMessageHandlerWithReply>
 @property (copy) NSURL *origin;
 @end
 
 @implementation InstagramReader
+- (BOOL)sameOrigin:(NSURL *)url {
+    if (!url || !self.origin || !url.scheme || !url.host) return NO;
+    return [url.scheme caseInsensitiveCompare:self.origin.scheme] == NSOrderedSame
+        && [url.host caseInsensitiveCompare:self.origin.host] == NSOrderedSame
+        && vfTopicResolvedPort(url) == vfTopicResolvedPort(self.origin);
+}
+
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message
                  replyHandler:(void (^)(id, NSString *))reply {
     NSURL *url = message.webView.URL;
     BOOL playback = [message.name isEqual:@"topicPlayback"];
     NSString *code = playback ? nil : message.body;
-    if (!message.frameInfo.isMainFrame || ![url.scheme isEqual:self.origin.scheme] ||
-        ![url.host isEqual:self.origin.host] || ![url.port isEqual:self.origin.port]) {
+    if (!message.frameInfo.isMainFrame || ![self sameOrigin:url]) {
         reply(nil, @"请在工作台中打开选题");
         return;
     }

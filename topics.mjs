@@ -1,43 +1,109 @@
-import { redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
+import { canonicalPostKey, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
 import { randomUUID } from 'node:crypto'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { extractVideoShare, isTopicOwner, normalizeTopicTags, ownRecommendation, shanghaiDate, topicReasonIssue, topicWeekEnd, topicWeekStart } from './src/topic-week.js'
+import {
+  extractVideoShare, isPlaceholderShareTitle, matchesAccount, normalizeTopicTags,
+  shanghaiDate, topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
+} from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
-import { captureTopicThumbnail, favoriteCoverURL, fetchFavoriteCover, imageType, parseTopicMetadata, saveFavoriteCover } from './topic-parser.mjs'
+import {
+  captureTopicThumbnail, cleanupOrphanTopicThumbs, favoriteCoverURL,
+  fetchFavoriteCover, imageType, isSafePublicUrl, parseTopicMetadata, saveFavoriteCover,
+} from './topic-parser.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
-const videoPlatformHost = /(xiaohongshu\.com|xhslink\.com|douyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
+const videoPlatformHost = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
+const PARSING_TIMEOUT_MS = 45000
 let writes = Promise.resolve()
 
 const cleanText = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 
 function runWrite(updater) {
-  if (cloud) return updater()
-  const operation = writes.then(updater)
+  const attemptUpdate = async () => {
+    const maxAttempts = cloud ? 3 : 1
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await updater()
+      } catch (error) {
+        if (cloud && error?.status === 409 && attempt < maxAttempts) continue
+        throw error
+      }
+    }
+  }
+  const operation = writes.then(attemptUpdate)
   writes = operation.catch(() => {})
   return operation
 }
 
+function sanitizeStaleParsing(items = []) {
+  const now = Date.now()
+  let healed = false
+  const next = items.map(item => {
+    if (item?.parseStatus !== 'parsing') return item
+    const started = Date.parse(item.parsingStartedAt || item.createdAt || '')
+    if (Number.isFinite(started) && now - started <= PARSING_TIMEOUT_MS) return item
+    healed = true
+    const copy = { ...item, parseStatus: 'partial' }
+    delete copy.parsingStartedAt
+    return copy
+  })
+  return { items: healed ? next : items, healed }
+}
+
 // 被排除的卡片只在服务端保留，供原帖去重和回退使用。
-const libraryView = ({ revision, items }) => ({ revision, items })
+const libraryView = ({ revision, items }) => ({
+  revision,
+  items: sanitizeStaleParsing(items).items,
+})
 const ownMessage = '黄白本人发布的作品不收录到选题库'
 
 function postKey(url) {
-  const status = url.match(/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[\w]+|i\/web)\/status\/(\d+)/i)
-  return status ? 'x:' + status[1] : favoriteKey({ url })
+  return canonicalPostKey(url) || favoriteKey({ url })
 }
 
 function excludedPost(data, url, author, authorId) {
   const key = postKey(url)
+  const platform = key.split(':')[0] || ''
   const handle = url.match(/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/([\w]+)\/status\//i)?.[1]
   const profile = url.match(/^https?:\/\/(?:www\.)?(?:xiaohongshu|douyin)\.com\/user\/(?:profile\/)?([\w-]+)(?:[/?]|$)/i)?.[1]
-  return isOwnAuthor(handle) || isOwnAuthor(author, authorId || profile, key.split(':')[0]) ||
-    data.excluded?.some(item => item.url === url || (key && item.sourcePostId === key))
+  return isOwnAuthor(handle, '', 'x') || isOwnAuthor(author, authorId || profile, platform) ||
+    Boolean(data.excluded?.some(item => item.url === url || (key && (item.sourcePostId === key || postKey(item.url || '') === key))))
+}
+
+function hasValidXsecToken(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.includes('xsec_token=')) return false
+  try {
+    const token = new URL(rawUrl).searchParams.get('xsec_token')
+    return Boolean(token && /^[A-Za-z0-9_-]{12,256}={0,2}$/.test(token))
+  } catch {
+    return false
+  }
 }
 
 export async function readTopics() {
-  return libraryView((await readJson(path, empty)).data)
+  const { data } = await readJson(path, empty)
+  const check = sanitizeStaleParsing(data.items)
+  if (check.healed && !cloud) {
+    void runWrite(async () => {
+      const latest = await readJson(path, empty, true)
+      const healedCheck = sanitizeStaleParsing(latest.data.items)
+      if (!healedCheck.healed) return
+      latest.data.items = healedCheck.items
+      await writeJson(path, latest.data, latest.etag)
+    }).catch(() => {})
+  }
+  return { revision: data.revision, items: check.items }
+}
+
+export async function cleanupTopicMedia() {
+  const { data } = await readJson(path, empty)
+  const keepIds = new Set((data.items || []).filter(item => item && !item.deletedAt).map(item => item.id))
+  // 已删除但仍在回收站中的记录保留封面以便恢复；已彻底排除或不存在的孤儿封面自动清理
+  for (const item of data.items || []) {
+    if (item?.id) keepIds.add(item.id)
+  }
+  return cleanupOrphanTopicThumbs(keepIds)
 }
 
 export async function findTopicById(topicId) {
@@ -57,46 +123,56 @@ export function sortImportedFavorites(items) {
 export function importFavorites(input, actor) {
   if (input.accountId !== actor.id) fail('工作台账号已切换，请重新读取收藏夹', 403)
   if (!Array.isArray(input.items) || !input.items.length || input.items.length > 40) fail('每次提交 1 至 40 条收藏')
-  return collectFavorites(input.items, actor)
+  return collectFavorites(input.items, actor, { skipThemeFilter: Boolean(input.skipThemeFilter) })
 }
 
-async function collectFavorites(rows, actor) {
+async function collectFavorites(rows, actor, options = {}) {
   const added = []
   const result = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
-    const known = new Map(data.items.map(item => [favoriteKey(item),item]))
-    const excluded = new Set(data.excluded?.map(item => item.sourcePostId))
+    const known = new Map(data.items.map(item => [favoriteKey(item), item]))
+    const excluded = new Set((data.excluded || []).map(item => item.sourcePostId || favoriteKey(item)).filter(Boolean))
     const now = new Date().toISOString()
     const collectedOn = shanghaiDate(now)
     const weekStart = topicWeekStart(collectedOn)
-    let duplicates = 0, repaired = 0
+    let duplicates = 0, repaired = 0, repairRows = 0
     for (const row of rows) {
       if (row?.repair) {
+        repairRows++
         const item = known.get(row.sourcePostId)
         if (item && !item.deletedAt && /^xiaohongshu:[a-f0-9]{24}$/.test(row.sourcePostId)) {
           const id = row.sourcePostId.split(':')[1]
           const link = redNoteUrl(id, row.noteToken)
-          if (!item.resolvedUrl && item.url === redNoteUrl(id) && link !== item.url) {
+          if (hasValidXsecToken(link) && !hasValidXsecToken(item.resolvedUrl || item.url)) {
             item.resolvedUrl = link
             repaired++
           }
         }
         continue
       }
-      const { theme } = screenFavorite(row, collectedOn)
+      const screened = screenFavorite(row, collectedOn, options)
+      const { theme, mediaType } = screened
       if (!theme || excluded.has(row.sourcePostId)) continue
       const { sourcePostId } = row
       if (known.has(sourcePostId)) { duplicates++; continue }
       const [platform, id] = sourcePostId.split(':')
       const dy = platform === 'douyin'
       const url = dy ? 'https://www.douyin.com/video/' + id : redNoteUrl(id, row.noteToken)
+      const desc = cleanText(row.description, 1000)
       const item = {
         id: randomUUID(), url, sourcePostId, category: '参考', title: cleanText(row.title, 300),
-        sourceAuthor: cleanText(row.author, 100), publishedAt: row.publishedAt, favoriteTheme: theme,
+        sourceAuthor: cleanText(row.author, 100),
+        ...(desc ? { sourceDescription: desc } : {}),
+        ...(mediaType === 'image' ? { mediaType: 'image' } : {}),
+        publishedAt: row.publishedAt, favoriteTheme: theme,
         owner: { id: actor.id, name: actor.name }, collectedOn, weekStart, weekEnd: topicWeekEnd(weekStart),
         month: collectedOn.slice(0, 7), createdAt: now, parseStatus: 'partial',
-        recommendations: [{ id: randomUUID(), accountId: actor.id, username: actor.username, author: actor.name,
-          sourceType: 'browser-favorite', text: '收藏夹自动收录 · ' + theme, createdAt: now }],
+        recommendations: [{
+          id: randomUUID(), accountId: actor.id, username: actor.username, author: actor.name,
+          sourceType: 'browser-favorite',
+          text: `收藏夹自动收录${mediaType === 'image' ? '（图文）' : ''} · ${theme}`,
+          createdAt: now,
+        }],
         favorites: [], comments: [],
       }
       const cover = favoriteCoverURL(row.cover)
@@ -109,7 +185,13 @@ async function collectFavorites(rows, actor) {
       data.revision++
       await writeJson(path, data, etag)
     }
-    return { added: added.length, duplicates, skipped: rows.length - added.length - duplicates - repaired, ...(repaired ? {repaired} : {}) }
+    const normalRows = rows.length - repairRows
+    return {
+      added: added.length,
+      duplicates,
+      skipped: Math.max(0, normalRows - added.length - duplicates),
+      ...(repaired ? { repaired } : {}),
+    }
   })
   // 网络读取不阻塞团队对选题的编辑。保存失败的封面在首次查看时再从原站取。
   if (!cloud) {
@@ -127,21 +209,118 @@ async function collectFavorites(rows, actor) {
   return result
 }
 
+function upsertOrPushRecommendation(existing, entry, actor, upsertOwn) {
+  existing.recommendations = Array.isArray(existing.recommendations) ? existing.recommendations : []
+  if (!upsertOwn) {
+    existing.recommendations.push(entry)
+    return
+  }
+  const ownIndices = []
+  existing.recommendations.forEach((rec, idx) => {
+    if (matchesAccount(rec.accountId, rec.author, actor)) ownIndices.push(idx)
+  })
+  if (!ownIndices.length) {
+    existing.recommendations.push(entry)
+    return
+  }
+  const primaryIdx = ownIndices[0]
+  existing.recommendations[primaryIdx] = {
+    ...existing.recommendations[primaryIdx],
+    text: entry.text,
+    author: actor.name,
+    accountId: actor.id,
+    username: actor.username,
+    createdAt: entry.createdAt,
+  }
+  delete existing.recommendations[primaryIdx].sourceType
+  // 若历史存在同一成员重复提交的多条记录，合并收敛为 1 条个人推荐理由
+  if (ownIndices.length > 1) {
+    const drop = new Set(ownIndices.slice(1))
+    existing.recommendations = existing.recommendations.filter((_, idx) => !drop.has(idx))
+  }
+}
+
+function mergeDuplicateItems(primary, secondary) {
+  const existingRecIds = new Set((primary.recommendations || []).map(r => r.id))
+  for (const rec of secondary.recommendations || []) {
+    if (!rec || existingRecIds.has(rec.id)) continue
+    if (rec.sourceType === 'browser-favorite' && (primary.recommendations || []).some(r => matchesAccount(r.accountId, r.author, { id: rec.accountId, name: rec.author }))) {
+      continue
+    }
+    primary.recommendations ??= []
+    primary.recommendations.push(rec)
+  }
+  const existingCommentIds = new Set((primary.comments || []).map(c => c.id))
+  for (const comment of secondary.comments || []) {
+    if (comment && !existingCommentIds.has(comment.id)) {
+      primary.comments ??= []
+      primary.comments.push(comment)
+    }
+  }
+  if (secondary.tags?.length) {
+    primary.tags = [...new Set([...(primary.tags || []), ...secondary.tags])].slice(0, 12)
+  }
+  if (secondary.projectIds?.length) {
+    primary.projectIds = [...new Set([...(primary.projectIds || []), ...secondary.projectIds])]
+  }
+  if (secondary.promotedProjectIds?.length) {
+    primary.promotedProjectIds = [...new Set([...(primary.promotedProjectIds || []), ...secondary.promotedProjectIds])]
+  }
+  if (secondary.favorites?.length) {
+    primary.favorites = [...new Set([...(primary.favorites || []), ...secondary.favorites])]
+  }
+  if (secondary.favoriteIds?.length) {
+    primary.favoriteIds = [...new Set([...(primary.favoriteIds || []), ...secondary.favoriteIds])]
+  }
+  if (!primary.description && secondary.description) primary.description = secondary.description
+  if (!primary.angle && secondary.angle) primary.angle = secondary.angle
+  if (!primary.meetingDecision && secondary.meetingDecision) primary.meetingDecision = secondary.meetingDecision
+  if (!primary.meetingNote && secondary.meetingNote) primary.meetingNote = secondary.meetingNote
+}
+
 export function addTopic(input, actor) {
-  const reasonIssue = topicReasonIssue(input?.recommendation, input?.url, input?.title)
-  if (reasonIssue) fail(reasonIssue)
-  const recommendation = input.recommendation.trim()
-  const rawCategory = input.category === '参考视频' ? '参考' : input.category
+  const rawCategory = input?.category === '参考视频' ? '参考' : input?.category
   if (!['参考', '选题'].includes(rawCategory)) fail('请选择选题分类')
-  const rawUrl = typeof input.url === 'string' ? input.url.trim() : ''
+  const rawUrl = typeof input?.url === 'string' ? input.url.trim() : ''
+
+  let description = ''
+  let recommendation = ''
+  if (rawCategory === '选题') {
+    if (input?.description !== undefined) {
+      const descIssue = topicDescriptionIssue(input.description, input.url, input.title)
+      if (descIssue) fail(descIssue)
+      description = cleanText(input.description, 3000)
+      if (typeof input.recommendation === 'string' && input.recommendation.trim()) {
+        const recIssue = topicReasonIssue(input.recommendation, input.url, input.title)
+        if (recIssue) fail(recIssue)
+        recommendation = input.recommendation.trim().slice(0, 2000)
+      } else {
+        recommendation = description.slice(0, 2000)
+      }
+    } else {
+      // 兼容旧工具入口（如 add_topic）：仍校验有效描述并同步写入 description
+      const reasonIssue = topicReasonIssue(input?.recommendation, input?.url, input?.title)
+      if (reasonIssue) fail(reasonIssue)
+      recommendation = input.recommendation.trim().slice(0, 2000)
+      description = recommendation
+    }
+  } else {
+    const reasonIssue = topicReasonIssue(input?.recommendation, input?.url, input?.title)
+    if (reasonIssue) fail(reasonIssue)
+    recommendation = input.recommendation.trim().slice(0, 2000)
+  }
+
   const tags = normalizeTopicTags(input.tags)
-  const angle = cleanText(input.angle, 300)
+  // 参考视频不保存隐藏残留的切入角度
+  const angle = rawCategory === '选题' ? cleanText(input.angle, 300) : ''
   const meetingDecision = topicDecisions.includes(input.meetingDecision) ? input.meetingDecision : ''
   const meetingNote = cleanText(input.meetingNote, 2000)
+  const upsertOwn = Boolean(input.upsertOwnRecommendation)
 
-  // 无外链原创选题卡（需明确为「选题」且填写标题）
-  if (!rawUrl && rawCategory === '选题' && cleanText(input.title, 300)) {
+  // 无外链原创选题卡（需明确为「选题」且填写标题与选题描述）
+  if (!rawUrl && rawCategory === '选题') {
     const title = cleanText(input.title, 300)
+    if (!title) fail('无外链原创选题请填写标题')
     return runWrite(async () => {
       const { data, etag } = await readJson(path, empty, true)
       const now = new Date().toISOString()
@@ -149,6 +328,8 @@ export function addTopic(input, actor) {
       const weekStart = topicWeekStart(collectedOn)
       const weekEnd = topicWeekEnd(weekStart)
       const existing = data.items.find(item => !item.deletedAt && !item.url && item.title === title)
+        || data.items.find(item => Boolean(item.deletedAt) && !item.url && item.title === title)
+      const wasDeleted = Boolean(existing?.deletedAt)
       const entry = {
         id: randomUUID(),
         text: recommendation,
@@ -159,11 +340,14 @@ export function addTopic(input, actor) {
       }
       let targetId = existing?.id
       if (existing) {
-        existing.recommendations.push(entry)
+        if (wasDeleted) delete existing.deletedAt
+        upsertOrPushRecommendation(existing, entry, actor, upsertOwn)
+        if (description && !existing.description) existing.description = description
         if (tags.length) existing.tags = [...new Set([...(existing.tags || []), ...tags])].slice(0, 12)
         if (angle && !existing.angle) existing.angle = angle
         if (meetingDecision) existing.meetingDecision = meetingDecision
         if (meetingNote) existing.meetingNote = meetingNote
+        if (existing.itemRevision) existing.itemRevision++
       } else {
         targetId = randomUUID()
         data.items.unshift({
@@ -172,6 +356,7 @@ export function addTopic(input, actor) {
           isOriginal: true,
           category: '选题',
           title,
+          description,
           ...(tags.length ? { tags } : {}),
           ...(angle ? { angle } : {}),
           ...(meetingDecision ? { meetingDecision } : {}),
@@ -193,20 +378,25 @@ export function addTopic(input, actor) {
       }
       data.revision++
       await writeJson(path, data, etag)
-      return { ...libraryView(data), collectedId: targetId, duplicate: Boolean(existing) }
+      return { ...libraryView(data), collectedId: targetId, duplicate: Boolean(existing && !wasDeleted), restored: wasDeleted }
     })
   }
 
   const extracted = extractVideoShare(input.url)
   let url
   try { url = new URL(extracted.url || input.url) } catch { fail('请填写完整的视频链接') }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 4000) fail('请使用有效的 http 或 https 链接')
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 4000 || !isSafePublicUrl(url.href)) {
+    fail('请使用有效的公开 http 或 https 链接')
+  }
   for (const key of [...url.searchParams.keys()]) {
-    if (/^utm_|^(fbclid|gclid|share_token)$/.test(key)) url.searchParams.delete(key)
+    if (/^utm_|^(fbclid|gclid|share_token|spm_id_from|vd_source|igsh|igshid|si|feature|xhsshare|share_source|share_from)$/.test(key)) {
+      url.searchParams.delete(key)
+    }
   }
   url.hash = ''
-  const title = cleanText(input.title, 300) || extracted.title
-  const shareAuthor = extracted.sourceAuthor || String(input.url).match(/看看【([^【】]+)的作品】/)?.[1]
+  const userProvidedTitle = cleanText(input.title, 300)
+  const title = userProvidedTitle && !isPlaceholderShareTitle(userProvidedTitle) ? userProvidedTitle : extracted.title
+  const shareAuthor = extracted.sourceAuthor || String(input.url).match(/看看【([^【】]+?)的作品】/)?.[1]
   const sourceAuthor = cleanText(input.sourceAuthor, 120) || shareAuthor
   const shouldAutoParse = videoPlatformHost.test(url.hostname)
 
@@ -217,8 +407,11 @@ export function addTopic(input, actor) {
     const weekStart = topicWeekStart(collectedOn)
     const weekEnd = topicWeekEnd(weekStart)
     if (isOwnAuthor(shareAuthor) || excludedPost(data, url.href, sourceAuthor)) fail(ownMessage)
-    const key = favoriteKey({ url: url.href })
-    const existing = data.items.find(item => !item.deletedAt && (item.url === url.href || (key && favoriteKey(item) === key)))
+    const key = canonicalPostKey({ url: url.href })
+    const matchesTarget = item => item.url === url.href || item.resolvedUrl === url.href || (key && canonicalPostKey(item) === key)
+    const existing = data.items.find(item => !item.deletedAt && matchesTarget(item))
+      || data.items.find(item => Boolean(item.deletedAt) && matchesTarget(item))
+    const wasDeleted = Boolean(existing?.deletedAt)
     const entry = {
       id: randomUUID(),
       text: recommendation,
@@ -229,29 +422,35 @@ export function addTopic(input, actor) {
     }
     let targetId = existing?.id
     if (existing) {
-      if (key.startsWith('xiaohongshu:') && !existing.resolvedUrl && existing.url === redNoteUrl(key.split(':')[1]) && url.searchParams.has('xsec_token')) {
+      if (wasDeleted) delete existing.deletedAt
+      if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && url.searchParams.has('xsec_token')) {
         existing.resolvedUrl = redNoteUrl(key.split(':')[1], url.searchParams.get('xsec_token'), url.searchParams.get('xsec_source') || '')
       }
-      existing.recommendations.push(entry)
-      if (title && !existing.title) existing.title = title
+      // 严禁自动把「参考视频」升级为「选题」，保留原卡片分类，必须由人工点「转为选题」并填写选题描述
+      upsertOrPushRecommendation(existing, entry, actor, upsertOwn)
+      if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) existing.title = title
       if (sourceAuthor && !existing.sourceAuthor) existing.sourceAuthor = sourceAuthor
+      if (existing.category === '选题' && description && !existing.description) existing.description = description
       if (tags.length) existing.tags = [...new Set([...(existing.tags || []), ...tags])].slice(0, 12)
-      if (angle && !existing.angle) existing.angle = angle
+      if (existing.category === '选题' && angle && !existing.angle) existing.angle = angle
       if (meetingDecision) existing.meetingDecision = meetingDecision
       if (meetingNote) existing.meetingNote = meetingNote
+      if (existing.itemRevision) existing.itemRevision++
     } else {
       targetId = randomUUID()
       data.items.unshift({
         id: targetId,
         url: url.href,
+        ...(key ? { sourcePostId: key } : {}),
         category: rawCategory,
+        ...(rawCategory === '选题' && description ? { description } : {}),
         ...(title ? { title } : {}),
         ...(sourceAuthor ? { sourceAuthor } : {}),
         ...(tags.length ? { tags } : {}),
         ...(angle ? { angle } : {}),
         ...(meetingDecision ? { meetingDecision } : {}),
         ...(meetingNote ? { meetingNote } : {}),
-        ...(shouldAutoParse ? { parseStatus: 'parsing' } : {}),
+        ...(shouldAutoParse ? { parseStatus: 'parsing', parsingStartedAt: now } : {}),
         owner: { id: actor.id, name: actor.name },
         collectedOn,
         weekStart,
@@ -272,27 +471,48 @@ export function addTopic(input, actor) {
     if (shouldAutoParse && targetId && (!existing || !existing.videoUrl)) {
       void enrichTopic({ id: targetId }).catch(() => {})
     }
-    return { ...libraryView(data), collectedId: targetId, duplicate: Boolean(existing) }
+    return {
+      ...libraryView(data),
+      collectedId: targetId,
+      duplicate: Boolean(existing && !wasDeleted),
+      restored: wasDeleted,
+      keptReferenceCategory: Boolean(existing && existing.category === '参考' && rawCategory === '选题'),
+    }
   })
 }
 
 export async function enrichTopic(input) {
   const id = cleanText(input?.id, 80)
   if (!id) fail('缺少选题标识')
+  const force = Boolean(input?.force)
   const current = (await readJson(path, empty)).data
-  const target = current.items.find(row => row.id === id)
+  const target = current.items.find(row => row.id === id && !row.deletedAt)
   if (!target) fail('找不到这条记录', 404)
-  const meta = await parseTopicMetadata(target.resolvedUrl || target.url, url => excludedPost(current, url))
-  const resolved = meta.resolvedUrl || target.url
-  const excluded = excludedPost(current, resolved, meta.sourceAuthor, meta.authorId)
-  const hasThumb = !excluded && await captureTopicThumbnail(id, {
-    thumbnail: meta.thumbnail || target.thumbnail || '',
-    videoUrl: meta.videoUrl || target.videoUrl || '',
-  })
+  if (!target.url || !isSafePublicUrl(target.resolvedUrl || target.url)) fail('这条记录没有可解析的公开链接')
+
+  let meta = {}
+  let resolved = target.url
+  let excluded = false
+  let hasThumb = false
+  try {
+    meta = await parseTopicMetadata(target.resolvedUrl || target.url, url => excludedPost(current, url))
+    resolved = meta.resolvedUrl || target.url
+    excluded = excludedPost(current, resolved, meta.sourceAuthor, meta.authorId)
+    if (!excluded) {
+      hasThumb = await captureTopicThumbnail(id, {
+        thumbnail: meta.thumbnail || target.thumbnail || '',
+        videoUrl: meta.videoUrl || target.videoUrl || '',
+      })
+    }
+  } catch {
+    meta = {}
+  }
+
   return runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id)
     if (!item) return libraryView(data)
+    delete item.parsingStartedAt
     if (excluded) {
       item.sourcePostId = postKey(resolved) || item.sourcePostId
       if (meta.sourceAuthor) item.sourceAuthor = meta.sourceAuthor
@@ -301,24 +521,48 @@ export async function enrichTopic(input) {
       data.excluded.push(item)
       data.revision++
       await writeJson(path, data, etag)
-      return libraryView(data)
+      return { ...libraryView(data), excludedOwn: true, excludedId: id }
     }
-    if (meta.title && !item.title) item.title = meta.title.slice(0, 300)
+    const resolvedKey = canonicalPostKey({ url: resolved })
+    // 短链解开后若发现库内已有同一原帖卡片，自动合并推荐理由与评论，消除短链重复卡
+    if (resolvedKey) {
+      const existingSame = data.items.find(row => row.id !== id && !row.deletedAt && canonicalPostKey(row) === resolvedKey)
+      if (existingSame) {
+        mergeDuplicateItems(existingSame, item)
+        if (!existingSame.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(existingSame.url || '')) {
+          existingSame.resolvedUrl = resolved
+        }
+        data.items = data.items.filter(row => row.id !== id)
+        data.revision++
+        await writeJson(path, data, etag)
+        return { ...libraryView(data), mergedIntoId: existingSame.id }
+      }
+    }
+    if (meta.title && (!item.title || isPlaceholderShareTitle(item.title))) item.title = meta.title.slice(0, 300)
     if (meta.sourceAuthor && !item.sourceAuthor) item.sourceAuthor = meta.sourceAuthor.slice(0, 120)
+    if (meta.sourceDescription && !item.sourceDescription) item.sourceDescription = meta.sourceDescription.slice(0, 1000)
+    if (meta.mediaType) item.mediaType = meta.mediaType
     if (meta.likes !== null && meta.likes !== undefined) item.likes = meta.likes
     if (meta.likesLabel) item.likesLabel = meta.likesLabel
-    const original = favoriteKey({url:resolved})
-    if (original) {
-      item.sourcePostId = original
-      if (/^https?:\/\/(?:xhslink\.com|v\.douyin\.com)\//i.test(item.url)) item.resolvedUrl = resolved
+    const originalKey = resolvedKey || favoriteKey({ url: resolved })
+    if (originalKey) {
+      item.sourcePostId = originalKey
+      if (/^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(item.url)) item.resolvedUrl = resolved
     }
     if (meta.publishedAt && !item.favoriteTheme) item.publishedAt = meta.publishedAt
     if (meta.duration) item.duration = meta.duration
     if (meta.thumbnail) item.thumbnail = meta.thumbnail
-    if (hasThumb) item.hasThumb = true
+    if (hasThumb) {
+      item.hasThumb = true
+      if (force) item.thumbUpdatedAt = Date.now()
+    }
     if (meta.videoUrl) {
       item.videoUrl = meta.videoUrl
       item.videoUrlFetchedAt = new Date().toISOString()
+    } else if (force && item.videoUrl) {
+      // 手动重新读取时若原帖已无法返回新直链，清掉已过期的旧直链避免播放器死循环请求失效地址
+      delete item.videoUrl
+      delete item.videoUrlFetchedAt
     }
     if (meta.embedUrl) item.embedUrl = meta.embedUrl
     item.parseStatus = (item.likes != null || item.publishedAt || item.videoUrl || item.embedUrl || hasThumb) ? 'done' : 'partial'
@@ -328,15 +572,21 @@ export async function enrichTopic(input) {
   })
 }
 
-// 本机只回传当前原帖的可见字段与封面，不接收登录信息、视频直链或任意抓取地址。
-async function applyInstagramPost(item, post, actor) {
-  if (!isTopicOwner(item, actor)) fail('只能补充自己收录的 Instagram 原帖', 403)
+// 本机只回传当前原帖的可见字段与封面，不接收登录信息、视频直链或任意抓取地址。全员平级均可补充。
+async function applyInstagramPost(data, item, post) {
   if (!post.code || post.code !== instagramCode(item.url)) fail('读取结果与原帖不一致')
   if (typeof post.author !== 'string' || !/^[\w.]{1,30}$/.test(post.author) ||
-      !Number.isSafeInteger(post.timestamp) || post.timestamp < 1262304000 || post.timestamp > Date.now()/1000) {
+      !Number.isSafeInteger(post.timestamp) || post.timestamp < 1262304000 || post.timestamp > Date.now() / 1000 + 300) {
     fail('未能核实 Instagram 作者或发布日期')
   }
-  if (isOwnAuthor(post.author)) fail(ownMessage)
+  if (isOwnAuthor(post.author, '', 'instagram')) {
+    item.sourcePostId = 'instagram:' + post.code
+    item.sourceAuthor = post.author
+    data.items = data.items.filter(row => row.id !== item.id)
+    data.excluded ??= []
+    data.excluded.push(item)
+    return { excludedOwn: true }
+  }
   const caption = cleanText(post.title, 300)
   if (!item.title && caption) item.title = caption
   item.sourceAuthor = post.author
@@ -346,18 +596,25 @@ async function applyInstagramPost(item, post, actor) {
     delete item.likesLabel
   }
   if (Number.isFinite(post.duration) && post.duration > 0) item.duration = Math.round(post.duration)
-  if (post.cover && !cloud) {
+  if (post.cover) {
     if (typeof post.cover !== 'string' || post.cover.length > 245760) fail('原帖封面过大')
     const bytes = Buffer.from(post.cover, 'base64')
-    if (bytes.length < 512 || !imageType(bytes)) fail('无效的原帖封面')
-    await saveFavoriteCover(item.id, bytes)
-    item.hasThumb = true
+    const mime = imageType(bytes)
+    if (bytes.length < 512 || !mime) fail('无效的原帖封面')
+    if (cloud) {
+      item.thumbnail = `data:${mime};base64,${post.cover}`
+      item.hasThumb = true
+    } else {
+      await saveFavoriteCover(item.id, bytes)
+      item.hasThumb = true
+    }
   }
   item.parseStatus = 'done'
+  return { excludedOwn: false }
 }
 
 export function updateTopic(input, actor) {
-  const id = cleanText(input.id, 80)
+  const id = cleanText(input?.id, 80)
   if (!id) fail('缺少选题标识')
   const rawCategory = input.category === '参考视频' ? '参考' : input.category
   if (rawCategory && !['参考', '选题'].includes(rawCategory)) fail('请选择有效分类')
@@ -367,19 +624,52 @@ export function updateTopic(input, actor) {
     const item = data.items.find(row => row.id === id && !row.deletedAt)
     if (!item) fail('找不到这条记录', 404)
     if (input.instagram) {
-      await applyInstagramPost(item, input.instagram, actor)
+      const igRes = await applyInstagramPost(data, item, input.instagram)
       data.revision++
       await writeJson(path, data, etag)
-      return libraryView(data)
+      return igRes.excludedOwn ? { ...libraryView(data), excludedOwn: true, excludedId: id } : libraryView(data)
     }
+
+    // 并发编辑版本核对，防止两人同时打开编辑框后静默覆盖对方的修改
+    if (input.expectedItemRevision !== undefined && (item.itemRevision || 1) !== Number(input.expectedItemRevision)) {
+      fail('其他成员刚刚更新了这条记录，已为你刷新最新内容，请确认后再保存', 409)
+    }
+
+    const nextCategory = rawCategory || item.category
+    const nextTitle = typeof input.title === 'string' ? cleanText(input.title, 300) : (item.title || '')
+    if (!item.url && nextCategory === '参考') {
+      fail('无外链的原创选题不能改为参考视频')
+    }
+    if (!item.url && !nextTitle) {
+      fail('无外链的原创选题必须保留标题')
+    }
+
+    // 从「参考视频库」转为正式「选题」或修改正式选题描述时，必须填写有效的选题描述
+    const convertingToTopic = item.category !== '选题' && nextCategory === '选题'
+    if (convertingToTopic || (nextCategory === '选题' && typeof input.description === 'string')) {
+      const candidateDesc = typeof input.description === 'string' ? input.description : (item.description || '')
+      const descIssue = topicDescriptionIssue(candidateDesc, item.url, nextTitle)
+      if (descIssue) fail(convertingToTopic && !candidateDesc.trim() ? '从参考视频转为正式选题时，必须填写一段选题描述' : descIssue)
+      item.description = cleanText(candidateDesc, 3000)
+    } else if (typeof input.description === 'string') {
+      item.description = cleanText(input.description, 3000)
+    }
+
     if (input.projectId) {
       const ids = new Set(item.projectIds)
       if (input.detach) ids.delete(input.projectId)
       else ids.add(input.projectId)
       item.projectIds = [...ids]
     }
+    if (input.detachPromotedProjectId) {
+      const removeId = cleanText(input.detachPromotedProjectId, 80)
+      item.promotedProjectIds = (item.promotedProjectIds || []).filter(pid => pid !== removeId)
+      if (item.promotedProjectId === removeId) item.promotedProjectId = item.promotedProjectIds[0] || ''
+      if (!item.promotedProjectId) delete item.promotedProjectId
+      item.projectIds = (item.projectIds || []).filter(pid => pid !== removeId)
+    }
     if (rawCategory) item.category = rawCategory
-    if (typeof input.title === 'string') item.title = cleanText(input.title, 300)
+    if (typeof input.title === 'string') item.title = nextTitle
     if (input.tags !== undefined) item.tags = normalizeTopicTags(input.tags)
     if (typeof input.angle === 'string') item.angle = cleanText(input.angle, 300)
     if (typeof input.meetingDecision === 'string') {
@@ -396,37 +686,75 @@ export function updateTopic(input, actor) {
       if (isOwnAuthor(input.sourceAuthor) && item.sourceAuthor !== input.sourceAuthor) fail(ownMessage)
       item.sourceAuthor = cleanText(input.sourceAuthor, 120)
     }
-    if (typeof input.recommendation === 'string') {
+    if (input.removeRecommendation === true) {
+      item.recommendations = (item.recommendations || []).filter(rec => !matchesAccount(rec.accountId, rec.author, actor))
+    } else if (typeof input.recommendation === 'string') {
       const nextText = cleanText(input.recommendation, 2000)
-      const issue = topicReasonIssue(input.recommendation, item.url, item.title)
+      const issue = topicReasonIssue(input.recommendation, item.url, nextTitle)
       if (issue) fail(issue)
-      const ownRec = ownRecommendation(item, actor)
-      if (!ownRec) fail('只能修改自己的推荐理由', 403)
-      ownRec.text = nextText
+      const now = new Date().toISOString()
+      upsertOrPushRecommendation(item, {
+        id: randomUUID(),
+        text: nextText,
+        author: actor.name,
+        accountId: actor.id,
+        username: actor.username,
+        createdAt: now,
+      }, actor, true)
     }
+    if (input.deleteCommentId) {
+      const cid = cleanText(input.deleteCommentId, 80)
+      item.comments = (item.comments || []).filter(c => c.id !== cid)
+    }
+    item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await writeJson(path, data, etag)
     return libraryView(data)
   })
 }
 
-export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = null) {
+export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = null, options = {}) {
   const id = cleanText(topicId, 80)
   if (!id) fail('缺少选题标识')
   return runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id && !row.deletedAt)
     if (!item) fail('找不到这条选题', 404)
+    const snapshot = structuredClone(item)
     item.category = '选题'
+    if (!item.description) {
+      const manualRec = (item.recommendations || []).find(r => r.sourceType !== 'browser-favorite')?.text
+      item.description = cleanText(meetingNote || manualRec || item.title || '定题立项选题', 3000)
+    }
     item.meetingDecision = '已定题'
+    const prevPromoted = [
+      ...(Array.isArray(item.promotedProjectIds) ? item.promotedProjectIds : []),
+      ...(item.promotedProjectId ? [item.promotedProjectId] : []),
+    ].filter(Boolean)
+    item.promotedProjectIds = [...new Set([...prevPromoted, projectId])]
     item.promotedProjectId = projectId
     item.projectIds = [...new Set([...(item.projectIds || []), projectId])]
-    if (meetingNote) item.meetingNote = cleanText(meetingNote, 2000)
+    if (options.hasMeetingNote) {
+      item.meetingNote = cleanText(meetingNote, 2000)
+    } else if (meetingNote && (!options.preserveExistingNote || !item.meetingNote)) {
+      item.meetingNote = cleanText(meetingNote, 2000)
+    }
     item.decidedAt = new Date().toISOString()
     if (actor) item.decidedBy = { id: actor.id, name: actor.name }
+    item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await writeJson(path, data, etag)
-    return { ...libraryView(data), topic: item }
+
+    const rollback = () => runWrite(async () => {
+      const latest = await readJson(path, empty, true)
+      const idx = latest.data.items.findIndex(row => row.id === id)
+      if (idx >= 0) {
+        latest.data.items[idx] = snapshot
+        latest.data.revision++
+        await writeJson(path, latest.data, latest.etag)
+      }
+    })
+    return { ...libraryView(data), topic: item, rollback }
   })
 }
 
@@ -434,14 +762,44 @@ export function toggleTopicFavorite(input, actor) {
   const id = cleanText(input.id, 80)
   if (!id) fail('缺少选题标识')
   const memberName = actor.name
+  const memberId = actor.id
 
   return runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id && !row.deletedAt)
     if (!item) fail('找不到这条记录', 404)
-    const list = Array.isArray(item.favorites) ? item.favorites : []
-    const exists = list.includes(memberName)
-    item.favorites = exists ? list.filter(name => name !== memberName) : [...list, memberName]
+    const names = Array.isArray(item.favorites) ? [...item.favorites] : []
+    const ids = Array.isArray(item.favoriteIds) ? [...item.favoriteIds] : null
+
+    if (memberId && ids) {
+      const idx = ids.indexOf(memberId)
+      if (idx >= 0) {
+        ids.splice(idx, 1)
+        if (idx < names.length && names[idx] === memberName) names.splice(idx, 1)
+        else {
+          const nameIdx = names.indexOf(memberName)
+          if (nameIdx >= 0) names.splice(nameIdx, 1)
+        }
+      } else {
+        ids.push(memberId)
+        names.push(memberName)
+      }
+      item.favoriteIds = ids
+      item.favorites = names
+    } else if (memberId) {
+      // 旧数据迁移：保留已有其他人的名字收藏，并为当前操作账号建立精确 ID 映射
+      const existsByName = names.includes(memberName)
+      if (existsByName && !Array.isArray(item.favoriteIds)) {
+        item.favorites = names.filter(name => name !== memberName)
+        item.favoriteIds = item.favorites.map(() => '')
+      } else {
+        item.favorites = [...names, memberName]
+        item.favoriteIds = [...names.map(() => ''), memberId]
+      }
+    } else {
+      const exists = names.includes(memberName)
+      item.favorites = exists ? names.filter(name => name !== memberName) : [...names, memberName]
+    }
     data.revision++
     await writeJson(path, data, etag)
     return libraryView(data)
@@ -473,6 +831,7 @@ export function addTopicComment(input, actor) {
   })
 }
 
+// 团队平级共享（G1）：任何登录成员均可删除或从回收站恢复选题；恢复时自动与同源有效卡合并防重。
 export function setTopicDeleted(input, actor) {
   const id = cleanText(input.id, 80)
   if (!id) fail('缺少选题标识')
@@ -482,9 +841,24 @@ export function setTopicDeleted(input, actor) {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id)
     if (!item) fail('找不到这条记录', 404)
-    if (!isTopicOwner(item, actor)) fail('只能删除或恢复自己收录的记录', 403)
-    if (restore) delete item.deletedAt
-    else item.deletedAt = new Date().toISOString()
+    if (restore) {
+      delete item.deletedAt
+      delete item.deletedBy
+      const key = item.url ? canonicalPostKey(item) : ''
+      const duplicateActive = data.items.find(other =>
+        other.id !== id && !other.deletedAt && (
+          (!item.url && !other.url && item.title && other.title === item.title) ||
+          (item.url && (other.url === item.url || (key && canonicalPostKey(other) === key)))
+        )
+      )
+      if (duplicateActive) {
+        mergeDuplicateItems(duplicateActive, item)
+        data.items = data.items.filter(other => other.id !== id)
+      }
+    } else {
+      item.deletedAt = new Date().toISOString()
+      if (actor) item.deletedBy = { id: actor.id, name: actor.name }
+    }
     data.revision++
     await writeJson(path, data, etag)
     return libraryView(data)
