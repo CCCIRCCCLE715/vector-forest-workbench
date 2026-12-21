@@ -281,7 +281,7 @@ export default function ReviewWorkflow({
           </label>
         </div>
       </div>
-      <small id="review-deadline-hint">日期留空时，自动沿用节点或项目尚未到期的排期。通过审核 3 天后仅自动清理视频文件，文字批注与审核记录永久保留。</small>
+      <small id="review-deadline-hint">日期留空时，自动沿用节点或项目尚未到期的排期。通过审核 3 天后将自动清理视频文件与批注记录。</small>
       <div className="review-workflow-form-foot">
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => open(null)}>取消</Button>
         <Button size="sm" disabled={busy}>{busy ? '正在处理…' : '确认退回修改'}</Button>

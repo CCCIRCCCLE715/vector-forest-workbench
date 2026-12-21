@@ -379,7 +379,7 @@ export default function ProjectStudio({ project, projects, stages, members, step
         <span><CalendarDays size={14}/>{dateRange(project.start, project.end, project.startPeriod, project.endPeriod)}</span>
         {project.status && <span>状态：{project.status}</span>}
         {project.platforms?.length > 0 && <span>{project.platforms.join(' · ')}</span>}
-        {project.sourceTopicId && <a href={'#topics/' + project.id}><Link2 size={14}/>来源选题<ArrowUpRight size={12}/></a>}
+        {project.sourceTopicId && <a href="#topics"><Link2 size={14}/>来源选题<ArrowUpRight size={12}/></a>}
         {project.dealId && <a href="#deals" onClick={() => {
           try { sessionStorage.setItem('workbench-focus-deal', project.dealId) } catch {}
         }}><Link2 size={14}/>关联商单<ArrowUpRight size={12}/></a>}

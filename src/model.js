@@ -30,7 +30,7 @@ export const dealStates = ['待提案', '已发提案', '客户反馈中', '已�
 export const topicDecisions = ['候选', '已定题', '暂缓', '放弃']
 export const platforms = ['抖音', '小红书', 'B 站', '视频号', '全平台', '其他']
 export const kinds = ['选题', '大纲审核', '脚本审核', roughKind, ...fineKinds, '发布／发稿']
-export const defaultStageKinds = ['选题', '大纲审核', '脚本审核', roughKind, '视频初稿', '发布／发稿']
+export const defaultStageKinds = [...kinds]
 export const release = kinds.at(-1)
 export const colors = categories.map((_, index) => 'var(--chart-' + (index + 1) + ')')
 export const stageColors = [...colors, 'var(--primary)']

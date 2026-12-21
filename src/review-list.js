@@ -66,11 +66,11 @@ export function reviewSelection(projects, stages, videos, target) {
     if (foundArchived) {
       archivedVideo = foundArchived
       const reasonLabel = foundArchived.reason === 'auto_cleanup_3d'
-        ? '已过 3 天保留期自动清理视频文件'
+        ? '已过 3 天保留期自动清理视频与批注'
         : foundArchived.reason === 'exceeded_limit'
-          ? '因超出 3 版上限已清理视频文件'
-          : '视频文件已被删除'
-      missingNotice = `第 ${videoVersion(stage, foundArchived)} 版「${foundArchived.name}」${reasonLabel}，文字批注与审核记录已永久保留在下方。`
+          ? '因超出 3 版上限已自动清理'
+          : '已被删除清理'
+      missingNotice = `第 ${videoVersion(stage, foundArchived)} 版「${foundArchived.name}」${reasonLabel}。`
     } else {
       video = versions.at(-1)
       missingNotice = versions.length
@@ -93,12 +93,12 @@ export function formatCleanupCountdown(cleanupAt, now = Date.now()) {
   const due = Date.parse(cleanupAt)
   if (!Number.isFinite(due)) return ''
   const diffMs = due - now
-  if (diffMs <= 0) return '即将清理视频文件（批注永久保留）'
+  if (diffMs <= 0) return '即将自动清理视频与批注'
   const totalHours = Math.ceil(diffMs / 3600000)
-  if (totalHours < 24) return `${totalHours} 小时后清理视频文件（批注保留）`
+  if (totalHours < 24) return `${totalHours} 小时后自动清理视频与批注`
   const days = Math.floor(totalHours / 24)
   const hours = totalHours % 24
-  return `${days} 天${hours ? ` ${hours} 小时` : ''}后清理视频文件（批注保留）`
+  return `${days} 天${hours ? ` ${hours} 小时` : ''}后自动清理视频与批注`
 }
 
 export function formatStorageBytes(bytes) {

@@ -178,7 +178,7 @@ export default function ReviewWorkspace({
   async function removeVersion(item) {
     if (!stage || !request || deletingId) return
     const ver = videoVersion(stage, item)
-    if (!confirm(`删除第 ${ver} 版「${item.name}」的视频文件？\n删除后立即释放服务器磁盘空间，该版本的历史记录与文字批注仍会保留在下方归档记录中。`)) return
+    if (!confirm(`删除第 ${ver} 版「${item.name}」？\n删除后将一并清理服务器上的该版视频与批注，立即释放磁盘空间（后续新传版本号仍继续递增）。`)) return
     setDeletingId(item.id)
     setSyncError('')
     try {
@@ -468,7 +468,7 @@ export default function ReviewWorkspace({
           版本与审片记录
           <span>
             当前文件 {versions.length} / {maxVideosPerStage} 版
-            {archivedVersions.length > 0 ? ` · 已清理视频文件但保留批注记录 ${archivedVersions.length} 版` : ' · 通过审核 3 天后仅清理视频文件，文字批注永久保留'}
+            {archivedVersions.length > 0 ? ` · 已清理历史版本 ${archivedVersions.length} 版` : ' · 过审只存 3 天，到期自动清理视频与批注'}
           </span>
         </summary>
         <div>
@@ -490,11 +490,11 @@ export default function ReviewWorkspace({
           })}
 
           {archivedVersions.length > 0 && <>
-            <div className="review-archive-group-title">已清理视频文件的历史版本（点击可查看永久保留的文字批注与审核记录）</div>
+            <div className="review-archive-group-title">已清理的历史版本记录（仅保留版号与审核结论）</div>
             {[...archivedVersions].reverse().map(arch => {
               const ver = videoVersion(stage, arch)
               const archRev = arch.review || arch.reviewHistory
-              const reasonText = arch.reason === 'auto_cleanup_3d' ? '满3天自动清理文件' : arch.reason === 'exceeded_limit' ? '超3版上限清理文件' : '手动清理文件'
+              const reasonText = arch.reason === 'auto_cleanup_3d' ? '满3天自动清理视频与批注' : arch.reason === 'exceeded_limit' ? '超3版上限清理' : '手动删除清理'
               return <div className={'review-version-row is-archived' + (arch.id === viewingVideo?.id ? ' is-active' : '')} key={arch.id}>
                 <button type="button" className="review-version-select" disabled={uploading} aria-pressed={arch.id === viewingVideo?.id} onClick={() => selectVideo(arch.id)}>
                   <span>V{ver}</span>

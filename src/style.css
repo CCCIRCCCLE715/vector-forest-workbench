@@ -1298,10 +1298,12 @@ tbody tr:hover { background: var(--sidebar); }
     padding-left: max(16px, env(safe-area-inset-left, 0px));
     padding-right: max(16px, env(safe-area-inset-right, 0px));
     box-shadow: 0 -14px 40px rgb(0 0 0 / 0.22);
+    pointer-events: none;
     transform: translateY(104%);
     transition: transform 240ms var(--ease-drawer);
   }
   .mobile-app-sheet.is-open {
+    pointer-events: auto;
     transform: translateY(0);
   }
   .mobile-sheet-drag-zone {

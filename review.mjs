@@ -150,24 +150,22 @@ export const videoStorage = {
     return stat(join(getDataDirectory(), relPath))
   },
 
-  async removeMedia(relPaths, { tosKeys = [] } = {}) {
-    const validLocal = (relPaths || []).filter(Boolean)
-    const validTos = (tosKeys || []).filter(Boolean)
+  async removeMedia(relPaths, { tosKeys = [], throwOnError = false } = {}) {
+    const local = relPaths.filter(Boolean)
     if (cloud) {
-      if (validLocal.length) await del(validLocal).catch(() => {})
+      try { if (local.length) await del(local) }
+      catch (err) { if (!(err instanceof BlobNotFoundError) && throwOnError) throw err }
       return
     }
-    const tasks = []
-    if (validTos.length && isTosEnabled()) {
-      tasks.push(deleteObjects(validTos).catch(() => {}))
+    if (tosKeys.length) {
+      if (!isTosEnabled()) throw new Error('云存储未连接，保留审片记录等待重试')
+      await deleteObjects(tosKeys)
     }
-    if (validLocal.length) {
-      const base = getDataDirectory()
-      tasks.push(Promise.all(validLocal.map(rel => unlink(join(base, rel)).catch(() => {}))))
+    for (const rel of local) {
+      try { await unlink(join(getDataDirectory(), rel)) }
+      catch (err) { if (err.code !== 'ENOENT') throw err }
     }
-    if (tasks.length) await Promise.all(tasks)
-    const ledgerKeys = [...new Set([...validTos, ...validLocal])]
-    if (ledgerKeys.length) removeMediaObjects(ledgerKeys)
+    removeMediaObjects([...new Set([...tosKeys, ...local])])
   },
 
   async openCloudStream(relPath, { start, end, hasRange, signal }) {
@@ -320,21 +318,18 @@ function cancelPlaybackTranscode(videoId) {
   }
 }
 
-// C2：删除或到期清理视频时，只删除占磁盘空间的原片、流畅版及未确认助手草稿，永久保留文字批注文件。
-export async function removeVideoFiles(stageId, video, { removeComments = false } = {}) {
+// C2：删除或过审满 3 天清理视频时，连同原片、流畅版、批注记录及未确认草稿一并彻底删除，不留冗余文件。
+export async function removeVideoFiles(stageId, video, { removeComments = true, strict = false } = {}) {
   cancelPlaybackTranscode(video.id)
   const mediaPath = videoPath(stageId, video.id, video.extension)
   const playPath = playbackPath(stageId, video.id)
-  const tosKeys = [
-    video.rawKey || tosRawVideoKey(stageId, video.id, video.extension),
-    video.smoothKey || tosSmoothVideoKey(stageId, video.id),
-  ]
-  const tasks = [
-    videoStorage.removeMedia([mediaPath, playPath], { tosKeys }),
-    removeVideoProposalsAndTokens(video.id).catch(() => {}),
-  ]
-  if (removeComments) tasks.push(deleteJson(commentPath(video.id)).catch(() => {}))
-  await Promise.all(tasks)
+  const tosKeys = video.storageDriver === 'volc-tos' || video.rawKey
+    ? [video.rawKey || tosRawVideoKey(stageId, video.id, video.extension),
+       video.smoothKey || tosSmoothVideoKey(stageId, video.id)]
+    : []
+  await videoStorage.removeMedia([mediaPath, playPath], { tosKeys, throwOnError: strict })
+  if (removeComments) await deleteJson(commentPath(video.id))
+  await removeVideoProposalsAndTokens(video.id)
   invalidateStorageStatsCache()
 }
 
@@ -544,7 +539,7 @@ export function recoverPendingPlaybacks(data, onFinished) {
   }
 }
 
-function archiveVideoRecord(stage, video, reason, actor) {
+function archiveVideoRecord(stage, video, reason, actor, { commentsRetained = false } = {}) {
   const archived = Array.isArray(stage.archivedVideos) ? stage.archivedVideos : []
   if (archived.some(entry => entry.id === video.id)) return
   const version = videoVersion(stage, video)
@@ -562,8 +557,8 @@ function archiveVideoRecord(stage, video, reason, actor) {
     size: video.size,
     createdAt: video.createdAt,
     ...(video.uploadedBy ? { uploadedBy: { id: video.uploadedBy.id, name: video.uploadedBy.name } } : {}),
-    hasComments: Boolean(video.hasComments),
-    commentsRetained: true,
+    hasComments: commentsRetained ? Boolean(video.hasComments) : false,
+    commentsRetained,
     archivedAt: new Date().toISOString(),
     reason,
     ...preservedReview,
@@ -985,29 +980,105 @@ export function syncVideoCompletion(stage, videoId, completed, now = Date.now())
   return true
 }
 
+function isStrictlyLaterSameStageVersion(stage, laterRecord, targetVideo) {
+  if (!laterRecord || !targetVideo || laterRecord.id === targetVideo.id) return false
+  const targetCreatedMs = Date.parse(targetVideo.createdAt || '')
+  const laterCreatedMs = Date.parse(laterRecord.createdAt || '')
+  if (Number.isFinite(targetCreatedMs) && Number.isFinite(laterCreatedMs) && laterCreatedMs < targetCreatedMs) {
+    return false
+  }
+  const laterDecidedMs = Date.parse(laterRecord.review?.decidedAt || '')
+  if (Number.isFinite(targetCreatedMs) && Number.isFinite(laterDecidedMs) && laterDecidedMs < targetCreatedMs) {
+    return false
+  }
+  const hasExplicitVersions = Number.isInteger(laterRecord.version) && laterRecord.version > 0 &&
+    Number.isInteger(targetVideo.version) && targetVideo.version > 0
+  if (hasExplicitVersions) {
+    return laterRecord.version > targetVideo.version
+  }
+  const activeList = stage?.videos || []
+  const laterIdx = activeList.findIndex(entry => entry.id === laterRecord.id)
+  const targetIdx = activeList.findIndex(entry => entry.id === targetVideo.id)
+  if (laterIdx >= 0 && targetIdx >= 0) {
+    return laterIdx > targetIdx
+  }
+  const archivedVer = Number(laterRecord.version) || 0
+  const myVer = Number.isInteger(targetVideo.version) && targetVideo.version > 0 ? targetVideo.version : 0
+  if (archivedVer > 0 && myVer > 0) {
+    return archivedVer > myVer
+  }
+  return Number.isFinite(targetCreatedMs) && Number.isFinite(laterCreatedMs) && laterCreatedMs > targetCreatedMs
+}
+
+function hasEnteredDraftReviewFlow(draftVideo) {
+  const status = draftVideo?.review?.status
+  if (status === 'superseded' || status === 'approved') return true
+  if (status === 'changes_requested' && draftVideo.review?.rework?.state !== 'open') return true
+  return false
+}
+
+function isModApprovedAfterDraft(modRecord, draftVideo) {
+  if (!modRecord || modRecord.review?.status !== 'approved' || !draftVideo) return false
+  const draftCreatedMs = Date.parse(draftVideo.createdAt || '')
+  const modCreatedMs = Date.parse(modRecord.createdAt || '')
+  const modDecidedMs = Date.parse(modRecord.review?.decidedAt || '')
+
+  // 硬性时间先后：修改版自身的上传时间绝不能早于该版初稿的上传时间（防止“旧修改版在晚上传的新初稿之后才点通过”误删新初稿）
+  if (Number.isFinite(draftCreatedMs) && Number.isFinite(modCreatedMs) && modCreatedMs < draftCreatedMs) {
+    return false
+  }
+  if (Number.isFinite(draftCreatedMs) && Number.isFinite(modDecidedMs) && modDecidedMs < draftCreatedMs) {
+    return false
+  }
+
+  // 若初稿的返修单明确指向这一版过审修改稿（且返修单已闭合），因果关系直接成立
+  if (draftVideo.review?.rework?.resubmittedVideoId &&
+      draftVideo.review.rework.resubmittedVideoId === modRecord.id &&
+      draftVideo.review.rework.state !== 'open') {
+    return true
+  }
+
+  // 多轮修改间接覆盖时，要求修改版的上传创建时间严格晚于初稿创建时间
+  return Number.isFinite(draftCreatedMs) && Number.isFinite(modCreatedMs) && modCreatedMs > draftCreatedMs
+}
+
 // C2：本版或同阶段/前序初稿的后续版本审核通过后，才启动 3 天自动清理倒计时
+// 严格校验因果链、版本与上传时间先后：未提审且无后续已审版本的初稿绝不因「视频修改」过审而被跨阶段误删。
 export function isVideoEligibleForApprovalCleanup(data, stage, video) {
   if (!stage || !video) return false
   if (video.review?.status === 'approved') return true
   if (video.review?.status === 'submitted' || video.review?.rework?.state === 'open') return false
-  const myVersion = videoVersion(stage, video)
+
   const sameStageHasLaterApproved = (stage.videos || []).some(other =>
-    other.id !== video.id &&
     other.review?.status === 'approved' &&
-    (videoVersion(stage, other) > myVersion || (other.createdAt || '') >= (video.createdAt || ''))
+    isStrictlyLaterSameStageVersion(stage, other, video)
   ) || (stage.archivedVideos || []).some(arch =>
     arch.reason === 'auto_cleanup_3d' &&
     arch.review?.status === 'approved' &&
-    ((Number(arch.version) || 0) > myVersion || (arch.createdAt || '') >= (video.createdAt || ''))
+    isStrictlyLaterSameStageVersion(stage, arch, video)
   )
   if (sameStageHasLaterApproved) return true
+
   if (stage.kind === '视频初稿' && Array.isArray(data?.stages)) {
     const modStages = data.stages.filter(s => s.projectId === stage.projectId && s.kind === '视频修改')
-    const modApproved = modStages.some(s =>
-      (s.videos || []).some(v => v.review?.status === 'approved') ||
-      (s.archivedVideos || []).some(v => v.reason === 'auto_cleanup_3d' && v.review?.status === 'approved')
+    const approvedMods = modStages.flatMap(s => [
+      ...(s.videos || []).filter(v => v.review?.status === 'approved'),
+      ...(s.archivedVideos || []).filter(v => v.reason === 'auto_cleanup_3d' && v.review?.status === 'approved'),
+    ])
+    if (!approvedMods.length) return false
+
+    // 情况 A：本版初稿自身已经历过提审（退回并已提交修改，或被同阶段后续版替代），且存在上传于本初稿之后的过审修改版
+    if (hasEnteredDraftReviewFlow(video) && approvedMods.some(mod => isModApprovedAfterDraft(mod, video))) {
+      return true
+    }
+
+    // 情况 B：本版初稿是未提审的早期废稿，但同阶段在它之后已有更新的初稿进入了审核链并被后续过审修改版覆盖
+    const laterReviewedDrafts = (stage.videos || []).filter(other =>
+      isStrictlyLaterSameStageVersion(stage, other, video) && hasEnteredDraftReviewFlow(other)
     )
-    if (modApproved) return true
+    if (laterReviewedDrafts.some(laterDraft => approvedMods.some(mod => isModApprovedAfterDraft(mod, laterDraft)))) {
+      return true
+    }
   }
   return false
 }
@@ -1021,6 +1092,7 @@ export function syncApprovedStageCleanups(data, stage, approvedVideo, now = Date
     for (const candidate of st.videos || []) {
       if (candidate.id === approvedVideo.id) continue
       if (candidate.review?.status === 'submitted' || candidate.review?.rework?.state === 'open') continue
+      if (!isVideoEligibleForApprovalCleanup(data, st, candidate)) continue
       if (!candidate.cleanupAt) {
         if (syncVideoCompletion(st, candidate.id, true, now)) changed = true
       }
@@ -1062,6 +1134,8 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
     }
   }
   let cleanedCount = 0
+  let repairedCount = 0
+  let failedCount = 0
   const removals = []
   const pending = new Set((data.stages || []).flatMap(stage => Array.isArray(stage.videos)
     ? stage.videos.filter(video => video.review?.status === 'submitted').map(video => video.id) : []))
@@ -1074,8 +1148,19 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
     for (const video of stage.videos) {
       const dueAt = video.cleanupAt ? Date.parse(video.cleanupAt) : NaN
       const rework = video.review?.rework
-      if (!Number.isFinite(dueAt) || dueAt > now || pending.has(video.id) ||
-          rework?.state === 'open' || pending.has(rework?.resubmittedVideoId)) {
+      if (pending.has(video.id) || rework?.state === 'open' || pending.has(rework?.resubmittedVideoId)) {
+        kept.push(video)
+        continue
+      }
+      // 安全护栏：任何不在审核流转中、且不符合过审清理资格的视频，即使残留了旧 cleanupAt 也绝不删除，并自动清除错误倒计时
+      if ((video.cleanupAt || video.completedAt) && !isVideoEligibleForApprovalCleanup(data, stage, video)) {
+        delete video.cleanupAt
+        delete video.completedAt
+        repairedCount++
+        kept.push(video)
+        continue
+      }
+      if (!Number.isFinite(dueAt) || dueAt > now) {
         kept.push(video)
         continue
       }
@@ -1084,23 +1169,33 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
         kept.push(video)
         continue
       }
-      video.hasComments = comments.items.length > 0
-      archiveVideoRecord(stage, video, 'auto_cleanup_3d')
-      removals.push([stage.id, video])
+      if (!deferFileRemoval) {
+        // 先严格删除物理文件；若磁盘/对象存储删除失败则保留在 stage.videos，不标记为已清理，等待下次自动重试
+        try {
+          await removeVideoFiles(stage.id, video, { removeComments: true, strict: true })
+        } catch {
+          failedCount++
+          kept.push(video)
+          continue
+        }
+      } else {
+        removals.push([stage.id, video])
+      }
+      video.hasComments = false
+      archiveVideoRecord(stage, video, 'auto_cleanup_3d', null, { commentsRetained: false })
       cleanedCount++
     }
     stage.videos = kept
   }
   const removeFilesNow = async () => {
     if (removals.length) {
-      await Promise.all(removals.map(([stageId, video]) => removeVideoFiles(stageId, video, { removeComments: false })))
+      await Promise.all(removals.map(([stageId, video]) => removeVideoFiles(stageId, video, { removeComments: true, strict: true })))
     }
   }
   if (!deferFileRemoval) {
-    await removeFilesNow()
-    return { cleanedCount }
+    return { cleanedCount, repairedCount, failedCount }
   }
-  return { cleanedCount, removeFilesNow }
+  return { cleanedCount, repairedCount, failedCount, removeFilesNow }
 }
 
 export function lookupVideo(data, stageId, videoId) {

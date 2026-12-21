@@ -99,10 +99,10 @@ test('协作模块 A1–A6 业务规则与交叉审查全量回归测试', async
   const edCookie = r2.cookie, edUser = r2.data.user
   const wrCookie = r3.cookie, wrUser = r3.data.user
 
-  await t.test('A1 节点对齐与本期跳过：新建项目去掉多余视频修改空阶段，支持跳过粗剪且不阻塞精剪', async () => {
+  await t.test('A1 节点对齐与本期跳过：保留完整标准阶段（含视频修改），支持跳过粗剪且不阻塞精剪', async () => {
     assert.ok(projectStates.includes('进行中'))
-    assert.ok(!defaultStageKinds.includes('视频修改'))
-    assert.equal(defaultStageKinds.length, 6)
+    assert.ok(defaultStageKinds.includes('视频修改'))
+    assert.equal(defaultStageKinds.length, 7)
 
     const ws0 = (await get('', hbCookie)).data
     const createdRes = await post('project.save', {

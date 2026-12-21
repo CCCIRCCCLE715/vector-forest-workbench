@@ -72,7 +72,7 @@ const pages = [
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
 ]
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
-const projectScopedPages = new Set(['studio', 'review', 'cover', 'topics', 'analytics'])
+const projectScopedPages = new Set(['studio', 'review', 'cover', 'analytics'])
 
 const currentRoute = () => {
   const route = location.hash.slice(1)
@@ -279,10 +279,8 @@ function App() {
   function showRoute(next) {
     setRoute(next)
     setEditor(null)
-    if (mobileNavOpen) {
-      sheetHistoryPushed.current = false
-      setMobileNavOpen(false)
-    }
+    sheetHistoryPushed.current = false
+    setMobileNavOpen(false)
   }
 
   async function navigate(next) {
@@ -323,6 +321,10 @@ function App() {
     const key = next.split('/')[0]
     if (!pages.some(item => item[0] === key)) return
     event.preventDefault()
+    if (link.matches('.mobile-app-tile')) {
+      sheetHistoryPushed.current = false
+      setMobileNavOpen(false)
+    }
     if (link.matches('.navitem, .mobile-app-tile, .mobile-tab')) selectNav(key)
     navigate(next)
   }
@@ -698,7 +700,6 @@ function App() {
     studio: selectedStudio?.id,
     review: reviewContext?.projectId,
     cover: selectedCoverId,
-    topics: reviewStageId,
     analytics: reviewStageId,
   }[page]
 
@@ -707,10 +708,10 @@ function App() {
     if (contextId && key === 'studio' && page !== 'studio') {
       const step = page === 'review'
         ? ['aroll', 'fine'].find(id => stageTypesFor(id).includes(reviewContext?.stageKind))
-        : { cover: 'cover', topics: 'topic', analytics: 'retrospective' }[page]
+        : { cover: 'cover', analytics: 'retrospective' }[page]
       return '#studio/' + contextId + (step ? '/' + step : '')
     }
-    if (contextId && ['cover', 'topics', 'analytics'].includes(key)) return '#' + key + '/' + contextId
+    if (contextId && ['cover', 'analytics'].includes(key)) return '#' + key + '/' + contextId
     return '#' + key
   }
 
@@ -758,12 +759,15 @@ function App() {
         ? data?.projects.find(p => p.id === contextId) || null
         : null
 
-  // 仅在真正与单项目关联的栏目传递 projectId，报销/请假/Skill 库等无关页面不再误传默认项目
+  // 仅在真正与单项目关联的栏目传递 projectId，选题中台/报销/请假/Skill 库等独立页面不再误传默认项目
   const agentContext = {
     page,
     pageTitle: activePage[1],
     projectId: activeContextProject?.id || '',
     projectName: activeContextProject?.name || '',
+    ...(page === 'topics' && topicPanel?.partition ? {
+      topicPartition: topicPanel.partition,
+    } : {}),
     ...(page === 'review' && activeReviewCtx ? {
       stageId: activeReviewCtx.stageId,
       stageKind: activeReviewCtx.stageKind,
@@ -772,6 +776,7 @@ function App() {
     } : {}),
     summary: [
       activePage[1],
+      page === 'topics' && topicPanel?.partition ? (topicPanel.partition === '选题' ? '选题库' : '参考视频库') : '',
       activeContextProject?.name ? `项目「${activeContextProject.name}」` : '',
       page === 'review' && activeReviewCtx?.videoName ? `视频「${activeReviewCtx.videoName}」` : '',
       month && ['overview', 'timeline', 'tasks'].includes(page) ? `月份 ${month}` : '',
@@ -913,7 +918,7 @@ function App() {
             <DealsBoard projects={data.projects} members={data.members} onWorkspaceUpdated={updateData} refreshAuth={refresh}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'topics'}>
-            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} onProjectChange={id => selectProject(id, 'topics')} project={data.projects.find(item => item.id === reviewStageId)} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
+            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'cover'}>
             <CoverWorkspace projects={data.projects} refreshAuth={refresh}

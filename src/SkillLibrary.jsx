@@ -840,8 +840,23 @@ export default function SkillLibrary({ refreshAuth }) {
       if (!res.ok) throw new Error(json.error || '检查 GitHub 更新失败')
       if (Array.isArray(json.items)) setItems(json.items)
       if (json.revision) setMeta(m => ({ ...(m || { canManage: true }), revision: json.revision }))
-      if (json.updatedCount > 0) {
+      const total = Number(json.total ?? 0)
+      const checked = Number(json.checked ?? 0)
+      const failedCount = Number(json.failedCount ?? 0)
+      const failedNames = Array.isArray(json.failedNames) ? json.failedNames : []
+      if (total === 0) {
+        showToast('当前没有关联 GitHub 仓库的 Skill')
+      } else if (json.updatedCount > 0 && failedCount > 0) {
+        showToast(`已从 GitHub 同步更新 ${json.updatedNames.join('、')}，但有 ${failedCount} 个仓库同步失败（${failedNames.slice(0, 3).join('、')}）`, true)
+      } else if (json.updatedCount > 0) {
         showToast(`已从 GitHub 同步更新：${json.updatedNames.join('、')}`)
+      } else if (failedCount > 0 && checked === 0) {
+        const detail = json.errors?.[0] ? `（${json.errors[0]}）` : '，请检查网络或代理后重试'
+        showToast(`GitHub 同步检查失败：${failedCount} 个仓库均未成功核对${detail}`, true)
+      } else if (failedCount > 0) {
+        showToast(`已核对 ${checked} 个仓库无更新，另有 ${failedCount} 个仓库检查失败（${failedNames.slice(0, 3).join('、')}）`, true)
+      } else if (json.skipped || checked < total) {
+        showToast(`本次仅完成 ${checked}/${total} 个仓库核对，请稍后重新检查`, true)
       } else {
         showToast('云端所有关联仓库已是最新版本')
       }

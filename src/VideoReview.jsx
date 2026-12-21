@@ -5,7 +5,7 @@ import { watchRefresh } from './background-refresh.js'
 import {
   Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronUp, CircleHelp,
   Clapperboard, Clock3, Copy, Download, Maximize, MessageSquare,
-  Pause, Play, SkipBack, SkipForward, Upload, Volume2, VolumeX, X,
+  Pause, Play, RefreshCw, SkipBack, SkipForward, Upload, Volume2, VolumeX, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
@@ -496,15 +496,30 @@ export default function VideoReview({
   const uploader = sharedUploader || internalUploader
   const time = pinned ?? current
 
-  async function refreshComments(signal) {
+  const [syncingNotes, setSyncingNotes] = useState(false)
+  async function refreshComments(signal, manual = false) {
+    if (manual) setSyncingNotes(true)
     try {
       const endpoint = archivedOnly
         ? `${api}?comments=1&${q}`
         : `${api}?comments=1&includeProposals=1&${q}`
       const result = await fetch(endpoint, { signal }).then(parse)
-      setComments(cur => cur && cur.revision >= result.revision && cur.items?.length === result.items?.length ? cur : {
-        revision: result.revision,
-        items: result.items || [],
+      setComments(cur => {
+        // 严格单调版本号保护：慢网络下早先发出的旧轮询若晚于刚提交的新版本返回，绝不回滚覆盖刚提交的批注
+        if (cur && Number.isFinite(cur.revision) && Number.isFinite(result.revision) && cur.revision >= result.revision) {
+          return cur
+        }
+        if (cur && Array.isArray(result.items) && result.items.length > (cur.items?.length || 0)) {
+          const prevIds = new Set((cur.items || []).map(i => i.id))
+          const peerAdded = result.items.filter(i => !prevIds.has(i.id) && i.accountId && i.accountId !== user?.id)
+          if (peerAdded.length > 0) {
+            showNotice(`已从云端同步 ${peerAdded[0].author || '同事'} 新增的 ${peerAdded.length} 条批注`, 3000)
+          }
+        }
+        return {
+          revision: result.revision,
+          items: result.items || [],
+        }
       })
       if (!archivedOnly && result.proposals) {
         const nextRev = Number(result.proposals.revision) || 0
@@ -518,6 +533,8 @@ export default function VideoReview({
       if (error.name === 'AbortError') return
       if (error.status === 401) await refreshAuth()
       else setProblem(error.message)
+    } finally {
+      if (manual) setSyncingNotes(false)
     }
   }
 
@@ -593,7 +610,9 @@ export default function VideoReview({
           expectedRevision: comments?.revision ?? proposal.baseRevision,
         } : {}),
       })
-      if (res.comments) setComments(res.comments)
+      if (res.comments) {
+        setComments(cur => cur && cur.revision > res.comments.revision ? cur : res.comments)
+      }
       if (Array.isArray(res.proposals)) {
         if (Number.isInteger(res.proposalsRevision)) proposalsRevRef.current = res.proposalsRevision
         setProposals(res.proposals)
@@ -619,7 +638,8 @@ export default function VideoReview({
     const controller = new AbortController()
     refreshComments(controller.signal)
     if (archivedOnly) return () => controller.abort()
-    const stop = watchRefresh(() => refreshComments(controller.signal), 3500)
+    // 多人共同审片时每 2.5 秒自动从云端拉取最新批注，不影响本人正在输入的草稿
+    const stop = watchRefresh(() => refreshComments(controller.signal), 2500)
     return () => {
       controller.abort()
       stop()
@@ -1022,7 +1042,7 @@ export default function VideoReview({
     <header className="footage-header">
       {!embedded && <Button variant="outline" size="sm" asChild><a href="#review"><ArrowLeft size={15}/>审片中台</a></Button>}
       <div className="footage-title">
-        <p>{project.name} / {stageDisplayLabel(stage)} / 第 {version} 版{archivedOnly ? '（已清理视频文件 · 记录保留）' : ''}</p>
+        <p>{project.name} / {stageDisplayLabel(stage)} / 第 {version} 版{archivedOnly ? '（已到期清理视频与批注）' : ''}</p>
         <h1>第 {version} 版 · {video.name}</h1>
       </div>
       {(stage.videos?.length || 0) > 1 && !archivedOnly && <label className="footage-version">版本
@@ -1070,14 +1090,13 @@ export default function VideoReview({
       <section className="footage-left">
         {archivedOnly ? <div className="footage-archived-stage">
           <Archive size={30}/>
-          <strong>第 {version} 版「{video.name}」的视频文件已清理</strong>
+          <strong>第 {version} 版「{video.name}」已清理</strong>
           <p>
             {video.reason === 'auto_cleanup_3d'
-              ? '该版本通过审核已满 3 天，原片与流畅版文件已自动清理以释放服务器硬盘空间。'
+              ? '该版本通过审核已满 3 天，视频与批注已按 3 天保留规则一并自动清理以释放空间。'
               : video.reason === 'exceeded_limit'
-                ? '该节点上传新版本超出 3 版文件保留上限，此旧版视频文件已自动清理。'
-                : '该版本的视频文件已被手动清理。'}
-            当时的全部文字批注、修改记录与审核结论均永久保留在右侧及下方，可随时查阅或导出表格。
+                ? '该节点上传新版本超出 3 版上限，此旧版视频与批注已自动清理。'
+                : '该版本的视频与批注已被手动删除清理。'}
           </p>
           {onOpenLatestActive && <Button type="button" size="sm" variant="outline" onClick={onOpenLatestActive}>返回当前最新可播放版本</Button>}
         </div> : <div className={'footage-player' + (uploader.dragging ? ' is-dragging' : '')} ref={screen} {...uploader.dropProps}>
@@ -1203,8 +1222,20 @@ export default function VideoReview({
       </section>
 
       <Card className="footage-notes">
-        <div className="review-notes-heading">
-          <h2>{archivedOnly ? '历史修改意见' : '修改意见'}</h2>
+        <div className="review-notes-heading" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+          <h2>{archivedOnly ? '历史记录' : '修改意见'}</h2>
+          {!archivedOnly && (
+            <button
+              type="button"
+              className="text-button"
+              style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--muted-foreground)' }}
+              onClick={() => void refreshComments(undefined, true)}
+              title="多人同时看片提意见时，每 2.5 秒自动与云端同步，点击可立即刷新，不会冲掉你正在输入的草稿"
+            >
+              <RefreshCw size={12} className={syncingNotes ? 'spin' : ''}/>
+              <span>{syncingNotes ? '同步中…' : '云端同步 · 2.5秒'}</span>
+            </button>
+          )}
           <div className="sr-only" role="status"><span>共 <b>{items.length}</b> 条</span><span>待修改 <b>{items.length - complete}</b> 条</span><span>已修改 <b>{complete}</b> 条</span></div>
         </div>
         <div className="footage-filters" aria-label="批注状态">

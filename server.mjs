@@ -1492,17 +1492,16 @@ export async function runMediaCleanup(now = Date.now()) {
   const reviewOp = persistWrite(async () => {
     const { data, etag } = await loadData(true)
     latestDataSnapshot = data
-    // 归档不改变审片文件已有的清理期限；先落盘记录再删除物理视频文件，杜绝落盘失败丢数据
+    // 归档不改变审片文件已有的清理期限；逐条确认物理文件删除成功后再标记为已清理，删除失败自动保留待下次重试
     const archivedStages = (data.deletedProjects || []).flatMap(entry => entry.stages)
-    const { cleanedCount, removeFilesNow } = await cleanupExpiredReviewVideos(
+    const { cleanedCount, repairedCount } = await cleanupExpiredReviewVideos(
       { stages: [...data.stages, ...archivedStages] },
       now,
-      { deferFileRemoval: true }
+      { deferFileRemoval: false }
     )
-    if (cleanedCount > 0) {
+    if (cleanedCount > 0 || repairedCount > 0) {
       data.revision++
       await persist(data, etag)
-      await removeFilesNow()
     }
     return cleanedCount
   })

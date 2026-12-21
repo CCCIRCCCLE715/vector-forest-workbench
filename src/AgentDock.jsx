@@ -77,13 +77,14 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
   const index = useMemo(() => topicPanel && topicIndex(topicPanel.items, runs), [topicPanel, runs])
 
   function showTopics(items, prompt, related = false) {
-    topicPanel.show({ ids: items.map(item => item.id), prompt, related })
+    topicPanel.show({ ids: items.map(item => item.id), partition: topicPanel.partition, prompt, related })
     if (window.matchMedia('(max-width: 1279px)').matches) onClose()
   }
 
-  // 只有这个页面发起的新回复才自动联动。打开旧对话时由用户选择定位。
+  // 只有这个页面和当前分库发起的新回复才自动联动，切库后不把旧库结果混入当前分库。
   const showAnswer = useEffectEvent((run, turn) => {
-    if (!index || turn.context?.page !== 'topics' || turn.context.projectId !== context.projectId) return
+    if (!index || turn.context?.page !== 'topics') return
+    if (turn.context?.topicPartition && topicPanel?.partition && turn.context.topicPartition !== topicPanel.partition) return
     const { items } = topicReply(run.reply, index)
     if (items.length) showTopics(items, turn.message)
     else if (isTopicSearch(turn.message)) {
@@ -232,9 +233,11 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
           end: stageEnd(s, p) || '',
         })),
       }))
+      const topicPartition = turnCtx?.page === 'topics' ? (turnCtx.topicPartition || topicPanel?.partition || '') : ''
+      const scopedTopicItems = (tp?.items || []).filter(t => !t.deletedAt && (!topicPartition || t.category === topicPartition))
       const topics = turnCtx?.page === 'topics' && tp
-        ? topicPrompt(topicIndex(tp.items, scopedRuns), message)
-        : JSON.stringify((tp?.items || []).filter(t => !t.deletedAt).slice(0, 20).map(t => ({ title: t.title, kind: t.kind === 'topic' ? '选题' : '参考视频', platform: t.platform, author: t.author, likes: t.likes })))
+        ? topicPrompt(topicIndex(scopedTopicItems, scopedRuns), message, { partition: topicPartition })
+        : JSON.stringify(scopedTopicItems.slice(0, 20).map(t => ({ title: t.title, kind: t.category === '选题' ? '选题' : '参考视频', platform: t.platform, author: t.author, likes: t.likes })))
       const toolSpecs = state?.toolSpecs || []
       const toolGuide = toolSpecs.length
         ? [

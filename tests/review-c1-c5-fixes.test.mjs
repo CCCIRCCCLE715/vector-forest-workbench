@@ -220,19 +220,7 @@ test('C1～C5 全量核验：版本号永久递增、新版替代旧待审、过
       latestNotes = r.data
     }
 
-    // 推进时间超过保留期执行清理：原片物理文件被删除，但文字批注和审核记录永久保留！
-    const rawFile = join(dir, 'review-videos', st.id, `${v4.id}.mp4`)
-    await assert.doesNotReject(() => stat(rawFile))
-    const cleaned = await runMediaCleanup(Date.now() + 5000)
-    assert.ok(cleaned.reviewCleaned >= 1)
-    await assert.rejects(() => stat(rawFile), { code: 'ENOENT' })
-
-    // 阶段视频全部清理完后，仍可按归档版本 ID 读取完整批注并通过安卓免 Cookie 单次令牌下载 CSV
-    const retainedNotes = await get(`?comments=1&stage=${st.id}&video=${v4.id}`, cookieA)
-    assert.equal(retainedNotes.status, 200)
-    assert.equal(retainedNotes.data.items.length, 2)
-    assert.equal(retainedNotes.data.items[0].text, '11.5 秒字幕错字已定位')
-
+    // 在清理前先验证安卓免 Cookie 单次令牌下载 CSV 可正常导出
     const csvTok = await post('review.issueCsvToken', { stageId: st.id, videoId: v4.id }, cookieA)
     assert.equal(csvTok.status, 200)
     const csvRes = await fetch(`${endpoint}?commentsCsv=1&stage=${st.id}&video=${v4.id}&dlToken=${csvTok.data.token}`)
@@ -240,6 +228,20 @@ test('C1～C5 全量核验：版本号永久递增、新版替代旧待审、过
     const csvText = await csvRes.text()
     assert.match(csvText, /11\.5 秒字幕错字已定位/)
     assert.match(decodeURIComponent(csvRes.headers.get('content-disposition') || ''), /第4版/)
+
+    // 推进时间超过 3 天保留期执行清理：按最新规则「只存3天，视频也删，批注也不用留」，原片文件与批注 JSON 一并彻底清理！
+    const rawFile = join(dir, 'review-videos', st.id, `${v4.id}.mp4`)
+    const commentFile = join(dir, 'review-comments', `${v4.id}.json`)
+    await assert.doesNotReject(() => stat(rawFile))
+    await assert.doesNotReject(() => stat(commentFile))
+    const cleaned = await runMediaCleanup(Date.now() + 5000)
+    assert.ok(cleaned.reviewCleaned >= 1)
+    await assert.rejects(() => stat(rawFile), { code: 'ENOENT' })
+    await assert.rejects(() => stat(commentFile), { code: 'ENOENT' })
+
+    const afterCleanNotes = await get(`?comments=1&stage=${st.id}&video=${v4.id}`, cookieA)
+    assert.equal(afterCleanNotes.status, 200)
+    assert.equal(afterCleanNotes.data.items.length, 0)
   })
 
   await t.test('3. ORCA 口令主动撤销与草稿并发确认/取消互斥，及飞书动态 @ 审核人与改稿待办自动完成', async () => {
