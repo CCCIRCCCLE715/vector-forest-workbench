@@ -29,7 +29,15 @@ import { hasNativeCliBridge, setPreferredLocalCli } from './local-cli-bridge.js'
 import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
+import SkillSyncNotifier from './SkillSyncNotifier.jsx'
 import DealsBoard from './DealsBoard.jsx'
+import {
+  CollabToolbar,
+  OverviewWorkspace,
+  TasksWorkspace,
+  countCarryoverProjects,
+  filterCollabProjects,
+} from './CollabViews.jsx'
 import {
   MobileNotificationButton,
   NotificationCenter,
@@ -63,201 +71,12 @@ const pages = [
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
 ]
-const statusStyle = { '已排期': 'secondary', '已完成': 'secondary', '进行中': 'secondary' }
-const statusTone = {
-  '已完成': 'success',
-  '进行中': 'info',
-  '已排期': 'info',
-  '暂定': 'warning',
-  '已停滞': 'warning',
-  '已取消': 'cancelled',
-}
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
 const projectScopedPages = new Set(['studio', 'review', 'cover', 'topics', 'analytics'])
 
 const currentRoute = () => {
   const route = location.hash.slice(1)
   return pages.some(page => page[0] === route.split('/')[0]) ? route : 'overview'
-}
-
-function Badge({ value }) {
-  return <UIBadge variant={statusStyle[value] || 'outline'} className={'status-badge ' + (statusTone[value] || '')}><i/>{value}</UIBadge>
-}
-
-function Avatar({ member }) {
-  const name = member?.name || ''
-  if (!name || name === '待分配') return <span className="owner"><span aria-hidden className="avatar">—</span>待分配</span>
-  return <span className="owner" title={name}><span className="avatar">{name.slice(-2)}</span>{name.length > 2 && name}</span>
-}
-
-function Owners({ members }) {
-  const list = (members || []).filter(Boolean)
-  if (!list.length) return <Avatar member={null}/>
-  if (list.length === 1) return <Avatar member={list[0]}/>
-  return <span className="owners-list" title={list.map(member => member.name).join('、')}>
-    {list.map(member => <Avatar key={member.id} member={member}/>)}
-  </span>
-}
-
-function Stat({ icon: Icon, title, number, detail }) {
-  return <Card className="stat panel"><div className="stat-label"><span className="stat-icon"><Icon size={16}/></span>{title}</div><strong>{number}</strong><small>{detail}</small></Card>
-}
-
-function TypeChart({ projects, onFilter, selection }) {
-  const counts = categories.map(category => projects.filter(project => projectCategories(project).includes(category)).length)
-  const total = counts.reduce((sum, count) => sum + count, 0) || 1
-  let offset = 0
-  return <Card className="panel chart-panel">
-    <div className="panel-head"><div><h2>项目类型分布</h2><p>按归属月份统计</p></div><span className="panel-icon"><LayoutGrid size={16}/></span></div>
-    <div className="type-chart">
-      <div className="chart-ring" aria-label={projects.length + ' 个项目'}>
-        <svg viewBox="0 0 140 140" aria-hidden>
-          <circle cx="70" cy="70" r="54" stroke="var(--muted)" fill="none" strokeWidth="14"/>
-          {counts.map((count, index) => {
-            if (!count) return null
-            const percent = count / total * 100
-            const before = offset
-            offset += percent
-            return <circle key={index} cx="70" cy="70" r="54" pathLength="100" stroke={colors[index]} fill="none" strokeWidth="14" transform="rotate(-90 70 70)" strokeDashoffset={-before} strokeDasharray={(percent === 100 ? 100 : percent - 0.9) + ' 100'}/>
-          })}
-        </svg>
-        <div><strong>{projects.length}</strong><small>项目总数</small></div>
-      </div>
-      <div className="type-legend">{categories.map((category, index) => <button key={category} className={selection === category ? 'highlight' : ''} onClick={() => onFilter(selection === category ? '' : category)}><i style={{ background: colors[index] }}/><span>{category}</span><strong>{counts[index]}</strong></button>)}</div>
-    </div>
-  </Card>
-}
-
-function OwnerChart({ projects, members, onFilter, selection }) {
-  const owners = [...members, { id: '', name: '待分配' }].map(member => ({
-    ...member,
-    count: projects.filter(project => {
-      const ids = projectOwnerIds(project)
-      return member.id ? ids.includes(member.id) : ids.length === 0
-    }).length,
-  })).filter(member => member.count).sort((a, b) => b.count - a.count)
-  return <Card className="panel chart-panel">
-    <div className="panel-head"><div><h2>负责人分布</h2><p>按项目负责人统计</p></div><span className="panel-icon"><Users size={16}/></span></div>
-    {owners.length ? <div className="owner-chart">{owners.map((member) => <button key={member.id} className={'owner-row' + (selection === (member.id || 'unassigned') ? ' highlight' : '')} onClick={() => { const id = member.id || 'unassigned'; onFilter(selection === id ? '' : id) }}>
-      <Avatar member={member}/><span className="bar-track"><i style={{ width: member.count / owners[0].count * 100 + '%' }}/></span><strong>{member.count}</strong>
-    </button>)}</div> : <div className="empty">当前暂无项目</div>}
-  </Card>
-}
-
-function Empty({ children }) {
-  return <div className="empty"><FolderKanban size={24}/><p>{children}</p></div>
-}
-
-function ProjectTable({ projects, owner, edit }) {
-  const ownersOf = project => projectOwnerIds(project).map(owner).filter(Boolean)
-  return <Card className="panel">
-    <div className="panel-head"><div><h2>项目信息 <span className="count-tag">{projects.length}</span></h2><p>点击字段可修改，也可点名称旁的编辑图标修改整条项目信息。</p></div></div>
-    {projects.length ? <>
-      <div className="table-scroll desktop-only-table"><table className="project-table">
-        <thead><tr>{['项目名称', '类型', '负责人', '排期', '分发平台', '状态', '文档', '备注'].map(item => <th key={item}>{item}</th>)}</tr></thead>
-        <tbody>{projects.map(project => {
-          const cats = projectCategories(project)
-          const projectOwners = ownersOf(project)
-          const cell = (field, children, title = '') => <button type="button" className="project-cell" aria-label={'编辑「' + project.name + '」的' + projectFieldLabels[field]} title={title || '编辑' + projectFieldLabels[field]} onClick={() => edit(project, field)}>{children}</button>
-          return <tr key={project.id}>
-            <td><div className="project-name-cell">
-              <a className="project-link" href={'#studio/' + project.id}>{project.name}</a>
-              <Button type="button" variant="ghost" size="icon-xs" className="icon-button project-edit-icon" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'} title="编辑"><Pencil size={13}/></Button>
-            </div></td>
-            <td>{cell('category', <span className="project-tags">{cats.map(cat => <Badge key={cat} value={cat}/>)}</span>, cats.join('、'))}</td>
-            <td>{cell('ownerId', <Owners members={projectOwners}/>, projectOwners.map(m => m.name).join('、') || '待分配')}</td>
-            <td className="numeric">{cell('date', dateRange(project.start, project.end, project.startPeriod, project.endPeriod), [project.start, project.end].filter(Boolean).join(' 至 '))}</td>
-            <td>{cell('platforms', <span className="platforms">{project.platforms.length ? project.platforms.map(platform => <span key={platform}>{platform}</span>) : '添加'}</span>)}</td>
-            <td>{cell('status', <Badge value={project.status}/>)}</td>
-            <td>{project.link ? <div className="project-document-cell"><ExternalLink href={project.link}>打开</ExternalLink>{cell('link', <Pencil size={13}/>)}</div> : cell('link', '添加')}</td>
-            <td className="note">{cell('note', <span className="project-note-value">{project.note || '添加'}</span>, project.note)}</td>
-          </tr>
-        })}</tbody>
-      </table></div>
-      <div className="mobile-card-list">
-        {projects.map(project => {
-          const cats = projectCategories(project)
-          const projectOwners = ownersOf(project)
-          return <div className="mobile-data-card" key={project.id}>
-            <div className="mobile-data-card-top">
-              <a className="mobile-data-card-title" href={'#studio/' + project.id}>{project.name}<ChevronRight size={15}/></a>
-              <Badge value={project.status}/>
-            </div>
-            <div className="mobile-data-card-meta">
-              <span className="project-tags">{cats.map(cat => <Badge key={cat} value={cat}/>)}</span>
-              <Owners members={projectOwners}/>
-              <span className="numeric">{dateRange(project.start, project.end, project.startPeriod, project.endPeriod)}</span>
-            </div>
-            {project.platforms.length > 0 && <div className="platforms">{project.platforms.map(p => <span key={p}>{p}</span>)}</div>}
-            {project.note && <p className="mobile-data-card-note">{project.note}</p>}
-            <div className="mobile-data-card-foot">
-              {project.link ? <ExternalLink href={project.link}>项目文档</ExternalLink> : <span/>}
-              <Button type="button" variant="ghost" size="icon-xs" className="icon-button project-edit-icon" onClick={() => edit(project)} aria-label={'编辑项目「' + project.name + '」'} title="编辑"><Pencil size={14}/></Button>
-            </div>
-          </div>
-        })}
-      </div>
-    </> : <Empty>当前筛选下没有项目</Empty>}
-  </Card>
-}
-
-function Tasks({ projects, data, owner, edit, startNew, onUploaded }) {
-  const [mode, setMode] = useState('table')
-  const [status, setStatus] = useState('')
-  const projectById = new Map(projects.map(project => [project.id, project]))
-  const pairs = data.stages.filter(stage => projectById.has(stage.projectId)).map(stage => [stage, projectById.get(stage.projectId)])
-  pairs.sort(([a, pa], [b, pb]) => projects.indexOf(pa) - projects.indexOf(pb) || kinds.indexOf(a.kind) - kinds.indexOf(b.kind))
-  const visible = pairs.filter(([stage]) => !status || stage.status === status)
-  return <Card className="panel task-panel">
-    <div className="panel-head"><div><h2>项目阶段 <span className="count-tag">{visible.length}</span></h2><p>{pairs.filter(([stage]) => stage.status === '已完成').length} 个阶段已完成</p></div>
-      <div className="panel-actions">
-        <div className="select-box"><ListFilter size={15}/><select aria-label="阶段状态" value={status} onChange={event => setStatus(event.target.value)}><option value="">所有阶段状态</option>{options(stageStates)}</select><ChevronDown size={14}/></div>
-        <div className="tabs"><button className={mode === 'table' ? 'active' : ''} aria-label="表格" onClick={() => setMode('table')}><List size={16}/></button><button className={mode === 'board' ? 'active' : ''} aria-label="看板" onClick={() => setMode('board')}><LayoutGrid size={16}/></button></div>
-      </div>
-    </div>
-    {!visible.length ? <Empty>当前筛选下没有阶段</Empty> : mode === 'table' ? <>
-      <div className="table-scroll desktop-only-table"><table>
-        <thead><tr>{['项目', '阶段', '状态', '执行人', '排期', '资料'].map(item => <th key={item}>{item}</th>)}</tr></thead>
-        <tbody>{visible.map(([stage, project], index) => <tr key={stage.id}>
-          <td>{index === 0 || visible[index - 1][1].id !== project.id ? <div className="task-project">{project.name}<Button variant="ghost" size="icon-sm" className="icon-button small" aria-label={'为 ' + project.name + ' 添加阶段'} title="添加阶段" onClick={() => startNew(project)}><Plus size={14}/></Button></div> : null}</td>
-          <td><button className="project-link" title={stage.name} onClick={() => edit(project, stage)}>{stage.kind}<ChevronRight size={14}/></button></td>
-          <td><Badge value={stage.status}/></td>
-          <td><Owners members={stage.ownerId ? [owner(stage.ownerId)] : projectOwnerIds(project).map(owner)}/></td>
-          <td className="numeric">{dateRange(stageStart(stage, project), stageEnd(stage, project), stagePeriod(stage, project, true), stagePeriod(stage, project, false))}</td>
-          <td>{stage.link && <ExternalLink href={stage.link}>阶段资料</ExternalLink>}
-            {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片</a>
-              : reviewKinds.includes(stage.kind) ? <VideoDropButton stage={stage} onUploaded={onUploaded} onClick={() => edit(project, stage)}/> : !stage.link && '—'}</td>
-        </tr>)}</tbody>
-      </table></div>
-      <div className="mobile-card-list">
-        {visible.map(([stage, project]) => (
-          <div className="mobile-data-card" key={stage.id} onClick={() => edit(project, stage)}>
-            <div className="mobile-data-card-top">
-              <strong className="mobile-data-card-title">{stage.kind}</strong>
-              <Badge value={stage.status}/>
-            </div>
-            <small className="mobile-data-card-sub">{project.name}</small>
-            <div className="mobile-data-card-meta">
-              <Owners members={stage.ownerId ? [owner(stage.ownerId)] : projectOwnerIds(project).map(owner)}/>
-              <span className="numeric">{dateRange(stageStart(stage, project), stageEnd(stage, project), stagePeriod(stage, project, true), stagePeriod(stage, project, false))}</span>
-            </div>
-            {(stage.link || stage.videos?.length || reviewKinds.includes(stage.kind)) && (
-              <div className="mobile-data-card-foot" onClick={e => e.stopPropagation()}>
-                {stage.link ? <ExternalLink href={stage.link}>阶段资料</ExternalLink> : <span/>}
-                {stage.videos?.length ? <a className="text-button" href={videoReviewLink(stage.id, stage.videos.at(-1).id)}>打开审片 →</a>
-                  : reviewKinds.includes(stage.kind) ? <VideoDropButton stage={stage} onUploaded={onUploaded} onClick={() => edit(project, stage)}/> : null}
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-    </> : <div className="board">
-      {stageStates.filter(label => !status || label === status).map(label => <div className="board-column" key={label}>
-        <div className="board-heading"><Badge value={label}/><span>{visible.filter(([stage]) => stage.status === label).length}</span></div>
-        {visible.filter(([stage]) => stage.status === label).map(([stage, project]) => <button key={stage.id} className="board-card" onClick={() => edit(project, stage)}><strong>{stage.kind}</strong><small>{project.name}</small><span>{shortDate(stageEnd(stage, project))}　{(stage.ownerId ? owner(stage.ownerId)?.name : projectOwnerIds(project).map(id => owner(id)?.name).filter(Boolean).join('、')) || '待分配'}</span></button>)}
-      </div>)}
-    </div>}
-  </Card>
 }
 
 const mobilePrimaryTabs = [
@@ -343,6 +162,7 @@ function App() {
   const [page, reviewStageId, reviewVideoId] = route.split('/')
   const [studioProjectId, setStudioProjectId] = useState('')
   const [month, setMonth] = useState(null)
+  const [includeCarryover, setIncludeCarryover] = useState(true)
   const [filters, setFilters] = useState(emptyFilters)
   const [editor, setEditor] = useState(null)
   const [toast, setToast] = useState(null)
@@ -756,8 +576,19 @@ function App() {
         if (studioProjectId === id) setStudioProjectId('')
         if (page === 'studio') navigate('studio')
       }
-      const material = action === 'workflow.step' && ['topic', 'brief', 'share'].includes(input.key)
-      notify({ 'project.save': '项目已保存', 'project.delete': '项目已删除', 'stage.save': '阶段已保存', 'workflow.cover': '已保存到项目', 'workflow.copyDraft': '标题和文案已同步到项目', 'workflow.work': input.detach ? '已解除作品关联' : '作品已关联项目', 'workflow.sync': '正在同步项目资料' }[action] || (material ? '已更新项目资料' : input.confirm ? '节点已确认交付' : '草稿已保存'))
+      const material = action === 'workflow.step' && ['topic', 'brief', 'share'].includes(input?.key)
+      notify({
+        'project.save': '项目已保存',
+        'project.delete': '项目已删除',
+        'stage.save': '阶段已保存',
+        'stage.delete': '阶段已删除',
+        'workflow.cover': '已保存到项目',
+        'workflow.copyDraft': '标题和文案已同步到项目',
+        'workflow.work': input?.detach ? '已解除作品关联' : '作品已关联项目',
+        'workflow.sync': '正在同步项目资料',
+        'workflow.skip': input?.skip ? '已标记跳过本步骤' : '已恢复本步骤',
+        'workflow.ackUpstream': '已确认知晓上游变更',
+      }[action] || (material ? '已更新项目资料' : input?.confirm ? '节点已确认交付' : '草稿已保存'))
       return next
     } finally {
       writing.current = false
@@ -773,12 +604,9 @@ function App() {
   }
 
   const months = useMemo(() => [...new Set([month, ...(data?.projects || []).map(project => project.month)].filter(Boolean))].sort().reverse(), [data, month])
-  const projectsForMonth = useMemo(() => (data?.projects || []).filter(project => !month || project.month === month), [data, month])
-  const filtered = useMemo(() => projectsForMonth.filter(project =>
-    (!filters.type || projectCategories(project).includes(filters.type)) && (!filters.status || project.status === filters.status) &&
-    (!filters.owner || (filters.owner === 'unassigned' ? projectOwnerIds(project).length === 0 : projectOwnerIds(project).includes(filters.owner))) &&
-    (!filters.query.trim() || [project.name, project.note, ...project.platforms, ...projectCategories(project)].join(' ').toLowerCase().includes(filters.query.trim().toLowerCase()))
-  ).sort((first, second) => (first.end || '9999').localeCompare(second.end || '9999')), [projectsForMonth, filters])
+  const carryoverCount = useMemo(() => countCarryoverProjects(data?.projects || [], month), [data?.projects, month])
+  const projectsForMonth = useMemo(() => filterCollabProjects(data?.projects || [], { month, includeCarryover }), [data?.projects, month, includeCarryover])
+  const filtered = useMemo(() => filterCollabProjects(data?.projects || [], { month, includeCarryover, filters }), [data?.projects, month, includeCarryover, filters])
   const owner = id => {
     const index = data?.members.findIndex(member => member.id === id)
     return index >= 0 ? data.members[index] : null
@@ -787,10 +615,6 @@ function App() {
   const editProject = (record, field) => setEditor({ type: 'project', record, field, month: month || todayDate().slice(0, 7) })
   const editStage = (project, record, date, period) => setEditor({ type: 'stage', project, record, date, period })
   const activePage = pages.find(item => item[0] === page) || pages[0]
-  const planned = filtered.filter(project => project.status === '已排期').length
-  const needsPlan = filtered.filter(project => ['未排期', '暂定'].includes(project.status)).length
-  const finished = filtered.filter(project => project.status === '已完成').length
-  const filteredBy = Object.values(filters).some(Boolean)
 
   // 若网址明确带了某个项目编号但该项目已删除/不存在，明确提示不存在，不再静默落到第一个项目防改错
   const explicitStudioMissing = Boolean(page === 'studio' && reviewStageId && data && !data.projects.some(p => p.id === reviewStageId))
@@ -1109,36 +933,50 @@ function App() {
           <WorkspacePage active={page === 'attendance'}>
             <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
           </WorkspacePage>
-          {['overview', 'timeline', 'tasks'].includes(page) &&
-            <div className="toolbar">
-              <div className="select-box month-select"><CalendarDays size={15}/><select aria-label="月度筛选" value={month || ''} onChange={event => setMonth(event.target.value)}><option value="">全部月度</option>{months.map(item => <option key={item} value={item}>{monthLabel(item)}</option>)}</select><ChevronDown size={14}/></div>
-              <div className="filter-divider"/>
-              <label className="select-box"><Users size={15}/><select aria-label="负责人筛选" value={filters.owner} onChange={event => filter('owner', event.target.value)}><OwnerOptions members={data.members} empty="全部负责人"/><option value="unassigned">待分配</option></select><ChevronDown size={14}/></label>
-              <label className="select-box hide-icon-mobile"><LayoutGrid size={15}/><select aria-label="类型筛选" value={filters.type} onChange={event => filter('type', event.target.value)}><option value="">全部类型</option>{options(categories)}</select><ChevronDown size={14}/></label>
-              <label className="select-box hide-icon-mobile"><ListFilter size={15}/><select aria-label="项目状态筛选" value={filters.status} onChange={event => filter('status', event.target.value)}><option value="">全部状态</option>{options(projectStates)}</select><ChevronDown size={14}/></label>
-              {filteredBy && <Button variant="ghost" size="icon-sm" className="icon-button clear-button" aria-label="清空筛选" onClick={() => setFilters(emptyFilters)}><X size={15}/></Button>}
-              <label className="search"><Search size={15}/><input ref={search} aria-label="搜索项目" placeholder="搜索项目…" value={filters.query} onChange={event => filter('query', event.target.value)}/><kbd>⌘ K</kbd></label>
-            </div>}
+          {['overview', 'timeline', 'tasks'].includes(page) && (
+            <CollabToolbar
+              month={month}
+              setMonth={setMonth}
+              months={months}
+              members={data.members}
+              filters={filters}
+              onFilter={filter}
+              onClearFilters={() => setFilters(emptyFilters)}
+              includeCarryover={includeCarryover}
+              onToggleCarryover={setIncludeCarryover}
+              carryoverCount={carryoverCount}
+              searchRef={search}
+              page={page}
+            />
+          )}
           <WorkspacePage active={page === 'overview'}>
-            <>
-              <div className="stats">
-                <Stat title="项目总数" icon={FolderKanban} number={filtered.length} detail={month ? monthLabel(month) : '全部月度'}/>
-                <Stat title="已排期" icon={CalendarDays} number={planned} detail="排期已确认"/>
-                <Stat title="待确认排期" icon={ListFilter} number={needsPlan} detail="未排期及暂定"/>
-                <Stat title="已完成" icon={CircleCheck} number={finished} detail="项目已完成"/>
-              </div>
-              <div className="charts">
-                <TypeChart projects={filtered} selection={filters.type} onFilter={value => filter('type', value)}/>
-                <OwnerChart projects={filtered} members={data.members} selection={filters.owner} onFilter={value => filter('owner', value)}/>
-              </div>
-              <ProjectTable projects={filtered} owner={owner} edit={editProject}/>
-            </>
+            <OverviewWorkspace
+              projects={filtered}
+              month={month}
+              members={data.members}
+              filters={filters}
+              onFilter={filter}
+              owner={owner}
+              editProject={editProject}
+            />
           </WorkspacePage>
           <WorkspacePage active={page === 'timeline'}>
             <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'tasks'}>
-            <Tasks onUploaded={updateData} data={data} projects={filtered} owner={owner} edit={editStage} startNew={editStage}/>
+            <TasksWorkspace
+              allProjects={data.projects}
+              filteredProjects={filtered}
+              data={data}
+              month={month}
+              includeCarryover={includeCarryover}
+              filters={filters}
+              currentUserId={user?.id || ''}
+              owner={owner}
+              edit={editStage}
+              startNew={editStage}
+              onUploaded={updateData}
+            />
           </WorkspacePage>
         </> : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
       </main>
@@ -1336,6 +1174,14 @@ function App() {
         onOpenItem={openNotificationTarget}
         onDismiss={key => commitNotifyState(user.id, dismissToastNotification(getActiveNotifyState(user.id), key))}
         onDismissAll={keys => commitNotifyState(user.id, dismissAllToastNotifications(getActiveNotifyState(user.id), keys))}
+      />
+    )}
+
+    {user && !standaloneReview && (
+      <SkillSyncNotifier
+        user={user}
+        onOpenSkills={() => navigate('skills')}
+        onToast={notify}
       />
     )}
 
