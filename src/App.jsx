@@ -72,7 +72,7 @@ const pages = [
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
 ]
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
-const projectScopedPages = new Set(['studio', 'review', 'cover', 'topics', 'analytics'])
+const projectScopedPages = new Set(['studio', 'review', 'cover', 'analytics'])
 
 const currentRoute = () => {
   const route = location.hash.slice(1)
@@ -698,7 +698,6 @@ function App() {
     studio: selectedStudio?.id,
     review: reviewContext?.projectId,
     cover: selectedCoverId,
-    topics: reviewStageId,
     analytics: reviewStageId,
   }[page]
 
@@ -707,10 +706,10 @@ function App() {
     if (contextId && key === 'studio' && page !== 'studio') {
       const step = page === 'review'
         ? ['aroll', 'fine'].find(id => stageTypesFor(id).includes(reviewContext?.stageKind))
-        : { cover: 'cover', topics: 'topic', analytics: 'retrospective' }[page]
+        : { cover: 'cover', analytics: 'retrospective' }[page]
       return '#studio/' + contextId + (step ? '/' + step : '')
     }
-    if (contextId && ['cover', 'topics', 'analytics'].includes(key)) return '#' + key + '/' + contextId
+    if (contextId && ['cover', 'analytics'].includes(key)) return '#' + key + '/' + contextId
     return '#' + key
   }
 

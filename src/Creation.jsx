@@ -1330,26 +1330,10 @@ function AICoverWorkspace({
         {canGenerateImage ? <>
           <section className="cover-options" aria-labelledby="creative-title">
             <div className="cover-options-head">
-              <h3 id="creative-title">画面文字、风格与构图 <small>选填 · 留空由本机 AI 按脚本自动提炼</small></h3>
-              {localTextAiAvailable && <Button type="button" size="xs" variant="outline"
-                disabled={pending || sourceText.trim().length < 10}
-                onClick={autoFillCreative}>
-                {fillingCreative ? <LoaderCircle size={12} className="cover-spinning"/> : <Sparkles size={12}/>}
-                {fillingCreative ? '提炼中…' : 'AI 自动填创意'}
-              </Button>}
+              <h3 id="creative-title">封面风格与画面字 <small>选填 · 留空全部由本机 AI 按脚本自动构思</small></h3>
             </div>
 
             <div className="cover-creative">
-              <label>画面大字
-                <input aria-label="画面主标题" value={draft.coverTitle || ''} maxLength={24}
-                  onChange={event => updateDraft('coverTitle', event.target.value)}
-                  placeholder="封面上印的 2-6 字主标题（留空自动提炼）" disabled={busy}/>
-              </label>
-              <label>画面副标
-                <input aria-label="画面副标题" value={draft.subtitle || ''} maxLength={30}
-                  onChange={event => updateDraft('subtitle', event.target.value)}
-                  placeholder="选填：短贴纸或角标副标题" disabled={busy}/>
-              </label>
               <label>封面风格
                 <select aria-label="封面风格" value={draft.style || 'auto'}
                   onChange={event => updateDraft('style', event.target.value)} disabled={busy}>
@@ -1357,36 +1341,17 @@ function AICoverWorkspace({
                 </select>
               </label>
               <small className="cover-style-summary">{selectedStyleMeta.summary}</small>
-              <label>视觉主体
-                <input aria-label="视觉主体" value={draft.focus || ''} maxLength={240}
-                  onChange={event => updateDraft('focus', event.target.value)}
-                  placeholder="选填：例如手机里跃出的 3D 角色" disabled={busy}/>
+              <label>画面大字
+                <input aria-label="画面主标题" value={draft.coverTitle || ''} maxLength={24}
+                  onChange={event => updateDraft('coverTitle', event.target.value)}
+                  placeholder="选填：封面上印的 2-6 字大字（留空自动提炼）" disabled={busy}/>
               </label>
-              <label>视频看点
-                <input aria-label="视频看点" value={draft.highlight || ''} maxLength={240}
-                  onChange={event => updateDraft('highlight', event.target.value)}
-                  placeholder="选填：例如 3 分钟做出可玩小游戏" disabled={busy}/>
-              </label>
-              <label>画面创意
+              <label>补充要求
                 <input aria-label="画面创意" value={draft.creativeIdea || ''} maxLength={240}
                   onChange={event => updateDraft('creativeIdea', event.target.value)}
-                  placeholder="选填：例如角色伸手冲出屏幕，强透视前景" disabled={busy}/>
+                  placeholder="选填：一句话写清想呈现的画面想法，留空自动匹配" disabled={busy}/>
               </label>
             </div>
-
-            <fieldset className="cover-directions">
-              <legend>构图偏好 <small>可多选，不选则由 AI 按主题匹配</small></legend>
-              <div className="cover-direction-grid" role="group" aria-label="构图方向（可多选）">
-                {directionOptions.map(opt => {
-                  const active = directions.includes(opt.id)
-                  return <button key={opt.id} type="button" className={'cover-direction-chip' + (active ? ' is-active' : '')}
-                    aria-pressed={active} disabled={busy}
-                    onClick={() => updateDraft('directions', active ? directions.filter(id => id !== opt.id) : [...directions, opt.id])}>
-                    {opt.label}
-                  </button>
-                })}
-              </div>
-            </fieldset>
           </section>
 
           <fieldset className="cover-face" {...fileDrop(pickFace, busy)}>

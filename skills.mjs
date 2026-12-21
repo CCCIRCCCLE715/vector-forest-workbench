@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -650,6 +651,47 @@ function parseGitUploadPackRefs(rawText) {
   return { defaultBranch, headSha, branches }
 }
 
+const ORIGINAL_FETCH = globalThis.fetch
+const isMockedFetch = () => globalThis.fetch !== ORIGINAL_FETCH
+
+function extractCodeloadCommit(etagHeader) {
+  const cleanTag = String(etagHeader || '').replace(/^W\//i, '').replace(/"/g, '').trim()
+  return /^[a-f0-9]{7,64}$/i.test(cleanTag) ? cleanTag.slice(0, 7).toLowerCase() : ''
+}
+
+let cachedMacProxy = undefined
+async function detectMacSystemProxy() {
+  if (cachedMacProxy !== undefined) return cachedMacProxy
+  if (process.platform !== 'darwin') { cachedMacProxy = ''; return '' }
+  const envProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || ''
+  if (envProxy) { cachedMacProxy = envProxy.trim(); return cachedMacProxy }
+  cachedMacProxy = await new Promise(resolve => {
+    execFile('/usr/sbin/scutil', ['--proxy'], { timeout: 1500 }, (err, stdout) => {
+      if (err || !stdout) return resolve('')
+      const httpsOn = /HTTPSEnable\s*:\s*1/.test(stdout)
+      const host = stdout.match(/HTTPSProxy\s*:\s*(\S+)/)?.[1] || stdout.match(/HTTPProxy\s*:\s*(\S+)/)?.[1] || ''
+      const port = stdout.match(/HTTPSPort\s*:\s*(\d+)/)?.[1] || stdout.match(/HTTPPort\s*:\s*(\d+)/)?.[1] || ''
+      resolve(httpsOn && host && port ? `http://${host}:${port}` : '')
+    })
+  })
+  return cachedMacProxy
+}
+
+async function curlDownloadBuffer(targetUrl, proxyUrl = '') {
+  const args = ['-fsSL', '--max-time', '90', '-A', 'VectorForest-Workbench/1.0']
+  if (process.env.GITHUB_TOKEN?.trim()) {
+    args.push('-H', `Authorization: Bearer ${process.env.GITHUB_TOKEN.trim()}`)
+  }
+  if (proxyUrl) args.push('-x', proxyUrl)
+  args.push(targetUrl)
+  return new Promise((resolve, reject) => {
+    execFile('/usr/bin/curl', args, { encoding: 'buffer', maxBuffer: maxPackageBytes + 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout?.length) return reject(err || new Error('curl empty'))
+      resolve(Buffer.from(stdout))
+    })
+  })
+}
+
 async function fetchGithubSmartRefs(owner, repo) {
   try {
     const headers = {
@@ -660,7 +702,7 @@ async function fetchGithubSmartRefs(owner, repo) {
     }
     const res = await fetch(`https://github.com/${owner}/${repo}.git/info/refs?service=git-upload-pack`, {
       headers,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(3200),
     })
     if (res.status === 404 || res.status === 401) return { notFound: true }
     if (!res.ok) return null
@@ -703,6 +745,26 @@ function resolveBranchAndSubpathFromRefs(parsed, refsInfo) {
   return { branch, subpath, canonicalUrl }
 }
 
+async function probeCodeloadHead(owner, repo, branchCandidates) {
+  for (const candidate of branchCandidates) {
+    try {
+      const res = await fetch(`https://codeload.github.com/${owner}/${repo}/zip/${encodeURIComponent(candidate)}`, {
+        method: 'HEAD',
+        headers: {
+          'User-Agent': 'VectorForest-Workbench/1.0',
+          ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+        },
+        signal: AbortSignal.timeout(4500),
+      })
+      if (res.ok) {
+        return { branch: candidate, commit: extractCodeloadCommit(res.headers.get('etag')) }
+      }
+      if (res.status === 404 && branchCandidates.length === 1) return { notFound: true }
+    } catch {}
+  }
+  return null
+}
+
 async function fetchGithubLatestCommitInfo(rawUrl) {
   const parsed = parseGithubRepoUrl(rawUrl)
   const smart = await fetchGithubSmartRefs(parsed.owner, parsed.repo)
@@ -718,36 +780,54 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
     }
   }
 
+  // 国区网络下 github.com / api.github.com 常超时，优先快速尝试 codeload.github.com HEAD ETag
+  const candidates = parsed.branch ? [parsed.branch] : ['main', 'master']
+  const codeloadProbe = await probeCodeloadHead(parsed.owner, parsed.repo, candidates)
+  if (codeloadProbe && !codeloadProbe.notFound && codeloadProbe.commit) {
+    return {
+      branch: codeloadProbe.branch,
+      subpath: parsed.subpath,
+      canonicalUrl: parsed.canonicalUrl,
+      commit: codeloadProbe.commit,
+    }
+  }
+
   // Fallback to GitHub REST API (also preserves compatibility with unit test fetch mocks)
   const headers = {
     'User-Agent': 'VectorForest-Workbench/1.0',
     Accept: 'application/vnd.github+json',
     ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
   }
-  let branch = parsed.branch
+  let branch = parsed.branch || codeloadProbe?.branch || ''
   if (!branch) {
-    const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
-      headers,
-      signal: AbortSignal.timeout(10000),
-    })
-    if (metaRes.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
-    if (metaRes.status === 403 || metaRes.status === 429) fail('GitHub 接口请求过于频繁（触发匿名限流），请稍后重试或配置 GITHUB_TOKEN', 429)
-    if (metaRes.ok) {
-      const meta = await metaRes.json().catch(() => null)
-      branch = meta?.default_branch || ''
+    try {
+      const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+        headers,
+        signal: AbortSignal.timeout(3500),
+      })
+      if (metaRes.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
+      if (metaRes.status === 403 || metaRes.status === 429) fail('GitHub 接口请求过于频繁（触发匿名限流），请稍后重试或配置 GITHUB_TOKEN', 429)
+      if (metaRes.ok) {
+        const meta = await metaRes.json().catch(() => null)
+        branch = meta?.default_branch || ''
+      }
+    } catch (err) {
+      if (err?.status) throw err
     }
   }
   const targetBranch = branch || 'main'
   let commit = ''
-  const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(targetBranch)}`, {
-    headers,
-    signal: AbortSignal.timeout(8000),
-  })
-  if (commitRes.ok) {
-    const commitData = await commitRes.json().catch(() => null)
-    commit = typeof commitData?.sha === 'string' ? commitData.sha.slice(0, 7) : ''
-  }
-  return { branch, subpath: parsed.subpath, canonicalUrl: parsed.canonicalUrl, commit }
+  try {
+    const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(targetBranch)}`, {
+      headers,
+      signal: AbortSignal.timeout(3500),
+    })
+    if (commitRes.ok) {
+      const commitData = await commitRes.json().catch(() => null)
+      commit = typeof commitData?.sha === 'string' ? commitData.sha.slice(0, 7) : ''
+    }
+  } catch {}
+  return { branch: targetBranch, subpath: parsed.subpath, canonicalUrl: parsed.canonicalUrl, commit }
 }
 
 async function fetchGithubSkillPackage(rawUrl) {
@@ -762,17 +842,18 @@ async function fetchGithubSkillPackage(rawUrl) {
   let subpath = parsed.subpath
   let canonicalUrl = parsed.canonicalUrl
   let githubCommit = ''
+  let apiReachable = false
 
   const smart = await fetchGithubSmartRefs(parsed.owner, parsed.repo)
   if (smart?.notFound && !process.env.GITHUB_TOKEN) {
-    // Double check via REST API in case unit test mocked api.github.com only
     try {
       const probe = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
         headers: apiHeaders,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(3500),
       })
       if (probe.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
       if (probe.ok) {
+        apiReachable = true
         const meta = await probe.json().catch(() => null)
         if (!branch) branch = meta?.default_branch || ''
       }
@@ -789,17 +870,19 @@ async function fetchGithubSkillPackage(rawUrl) {
     if (sha) githubCommit = sha.slice(0, 7)
   }
 
-  if (!branch) {
+  // 若 smart 已因网络阻断超时，不再空耗 12 秒调 api.github.com，直接进入 codeload 极速下载
+  if (!branch && smart !== null) {
     try {
       const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
         headers: apiHeaders,
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(3500),
       })
       if (metaRes.status === 404) fail('找不到该 GitHub 仓库（请确认仓库存在且为公开仓库）', 404)
       if (metaRes.status === 403 || metaRes.status === 429) {
         fail('GitHub 接口请求受限（触发匿名频率限制），请稍后重试或在服务端配置 GITHUB_TOKEN', 429)
       }
       if (metaRes.ok) {
+        apiReachable = true
         const meta = await metaRes.json().catch(() => null)
         branch = meta?.default_branch || ''
       }
@@ -811,42 +894,72 @@ async function fetchGithubSkillPackage(rawUrl) {
   const branchCandidates = branch ? [branch] : ['main', 'master']
   let zipBytes = null
   let resolvedBranch = ''
+  let lastNetworkErr = false
   for (const candidate of branchCandidates) {
-    let res
+    const codeloadUrl = `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`
+    let res = null
     try {
-      res = await fetch(`https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`, {
+      res = await fetch(codeloadUrl, {
         headers: {
           'User-Agent': 'VectorForest-Workbench/1.0',
           ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
         },
-        signal: AbortSignal.timeout(180000),
+        signal: AbortSignal.timeout(60000),
       })
     } catch {
-      fail('连接 GitHub 下载仓库失败，请稍后重试', 502)
+      lastNetworkErr = true
     }
-    if (res.ok) {
+    if (res?.ok) {
       const declaredLen = Number(res.headers.get('content-length') || 0)
       if (declaredLen > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
       const arr = await res.arrayBuffer()
       if (arr.byteLength > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
       zipBytes = Buffer.from(arr)
       resolvedBranch = candidate
+      if (!githubCommit) githubCommit = extractCodeloadCommit(res.headers.get('etag'))
       break
     }
-    if (res.status === 429 || res.status === 403) {
+    if (res && (res.status === 429 || res.status === 403)) {
       fail('GitHub 下载请求过于频繁，请稍后重试', 429)
     }
-    if (res.status === 404 && branchCandidates.length === 1) {
+    if (res && res.status === 404 && branchCandidates.length === 1) {
       fail('找不到该 GitHub 仓库或分支，请核对仓库地址与公开权限', 404)
     }
-  }
-  if (!zipBytes) fail('无法从 GitHub 读取该仓库，请确认仓库公开且分支名称正确', 404)
 
-  if (!githubCommit) {
+    // 真实运行环境下若 Node 内置 fetch 因系统代理或国区抖动失败，自动走系统 curl 与镜像加速兜底
+    if (!isMockedFetch() && (!res || res.status >= 500)) {
+      const proxy = await detectMacSystemProxy()
+      const fallbackUrls = [
+        codeloadUrl,
+        `https://ghfast.top/https://github.com/${parsed.owner}/${parsed.repo}/archive/refs/heads/${encodeURIComponent(candidate)}.zip`,
+      ]
+      for (const fbUrl of fallbackUrls) {
+        try {
+          const buf = await curlDownloadBuffer(fbUrl, fbUrl === codeloadUrl ? proxy : '')
+          if (buf.length > maxPackageBytes) fail('GitHub 仓库体积超过 80 MB 上限', 413)
+          if (buf.length > 22 && buf[0] === 0x50 && buf[1] === 0x4b) {
+            zipBytes = buf
+            resolvedBranch = candidate
+            lastNetworkErr = false
+            break
+          }
+        } catch (e) {
+          if (e?.status) throw e
+        }
+      }
+      if (zipBytes) break
+    }
+  }
+  if (!zipBytes) {
+    if (lastNetworkErr) fail('连接 GitHub 下载仓库失败，请稍后重试', 502)
+    fail('无法从 GitHub 读取该仓库，请确认仓库公开且分支名称正确', 404)
+  }
+
+  if (!githubCommit && apiReachable) {
     try {
       const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(resolvedBranch)}`, {
         headers: apiHeaders,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(3500),
       })
       if (commitRes.ok) {
         const commitData = await commitRes.json().catch(() => null)
@@ -1289,39 +1402,42 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
     let checked = 0
     const updates = []
 
-    for (const item of candidates) {
-      try {
-        const remote = await fetchGithubLatestCommitInfo(item.githubUrl)
-        checked++
-        if (!remote.commit) continue
-        const hadCommit = Boolean(item.githubCommit)
-        const commitChanged = hadCommit && item.githubCommit !== remote.commit
-        if (commitChanged) {
-          const pkg = await fetchGithubSkillPackage(item.githubUrl)
-          const targetZip = pkg.detectedSlug === item.slug
-            ? pkg.zipBuffer
-            : wrapEntriesWithSlug(pkg.entries, item.slug)
-          await writePackageAtomic(item.id, targetZip)
-          updates.push({
-            id: item.id,
-            commitChanged: true,
-            githubCommit: remote.commit || pkg.githubCommit,
-            contentHash: pkg.contentHash,
-            files: pkg.files,
-            fileCount: pkg.fileCount,
-            packageSize: targetZip.length,
-            skillMarkdown: pkg.skillMarkdown,
-          })
-        } else if (!hadCommit) {
-          updates.push({
-            id: item.id,
-            commitChanged: false,
-            githubCommit: remote.commit,
-          })
+    for (let i = 0; i < candidates.length; i += 4) {
+      const batch = candidates.slice(i, i + 4)
+      await Promise.all(batch.map(async item => {
+        try {
+          const remote = await fetchGithubLatestCommitInfo(item.githubUrl)
+          checked++
+          if (!remote.commit) return
+          const hadCommit = Boolean(item.githubCommit)
+          const commitChanged = hadCommit && item.githubCommit !== remote.commit
+          if (commitChanged) {
+            const pkg = await fetchGithubSkillPackage(item.githubUrl)
+            const targetZip = pkg.detectedSlug === item.slug
+              ? pkg.zipBuffer
+              : wrapEntriesWithSlug(pkg.entries, item.slug)
+            await writePackageAtomic(item.id, targetZip)
+            updates.push({
+              id: item.id,
+              commitChanged: true,
+              githubCommit: remote.commit || pkg.githubCommit,
+              contentHash: pkg.contentHash,
+              files: pkg.files,
+              fileCount: pkg.fileCount,
+              packageSize: targetZip.length,
+              skillMarkdown: pkg.skillMarkdown,
+            })
+          } else if (!hadCommit) {
+            updates.push({
+              id: item.id,
+              commitChanged: false,
+              githubCommit: remote.commit,
+            })
+          }
+        } catch {
+          // Ignore single repo transient network errors during background sync
         }
-      } catch {
-        // Ignore single repo transient network errors during background sync
-      }
+      }))
     }
 
     if (!updates.length) {

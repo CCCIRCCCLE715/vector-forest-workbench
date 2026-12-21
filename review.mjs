@@ -236,8 +236,8 @@ function cancelPlaybackTranscode(videoId) {
   }
 }
 
-// C2：删除或到期清理视频时，只删除占磁盘空间的原片、流畅版及未确认助手草稿，永久保留文字批注文件。
-export async function removeVideoFiles(stageId, video, { removeComments = false } = {}) {
+// C2：删除或过审满 3 天清理视频时，连同原片、流畅版、批注记录及未确认草稿一并彻底删除，不留冗余文件。
+export async function removeVideoFiles(stageId, video, { removeComments = true } = {}) {
   cancelPlaybackTranscode(video.id)
   const mediaPath = videoPath(stageId, video.id, video.extension)
   const playPath = playbackPath(stageId, video.id)
@@ -416,7 +416,7 @@ export function recoverPendingPlaybacks(data, onFinished) {
   }
 }
 
-function archiveVideoRecord(stage, video, reason, actor) {
+function archiveVideoRecord(stage, video, reason, actor, { commentsRetained = false } = {}) {
   const archived = Array.isArray(stage.archivedVideos) ? stage.archivedVideos : []
   if (archived.some(entry => entry.id === video.id)) return
   const version = videoVersion(stage, video)
@@ -434,8 +434,8 @@ function archiveVideoRecord(stage, video, reason, actor) {
     size: video.size,
     createdAt: video.createdAt,
     ...(video.uploadedBy ? { uploadedBy: { id: video.uploadedBy.id, name: video.uploadedBy.name } } : {}),
-    hasComments: Boolean(video.hasComments),
-    commentsRetained: true,
+    hasComments: commentsRetained ? Boolean(video.hasComments) : false,
+    commentsRetained,
     archivedAt: new Date().toISOString(),
     reason,
     ...preservedReview,
@@ -786,8 +786,8 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
         kept.push(video)
         continue
       }
-      video.hasComments = comments.items.length > 0
-      archiveVideoRecord(stage, video, 'auto_cleanup_3d')
+      video.hasComments = false
+      archiveVideoRecord(stage, video, 'auto_cleanup_3d', null, { commentsRetained: false })
       removals.push([stage.id, video])
       cleanedCount++
     }
@@ -795,7 +795,7 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
   }
   const removeFilesNow = async () => {
     if (removals.length) {
-      await Promise.all(removals.map(([stageId, video]) => removeVideoFiles(stageId, video, { removeComments: false })))
+      await Promise.all(removals.map(([stageId, video]) => removeVideoFiles(stageId, video, { removeComments: true })))
     }
   }
   if (!deferFileRemoval) {
