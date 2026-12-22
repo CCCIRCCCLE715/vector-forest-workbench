@@ -303,4 +303,27 @@ test('全局UI模块：管理员权限边界、角色保留、资料修改、AI�
     // AppIcon.svg 已升级为新版实心三圆树枝造型（不再是旧版空心圆线框）
     assert.match(appIconSvg, /<g fill="#fafafa">\s*<circle/)
   })
+
+  await t.test('6. 暗夜模式与定制宿主（向量森林.app）主题联动：顶栏与状态胶囊动态混色不发白', async () => {
+    const themeCss = await readFile(join(root, 'src', 'theme.css'), 'utf8')
+    const orcaCss = await readFile(join(root, 'src', 'components', 'ui', 'orca.css'), 'utf8')
+    const accountJsx = await readFile(join(root, 'src', 'Account.jsx'), 'utf8')
+
+    // 顶栏背景与四类状态胶囊底色/边框均由 --background / --card 动态混色推导，不写死亮白色
+    assert.doesNotMatch(themeCss, /--topbar-bg:\s*rgb\(255\b/)
+    assert.match(themeCss, /--topbar-bg:\s*color-mix\(in srgb,\s*var\(--background\)/)
+    for (const token of ['--vf-success-soft', '--vf-info-soft', '--vf-warning-soft', '--vf-danger-soft']) {
+      assert.match(themeCss, new RegExp(`${token}:\\s*color-mix\\(in srgb,`))
+      assert.match(orcaCss, new RegExp(`${token}:\\s*color-mix\\(in srgb,`))
+    }
+
+    // 深色选择器采用 :root:where(...) 保持与 :root 同级优先级，不反向压死宿主 html:root 动态调色板
+    assert.match(themeCss, /:root:where\(\.dark,\s*\[data-vf-theme="dark"\]\)/)
+    assert.match(orcaCss, /:root:where\(\.dark,\s*\[data-vf-theme="dark"\]\)/)
+    assert.ok(orcaCss.includes(':root[data-vf-theme="dark"] {'), '保留 orca-custom 构建切分锚点')
+
+    // 默认跟随系统并自动识别宿主注入的暗色/浅色主题
+    assert.match(accountJsx, /return 'system'/)
+    assert.match(accountJsx, /vf:host-theme/)
+  })
 })
