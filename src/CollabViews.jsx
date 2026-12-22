@@ -17,8 +17,16 @@ import './studio.css'
 
 export { countCarryoverProjects, filterCollabProjects, filterTaskPairs, stageEffectiveOwnerIds }
 
-const statusStyle = { '已排期': 'secondary', '已完成': 'default', '进行中': 'secondary', '已跳过': 'outline' }
-const statusTone = { '暂定': 'warning', '已停滞': 'warning', '已取消': 'cancelled' }
+const statusStyle = { '已排期': 'secondary', '已完成': 'secondary', '进行中': 'secondary', '推进中': 'secondary', '已跳过': 'outline' }
+const statusTone = {
+  '已完成': 'success',
+  '进行中': 'info',
+  '推进中': 'info',
+  '已排期': 'info',
+  '暂定': 'warning',
+  '已停滞': 'warning',
+  '已取消': 'cancelled',
+}
 
 export function CollabBadge({ value }) {
   return <UIBadge variant={statusStyle[value] || 'outline'} className={'status-badge ' + (statusTone[value] || '')}><i/>{value}</UIBadge>
