@@ -59,7 +59,7 @@
 .footage-drop-overlay progress { width:min(240px,80%); height:6px; accent-color:#fafafa; }
 .footage-drop-overlay button { pointer-events:auto; color:var(--foreground); }
 
-.footage-upload-error { display:flex; align-items:center; gap:10px; padding:8px 11px; border:1px solid #fecaca; border-radius:8px; background:#fef2f2; color:#b91c1c; font-size:12px; }
+.footage-upload-error { display:flex; align-items:center; gap:10px; padding:8px 11px; border:1px solid var(--vf-danger-border); border-radius:8px; background:var(--vf-danger-soft); color:var(--vf-danger); font-size:12px; }
 .footage-upload-error > span { flex:1; }
 .video-paused { font-size:12px; color:var(--muted-foreground); border-color:var(--border); background:transparent; }
 .footage-upload-error > button:last-child { color:inherit; text-decoration:underline; }
@@ -177,9 +177,9 @@
 .review-team-select select:disabled { color:var(--muted-foreground); }
 
 .review-storage-pill { display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:8px; border:1px solid var(--border); background:var(--sidebar); color:var(--muted-foreground); font-size:11.5px; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.review-storage-pill.is-low { border-color:#fcd34d; background:#fffbeb; color:#92400e; font-weight:560; }
+.review-storage-pill.is-low { border-color:var(--vf-warning-border); background:var(--vf-warning-soft); color:var(--vf-warning); font-weight:560; }
 
-.review-missing-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:9px 12px; border-radius:9px; border:1px solid #fcd34d; background:#fffbeb; color:#78350f; font-size:12.5px; }
+.review-missing-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:9px 12px; border-radius:9px; border:1px solid var(--vf-warning-border); background:var(--vf-warning-soft); color:var(--vf-warning); font-size:12.5px; }
 
 .review-workspace-toolbar { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
 .review-pending-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 13px; border-radius:10px; border:1px solid var(--border); background:var(--sidebar); }
@@ -210,7 +210,7 @@
 .video-upload-dropzone { width:min(100%,460px); background:none; border:0; padding:0; }
 .video-upload-dropzone .video-upload-head { flex-direction:column; gap:20px; }
 .video-upload-dropzone .video-upload-head small { margin:0; font-size:12px; line-height:1.6; }
-.video-upload-dropzone .video-upload-head button { min-height:38px; padding-inline:18px; background:var(--primary); color:white; border:0; }
+.video-upload-dropzone .video-upload-head button { min-height:38px; padding-inline:18px; background:var(--primary); color:var(--primary-foreground); border:0; }
 .video-upload-dropzone .video-upload-head button[data-variant=ghost] { background:var(--muted); color:var(--foreground); }
 
 .footage-embedded { background:transparent; min-height:0; padding:0; }
@@ -232,8 +232,8 @@
 .review-version-select strong { font-weight:480; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .review-version-select > span { font-size:10.5px; font-weight:650; padding:1px 6px; border-radius:4px; background:var(--sidebar); border:1px solid var(--border); }
 .review-version-meta { font-size:11px; color:var(--muted-foreground); white-space:nowrap; }
-.review-version-delete { display:inline-flex; align-items:center; gap:4px; padding:5px 9px; border-radius:6px; font-size:11px; color:#b91c1c; flex-shrink:0; }
-.review-version-delete:hover:not(:disabled) { background:#fef2f2; }
+.review-version-delete { display:inline-flex; align-items:center; gap:4px; padding:5px 9px; border-radius:6px; font-size:11px; color:var(--vf-danger); flex-shrink:0; }
+.review-version-delete:hover:not(:disabled) { background:var(--vf-danger-soft); }
 .review-archive-group-title { margin:8px 4px 2px; font-size:11.5px; font-weight:600; color:var(--muted-foreground); }
 
 .review-workspace :is(.review-workflow-form input,.review-workflow-form textarea,.review-workflow-form select) { background:var(--background); }
