@@ -16,7 +16,25 @@ function readInitialTheme() {
     const saved = localStorage.getItem(THEME_STORAGE_KEY)
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
   } catch {}
-  return 'light'
+  return 'system'
+}
+
+function readHostInjectedScheme() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return ''
+  if (window.__VF_HOST_THEME__ === 'dark' || window.__VF_HOST_THEME__ === 'light') {
+    return window.__VF_HOST_THEME__
+  }
+  // 兼容定制版桌面端（向量森林.app / orca-custom）通过 insertCSS 注入 html:root { color-scheme: dark|light }
+  const isOrcaHosted = Boolean(
+    window.vfLocalSkills ||
+    document.querySelector('.vf-sidebar-title') ||
+    getComputedStyle(document.documentElement).getPropertyValue('--vf-font').includes('Geist')
+  )
+  if (isOrcaHosted) {
+    const scheme = getComputedStyle(document.documentElement).colorScheme.trim()
+    if (scheme === 'dark' || scheme === 'light') return scheme
+  }
+  return ''
 }
 
 // 只在当前登录会话中保留上次显示的内容，离开栏目后不保留它的轮询或事件监听。
@@ -47,17 +65,42 @@ export function AccountProvider({ children }) {
   const [policy, setPolicy] = useState({ inviteOnly: false, inviteRequired: false })
   const [canManageTeamState, setCanManageTeamState] = useState(false)
   const [theme, setThemeState] = useState(readInitialTheme)
+  const [hostScheme, setHostScheme] = useState(readHostInjectedScheme)
   const [systemDark, setSystemDark] = useState(() => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches))
   const pages = useMemo(createPageStore, [user?.id])
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState('login')
 
-  const isDark = theme === 'system' ? systemDark : theme === 'dark'
+  const isDark = hostScheme ? hostScheme === 'dark' : (theme === 'system' ? systemDark : theme === 'dark')
 
   function setTheme(next) {
     setThemeState(next)
     try { localStorage.setItem(THEME_STORAGE_KEY, next) } catch {}
   }
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const syncHost = event => {
+      const explicit = event?.detail === 'dark' || event?.detail === 'light' ? event.detail : ''
+      if (explicit) window.__VF_HOST_THEME__ = explicit
+      const detected = explicit || readHostInjectedScheme()
+      setHostScheme(prev => (prev === detected ? prev : detected))
+    }
+    syncHost()
+    const t1 = setTimeout(syncHost, 120)
+    const t2 = setTimeout(syncHost, 600)
+    window.addEventListener('vf:host-theme', syncHost)
+    window.addEventListener('focus', syncHost)
+    const headObs = new MutationObserver(syncHost)
+    if (document.head) headObs.observe(document.head, { childList: true, characterData: true, subtree: true })
+    return () => {
+      clearTimeout(t1)
+      clearTimeout(t2)
+      window.removeEventListener('vf:host-theme', syncHost)
+      window.removeEventListener('focus', syncHost)
+      headObs.disconnect()
+    }
+  }, [])
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
@@ -142,7 +185,7 @@ export function AccountProvider({ children }) {
             ? '仅限团队受邀成员加入，创建账号需填写团队邀请码。'
             : '使用自己的账号参与团队协作。'
 
-  return <AccountContext.Provider value={{ user, setUser, openAccount, pages, policy, theme, setTheme, isDark }}>
+  return <AccountContext.Provider value={{ user, setUser, openAccount, pages, policy, theme, setTheme, isDark, hostScheme }}>
     {children}
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
@@ -180,7 +223,8 @@ export function AccountControl({ floating = false, compact = false }) {
 }
 
 export function ThemeQuickToggle() {
-  const { theme, setTheme, isDark } = useAccount()
+  const { theme, setTheme, isDark, hostScheme } = useAccount()
+  if (hostScheme) return null
   const next = theme === 'light' ? 'dark' : theme === 'dark' ? 'system' : 'light'
   const label = theme === 'light' ? '当前浅色（点击切换深色）' : theme === 'dark' ? '当前深色（点击切换跟随系统）' : '当前跟随系统（点击切换浅色）'
   const Icon = theme === 'system' ? Monitor : isDark ? Moon : Sun
