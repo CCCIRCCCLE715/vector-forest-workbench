@@ -45,6 +45,7 @@ async function handle(req, res, files) {
   if (req.method === 'POST') return res.end('{}')
   if (searchParams.has('account')) return res.end(JSON.stringify({ user, policy: { inviteOnly: false, inviteRequired: false } }))
   if (searchParams.has('topics')) return res.end(JSON.stringify({ items, revision: 1 }))
+  if (searchParams.has('opsMonitor')) return res.end(JSON.stringify({ unresolvedErrorCount: 0, hasUnresolvedError: false, platforms: [], jobs: [], runs: [] }))
   if (searchParams.has('studioProgress')) return res.end(JSON.stringify({ projectId: 'p', topics: [] }))
   if (searchParams.size) return res.end('{"items":[]}')
   res.end(JSON.stringify({ currentAccount: user, members: [user, member2], projects: [project], stages: [], revision: 1 }))

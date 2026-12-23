@@ -1,0 +1,186 @@
+// Run on macOS from the repo root with node --test tests/browser/ops-monitor-ui.test.mjs
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { build } from 'vite'
+
+const run = promisify(execFile)
+
+test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 红点亮灭 + 运维监控消红点', { skip: process.platform !== 'darwin' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'workbench-ops-ui-'))
+  process.env.WORKBENCH_DATA = join(dir, 'data')
+  process.env.VF_AUTOMATION_API_KEY = 'vf-ui-e2e-secret'
+  process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+  let server = null
+  t.after(async () => {
+    delete process.env.VF_AUTOMATION_API_KEY
+    delete process.env.VF_DISABLE_ASYNC_ENRICH
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  })
+
+  const { api } = await import('../../server.mjs')
+  const runner = join(dir, 'runner')
+  const scriptFile = join(dir, 'verify-ui.js')
+  const toolsSDK = '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'
+  const sdk = process.env.SDKROOT || (existsSync(toolsSDK) ? toolsSDK : (await run('xcrun', ['--show-sdk-path'])).stdout.trim())
+  await run('clang', ['-isysroot', sdk, '-fobjc-arc', '-framework', 'Cocoa', '-framework', 'WebKit', 'tests/browser/WebKit.m', '-o', runner])
+
+  const { output } = await build({ logLevel: 'error', publicDir: false, build: { write: false } })
+  const files = new Map(output.map(file => [file.fileName, file]))
+
+  server = createServer((req, res) => {
+    if (testSessionCookie && !req.headers.cookie) {
+      req.headers.cookie = testSessionCookie
+    }
+    if (req.url?.startsWith('/api/')) return api(req, res)
+    const { pathname } = new URL(req.url, 'http://localhost')
+    const key = pathname === '/' ? 'index.html' : pathname.slice(1)
+    const file = files.get(key) || (!pathname.includes('.') ? files.get('index.html') : null)
+    if (!file) { res.writeHead(404).end(); return }
+    res.setHeader('Content-Type', pathname.endsWith('.js') ? 'application/javascript' :
+      pathname.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8')
+    res.end(file.code ?? file.source)
+  })
+  let testSessionCookie = ''
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+
+  const base = `http://127.0.0.1:${server.address().port}`
+  const regRes = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'account.register',
+      input: { name: '黄白', email: 'ui-e2e@example.com', password: 'password123' },
+    }),
+  })
+  testSessionCookie = (regRes.headers.get('set-cookie') || '').split(';')[0]
+
+  const browserScript = `
+    const issues = []
+    const find = sel => document.querySelector(sel)
+    const frame = () => new Promise(requestAnimationFrame)
+    async function until(ready, label = '') {
+      const end = performance.now() + 5000
+      while (!ready()) {
+        if (performance.now() > end) throw new Error('Timeout waiting for ' + label)
+        await frame()
+      }
+    }
+
+    await until(() => find('.navitem[href="#monitor"]') && find('main') && !/正在读取项目/.test(find('main').innerText), 'signed-in workspace')
+
+    // 初始无报错：侧边栏不应显示红点
+    if (find('.navitem[href="#monitor"] .nav-alert-dot')) {
+      issues.push('initial dot should be hidden')
+    }
+
+    // 2. 模拟定时脚本通过 API Key 导入每周高赞并上报报错
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'topics.importWeeklyHot',
+        input: {
+          runId: 'ui-run-01',
+          triggerSource: 'schedule',
+          platforms: ['xiaohongshu', 'douyin', 'bilibili'],
+          items: [{
+            platform: 'bilibili',
+            url: 'https://www.bilibili.com/video/BV1ui411c7mK',
+            sourcePostId: 'BV1ui411c7mK',
+            title: '真机UI验证每周高赞视频标题',
+            author: '动画导演小林',
+            likes: 28500,
+            publishedAt: '2天前',
+            keyword: 'AI动画分镜',
+            filterVerifyAttempts: 1,
+          }],
+          platformResults: [
+            { platform: 'bilibili', keyword: 'AI动画分镜', status: 'ok', found: 10, aboveThreshold: 1, filterVerifyAttempts: 1 },
+            { platform: 'xiaohongshu', keyword: 'AI动画分镜', status: 'failed', found: 0, aboveThreshold: 0, filterVerifyAttempts: 10, error: '小红书筛选校验失败（已重试 10 次）' },
+          ],
+        },
+      }),
+    })
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'ops.reportJobRun',
+        input: {
+          runId: 'ui-run-02',
+          platform: 'douyin',
+          status: 'blocked',
+          error: '抖音触发登录/验证码已停机',
+        },
+      }),
+    })
+
+    // 触发焦点同步（模拟全局轮询在不进入运维页的情况下感知红点）
+    window.dispatchEvent(new Event('focus'))
+    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot'), 'red dot appears on sidebar')
+
+    const dot = find('.navitem[href="#monitor"] .nav-alert-dot')
+    const dotStyle = getComputedStyle(dot)
+    if (dotStyle.backgroundColor !== 'rgb(239, 68, 68)' || dotStyle.width !== '8px' || dotStyle.height !== '8px') {
+      issues.push('unexpected dot style: ' + dotStyle.backgroundColor + ' ' + dotStyle.width)
+    }
+    if (!dot.title.includes('2 条未处理报错')) {
+      issues.push('unexpected dot hover title: ' + dot.title)
+    }
+
+    // 3. 进入选题中台 → 参考视频库，验证「每周高赞」筛选与卡片标签/关键词/点赞展示
+    find('.navitem[href^="#topics"]').click()
+    await until(() => find('.topic-row'), 'topic card rendered')
+    const weeklyBtn = find('.topic-weekly-filter-btn')
+    if (!weeklyBtn) issues.push('missing weekly hot filter button')
+    else {
+      weeklyBtn.click()
+      await frame()
+      const cardText = find('.topic-row')?.innerText || ''
+      if (!cardText.includes('每周高赞') || !cardText.includes('关键词：AI动画分镜') || !cardText.includes('2.9万')) {
+        issues.push('weekly card content mismatch: ' + cardText)
+      }
+    }
+
+    // 4. 进入运维监控页面，核验三平台状态灯、仅看报错筛选与消红点操作
+    find('.navitem[href="#monitor"]').click()
+    await until(() => find('.ops-monitor-workspace'), 'ops monitor workspace')
+    const monitorText = find('.ops-monitor-workspace').innerText
+    if (!monitorText.includes('小红书筛选校验失败（已重试 10 次）') || !monitorText.includes('抖音触发登录/验证码已停机') || !monitorText.includes('10/10')) {
+      issues.push('ops monitor error text missing')
+    }
+    if (document.querySelectorAll('.ops-lamp-dot.is-red').length !== 2 || document.querySelectorAll('.ops-lamp-dot.is-green').length !== 1) {
+      issues.push('platform lamps mismatch')
+    }
+
+    // 点击「全部标为已处理」，红点应立即消失
+    const ackAllBtn = Array.from(document.querySelectorAll('.ops-monitor-workspace button')).find(b => b.textContent.includes('全部标为已处理'))
+    if (!ackAllBtn) issues.push('missing ack all button')
+    else {
+      ackAllBtn.click()
+      await until(() => !find('.navitem[href="#monitor"] .nav-alert-dot'), 'red dot disappears after ack')
+    }
+
+    window.navigationIssues = issues
+  `
+  await writeFile(scriptFile, browserScript, 'utf8')
+  const { stdout } = await run(runner, [base + '/', scriptFile, '1240'])
+  assert.deepEqual(JSON.parse(stdout), [], 'UI issues: ' + stdout)
+})

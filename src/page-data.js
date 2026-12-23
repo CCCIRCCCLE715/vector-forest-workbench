@@ -25,7 +25,7 @@ export function createPageStore() {
   }
 }
 
-const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops' }
+const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops', monitor: 'opsMonitor' }
 
 export function coldResource(store, page) {
   const key = resources[page]
@@ -35,6 +35,18 @@ export function coldResource(store, page) {
 export function pageResult(key, data) {
   if (key === 'skills') return Array.isArray(data.items) ? data.items : []
   if (key === 'ops') return { expenses: data.expenses || [], attendance: data.attendance || [] }
+  if (key === 'opsMonitor') {
+    return {
+      unresolvedErrorCount: Number(data?.unresolvedErrorCount) || 0,
+      hasUnresolvedError: Boolean(data?.unresolvedErrorCount > 0),
+      lastRunAt: data?.lastRunAt || null,
+      lastSuccessAt: data?.lastSuccessAt || null,
+      overdueAlert: data?.overdueAlert || null,
+      platforms: Array.isArray(data?.platforms) ? data.platforms : [],
+      jobs: Array.isArray(data?.jobs) ? data.jobs : [],
+      runs: Array.isArray(data?.runs) ? data.runs : [],
+    }
+  }
   if (key === 'analytics') return data?.kind === 'backend' && Array.isArray(data.accounts) && data.end ? data : emptySnapshot
   return data
 }

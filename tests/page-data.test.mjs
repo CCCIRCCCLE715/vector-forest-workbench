@@ -12,12 +12,12 @@ test('首次进入栏目先拿到完整首屏，空列表也可直接复用', as
   for (const page of ['studio', 'overview', 'timeline', 'tasks', 'cover', 'review']) {
     assert.equal(coldResource(pages, page), null)
   }
-  for (const page of ['topics', 'skills', 'analytics', 'expenses', 'attendance']) {
+  for (const page of ['topics', 'skills', 'analytics', 'expenses', 'attendance', 'monitor']) {
     const key = coldResource(pages, page)
     if (key) await preparePage(pages, key, new AbortController().signal)
     assert.equal(coldResource(pages, page), null)
   }
-  assert.deepEqual(reads, ['topics', 'skills', 'analytics', 'ops'].map(key => '/api/workbench?' + key + '=1'))
+  assert.deepEqual(reads, ['topics', 'skills', 'analytics', 'ops', 'opsMonitor'].map(key => '/api/workbench?' + key + '=1'))
   assert.deepEqual(pages('skills').read(), [])
   assert.equal(pages('analytics.mode').read(), 'sample')
   assert.equal(pages('topics').read().revision, 1)

@@ -40,7 +40,7 @@ test('全站所有页面路由访问记录均有效，不出现页面地址无�
   })
   assert.equal(signIn.status, 200)
 
-  const routes = ['studio', 'overview', 'timeline', 'tasks', 'review', 'topics', 'cover', 'analytics', 'expenses', 'attendance']
+  const routes = ['studio', 'overview', 'timeline', 'tasks', 'review', 'topics', 'cover', 'analytics', 'expenses', 'attendance', 'monitor']
   for (const route of routes) {
     const res = await call('/api/workbench', { method: 'POST', body: { action: 'activity.visit', input: { route } } })
     assert.equal(res.status, 200, `route ${route} should succeed`)

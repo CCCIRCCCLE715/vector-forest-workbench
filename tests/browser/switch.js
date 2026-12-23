@@ -22,7 +22,7 @@ async function until(ready) {
 await until(() => active() === 'overview')
 const order = selector => Array.from(document.querySelectorAll(selector), link => link.hash.split('/')[0].slice(1)).join(',')
 for (const selector of ['.navitem', '.mobile-app-tile']) {
-  if (order(selector) !== 'overview,studio,deals,timeline,tasks,review,topics,cover,skills,analytics,expenses,attendance') issues.push(selector + ' order')
+  if (order(selector) !== 'overview,studio,deals,timeline,tasks,review,topics,cover,skills,analytics,expenses,attendance,monitor') issues.push(selector + ' order')
 }
 if (order('.mobile-tab[href]') !== 'overview,studio,review,topics') issues.push('mobile tabs')
 if (find('.navitem[href^="#review"]').previousElementSibling.textContent !== '内容工具') issues.push('review group')
@@ -39,7 +39,7 @@ await frame()
 
 function sample() {
   const text = find('main')?.innerText.trim()
-  if (!text || /正在(读取选题|加载…|读取数据来源|读取报销记录|读取上报记录)/.test(text)) issues.push(location.hash + ' loading')
+  if (!text || /正在(读取选题|加载…|读取数据来源|读取报销记录|读取上报记录|读取监控记录)/.test(text)) issues.push(location.hash + ' loading')
   requestAnimationFrame(sample)
 }
 sample()
@@ -56,7 +56,7 @@ const image = find('.topic-row img')
 scrollTo(0, 420)
 await frame()
 await frame()
-for (const page of ['skills', 'analytics', 'expenses', 'attendance', 'timeline', 'tasks', 'topics']) {
+for (const page of ['skills', 'analytics', 'expenses', 'attendance', 'monitor', 'timeline', 'tasks', 'topics']) {
   await click(page)
   await until(() => active() === page)
   if (location.hash.split('/')[0] !== '#' + page) issues.push(page + ' URL')

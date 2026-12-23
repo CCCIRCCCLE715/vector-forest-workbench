@@ -40,11 +40,35 @@ export function itemMonth(item) {
   return itemCollectedDate(item).slice(0, 7)
 }
 
+export function isSystemTopicSourceType(sourceType) {
+  return sourceType === 'browser-favorite' || sourceType === 'weekly-hot'
+}
+
+export function isWeeklyHotTopic(item) {
+  return Boolean(item?.topicSource === 'weekly_hot')
+}
+
+export function topicWeeklyKeywords(item) {
+  if (!item) return []
+  const list = Array.isArray(item.weeklyHotKeywords) && item.weeklyHotKeywords.length
+    ? item.weeklyHotKeywords
+    : (item.weeklyHotKeyword ? [item.weeklyHotKeyword] : [])
+  return [...new Set(list.filter(Boolean))]
+}
+
+export function matchesTopicSourceChannel(item, channel) {
+  if (!channel || channel === 'all') return true
+  if (channel === 'weekly_hot') return isWeeklyHotTopic(item)
+  if (channel === 'favorite_sync') return Boolean(item?.favoriteTheme)
+  if (channel === 'manual') return !isWeeklyHotTopic(item) && !item?.favoriteTheme
+  return true
+}
+
 // 本周重新推荐的历史视频也会进入对应推荐周的选题会列表，避免周四开会漏看。
 export function itemActiveWeeks(item) {
   const weeks = new Set([itemWeekStart(item)])
   for (const rec of item.recommendations || []) {
-    if (!rec || rec.sourceType === 'browser-favorite' || !rec.createdAt) continue
+    if (!rec || isSystemTopicSourceType(rec.sourceType) || !rec.createdAt) continue
     try { weeks.add(topicWeekStart(shanghaiDate(rec.createdAt))) } catch {}
   }
   return [...weeks]
@@ -53,7 +77,7 @@ export function itemActiveWeeks(item) {
 export function itemActiveMonths(item) {
   const months = new Set([itemMonth(item)])
   for (const rec of item.recommendations || []) {
-    if (!rec || rec.sourceType === 'browser-favorite' || !rec.createdAt) continue
+    if (!rec || isSystemTopicSourceType(rec.sourceType) || !rec.createdAt) continue
     try { months.add(shanghaiDate(rec.createdAt).slice(0, 7)) } catch {}
   }
   return [...months]
@@ -62,7 +86,7 @@ export function itemActiveMonths(item) {
 export function isAutoSyncedTopic(item) {
   if (!item?.favoriteTheme) return false
   if (item.category === '选题') return false
-  return !(item.recommendations || []).some(rec => rec && rec.sourceType !== 'browser-favorite')
+  return !(item.recommendations || []).some(rec => rec && !isSystemTopicSourceType(rec.sourceType))
 }
 
 const playableHostPattern = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
@@ -93,7 +117,7 @@ export function isTopicOwner(item, user) {
 
 export function ownManualRecommendation(item, user) {
   if (!user || !Array.isArray(item?.recommendations)) return undefined
-  const matches = item.recommendations.filter(rec => rec.sourceType !== 'browser-favorite' && matchesAccount(rec.accountId, rec.author, user))
+  const matches = item.recommendations.filter(rec => !isSystemTopicSourceType(rec.sourceType) && matchesAccount(rec.accountId, rec.author, user))
   return matches.at(-1)
 }
 
@@ -324,9 +348,9 @@ export function orderedMemberNames(members = [], items = []) {
     if (member?.name) names.add(member.name)
   }
   for (const item of items) {
-    if (item.owner?.name) names.add(item.owner.name)
+    if (item.owner?.name && item.owner?.id !== 'weekly-hot') names.add(item.owner.name)
     for (const rec of item.recommendations || []) {
-      if (rec?.author) names.add(rec.author)
+      if (rec?.author && !isSystemTopicSourceType(rec.sourceType)) names.add(rec.author)
     }
   }
   return [...names]

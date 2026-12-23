@@ -11,7 +11,7 @@ import { coldResource, preparePage } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
-import { BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, RefreshCw, Search, Smartphone, Sparkles, UserRound, Users, WandSparkles, X } from 'lucide-react'
+import { Activity as MonitorIcon, BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, RefreshCw, Search, Smartphone, Sparkles, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectCategories, projectOwnerIds, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
@@ -28,6 +28,7 @@ import { runLocalPlan } from './ProjectPlans.jsx'
 import { hasNativeCliBridge, setPreferredLocalCli } from './local-cli-bridge.js'
 import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
+import OpsMonitorWorkspace from './OpsMonitor.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
 import SkillSyncNotifier from './SkillSyncNotifier.jsx'
 import DealsBoard from './DealsBoard.jsx'
@@ -70,6 +71,7 @@ const pages = [
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
+  ['monitor', '运维监控', MonitorIcon, '查看定时抓取与同步任务运行记录、三平台健康灯与异常告警。'],
 ]
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
 const projectScopedPages = new Set(['studio', 'review', 'cover', 'analytics'])
@@ -94,6 +96,7 @@ const mobileSecondaryLabels = {
   analytics: '看板',
   expenses: '报销',
   attendance: '请假加班',
+  monitor: '运维监控',
 }
 
 const INSTALLERS = [
@@ -188,6 +191,7 @@ function App() {
   })
   const [reviewContext, setReviewContext] = useState(null)
   const [reviewTarget, setReviewTarget] = useState(null)
+  const [opsAlertCount, setOpsAlertCount] = useState(0)
   const [notifyOpen, setNotifyOpen] = useState(false)
   const [notifyState, setNotifyState] = useState(emptyNotificationState)
   const notifyStateRef = useRef({ userId: '', state: emptyNotificationState() })
@@ -228,6 +232,7 @@ function App() {
     const next = await response.json()
     const account = next.currentAccount
     setUser(current => current?.id === account.id && current.name === account.name && current.username === account.username && current.role === account.role ? current : account)
+    setOpsAlertCount(Number(next.opsAlert?.unresolvedErrorCount) || 0)
     setData(current => {
       if (forceReplace || !current) return next
       // 若另一标签页切换了登录账号，即使 revision 未变也必须替换以刷新 canDelete 权限标记
@@ -448,6 +453,7 @@ function App() {
       setFilters(emptyFilters)
       setStudioProjectId('')
       setAgentOpen(false)
+      setOpsAlertCount(0)
       setReviewContext(null)
       setReviewTarget(null)
       setProblem('')
@@ -627,7 +633,7 @@ function App() {
   const pendingReviewCount = useMemo(() => (data?.stages || []).reduce((sum, st) =>
     sum + (st.videos || []).filter(v => v.review?.status === 'submitted').length, 0), [data?.stages])
   const isSecondaryMobilePage = !mobilePrimaryTabs.some(([key]) => key === page)
-  const sections = [['协作', ['overview', 'studio', 'deals', 'timeline', 'tasks']], ['内容工具', ['review', 'topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']]]
+  const sections = [['协作', ['overview', 'studio', 'deals', 'timeline', 'tasks']], ['内容工具', ['review', 'topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']], ['运维', ['monitor']]]
 
   function selectProject(id, tab) {
     setStudioProjectId(id)
@@ -831,12 +837,19 @@ function App() {
       <nav aria-label="工作台">
         {sections.map(([section, keys]) => <React.Fragment key={section}>
           <span className="studio-nav-group">{section}</span>
-          {pages.filter(([key]) => keys.includes(key)).map(([key, label, Icon]) => <a key={key}
-            href={navHref(key)} aria-busy={opening === key || undefined} title={compactNav ? label : undefined} aria-label={label}
-            aria-current={page === key ? 'page' : undefined} className={'navitem' + (page === key ? ' active' : '')}>
-            <Icon size={17}/><span>{label}</span>
-            {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
-          </a>)}
+          {pages.filter(([key]) => keys.includes(key)).map(([key, label, Icon]) => {
+            const hasOpsError = key === 'monitor' && opsAlertCount > 0
+            const navTitle = hasOpsError
+              ? (compactNav ? `${label}（${opsAlertCount} 条未处理报错）` : `${opsAlertCount} 条未处理报错`)
+              : (compactNav ? label : undefined)
+            return <a key={key}
+              href={navHref(key)} aria-busy={opening === key || undefined} title={navTitle} aria-label={label}
+              aria-current={page === key ? 'page' : undefined} className={'navitem' + (page === key ? ' active' : '')}>
+              <Icon size={17}/><span>{label}</span>
+              {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
+              {hasOpsError && <i className="nav-alert-dot" role="status" title={`${opsAlertCount} 条未处理报错`} aria-label={`${opsAlertCount} 条未处理报错`}/>}
+            </a>
+          })}
         </React.Fragment>)}
       </nav>
       {user && (
@@ -938,6 +951,9 @@ function App() {
           <WorkspacePage active={page === 'attendance'}>
             <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
           </WorkspacePage>
+          <WorkspacePage active={page === 'monitor'}>
+            <OpsMonitorWorkspace refreshAuth={refresh} onAlertCountChange={setOpsAlertCount}/>
+          </WorkspacePage>
           {['overview', 'timeline', 'tasks'].includes(page) && (
             <CollabToolbar
               month={month}
@@ -1021,6 +1037,7 @@ function App() {
                   <span className="mobile-app-tile-icon">
                     <Icon size={20}/>
                     {key === 'review' && pendingReviewCount > 0 && <em>{pendingReviewCount}</em>}
+                    {key === 'monitor' && opsAlertCount > 0 && <i className="mobile-tile-dot" title={`${opsAlertCount} 条未处理报错`}/>}
                   </span>
                   <span>{label}</span>
                 </a>
@@ -1065,7 +1082,10 @@ function App() {
       ))}
       <button type="button" className={'mobile-tab' + (mobileNavOpen || isSecondaryMobilePage ? ' active' : '')}
         aria-expanded={mobileNavOpen} onClick={() => mobileNavOpen ? closeMobileSheet() : openMobileSheet()}>
-        <span className="mobile-tab-icon"><Layers3 size={20}/></span>
+        <span className="mobile-tab-icon">
+          <Layers3 size={20}/>
+          {opsAlertCount > 0 && <i className="mobile-tab-dot" title={`${opsAlertCount} 条未处理运维报错`}/>}
+        </span>
         <span>{isSecondaryMobilePage ? (mobileSecondaryLabels[page] || '工作台') : '工作台'}</span>
       </button>
     </nav>

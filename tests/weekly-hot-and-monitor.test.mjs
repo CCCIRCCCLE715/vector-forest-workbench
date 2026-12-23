@@ -1,0 +1,569 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const tempDir = await mkdtemp(join(tmpdir(), 'workbench-weekly-hot-'))
+process.env.WORKBENCH_DATA = tempDir
+process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+process.env.WORKBENCH_DOUYIN_IDS = 'dy_huangbai_001'
+process.env.WORKBENCH_RED_UID = '600000000000000000000001'
+process.env.WORKBENCH_BILIBILI_UID = '354658999'
+
+const { api } = await import('../server.mjs')
+const { readOpsMonitor } = await import('../ops-monitor.mjs')
+const { readJson } = await import('../storage.mjs')
+const {
+  isAutoSyncedTopic,
+  isWeeklyHotTopic,
+  matchesTopicSourceChannel,
+  topicWeeklyKeywords,
+} = await import('../src/topic-week.js')
+
+const server = createServer(api)
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+const base = `http://127.0.0.1:${server.address().port}`
+let cookie = ''
+
+async function call(path, { method = 'GET', body, headers = {}, useCookie = true } = {}) {
+  const res = await fetch(base + path, {
+    method,
+    headers: {
+      ...(useCookie && cookie ? { Cookie: cookie } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+  const setCookie = res.headers.get('set-cookie')
+  if (useCookie && setCookie) cookie = setCookie.split(';')[0]
+  return { status: res.status, json: await res.json().catch(() => null) }
+}
+
+test.after(async () => {
+  delete process.env.VF_AUTOMATION_API_KEY
+  delete process.env.VF_DISABLE_ASYNC_ENRICH
+  await new Promise(resolve => server.close(resolve))
+  await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
+})
+
+test('自动化接口独立 API Key 鉴权：未配置 Key、无 Key、错 Key 均返回 401，正确 Key 支持 Bearer 与 X-VF-Automation-Key', async () => {
+  // 先注册一个管理员网页登录会话
+  const reg = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'account.register',
+      input: { name: '黄白', email: 'admin-monitor@example.com', password: 'password123' },
+    },
+  })
+  assert.equal(reg.status, 200)
+
+  // 1. 服务端尚未配置 VF_AUTOMATION_API_KEY 时，即便携带网页 Cookie 或任意 Header 也返回 401
+  delete process.env.VF_AUTOMATION_API_KEY
+  const unconfiguredImport = await call('/api/workbench', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer some-key' },
+    body: { action: 'topics.importWeeklyHot', input: { runId: 'run-unconfigured', items: [] } },
+  })
+  assert.equal(unconfiguredImport.status, 401)
+
+  const unconfiguredReport = await call('/api/workbench', {
+    method: 'POST',
+    headers: { 'X-VF-Automation-Key': 'some-key' },
+    body: { action: 'ops.reportJobRun', input: { runId: 'run-unconfigured-2', status: 'ok' } },
+  })
+  assert.equal(unconfiguredReport.status, 401)
+
+  // 2. 配置 VF_AUTOMATION_API_KEY 后，无 Key 与错 Key 均返回 401
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+
+  const noKey = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    body: { action: 'topics.importWeeklyHot', input: { runId: 'run-nokey', items: [] } },
+  })
+  assert.equal(noKey.status, 401)
+
+  const wrongBearer = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { Authorization: 'Bearer wrong-secret-key' },
+    body: { action: 'topics.importWeeklyHot', input: { runId: 'run-wrong-1', items: [] } },
+  })
+  assert.equal(wrongBearer.status, 401)
+
+  const wrongHeader = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { 'X-VF-Automation-Key': 'wrong-secret-key' },
+    body: { action: 'ops.reportJobRun', input: { runId: 'run-wrong-2', status: 'ok' } },
+  })
+  assert.equal(wrongHeader.status, 401)
+
+  // 3. 访客无 Cookie 不能读取运维监控或调用消红点
+  const guestMonitor = await call('/api/workbench?opsMonitor=1', { useCookie: false })
+  assert.equal(guestMonitor.status, 401)
+  const guestAck = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    body: { action: 'ops.acknowledgeErrors', input: { all: true } },
+  })
+  assert.equal(guestAck.status, 401)
+
+  // 4. 正确 Key（无任何网页 Cookie）可成功调用自动化入库
+  const okBearer = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { Authorization: 'Bearer vf-auto-secret-2026-test-key' },
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        runId: 'run-auth-check-ok',
+        triggerSource: 'schedule',
+        platforms: ['xiaohongshu'],
+        items: [],
+        platformResults: [{ platform: 'xiaohongshu', keyword: 'AIGC', status: 'ok', found: 5, aboveThreshold: 0, filterVerifyAttempts: 1 }],
+      },
+    },
+  })
+  assert.equal(okBearer.status, 200)
+  assert.deepEqual(okBearer.json, {
+    ok: true,
+    runId: 'run-auth-check-ok',
+    added: 0,
+    duplicates: 0,
+    skipped: 0,
+    hasError: false,
+  })
+})
+
+test('topics.importWeeklyHot：三平台入库、canonicalPostKey 跨来源去重、不覆盖已核实字段、过滤本人作品与独立筛选', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
+
+  const xhsDupId = '66a1b2c3d4e5f60123456789'
+  const xhsNewId = '66a1b2c3d4e5f60123456790'
+  const dyDeletedId = '7400000000000000111'
+  const dyNewId = '7400000000000000222'
+  const biliDupId = 'BV1xx411c7mD'
+  const biliNewId = 'BV1yy411c7mE'
+
+  // 预置 1：手动提交一条正式「选题」（B站带分享追踪参数），检验后续每周高赞同源命中时绝不覆盖分类、标题与描述
+  const manualBili = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.add',
+      input: {
+        category: '选题',
+        url: `https://www.bilibili.com/video/${biliDupId}/?spm_id_from=333.1007.0.0`,
+        title: '人工核实过的正式B站选题标题',
+        description: '我们这期专门对比三种开源工作流的延迟与画质表现',
+        recommendation: '开头三秒的对比切屏节奏非常适合我们借鉴',
+      },
+    },
+  })
+  assert.equal(manualBili.status, 200)
+
+  // 预置 2：通过收藏夹同步写入一条小红书参考视频（尚未带 xsec_token 和 likes）
+  const me = (await call('/api/workbench')).json.currentAccount
+  const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
+  const favSync = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.importFavorites',
+      input: {
+        accountId: me.id,
+        items: [{
+          sourcePostId: `xiaohongshu:${xhsDupId}`,
+          type: 'video',
+          title: '收藏夹已同步的 AI 分镜教程',
+          author: '野生导演阿泽',
+          publishedAt: today,
+        }],
+      },
+    },
+  })
+  assert.equal(favSync.status, 200)
+  assert.equal(favSync.json.added, 1)
+
+  // 预置 3：手动添加一条抖音参考视频并移入已删除回收站，验证每周高赞不会把已删卡片复活
+  const manualDy = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.add',
+      input: {
+        category: '参考',
+        url: `https://www.douyin.com/video/${dyDeletedId}`,
+        title: '已删除的旧抖音参考',
+        recommendation: '画面节奏一般，先收进来备用',
+      },
+    },
+  })
+  assert.equal(manualDy.status, 200)
+  const delRes = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'topics.delete', input: { id: manualDy.json.collectedId } },
+  })
+  assert.equal(delRes.status, 200)
+
+  // 执行每周高赞批量导入：覆盖三平台新卡、跨来源重复卡、同批重复卡以及三平台黄白本人作品
+  const importRes = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        runId: 'weekly-2026-w52-01',
+        jobName: 'weekly_hot_topics',
+        triggerSource: 'schedule',
+        startedAt: '2026-12-23T15:00:00Z',
+        finishedAt: '2026-12-23T15:04:30Z',
+        platforms: ['xiaohongshu', 'douyin', 'bilibili'],
+        items: [
+          // 新卡 1：小红书
+          {
+            platform: 'xiaohongshu',
+            url: `https://www.xiaohongshu.com/explore/${xhsNewId}?xsec_token=AbCdEfGhIjKlMnOpQrSt1234&xsec_source=pc_search`,
+            sourcePostId: xhsNewId,
+            title: 'ComfyUI 电影级光影控制全拆解',
+            author: '光影实验室',
+            authorId: '650000000000000000009999',
+            likes: 15800,
+            publishedAt: '3天前',
+            keyword: 'ComfyUI工作流',
+            capturedAt: '2026-12-23T15:01:00Z',
+            cover: 'https://sns-webpic-qc.xhscdn.com/20261223/demo-cover.jpg',
+            filterVerifyAttempts: 2,
+          },
+          // 同批重复命中另一关键词：应去重并把新关键词合并进同一张每周高赞卡片
+          {
+            platform: 'xiaohongshu',
+            url: `https://www.xiaohongshu.com/search_result/${xhsNewId}`,
+            title: 'ComfyUI 电影级光影控制全拆解（搜索结果页）',
+            author: '光影实验室',
+            likes: 15800,
+            keyword: 'AI光影',
+          },
+          // 新卡 2：抖音
+          {
+            platform: 'douyin',
+            url: `https://www.douyin.com/jingxuan?modal_id=${dyNewId}`,
+            sourcePostId: `douyin:${dyNewId}`,
+            title: 'Seedance 2.5 一镜到底运镜提示词实测',
+            author: '阿凯玩AI',
+            authorId: 'dy_other_888',
+            likes: '2.4万',
+            publishedAt: '2026-12-21',
+            keyword: 'Seedance',
+            capturedAt: '2026-12-23T15:02:00Z',
+            filterVerifyAttempts: 1,
+          },
+          // 新卡 3：B站（传裸 BV 号）
+          {
+            platform: 'bilibili',
+            url: `https://www.bilibili.com/video/${biliNewId}`,
+            sourcePostId: biliNewId,
+            title: '耗时两周实测 10 款开源视频模型',
+            author: '极客评测局',
+            authorId: '99887766',
+            likes: 32600,
+            publishedAt: '2026-12-20',
+            keyword: 'AI视频模型',
+            capturedAt: '2026-12-23T15:03:00Z',
+            filterVerifyAttempts: 1,
+          },
+          // 跨源重复 1：与人工正式选题同源的 B站视频（不同域名 m.bilibili.com）
+          {
+            platform: 'bilibili',
+            url: `https://m.bilibili.com/video/${biliDupId}`,
+            sourcePostId: biliDupId,
+            title: '外部抓取试图覆盖的标题',
+            author: '某UP主',
+            likes: 8900,
+            publishedAt: '2026-12-18',
+            keyword: '开源工作流',
+          },
+          // 跨源重复 2：与收藏夹同步同源的小红书视频（补齐 xsec_token 与 likes，但不覆盖原标题）
+          {
+            platform: 'xiaohongshu',
+            url: `https://www.xiaohongshu.com/explore/${xhsDupId}?xsec_token=ValidTokenFromWeeklyHot12345&xsec_source=pc_search`,
+            title: '抓取侧新标题不应覆盖收藏原标题',
+            author: '野生导演阿泽',
+            likes: 6400,
+            keyword: 'AI分镜',
+          },
+          // 跨源重复 3：已在回收站删除的抖音视频（不应复活）
+          {
+            platform: 'douyin',
+            url: `https://www.douyin.com/video/${dyDeletedId}`,
+            title: '已删视频重抓',
+            author: '路人甲',
+            likes: 5000,
+            keyword: 'AI短片',
+          },
+          // 本人作品过滤 1：小红书昵称命中「黄白AIGC」
+          {
+            platform: 'xiaohongshu',
+            url: 'https://www.xiaohongshu.com/explore/66a1b2c3d4e5f60123456799',
+            title: '我自己的小红书爆款教程',
+            author: '黄白AIGC',
+            authorId: 'other_id',
+            likes: 50000,
+            keyword: 'AI教程',
+          },
+          // 本人作品过滤 2：抖音 authorId 命中 WORKBENCH_DOUYIN_IDS
+          {
+            platform: 'douyin',
+            url: 'https://www.douyin.com/video/7400000000000000999',
+            title: '改了名字也是本人抖音号',
+            author: '测试马甲名',
+            authorId: 'dy_huangbai_001',
+            likes: 42000,
+            keyword: 'AI设计',
+          },
+          // 本人作品过滤 3：B站 authorId 命中 WORKBENCH_BILIBILI_UID
+          {
+            platform: 'bilibili',
+            url: 'https://www.bilibili.com/video/BV1zz411c7mZ',
+            title: '黄白B站作品',
+            author: '向量森林',
+            authorId: '354658999',
+            likes: 61000,
+            keyword: 'AIGC',
+          },
+        ],
+        platformResults: [
+          { platform: 'xiaohongshu', keyword: 'ComfyUI工作流', status: 'ok', found: 20, aboveThreshold: 2, filterVerifyAttempts: 2 },
+          { platform: 'douyin', keyword: 'Seedance', status: 'ok', found: 15, aboveThreshold: 1, filterVerifyAttempts: 1 },
+          { platform: 'bilibili', keyword: 'AI视频模型', status: 'ok', found: 18, aboveThreshold: 1, filterVerifyAttempts: 1 },
+        ],
+      },
+    },
+  })
+
+  assert.equal(importRes.status, 200)
+  assert.deepEqual(importRes.json, {
+    ok: true,
+    runId: 'weekly-2026-w52-01',
+    added: 3,
+    duplicates: 4, // 同批 1 + 预置B站 1 + 预置小红书收藏 1 + 回收站抖音 1
+    skipped: 3, // 三平台本人作品各 1 条
+    hasError: false,
+  })
+
+  const topicsRes = await call('/api/workbench?topics=1')
+  assert.equal(topicsRes.status, 200)
+  const items = topicsRes.json.items
+
+  // 验证 3 条本人作品绝未入库
+  assert.equal(items.some(i => i.title?.includes('自己的小红书') || i.title?.includes('本人抖音号') || i.title?.includes('黄白B站作品')), false)
+
+  // 验证已删除的抖音卡未复活
+  const deletedDyCard = items.find(i => i.sourcePostId === `douyin:${dyDeletedId}`)
+  assert.ok(deletedDyCard?.deletedAt, '已删除卡片不应被定时抓取复活')
+
+  // 验证预置 B站正式「选题」未被降级或覆盖标题，且补齐了缺失的 likes 与 embedUrl
+  const keptBiliTopic = items.find(i => i.sourcePostId === `bilibili:${biliDupId}`)
+  assert.equal(keptBiliTopic.category, '选题')
+  assert.equal(keptBiliTopic.title, '人工核实过的正式B站选题标题')
+  assert.equal(keptBiliTopic.description, '我们这期专门对比三种开源工作流的延迟与画质表现')
+  assert.equal(keptBiliTopic.likes, 8900)
+  assert.ok(keptBiliTopic.embedUrl?.includes(biliDupId))
+
+  // 验证预置收藏夹同步卡保留原标题和 favoriteTheme，同时补齐了 xsec_token 和 likes
+  const keptFavXhs = items.find(i => i.sourcePostId === `xiaohongshu:${xhsDupId}`)
+  assert.equal(keptFavXhs.title, '收藏夹已同步的 AI 分镜教程')
+  assert.equal(keptFavXhs.likes, 6400)
+  assert.ok(keptFavXhs.resolvedUrl?.includes('xsec_token=ValidTokenFromWeeklyHot12345'))
+  assert.equal(isAutoSyncedTopic(keptFavXhs), true)
+  assert.equal(isWeeklyHotTopic(keptFavXhs), false)
+
+  // 验证新增的每周高赞卡片属性齐全，且与「收藏夹同步」筛选完全独立互不干扰
+  const hotXhs = items.find(i => i.sourcePostId === `xiaohongshu:${xhsNewId}`)
+  assert.ok(hotXhs)
+  assert.equal(hotXhs.category, '参考')
+  assert.equal(hotXhs.topicSource, 'weekly_hot')
+  assert.equal(hotXhs.likes, 15800)
+  assert.equal(hotXhs.publishedLabel, '3天前')
+  assert.deepEqual(topicWeeklyKeywords(hotXhs), ['ComfyUI工作流', 'AI光影'])
+  assert.equal(isWeeklyHotTopic(hotXhs), true)
+  assert.equal(isAutoSyncedTopic(hotXhs), false, '隐藏收藏夹同步不应误伤每周高赞卡片')
+  assert.equal(matchesTopicSourceChannel(hotXhs, 'weekly_hot'), true)
+  assert.equal(matchesTopicSourceChannel(hotXhs, 'favorite_sync'), false)
+  assert.equal(matchesTopicSourceChannel(keptFavXhs, 'weekly_hot'), false)
+  assert.equal(matchesTopicSourceChannel(keptFavXhs, 'favorite_sync'), true)
+
+  const hotDy = items.find(i => i.sourcePostId === `douyin:${dyNewId}`)
+  assert.equal(hotDy.likes, 24000)
+  assert.equal(hotDy.publishedAt, '2026-12-21')
+
+  const hotBili = items.find(i => i.sourcePostId === `bilibili:${biliNewId}`)
+  assert.equal(hotBili.category, '参考')
+  assert.ok(hotBili.embedUrl?.includes(biliNewId))
+})
+
+test('红点状态流转、严格凭据脱敏与 8 天漏跑检测：无报错(0) → 上报 blocked/failed(红点亮) → acknowledgeErrors(红点灭)', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { Authorization: 'Bearer vf-auto-secret-2026-test-key' }
+
+  // 1. 初始状态：刚才仅运行过一次成功的抓取，未处理报错数为 0（红点灭）
+  const initHome = await call('/api/workbench')
+  assert.equal(initHome.status, 200)
+  assert.equal(initHome.json.opsAlert.unresolvedErrorCount, 0)
+  assert.equal(initHome.json.opsAlert.hasUnresolvedError, false)
+
+  const initMonitor = await call('/api/workbench?opsMonitor=1')
+  assert.equal(initMonitor.status, 200)
+  assert.equal(initMonitor.json.unresolvedErrorCount, 0)
+  assert.equal(initMonitor.json.platforms.find(p => p.platform === 'xiaohongshu').lamp, 'green')
+
+  // 2. 通过 importWeeklyHot 上报小红书筛选校验重试 10 次失败 -> 红点亮起 (count = 1)
+  const partialFail = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        runId: 'weekly-err-xhs-10',
+        triggerSource: 'schedule',
+        startedAt: '2026-12-23T16:00:00Z',
+        finishedAt: '2026-12-23T16:02:00Z',
+        platforms: ['xiaohongshu', 'bilibili'],
+        items: [],
+        platformResults: [
+          {
+            platform: 'xiaohongshu',
+            keyword: 'AI短片',
+            status: 'failed',
+            found: 0,
+            aboveThreshold: 0,
+            filterVerifyAttempts: 10,
+            error: '小红书筛选校验失败（已重试 10 次）',
+          },
+          {
+            platform: 'bilibili',
+            keyword: 'AI短片',
+            status: 'ok',
+            found: 12,
+            aboveThreshold: 0,
+            filterVerifyAttempts: 1,
+          },
+        ],
+      },
+    },
+  })
+  assert.equal(partialFail.status, 200)
+  assert.equal(partialFail.json.hasError, true)
+
+  // 3. 通过 ops.reportJobRun 独立上报抖音验证码停机，并故意混入 Cookie、Bearer Token、HTML 与多余敏感字段测试严格脱敏
+  const blockedReport = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportJobRun',
+      input: {
+        runId: 'weekly-err-dy-blocked',
+        triggerSource: 'manual',
+        startedAt: '2026-12-23T16:10:00Z',
+        finishedAt: '2026-12-23T16:10:15Z',
+        platform: 'douyin',
+        keyword: 'Seedance',
+        status: 'blocked',
+        filterVerifyAttempts: 3,
+        error: '抖音触发登录/验证码已停机 Cookie: sessionid=dy_secret_998877; SESSDATA=bili_secret_6655; web_session=xhs_secret_1122 Authorization: Bearer super_secret_token_xyz',
+        cookies: 'sessionid=raw_cookie_should_be_dropped',
+        rawHtml: '<!DOCTYPE html><html><body><script>window._SSR_DATA={token:"leak_html_token"}</script></body></html>',
+      },
+    },
+  })
+  assert.equal(blockedReport.status, 200)
+  assert.equal(blockedReport.json.hasError, true)
+
+  // 再测一条纯 HTML 错误消息被彻底拦截为 [已过滤页面HTML]
+  const htmlCrashReport = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportJobRun',
+      input: {
+        runId: 'weekly-err-bili-html',
+        platform: 'bilibili',
+        status: 'filter_failed',
+        filterVerifyAttempts: 10,
+        error: '<!DOCTYPE html><html><head><title>验证码拦截</title></head><body><script>const secret="bili_jct_leak"</script></body></html>',
+      },
+    },
+  })
+  assert.equal(htmlCrashReport.status, 200)
+
+  // 验证全局首页轮询与运维监控页未处理报错数均为 3（红点亮），且无任何隐私凭据落盘或返回前端
+  const alertHome = await call('/api/workbench')
+  assert.equal(alertHome.json.opsAlert.unresolvedErrorCount, 3)
+  assert.equal(alertHome.json.opsAlert.hasUnresolvedError, true)
+
+  const monitorView = await call('/api/workbench?opsMonitor=1')
+  assert.equal(monitorView.status, 200)
+  assert.equal(monitorView.json.unresolvedErrorCount, 3)
+  assert.equal(monitorView.json.platforms.find(p => p.platform === 'xiaohongshu').lamp, 'red')
+  assert.equal(monitorView.json.platforms.find(p => p.platform === 'douyin').lamp, 'red')
+  assert.equal(monitorView.json.platforms.find(p => p.platform === 'bilibili').lamp, 'red')
+
+  const serializedView = JSON.stringify(monitorView.json)
+  const storedDoc = JSON.stringify((await readJson('ops-monitor.json', () => ({}))).data)
+  const rawDiskContent = await readFile(join(tempDir, 'ops-monitor.json'), 'utf8').catch(() => '') +
+    await readFile(join(tempDir, 'workbench.sqlite'), 'utf8').catch(() => '')
+  for (const forbidden of [
+    'dy_secret_998877',
+    'bili_secret_6655',
+    'xhs_secret_1122',
+    'super_secret_token_xyz',
+    'raw_cookie_should_be_dropped',
+    'leak_html_token',
+    'bili_jct_leak',
+    '<!DOCTYPE',
+    '<script>',
+  ]) {
+    assert.equal(serializedView.includes(forbidden), false, `前端响应不应泄露: ${forbidden}`)
+    assert.equal(storedDoc.includes(forbidden), false, `存储文档不应保存: ${forbidden}`)
+    assert.equal(rawDiskContent.includes(forbidden), false, `磁盘文件不应保存: ${forbidden}`)
+  }
+
+  // 4. 单条标为已处理：处理小红书报错后，剩余 2 条未处理，红点仍保持亮起
+  const ackOne = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.acknowledgeErrors', input: { runId: 'weekly-err-xhs-10' } },
+  })
+  assert.equal(ackOne.status, 200)
+  assert.equal(ackOne.json.unresolvedErrorCount, 2)
+  const ackedRun = ackOne.json.runs.find(r => r.runId === 'weekly-err-xhs-10')
+  assert.equal(ackedRun.acknowledgedBy.name, '黄白')
+  assert.ok(ackedRun.acknowledgedAt)
+
+  // 5. 一键「全部标为已处理」：剩余未处理报错全部清零，红点熄灭
+  const ackAll = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.acknowledgeErrors', input: { all: true } },
+  })
+  assert.equal(ackAll.status, 200)
+  assert.equal(ackAll.json.unresolvedErrorCount, 0)
+  assert.equal(ackAll.json.hasUnresolvedError, false)
+
+  const clearedHome = await call('/api/workbench')
+  assert.equal(clearedHome.json.opsAlert.unresolvedErrorCount, 0)
+  assert.equal(clearedHome.json.opsAlert.hasUnresolvedError, false)
+
+  // 6. 定时漏跑检测：若超过 8 天没有任何一次成功上报，自动标记「每周抓取超时未执行」告警并亮红点
+  const nineDaysLater = Date.parse('2026-12-23T15:04:30Z') + 9 * 86400 * 1000
+  const overdueView = await readOpsMonitor({ nowMs: nineDaysLater })
+  assert.equal(overdueView.overdueAlert.active, true)
+  assert.equal(overdueView.overdueAlert.unresolved, true)
+  assert.match(overdueView.overdueAlert.message, /每周抓取超时未执行/)
+  assert.equal(overdueView.unresolvedErrorCount, 1)
+  assert.equal(overdueView.hasUnresolvedError, true)
+})
