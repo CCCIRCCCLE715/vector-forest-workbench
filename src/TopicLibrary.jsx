@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  ArrowRight, ArrowUpRight, Bookmark, CalendarDays, Check, ChevronDown, EyeOff, Film,
+  ArrowRight, ArrowUpRight, Bookmark, CalendarDays, Check, ChevronDown, EyeOff, Film, Flame,
   FolderPlus, Heart, Image as ImageIcon, Layers, Lightbulb, Link2, MessageSquare,
   Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, Sparkles, Star, Trash2, Users, X,
 } from 'lucide-react'
@@ -18,11 +18,12 @@ import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, platforms as allPlatforms, todayDate, topicDecisions } from './model.js'
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
-  extractVideoShare, formatLikes, isAutoSyncedTopic, isPlayableTopicMedia, isTopicFavorited,
-  itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
-  matchesAccount, matchesTopicMember, matchesTopicScope, normalizeTopicTags, orderedMemberNames,
-  ownManualRecommendation, sourceLabel, topicCategoryLabel, topicDescriptionIssue,
-  topicEditChanges, topicEditDraft, topicReasonIssue, topicWeekLabel, topicWeekStart,
+  extractVideoShare, formatLikes, isAutoSyncedTopic, isPlayableTopicMedia, isSystemTopicSourceType,
+  isTopicFavorited, isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth,
+  itemWeekStart, matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
+  normalizeTopicTags, orderedMemberNames, ownManualRecommendation, sourceLabel, topicCategoryLabel,
+  topicDescriptionIssue, topicEditChanges, topicEditDraft, topicReasonIssue, topicWeekLabel,
+  topicWeekStart, topicWeeklyKeywords,
 } from './topic-week.js'
 
 const endpoint = '/api/workbench?topics=1'
@@ -137,12 +138,13 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
     <div className="topic-recs-list">
       {recs.length === 0 ? <p className="topic-comments-empty">暂无推荐理由，点击右上角补充你的看法。</p>
         : recs.map(entry => {
-          const isMine = entry.sourceType !== 'browser-favorite' && matchesAccount(entry.accountId, entry.author, user)
+          const isMine = !isSystemTopicSourceType(entry.sourceType) && matchesAccount(entry.accountId, entry.author, user)
           return <article className="topic-recommendation" key={entry.id}>
             <div>
               <span className="topic-avatar" title={entry.author}>{entry.author.slice(-2)}</span>
               <strong>{entry.author}</strong>
               {entry.sourceType === 'browser-favorite' && <em className="topic-sync-tag">自动同步</em>}
+              {entry.sourceType === 'weekly-hot' && <em className="topic-sync-tag is-weekly">每周高赞</em>}
               <time>{itemCollectedDate({ createdAt: entry.createdAt })}</time>
               {isMine && !item.deletedAt && !editing && (
                 <span className="topic-entry-inline-btns">
@@ -246,6 +248,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [selectedWeek, setSelectedWeek] = usePageState('topics.week', currentWeek)
   const [selectedMonth, setSelectedMonth] = usePageState('topics.month', 'all')
   const [platformFilter, setPlatformFilter] = usePageState('topics.platform', '')
+  const [sourceChannel, setSourceChannel] = usePageState('topics.sourceChannel', '')
   const [decisionFilter, setDecisionFilter] = usePageState('topics.decision', '')
   const [hideAutoSynced, setHideAutoSynced] = usePageState('topics.hideAuto', false)
   const [sortBy, setSortBy] = usePageState('topics.sort', 'recent')
@@ -495,12 +498,19 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     partitionScoped.filter(item => isAutoSyncedTopic(item)).length,
   [partitionScoped])
 
+  const weeklyHotInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isWeeklyHotTopic(item)).length,
+  [partitionScoped])
+
+  const activeSourceChannel = activePartition === '选题' ? '' : sourceChannel
+
   // 预聚合各周与各月条数，避免左侧栏每个周按钮重复遍历全库
   const { weeksList, weekCounts } = useMemo(() => {
     const counts = new Map([[currentWeek, 0]])
     const pool = activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
+      matchesTopicSourceChannel(item, activeSourceChannel) &&
       (!hideAutoSynced || !isAutoSyncedTopic(item))
     )
     for (const item of pool) {
@@ -512,13 +522,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       weeksList: [...counts.keys()].sort((a, b) => b.localeCompare(a)),
       weekCounts: counts,
     }
-  }, [activeItems, activePartition, selectedMember, members, hideAutoSynced, currentWeek])
+  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, hideAutoSynced, currentWeek])
 
   const { monthsList, monthCounts } = useMemo(() => {
     const counts = new Map()
     const pool = activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
+      matchesTopicSourceChannel(item, activeSourceChannel) &&
       (!hideAutoSynced || !isAutoSyncedTopic(item))
     )
     for (const item of pool) {
@@ -530,15 +541,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       monthsList: [...counts.keys()].sort((a, b) => b.localeCompare(a)),
       monthCounts: counts,
     }
-  }, [activeItems, activePartition, selectedMember, members, hideAutoSynced])
+  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, hideAutoSynced])
 
   const sidebarTotalActiveCount = useMemo(() =>
     activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
+      matchesTopicSourceChannel(item, activeSourceChannel) &&
       (!hideAutoSynced || !isAutoSyncedTopic(item))
     ).length,
-  [activeItems, activePartition, selectedMember, members, hideAutoSynced])
+  [activeItems, activePartition, selectedMember, members, activeSourceChannel, hideAutoSynced])
 
   const platformsList = useMemo(() =>
     [...new Set(partitionScoped.map(item => sourceLabel(item.url, item)))],
@@ -555,6 +567,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
     const q = query.trim().toLowerCase()
     const filtered = partitionScoped.filter(item => {
+      if (!matchesTopicSourceChannel(item, activeSourceChannel)) return false
       if (hideAutoSynced && isAutoSyncedTopic(item)) return false
       if (platformFilter && sourceLabel(item.url, item) !== platformFilter) return false
       if (decisionFilter && activePartition !== '参考') {
@@ -574,6 +587,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         item.angle || '',
         item.meetingDecision || '',
         item.meetingNote || '',
+        item.publishedLabel || '',
+        isWeeklyHotTopic(item) ? '每周高赞' : '',
+        ...topicWeeklyKeywords(item),
         ...(item.tags || []),
         sourceLabel(item.url, item),
         primaryOwner(item),
@@ -596,7 +612,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   useEffect(() => {
     setVisibleLimit(PAGE_BATCH_SIZE)
-  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, decisionFilter, hideAutoSynced, sortBy, query, agentResult])
+  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, activeSourceChannel, decisionFilter, hideAutoSynced, sortBy, query, agentResult])
 
   const visibleItems = shown.slice(0, visibleLimit)
   const playingItem = allItems.find(item => item.id === playingId) || null
@@ -722,7 +738,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   // 打开「从参考视频转为正式选题」弹窗（D5 必填选题描述）
   function openConvertModal(item, event) {
     event?.stopPropagation()
-    const manualRec = (item.recommendations || []).find(r => r.sourceType !== 'browser-favorite')?.text || ''
+    const manualRec = (item.recommendations || []).find(r => !isSystemTopicSourceType(r.sourceType))?.text || ''
     setConvertError('')
     setConvertDraft({
       id: item.id,
@@ -977,7 +993,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         <span className="topic-library-tab-icon is-ref"><Film size={17}/></span>
         <span className="topic-library-tab-body">
           <strong>参考视频库 <em>{totalRefsCount}</em></strong>
-          <small>日常视频与图文灵感 · 收藏夹同步默认归入</small>
+          <small>日常视频与图文灵感 · 每周高赞与收藏夹默认归入</small>
         </span>
       </button>
       <button type="button" role="tab" className="topic-library-tab is-global"
@@ -1026,6 +1042,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           <FavoriteSync user={user} library={library} refresh={refresh} showWeek={() => {
             setAgentResult(null)
             setPartitionPref('参考')
+            setSourceChannel('')
             setHideAutoSynced(false)
             setPeriodMode('week')
             setSelectedWeek(currentWeek)
@@ -1184,14 +1201,32 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
             {platformsList.length > 0 && (
               <select aria-label="平台筛选" className="topic-platform-select" value={platformFilter} onChange={event => setPlatformFilter(event.target.value)}>
-                <option value="">全部来源</option>
+                <option value="">全部平台</option>
                 {platformsList.map(p => <option key={p} value={p}>{p}</option>)}
               </select>
             )}
 
+            {activePartition !== '选题' && (
+              <select aria-label="入库来源筛选" className="topic-platform-select" value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
+                <option value="">全部来源</option>
+                <option value="weekly_hot">每周高赞{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
+                <option value="favorite_sync">收藏夹同步</option>
+                <option value="manual">人工收录</option>
+              </select>
+            )}
+
+            {activePartition !== '选题' && (
+              <button type="button" className="topic-weekly-filter-btn" aria-pressed={sourceChannel === 'weekly_hot'}
+                title="只查看外部定时任务抓取的每周高赞参考视频，与收藏夹同步筛选互不干扰"
+                onClick={() => setSourceChannel(sourceChannel === 'weekly_hot' ? '' : 'weekly_hot')}>
+                <Flame size={13}/>
+                每周高赞{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}
+              </button>
+            )}
+
             {activePartition !== '选题' && (autoSyncedInScopeCount > 0 || hideAutoSynced) && (
               <button type="button" className="topic-sync-filter-btn" aria-pressed={hideAutoSynced}
-                title="一键隐藏收藏夹自动同步进来的历史收藏，聚焦人工挑选的参考"
+                title="一键隐藏收藏夹自动同步进来的历史收藏，聚焦人工挑选与每周高赞参考"
                 onClick={() => setHideAutoSynced(!hideAutoSynced)}>
                 <EyeOff size={13}/>
                 {hideAutoSynced ? `已隐藏同步收藏（${autoSyncedInScopeCount}）` : `隐藏收藏夹同步（${autoSyncedInScopeCount}）`}
@@ -1216,13 +1251,17 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           {visibleItems.map(item => {
             const isTopic = item.category === '选题'
             const isImageNote = item.mediaType === 'image'
+            const isWeeklyHot = isWeeklyHotTopic(item)
+            const weeklyKeywords = topicWeeklyKeywords(item)
             const canPlay = isPlayableTopicMedia(item)
             const isFav = isTopicFavorited(item, user)
             const owner = primaryOwner(item)
-            const matchedRec = (selectedMember !== 'all' && selectedMember !== 'team' && item.recommendations?.find(entry => entry.author === selectedMember))
-              || item.recommendations?.find(entry => entry.sourceType !== 'browser-favorite')
-              || item.recommendations?.[0]
+            const manualRecEntry = (selectedMember !== 'all' && selectedMember !== 'team' && item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType) && entry.author === selectedMember))
+              || item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType))
+            const matchedRec = manualRecEntry || item.recommendations?.[0]
             const likesText = item.likesLabel || formatLikes(item.likes)
+            const publishedText = item.publishedAt || item.publishedLabel || ''
+            const manualRecCount = (item.recommendations || []).filter(r => !isSystemTopicSourceType(r.sourceType)).length
             const hasPreview = Boolean(item.hasThumb || item.thumbnail)
             const durationText = item.duration ? `${Math.floor(item.duration / 60)}:${String(item.duration % 60).padStart(2, '0')}` : ''
             const promotedList = linkedPromotedProjects(item, projects)
@@ -1255,19 +1294,22 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
-                  <span className="topic-owner-chip" title={owner}><span className="topic-avatar">{owner.slice(-2)}</span>{owner.length > 2 && owner}</span>
+                  {isWeeklyHot
+                    ? <span className="topic-weekly-hot-chip"><Flame size={11}/>每周高赞</span>
+                    : <span className="topic-owner-chip" title={owner}><span className="topic-avatar">{owner.slice(-2)}</span>{owner.length > 2 && owner}</span>}
                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
+                  {weeklyKeywords.map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                   {item.favoriteTheme && <span className="topic-sync-chip">收藏同步 · {item.favoriteTheme}</span>}
                   {item.meetingDecision && <span className={'topic-decision-chip' + (item.meetingDecision === '已定题' ? ' is-approved' : '')}>会议：{item.meetingDecision}</span>}
                   {item.sourceAuthor && <span className="topic-author-chip">@{item.sourceAuthor}</span>}
-                  {likesText && <span className="topic-stat-chip"><Heart size={12}/>{likesText}</span>}
-                  {item.publishedAt && <span className="topic-stat-chip">发布 {item.publishedAt}</span>}
+                  {likesText && <span className={'topic-stat-chip' + (isWeeklyHot ? ' is-hot-likes' : '')}><Heart size={12}/>{likesText}</span>}
+                  {publishedText && <span className="topic-stat-chip">发布 {publishedText}</span>}
                   {item.parseStatus === 'parsing' || enrichingId === item.id
                     ? <span className="topic-parsing-chip"><RefreshCw size={11} className="spin"/>读取原帖中…</span>
                     : instagramCode(item.url) && !item.publishedAt && !item.sourceAuthor && <span className="topic-stat-chip">
                       {window.webkit?.messageHandlers?.instagramPost ? '未读到原帖，请检查 ego lite 登录后点刷新' : '可在 Mac 工作台读取 IG 原帖'}
                     </span>}
-                  {(item.recommendations?.length || 0) > 1 && <span className="topic-multi-chip">{item.recommendations.length} 人推荐</span>}
+                  {manualRecCount > 1 && <span className="topic-multi-chip">{manualRecCount} 人推荐</span>}
                 </div>
 
                 {item.title && <h3 className="topic-row-title">{item.title}</h3>}
@@ -1276,9 +1318,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   <p className="topic-row-description"><strong>选题描述：</strong>{item.description}</p>
                 )}
                 {item.angle && <p className="topic-row-angle">切入角度：{item.angle}</p>}
-                {(!isTopic || (matchedRec?.text && matchedRec.sourceType !== 'browser-favorite' && matchedRec.text !== item.description)) && (
-                  <p className="topic-row-reason">{matchedRec?.text || (isTopic ? '' : '暂无推荐理由')}</p>
-                )}
+                {isWeeklyHot
+                  ? (manualRecEntry?.text && (!isTopic || manualRecEntry.text !== item.description) && <p className="topic-row-reason">{manualRecEntry.text}</p>)
+                  : ((!isTopic || (matchedRec?.text && !isSystemTopicSourceType(matchedRec.sourceType) && matchedRec.text !== item.description)) && (
+                    <p className="topic-row-reason">{matchedRec?.text || (isTopic ? '' : '暂无推荐理由')}</p>
+                  ))}
 
                 {promotedList.length > 0 && (
                   <div className="topic-card-projects" onClick={e => e.stopPropagation()}>
@@ -1395,10 +1439,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   <div>
                     <Dialog.Title>{playingItem.title || playingItem.description?.slice(0, 36) || playingItem.recommendations?.[0]?.text?.slice(0, 36) || '视频预览'}</Dialog.Title>
                     <div className="topic-player-stats">
+                      {isWeeklyHotTopic(playingItem) && <span>每周高赞</span>}
                       <span>{sourceLabel(playingItem.url, playingItem)}</span>
+                      {topicWeeklyKeywords(playingItem).map(kw => <span key={kw}>关键词：{kw}</span>)}
                       {playingItem.sourceAuthor && <span>@{playingItem.sourceAuthor}</span>}
                       {(playingItem.likesLabel || formatLikes(playingItem.likes)) && <span><Heart size={12}/>{playingItem.likesLabel || formatLikes(playingItem.likes)}</span>}
-                      {playingItem.publishedAt && <span>发布 {playingItem.publishedAt}</span>}
+                      {(playingItem.publishedAt || playingItem.publishedLabel) && <span>发布 {playingItem.publishedAt || playingItem.publishedLabel}</span>}
                     </div>
                   </div>
                   <Dialog.Close className="topic-player-side-close" aria-label="关闭播放窗"><X size={17}/></Dialog.Close>
@@ -1472,6 +1518,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 </Button>
               )}
             </div>
+
+            {isWeeklyHotTopic(selected) && (
+              <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                <span className="topic-weekly-hot-chip"><Flame size={11}/>每周高赞</span>
+                {topicWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
+                {(selected.likesLabel || formatLikes(selected.likes)) && <span className="topic-stat-chip is-hot-likes"><Heart size={12}/>{selected.likesLabel || formatLikes(selected.likes)}</span>}
+                {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
+                {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
+              </div>
+            )}
 
             {selected.description && (
               <div className="topic-detail-box">

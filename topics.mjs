@@ -10,6 +10,7 @@ import {
   captureTopicThumbnail, cleanupOrphanTopicThumbs, favoriteCoverURL,
   fetchFavoriteCover, imageType, isSafePublicUrl, parseTopicMetadata, saveFavoriteCover,
 } from './topic-parser.mjs'
+import { normalizePlatformKey, recordJobRun } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -124,6 +125,383 @@ export function importFavorites(input, actor) {
   if (input.accountId !== actor.id) fail('工作台账号已切换，请重新读取收藏夹', 403)
   if (!Array.isArray(input.items) || !input.items.length || input.items.length > 40) fail('每次提交 1 至 40 条收藏')
   return collectFavorites(input.items, actor, { skipThemeFilter: Boolean(input.skipThemeFilter) })
+}
+
+function parseWeeklyLikes(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return { likes: Math.floor(raw), likesLabel: '' }
+  }
+  if (typeof raw !== 'string') return { likes: null, likesLabel: '' }
+  const text = raw.trim()
+  if (!text) return { likes: null, likesLabel: '' }
+  const upper = text.toUpperCase().replace(/,/g, '')
+  const unitMatch = upper.match(/^(\d+(?:\.\d+)?)\s*([KMW万])$/)
+  if (unitMatch) {
+    const base = parseFloat(unitMatch[1])
+    const unit = unitMatch[2]
+    const mult = unit === 'K' ? 1000 : unit === 'M' ? 1000000 : 10000
+    return { likes: Math.round(base * mult), likesLabel: '' }
+  }
+  if (/^\d+$/.test(upper)) return { likes: Math.floor(Number(upper)), likesLabel: '' }
+  return { likes: null, likesLabel: cleanText(text, 32) }
+}
+
+function isIsoCalendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const parsed = new Date(value + 'T00:00:00Z')
+  return Number.isFinite(+parsed) && parsed.toISOString().slice(0, 10) === value
+}
+
+function parseWeeklyPublished(rawPublishedAt, rawPublishedLabel) {
+  const explicitLabel = cleanText(rawPublishedLabel, 48)
+  if (typeof rawPublishedAt === 'number' && Number.isFinite(rawPublishedAt) && rawPublishedAt > 0) {
+    const ms = rawPublishedAt > 1e12 ? rawPublishedAt : rawPublishedAt * 1000
+    try { return { publishedAt: shanghaiDate(ms), publishedLabel: explicitLabel } } catch {}
+  }
+  if (typeof rawPublishedAt === 'string' && rawPublishedAt.trim()) {
+    const trimmed = rawPublishedAt.trim()
+    if (isIsoCalendarDate(trimmed)) {
+      return { publishedAt: trimmed, publishedLabel: explicitLabel }
+    }
+    if (/^\d{4}[/-]\d{1,2}[/-]\d{1,2}(?:[T\s].*)?$/.test(trimmed)) {
+      const ms = Date.parse(trimmed)
+      if (Number.isFinite(ms)) {
+        return { publishedAt: shanghaiDate(ms), publishedLabel: explicitLabel }
+      }
+    }
+    return { publishedAt: '', publishedLabel: explicitLabel || cleanText(trimmed, 48) }
+  }
+  return { publishedAt: '', publishedLabel: explicitLabel }
+}
+
+function stripTrackingSearchParams(urlObj) {
+  for (const key of [...urlObj.searchParams.keys()]) {
+    if (/^utm_|^(fbclid|gclid|share_token|spm_id_from|vd_source|igsh|igshid|si|feature|xhsshare|share_source|share_from)$/.test(key)) {
+      urlObj.searchParams.delete(key)
+    }
+  }
+  urlObj.hash = ''
+}
+
+function resolveWeeklyHotUrl(row, platform) {
+  const rawUrl = typeof row?.url === 'string' ? row.url.trim() : ''
+  if (rawUrl) {
+    const extracted = extractVideoShare(rawUrl)
+    let parsed
+    try { parsed = new URL(extracted.url || rawUrl) } catch { return '' }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.href.length > 4000 || !isSafePublicUrl(parsed.href)) {
+      return ''
+    }
+    stripTrackingSearchParams(parsed)
+    return parsed.href
+  }
+  const key = canonicalPostKey({ platform, sourcePostId: row?.sourcePostId })
+  if (!key) return ''
+  const [plat, ...restParts] = key.split(':')
+  const id = restParts.join(':')
+  if (plat === 'xiaohongshu' && /^[a-f0-9]{24}$/.test(id)) {
+    return redNoteUrl(id, row?.noteToken || row?.xsecToken)
+  }
+  if (plat === 'douyin' && /^\d{15,21}$/.test(id)) {
+    return 'https://www.douyin.com/video/' + id
+  }
+  if (plat === 'bilibili' && id) {
+    const [bvid, pageTag] = id.split(':p')
+    return 'https://www.bilibili.com/video/' + bvid + (pageTag ? '?p=' + pageTag : '')
+  }
+  return ''
+}
+
+function deriveBilibiliEmbedUrl(key) {
+  if (typeof key !== 'string' || !key.startsWith('bilibili:BV')) return ''
+  const rest = key.slice('bilibili:'.length)
+  const [bvid, pagePart] = rest.split(':p')
+  if (!/^BV[A-Za-z0-9]{10}$/.test(bvid)) return ''
+  const page = Number(pagePart) || 1
+  return `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(bvid)}${page > 1 ? `&page=${page}` : ''}&autoplay=1&danmaku=0`
+}
+
+function normalizeWeeklyCover(rawCover) {
+  if (typeof rawCover !== 'string' || !rawCover.trim()) return {}
+  const trimmed = rawCover.trim()
+  if (trimmed.startsWith('data:image/')) {
+    if (trimmed.length > 524288) return {}
+    const match = trimmed.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i)
+    if (!match) return {}
+    const bytes = Buffer.from(match[2], 'base64')
+    const mime = imageType(bytes)
+    if (!mime || bytes.length < 32) return {}
+    return { dataUrl: `data:${mime};base64,${match[2]}`, bytes }
+  }
+  if (trimmed.length <= 2048 && isSafePublicUrl(trimmed)) {
+    const normalized = /^http:\/\/[a-z\d.-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com|byteimg\.com|hdslb\.com|bilivideo\.com)\//i.test(trimmed)
+      ? trimmed.replace(/^http:/i, 'https:')
+      : trimmed
+    return { coverUrl: normalized }
+  }
+  return {}
+}
+
+export async function importWeeklyHot(input = {}) {
+  const runId = cleanText(input?.runId, 120)
+  if (!runId) fail('请提供有效的 runId')
+  if (input.items !== undefined && !Array.isArray(input.items)) fail('items 必须为数组')
+  const rows = Array.isArray(input.items) ? input.items : []
+  if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
+
+  const pendingBase64Covers = []
+  const pendingUrlCovers = []
+  const pendingEnrichIds = []
+
+  const counts = await runWrite(async () => {
+    const { data, etag } = await readJson(path, empty, true)
+    const knownByKey = new Map()
+    const knownByUrl = new Map()
+    // 先索引已删除记录防复活，再用未删除活跃记录覆盖以便命中活跃卡片做缺失字段补全
+    for (const item of data.items) {
+      if (!item?.deletedAt) continue
+      const k = canonicalPostKey(item)
+      if (k) knownByKey.set(k, item)
+      if (item.url) knownByUrl.set(item.url, item)
+      if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+    }
+    for (const item of data.items) {
+      if (!item || item.deletedAt) continue
+      const k = canonicalPostKey(item)
+      if (k) knownByKey.set(k, item)
+      if (item.url) knownByUrl.set(item.url, item)
+      if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+    }
+
+    const now = new Date().toISOString()
+    const collectedOn = shanghaiDate(now)
+    const weekStart = topicWeekStart(collectedOn)
+    const weekEnd = topicWeekEnd(weekStart)
+    const addedItems = []
+    let duplicates = 0
+    let skipped = 0
+    let mutatedExisting = false
+
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') { skipped++; continue }
+      const rawPlatform = normalizePlatformKey(row.platform)
+      const url = resolveWeeklyHotUrl(row, rawPlatform)
+      if (!url) { skipped++; continue }
+
+      const key = canonicalPostKey({ platform: rawPlatform, sourcePostId: row.sourcePostId, url })
+      const platform = rawPlatform || (key ? key.split(':')[0] : '')
+      const rawTitle = cleanText(row.title, 300)
+      const title = rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : ''
+      const author = cleanText(row.author, 120)
+
+      if (isOwnAuthor(author, row.authorId, platform) || excludedPost(data, url, author, row.authorId)) {
+        skipped++
+        continue
+      }
+
+      const { likes, likesLabel } = parseWeeklyLikes(row.likes)
+      const { publishedAt, publishedLabel } = parseWeeklyPublished(row.publishedAt, row.publishedLabel)
+      const keyword = cleanText(row.keyword, 80)
+      const capturedAt = (() => {
+        if (typeof row.capturedAt === 'string' && Number.isFinite(Date.parse(row.capturedAt))) {
+          return new Date(Date.parse(row.capturedAt)).toISOString()
+        }
+        if (typeof input.finishedAt === 'string' && Number.isFinite(Date.parse(input.finishedAt))) {
+          return new Date(Date.parse(input.finishedAt)).toISOString()
+        }
+        return now
+      })()
+      const attemptsNum = Number(row.filterVerifyAttempts)
+      const filterVerifyAttempts = Number.isFinite(attemptsNum) && attemptsNum >= 0 ? Math.floor(attemptsNum) : null
+      const coverInfo = normalizeWeeklyCover(row.cover)
+      const embedUrl = deriveBilibiliEmbedUrl(key)
+
+      const existing = (key && knownByKey.get(key)) || knownByUrl.get(url)
+      if (existing) {
+        duplicates++
+        if (!existing.deletedAt) {
+          if (key && !existing.sourcePostId) {
+            existing.sourcePostId = key
+            mutatedExisting = true
+          }
+          if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && hasValidXsecToken(url)) {
+            const parsedUrl = new URL(url)
+            existing.resolvedUrl = redNoteUrl(key.split(':')[1], parsedUrl.searchParams.get('xsec_token'), parsedUrl.searchParams.get('xsec_source') || '')
+            mutatedExisting = true
+          }
+          if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) {
+            existing.title = title
+            mutatedExisting = true
+          }
+          if (author && !existing.sourceAuthor) {
+            existing.sourceAuthor = author
+            mutatedExisting = true
+          }
+          if (likes !== null && (existing.likes === null || existing.likes === undefined)) {
+            existing.likes = likes
+            mutatedExisting = true
+          }
+          if (likesLabel && !existing.likesLabel && existing.likes == null) {
+            existing.likesLabel = likesLabel
+            mutatedExisting = true
+          }
+          if (publishedAt && !existing.publishedAt) {
+            existing.publishedAt = publishedAt
+            mutatedExisting = true
+          }
+          if (publishedLabel && !existing.publishedAt && !existing.publishedLabel) {
+            existing.publishedLabel = publishedLabel
+            mutatedExisting = true
+          }
+          if (embedUrl && !existing.embedUrl) {
+            existing.embedUrl = embedUrl
+            mutatedExisting = true
+          }
+          if (!existing.hasThumb && !existing.thumbnail) {
+            if (coverInfo.bytes) {
+              if (cloud) existing.thumbnail = coverInfo.dataUrl
+              else pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
+              existing.hasThumb = true
+              mutatedExisting = true
+            } else if (coverInfo.coverUrl) {
+              existing.thumbnail = coverInfo.coverUrl
+              pendingUrlCovers.push({ id: existing.id, coverUrl: coverInfo.coverUrl })
+              mutatedExisting = true
+            }
+          }
+          if (keyword && existing.topicSource === 'weekly_hot') {
+            const mergedKw = [...new Set([...(existing.weeklyHotKeywords || []), existing.weeklyHotKeyword, keyword].filter(Boolean))]
+            if (mergedKw.length !== (existing.weeklyHotKeywords?.length || 0)) {
+              existing.weeklyHotKeywords = mergedKw.slice(0, 12)
+              if (!existing.weeklyHotKeyword) existing.weeklyHotKeyword = keyword
+              mutatedExisting = true
+            }
+          }
+        }
+        continue
+      }
+
+      const id = randomUUID()
+      let shouldAutoParse = false
+      try {
+        shouldAutoParse = videoPlatformHost.test(new URL(url).hostname)
+      } catch {}
+      const hasCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
+      const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
+
+      const item = {
+        id,
+        url,
+        ...(key ? { sourcePostId: key } : {}),
+        category: '参考',
+        topicSource: 'weekly_hot',
+        ...(platform ? { sourcePlatform: platform } : {}),
+        ...(title ? { title } : {}),
+        ...(author ? { sourceAuthor: author } : {}),
+        ...(likes !== null ? { likes } : {}),
+        ...(likesLabel ? { likesLabel } : {}),
+        ...(publishedAt ? { publishedAt } : {}),
+        ...(publishedLabel ? { publishedLabel } : {}),
+        ...(keyword ? { weeklyHotKeyword: keyword, weeklyHotKeywords: [keyword] } : {}),
+        capturedAt,
+        weeklyHotRunId: runId,
+        ...(filterVerifyAttempts !== null ? { filterVerifyAttempts } : {}),
+        ...(embedUrl ? { embedUrl } : {}),
+        parseStatus: hasCoreFields && hasCover ? 'done' : 'partial',
+        owner: { id: 'weekly-hot', name: '每周高赞' },
+        collectedOn,
+        weekStart,
+        weekEnd,
+        month: collectedOn.slice(0, 7),
+        createdAt: now,
+        recommendations: [{
+          id: randomUUID(),
+          accountId: 'weekly-hot',
+          username: 'automation',
+          author: '每周高赞',
+          sourceType: 'weekly-hot',
+          text: keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录',
+          createdAt: now,
+        }],
+        favorites: [],
+        comments: [],
+      }
+
+      if (coverInfo.bytes) {
+        if (cloud) item.thumbnail = coverInfo.dataUrl
+        else pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
+        item.hasThumb = true
+      } else if (coverInfo.coverUrl) {
+        item.thumbnail = coverInfo.coverUrl
+        pendingUrlCovers.push({ id, coverUrl: coverInfo.coverUrl })
+      }
+
+      if (shouldAutoParse && (!hasCoreFields || !hasCover)) {
+        pendingEnrichIds.push(id)
+      }
+
+      if (key) knownByKey.set(key, item)
+      knownByUrl.set(url, item)
+      addedItems.push(item)
+    }
+
+    if (addedItems.length > 0 || mutatedExisting) {
+      if (addedItems.length > 0) data.items = [...addedItems, ...data.items]
+      data.revision++
+      await writeJson(path, data, etag)
+    }
+    return { added: addedItems.length, duplicates, skipped }
+  })
+
+  if (!cloud && pendingBase64Covers.length > 0) {
+    await Promise.all(pendingBase64Covers.map(({ id, bytes }) => saveFavoriteCover(id, bytes).catch(() => {})))
+  }
+
+  const runRecord = await recordJobRun(input, counts)
+
+  // 后台异步下载封面与补全缺失基础字段（绝不覆盖已核实字段，也不阻塞入库接口返回）
+  if (!cloud && (pendingUrlCovers.length > 0 || pendingEnrichIds.length > 0)) {
+    void (async () => {
+      const downloadedIds = []
+      for (let i = 0; i < pendingUrlCovers.length; i += 4) {
+        await Promise.all(pendingUrlCovers.slice(i, i + 4).map(async ({ id, coverUrl }) => {
+          const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' }).catch(() => false)
+          if (ok) downloadedIds.push(id)
+        }))
+      }
+      if (downloadedIds.length > 0) {
+        await runWrite(async () => {
+          const latest = await readJson(path, empty, true)
+          let changed = false
+          for (const id of downloadedIds) {
+            const target = latest.data.items.find(row => row.id === id)
+            if (target && !target.hasThumb) {
+              target.hasThumb = true
+              changed = true
+            }
+          }
+          if (changed) {
+            latest.data.revision++
+            await writeJson(path, latest.data, latest.etag)
+          }
+        }).catch(() => {})
+      }
+      if (process.env.VF_DISABLE_ASYNC_ENRICH !== '1') {
+        for (const id of pendingEnrichIds.slice(0, 20)) {
+          await enrichTopic({ id, preserveVerified: true }).catch(() => {})
+        }
+      }
+    })().catch(() => {})
+  }
+
+  return {
+    ok: true,
+    runId: runRecord.runId,
+    added: counts.added,
+    duplicates: counts.duplicates,
+    skipped: counts.skipped,
+    hasError: runRecord.hasError,
+  }
 }
 
 async function collectFavorites(rows, actor, options = {}) {
@@ -485,6 +863,7 @@ export async function enrichTopic(input) {
   const id = cleanText(input?.id, 80)
   if (!id) fail('缺少选题标识')
   const force = Boolean(input?.force)
+  const preserveVerified = Boolean(input?.preserveVerified)
   const current = (await readJson(path, empty)).data
   const target = current.items.find(row => row.id === id && !row.deletedAt)
   if (!target) fail('找不到这条记录', 404)
@@ -541,30 +920,30 @@ export async function enrichTopic(input) {
     if (meta.title && (!item.title || isPlaceholderShareTitle(item.title))) item.title = meta.title.slice(0, 300)
     if (meta.sourceAuthor && !item.sourceAuthor) item.sourceAuthor = meta.sourceAuthor.slice(0, 120)
     if (meta.sourceDescription && !item.sourceDescription) item.sourceDescription = meta.sourceDescription.slice(0, 1000)
-    if (meta.mediaType) item.mediaType = meta.mediaType
-    if (meta.likes !== null && meta.likes !== undefined) item.likes = meta.likes
-    if (meta.likesLabel) item.likesLabel = meta.likesLabel
+    if (meta.mediaType && (!preserveVerified || !item.mediaType)) item.mediaType = meta.mediaType
+    if (meta.likes !== null && meta.likes !== undefined && (!preserveVerified || item.likes == null)) item.likes = meta.likes
+    if (meta.likesLabel && (!preserveVerified || (!item.likesLabel && item.likes == null))) item.likesLabel = meta.likesLabel
     const originalKey = resolvedKey || favoriteKey({ url: resolved })
     if (originalKey) {
-      item.sourcePostId = originalKey
+      if (!preserveVerified || !item.sourcePostId) item.sourcePostId = originalKey
       if (/^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(item.url)) item.resolvedUrl = resolved
     }
-    if (meta.publishedAt && !item.favoriteTheme) item.publishedAt = meta.publishedAt
-    if (meta.duration) item.duration = meta.duration
-    if (meta.thumbnail) item.thumbnail = meta.thumbnail
+    if (meta.publishedAt && !item.favoriteTheme && (!preserveVerified || !item.publishedAt)) item.publishedAt = meta.publishedAt
+    if (meta.duration && (!preserveVerified || !item.duration)) item.duration = meta.duration
+    if (meta.thumbnail && (!preserveVerified || !item.thumbnail)) item.thumbnail = meta.thumbnail
     if (hasThumb) {
       item.hasThumb = true
       if (force) item.thumbUpdatedAt = Date.now()
     }
-    if (meta.videoUrl) {
+    if (meta.videoUrl && (!preserveVerified || !item.videoUrl)) {
       item.videoUrl = meta.videoUrl
       item.videoUrlFetchedAt = new Date().toISOString()
-    } else if (force && item.videoUrl) {
+    } else if (force && !preserveVerified && item.videoUrl) {
       // 手动重新读取时若原帖已无法返回新直链，清掉已过期的旧直链避免播放器死循环请求失效地址
       delete item.videoUrl
       delete item.videoUrlFetchedAt
     }
-    if (meta.embedUrl) item.embedUrl = meta.embedUrl
+    if (meta.embedUrl && (!preserveVerified || !item.embedUrl)) item.embedUrl = meta.embedUrl
     item.parseStatus = (item.likes != null || item.publishedAt || item.videoUrl || item.embedUrl || hasThumb) ? 'done' : 'partial'
     data.revision++
     await writeJson(path, data, etag)
@@ -723,7 +1102,7 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
     const snapshot = structuredClone(item)
     item.category = '选题'
     if (!item.description) {
-      const manualRec = (item.recommendations || []).find(r => r.sourceType !== 'browser-favorite')?.text
+      const manualRec = (item.recommendations || []).find(r => r.sourceType !== 'browser-favorite' && r.sourceType !== 'weekly-hot')?.text
       item.description = cleanText(meetingNote || manualRec || item.title || '定题立项选题', 3000)
     }
     item.meetingDecision = '已定题'

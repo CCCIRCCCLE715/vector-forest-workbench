@@ -16,7 +16,7 @@ export function favoriteKey(item) {
       if (/^\d{15,21}$/.test(id)) return 'douyin:' + id
     }
     if (/(^|\.)xiaohongshu\.com$/.test(url.hostname)) {
-      const id = url.pathname.match(/^\/(?:explore|discovery\/item|search_result|user\/profile\/[^/]+)\/([a-f0-9]{24})(?:\/|$)/i)?.[1]
+      const id = url.pathname.match(/^\/(?:explore|discovery\/item|search_result|note|user\/profile\/[^/]+)\/([a-f0-9]{24})(?:\/|$)/i)?.[1]
       if (id) return 'xiaohongshu:' + id.toLowerCase()
     }
   }
@@ -28,14 +28,41 @@ export function instagramCode(url) {
   return url.match(/^https?:\/\/(?:(?:www|m)\.)?instagram\.com\/(?:[\w.]+\/)?(?:reels?|p)\/([\w-]{5,24})(?:[/?#]|$)/i)?.[1]
 }
 
+function normalizeBilibiliVideoId(rawId) {
+  if (typeof rawId !== 'string' || !rawId) return ''
+  const [vid, pagePart] = rawId.trim().split(':')
+  const pageSuffix = pagePart && /^p([2-9]|\d{2,})$/i.test(pagePart) ? ':p' + pagePart.slice(1) : ''
+  if (/^bv[A-Za-z0-9]{10}$/i.test(vid)) return 'BV' + vid.slice(2) + pageSuffix
+  if (/^av\d+$/i.test(vid)) return 'av' + vid.slice(2) + pageSuffix
+  return ''
+}
+
+function normalizePlatformAlias(raw) {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (clean === 'xiaohongshu' || clean === 'xhs' || clean === 'red' || clean === '小红书') return 'xiaohongshu'
+  if (clean === 'douyin' || clean === 'dy' || clean === '抖音') return 'douyin'
+  if (clean === 'bilibili' || clean === 'bili' || clean === 'b站' || clean === '哔哩哔哩') return 'bilibili'
+  return clean
+}
+
 // 跨平台统一提取原帖唯一标识，消除分享参数与长短链差异造成的重复入库。
 export function canonicalPostKey(input) {
   const item = typeof input === 'string' ? { url: input } : input
   if (!item) return ''
   const fav = favoriteKey(item)
   if (fav) return fav
-  if (typeof item.sourcePostId === 'string' && /^(?:douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):[\w:-]+$/.test(item.sourcePostId)) {
-    return item.sourcePostId
+  if (typeof item.sourcePostId === 'string') {
+    const prefixed = item.sourcePostId.trim().match(/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):([\w:-]+)$/i)
+    if (prefixed) {
+      const plat = prefixed[1].toLowerCase()
+      const rest = prefixed[2]
+      if (plat === 'xiaohongshu' && /^[\da-f]{24}$/i.test(rest)) return 'xiaohongshu:' + rest.toLowerCase()
+      if (plat === 'bilibili') {
+        const normBili = normalizeBilibiliVideoId(rest)
+        return 'bilibili:' + (normBili || rest)
+      }
+      return plat + ':' + rest
+    }
   }
   for (const raw of [item.resolvedUrl, item.url]) {
     if (typeof raw !== 'string' || !raw) continue
@@ -45,10 +72,12 @@ export function canonicalPostKey(input) {
     try { url = new URL(raw) } catch { continue }
     const host = url.hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
     if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
-      const bvid = url.pathname.match(/\/video\/(BV[A-Za-z0-9]+)/i)?.[1]
-      if (bvid) {
+      const rawVid = url.pathname.match(/\/video\/(BV[A-Za-z0-9]{10}|av\d+)/i)?.[1]
+        || url.pathname.match(/\/video\/(BV[A-Za-z0-9]+)/i)?.[1]
+      if (rawVid) {
+        const normVid = normalizeBilibiliVideoId(rawVid) || rawVid
         const page = Number(url.searchParams.get('p')) || 1
-        return 'bilibili:' + bvid + (page > 1 ? ':p' + page : '')
+        return 'bilibili:' + normVid + (page > 1 ? ':p' + page : '')
       }
     }
     if (host === 'youtu.be') {
@@ -70,18 +99,33 @@ export function canonicalPostKey(input) {
       if (id) return 'tiktok:' + id
     }
   }
+  if (typeof item.sourcePostId === 'string' && item.sourcePostId.trim()) {
+    const rawId = item.sourcePostId.trim()
+    const plat = normalizePlatformAlias(item.platform)
+    if ((plat === 'xiaohongshu' || !plat) && /^[a-f0-9]{24}$/i.test(rawId)) {
+      return 'xiaohongshu:' + rawId.toLowerCase()
+    }
+    if ((plat === 'douyin' || !plat) && /^\d{15,21}$/.test(rawId)) {
+      return 'douyin:' + rawId
+    }
+    if (plat === 'bilibili' || /^BV[A-Za-z0-9]{10}(?::p\d+)?$/i.test(rawId)) {
+      const normBili = normalizeBilibiliVideoId(rawId)
+      if (normBili) return 'bilibili:' + normBili
+    }
+  }
   return ''
 }
 
 // 采用「平台账号编号 + 本人昵称清单」双保险排除黄白本人作品，并过滤空环境变量避免空字符串误拦普通链接。
 const authorSettings = globalThis.process?.env || {}
-const douyinIds = (authorSettings.WORKBENCH_DOUYIN_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
-const redUids = (authorSettings.WORKBENCH_RED_UID || '').split(',').map(s => s.trim()).filter(Boolean)
-const authorHandles = (authorSettings.WORKBENCH_AUTHOR_HANDLE || '')
-  .split(',')
-  .map(s => s.trim().toLowerCase().replace(/^[@＠]+\s*/, ''))
+const splitEnvList = value => (value || '').split(',').map(s => s.trim()).filter(Boolean)
+const douyinIds = splitEnvList(authorSettings.WORKBENCH_DOUYIN_IDS)
+const redUids = splitEnvList(authorSettings.WORKBENCH_RED_UID)
+const biliUids = [...splitEnvList(authorSettings.WORKBENCH_BILIBILI_UID), ...splitEnvList(authorSettings.WORKBENCH_BILI_UID)]
+const authorHandles = splitEnvList(authorSettings.WORKBENCH_AUTHOR_HANDLE)
+  .map(s => s.toLowerCase().replace(/^[@＠]+\s*/, ''))
   .filter(Boolean)
-const ownAuthorNames = new Set([
+const baseOwnAuthorNames = [
   '黄白',
   '黃白',
   '黄白aigc',
@@ -91,20 +135,31 @@ const ownAuthorNames = new Set([
   '黄白ai',
   '黃白ai',
   'huangbaiaigc',
-  ...authorHandles,
-])
+]
 
 export function isOwnAuthor(author, authorId, platform) {
+  const env = globalThis.process?.env || {}
+  const activeDouyinIds = env.WORKBENCH_DOUYIN_IDS ? [...new Set([...douyinIds, ...splitEnvList(env.WORKBENCH_DOUYIN_IDS)])] : douyinIds
+  const activeRedUids = env.WORKBENCH_RED_UID ? [...new Set([...redUids, ...splitEnvList(env.WORKBENCH_RED_UID)])] : redUids
+  const activeBiliUids = (env.WORKBENCH_BILIBILI_UID || env.WORKBENCH_BILI_UID)
+    ? [...new Set([...biliUids, ...splitEnvList(env.WORKBENCH_BILIBILI_UID), ...splitEnvList(env.WORKBENCH_BILI_UID)])]
+    : biliUids
+  const activeHandles = env.WORKBENCH_AUTHOR_HANDLE
+    ? [...new Set([...authorHandles, ...splitEnvList(env.WORKBENCH_AUTHOR_HANDLE).map(s => s.toLowerCase().replace(/^[@＠]+\s*/, '')).filter(Boolean)])]
+    : authorHandles
+  const normPlatform = normalizePlatformAlias(platform)
   const cleanId = authorId !== null && authorId !== undefined ? String(authorId).trim() : ''
   if (cleanId) {
-    if ((!platform || platform === 'douyin') && douyinIds.includes(cleanId)) return true
-    if ((!platform || platform === 'xiaohongshu') && redUids.includes(cleanId)) return true
-    if (authorHandles.includes(cleanId.toLowerCase())) return true
+    if ((!normPlatform || normPlatform === 'douyin') && activeDouyinIds.includes(cleanId)) return true
+    if ((!normPlatform || normPlatform === 'xiaohongshu') && activeRedUids.includes(cleanId)) return true
+    if ((!normPlatform || normPlatform === 'bilibili') && activeBiliUids.includes(cleanId)) return true
+    if (activeHandles.includes(cleanId.toLowerCase())) return true
   }
   const name = typeof author === 'string'
     ? author.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '').trim().replace(/^[@＠]+\s*/, '').toLowerCase()
     : ''
-  return Boolean(name && ownAuthorNames.has(name))
+  if (!name) return false
+  return baseOwnAuthorNames.includes(name) || activeHandles.includes(name)
 }
 
 const themes = [

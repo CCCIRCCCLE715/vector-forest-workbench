@@ -49,7 +49,8 @@ npm start
 团队可按需在部署时配置下列选项，仓库不包含团队私有材料。
 
 - `WORKBENCH_WRITING_STYLE_FILE` 指向服务端的内部写作规范。未配置时使用通用写作原则。
-- `WORKBENCH_DOUYIN_IDS`、`WORKBENCH_RED_UID` 和 `WORKBENCH_AUTHOR_HANDLE` 在服务端指定要排除的原作者。多条抖音 ID 以逗号分隔。
+- `WORKBENCH_DOUYIN_IDS`、`WORKBENCH_RED_UID`、`WORKBENCH_BILIBILI_UID` 和 `WORKBENCH_AUTHOR_HANDLE` 在服务端指定要排除的原作者。多条账号 ID 以逗号分隔。
+- `VF_AUTOMATION_API_KEY` 配置外部每周高赞抓取与任务状态上报接口的独立 API Key（支持 `Authorization: Bearer <key>` 或 `X-VF-Automation-Key`）。可选配 `VF_WEEKLY_MONITOR_ENABLED`（`1`/`0`）与 `VF_WEEKLY_MONITOR_MAX_DAYS`（默认 `8` 天）控制每周抓取超时漏跑告警。
 - `VITE_INVOICE_NAME` 和 `VITE_INVOICE_TAX_ID` 同时配置才显示复制发票抬头按钮。它们会进入前端构建产物，只能用于允许所有访问者查看的信息。
 
 团队已有账号使用各自的邮箱和密码登录。已有账号的密码与历史记录不会在重启或再次登录时重置。

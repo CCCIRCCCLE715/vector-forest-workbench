@@ -24,7 +24,8 @@ import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
-import { cleanupTopicMedia, importFavorites, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
+import { cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
+import { acknowledgeOpsErrors, hasAutomationHeader, readOpsAlertSummary, readOpsMonitor, reportJobRun, verifyAutomationKey } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
@@ -321,6 +322,8 @@ export async function api(request, response) {
       if (query.has('skills')) return json(response, 200, await readSkills())
       if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
+      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor())
+      if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) return json(response, 200, await readTopics())
       if (query.has('topicMedia')) {
@@ -359,7 +362,7 @@ export async function api(request, response) {
           if (video.hasComments === undefined) video.hasComments = (await readComments(data, stage.id, video.id)).items.length > 0
         }
       }
-      return json(response, 200, { ...workspaceView(data, actor), currentAccount: actor })
+      return json(response, 200, { ...workspaceView(data, actor), currentAccount: actor, opsAlert: await readOpsAlertSummary() })
     }
     if (request.method === 'PUT' && query.has('studioFile')) {
       actor = await currentAccount(request)
@@ -397,13 +400,26 @@ export async function api(request, response) {
       activityAction = 'ops.expense.add'
       return await success(await addExpense(await bodyJson(request, 15 * 1024 * 1024), actor))
     }
-    const body = await bodyJson(request, 256 * 1024)
+    const body = await bodyJson(request, hasAutomationHeader(request) ? 2 * 1024 * 1024 : 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {
       if (!equal(request.headers['x-workbench-import-key'],process.env.WORKBENCH_IMPORT_KEY)) fail('导入凭据无效',401)
       if (!body.data || !Array.isArray(body.data.projects) || !Array.isArray(body.data.stages) || !Array.isArray(body.data.members)) fail('导入数据格式无效')
       if ((await loadData()).exists) fail('工作台已有数据',409)
       await persist({ revision: 0, projects: body.data.projects, stages: body.data.stages, members: body.data.members })
       return json(response, 201, { projects:body.data.projects.length, stages:body.data.stages.length, members:body.data.members.length })
+    }
+    if (body?.action === 'topics.importWeeklyHot' || body?.action === 'ops.reportJobRun') {
+      actor = verifyAutomationKey(request)
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      activityAction = body.action
+      if (body.action === 'topics.importWeeklyHot') {
+        const result = await importWeeklyHot(payload)
+        activityTarget = `新增 ${result.added} 条 · 去重 ${result.duplicates} 条`
+        return await success(result)
+      }
+      const result = await reportJobRun(payload)
+      activityTarget = `${result.runId} (${result.status})`
+      return await success(result)
     }
     if (!body || typeof body.input !== 'object' || !body.input) fail('缺少需保存的数据')
     if (body.action === 'account.register' || body.action === 'account.signIn') {
@@ -515,7 +531,7 @@ export async function api(request, response) {
       let updatedTopics = null
       const hasMeetingNote = typeof body.input.meetingNote === 'string'
       const resolvedNote = hasMeetingNote ? string(body.input.meetingNote, 2000) : (topic.meetingNote || '')
-      const manualRec = (topic.recommendations || []).find(r => r && r.sourceType !== 'browser-favorite')?.text
+      const manualRec = (topic.recommendations || []).find(r => r && r.sourceType !== 'browser-favorite' && r.sourceType !== 'weekly-hot')?.text
         || topic.recommendations?.[0]?.text || ''
       const buildTopicSummary = () => [
         topic.title ? `定题来源：${topic.title}` : '',
@@ -752,6 +768,10 @@ export async function api(request, response) {
     if (body.action === 'ops.attendance.add') return await success(await addAttendance(body.input, actor))
     if (body.action === 'ops.attendance.status') return await success(await updateAttendanceStatus(body.input, actor))
     if (body.action === 'ops.attendance.delete') return await success(await deleteAttendance(body.input))
+    if (body.action === 'ops.acknowledgeErrors') {
+      activityTarget = body.input.all ? '全部未处理报错' : (typeof body.input.runId === 'string' ? body.input.runId : '')
+      return await success(await acknowledgeOpsErrors(body.input, actor))
+    }
     if (body.action === 'skills.save') {
       activityAction = body.input.id ? 'skills.update' : 'skills.save'
       activityTarget = body.input.name || body.input.githubUrl || body.input.id || ''

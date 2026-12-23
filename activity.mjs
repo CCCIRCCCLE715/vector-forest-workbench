@@ -16,7 +16,7 @@ const labels = {
   'studio.draft': '黄白写稿', 'studio.sync': '同步稿件到飞书',
   'workflow.work': '关联看板作品', 'workflow.copyDraft': '同步标题和文案候选',
   'workflow.step': '保存项目工作稿', 'workflow.cover': '保存项目封面', 'workflow.sync': '同步项目方案',
-  'topics.importFavorites': '同步收藏夹',
+  'topics.importFavorites': '同步收藏夹', 'topics.importWeeklyHot': '同步每周高赞',
   'topics.add': '收集选题', 'topics.update': '更新选题', 'topics.favorite': '收藏选题',
   'topics.comment': '评论选题', 'topics.delete': '删除选题', 'topics.enrich': '解析参考视频',
   'video.begin': '开始上传视频', 'video.upload': '上传视频文件', 'video.commit': '保存视频版本', 'video.delete': '删除视频版本',
@@ -30,9 +30,10 @@ const labels = {
   'agent.test': '测试 Agent 连接', 'agent.tool': 'Agent 调用中台工具',
   'ops.expense.add': '提交报销', 'ops.expense.status': '更新报销状态', 'ops.expense.delete': '删除报销',
   'ops.attendance.add': '提交加班休假', 'ops.attendance.status': '更新加班休假状态', 'ops.attendance.delete': '删除加班休假',
+  'ops.reportJobRun': '上报抓取任务状态', 'ops.acknowledgeErrors': '处理运维报错',
   'skills.package': '上传 Skill 文件', 'skills.save': '上传 Skill', 'skills.update': '更新 Skill', 'skills.delete': '删除 Skill',
 }
-const pageNames = { studio: '项目协作', deals: '商务排期', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班' }
+const pageNames = { studio: '项目协作', deals: '商务排期', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班', monitor: '运维监控' }
 
 export function recordActivity(actor, action, target = '') {
   const pageLabel = pageNames[target.split('/')[0]]
