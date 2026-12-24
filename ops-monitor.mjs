@@ -3,11 +3,13 @@ import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
-const emptyMonitor = () => ({ revision: 0, runs: [], overdueAck: null })
+const emptyMonitor = () => ({ revision: 0, runs: [], overdueAck: null, worker: null, workerOfflineAck: null, queue: { paused: false, tasks: [] } })
 const MAX_STORED_RUNS = 200
+const MAX_STORED_QUEUE_TASKS = 80
 const DEFAULT_Returned_RUNS = 60
 const DEFAULT_OVERDUE_DAYS = 8
 const OVERDUE_RUN_ID = 'overdue:weekly_hot_topics'
+export const WORKER_OFFLINE_RUN_ID = 'worker_offline:macmini'
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
 
@@ -18,6 +20,9 @@ export function defaultWeeklyHotConfig() {
     frequency: 'weekly',
     weekdays: [3],
     runTime: '09:00',
+    scheduleJitterMinutes: 30,
+    heartbeatIntervalMinutes: 60,
+    heartbeatJitterMinutes: 10,
     platforms: ['xiaohongshu', 'douyin', 'bilibili'],
     keywords: ['AI短片', 'Seedance', 'ComfyUI工作流', 'AIGC教程', 'Vibe Coding', 'AI分镜'],
     thresholds: {
@@ -124,6 +129,23 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   }
   const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : '09:00'
 
+  const resolveTopInt = (field, min, max, fallback, label) => {
+    const rawVal = input[field] !== undefined ? input[field] : (merged[field] ?? fallback)
+    if (strict && input[field] !== undefined) return parseBoundedInt(rawVal, min, max, label)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fallback
+  }
+
+  const scheduleJitterMinutes = resolveTopInt('scheduleJitterMinutes', 0, 240, 30, '定时随机浮动分钟数')
+  const heartbeatIntervalMinutes = resolveTopInt('heartbeatIntervalMinutes', 5, 360, 60, '心跳间隔分钟数')
+  const heartbeatJitterMinutes = resolveTopInt(
+    'heartbeatJitterMinutes',
+    0,
+    Math.min(120, Math.floor(heartbeatIntervalMinutes / 2)),
+    Math.min(10, Math.floor(heartbeatIntervalMinutes / 2)),
+    '心跳浮动分钟数',
+  )
+
   const rawPlats = Array.isArray(input.platforms) ? input.platforms : merged.platforms
   const allowedOrder = ['xiaohongshu', 'douyin', 'bilibili']
   const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
@@ -177,6 +199,9 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     frequency,
     weekdays: finalWeekdays,
     runTime,
+    scheduleJitterMinutes,
+    heartbeatIntervalMinutes,
+    heartbeatJitterMinutes,
     platforms,
     keywords,
     thresholds: {
@@ -400,7 +425,7 @@ function normalizePlatformResults(rawList, topLevel = {}) {
 function buildRunRecord(input = {}, extraStats = {}) {
   const nowIso = new Date().toISOString()
   const runId = cleanIdentifier(input.runId, 120, '') || ('run-' + randomUUID())
-  if (runId === OVERDUE_RUN_ID) fail('该 runId 为系统保留标识')
+  if (runId === OVERDUE_RUN_ID || runId === WORKER_OFFLINE_RUN_ID) fail('该 runId 为系统保留标识')
   const jobName = cleanIdentifier(input.jobName, 80, 'weekly_hot_topics')
   const triggerSource = input.triggerSource === 'manual' ? 'manual' : 'schedule'
   const startedAt = safeIsoTime(input.startedAt, nowIso)
@@ -716,11 +741,495 @@ function buildJobsSummary(runs = [], overdueAlert) {
   return [...byJob.values()]
 }
 
+function computeWorkerOfflineThresholdMinutes(config = null) {
+  const interval = Number(config?.heartbeatIntervalMinutes) || 60
+  const jitter = Number.isFinite(Number(config?.heartbeatJitterMinutes)) ? Number(config.heartbeatJitterMinutes) : 10
+  return Math.max(interval * 2 + jitter * 2, interval + 30)
+}
+
+function ensureQueueStruct(data) {
+  if (!data.queue || typeof data.queue !== 'object') {
+    data.queue = { paused: false, tasks: [] }
+  }
+  if (!Array.isArray(data.queue.tasks)) data.queue.tasks = []
+  data.queue.paused = Boolean(data.queue.paused)
+  return data.queue
+}
+
+function orderedQueuedCandidates(tasks = []) {
+  return tasks
+    .filter(t => t && t.status === 'queued')
+    .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0) || (a.createdAt || '').localeCompare(b.createdAt || ''))
+}
+
+function formatQueueView(rawQueue) {
+  const paused = Boolean(rawQueue?.paused)
+  const rawTasks = Array.isArray(rawQueue?.tasks) ? rawQueue.tasks : []
+  const runningTasks = rawTasks.filter(t => t && t.status === 'running')
+  const queuedTasks = orderedQueuedCandidates(rawTasks).map((task, idx) => ({
+    ...task,
+    queuePosition: idx + 1,
+  }))
+  const finishedTasks = rawTasks
+    .filter(t => t && t.status !== 'running' && t.status !== 'queued')
+    .sort((a, b) => (b.finishedAt || b.updatedAt || b.createdAt || '').localeCompare(a.finishedAt || a.updatedAt || a.createdAt || ''))
+
+  return {
+    paused,
+    runningCount: runningTasks.length,
+    queuedCount: queuedTasks.length,
+    finishedCount: finishedTasks.length,
+    activeTask: runningTasks[0] || null,
+    tasks: [...runningTasks, ...queuedTasks, ...finishedTasks].slice(0, MAX_STORED_QUEUE_TASKS),
+  }
+}
+
+function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
+  const thresholdMinutes = computeWorkerOfflineThresholdMinutes(config)
+  const intervalMinutes = Number(config?.heartbeatIntervalMinutes) || 60
+  const jitterMinutes = Number.isFinite(Number(config?.heartbeatJitterMinutes)) ? Number(config.heartbeatJitterMinutes) : 10
+  const rawWorker = data?.worker
+  const queueView = formatQueueView(data?.queue)
+
+  if (!rawWorker || !rawWorker.lastHeartbeatAt) {
+    return {
+      worker: {
+        workerId: 'macmini',
+        name: 'Mac mini 抓取节点',
+        host: '',
+        status: 'never_connected',
+        lamp: 'idle',
+        healthy: true,
+        lastHeartbeatAt: null,
+        nextExpectedHeartbeatAt: null,
+        nextScheduledRunAt: null,
+        minutesSinceHeartbeat: null,
+        heartbeatIntervalMinutes: intervalMinutes,
+        heartbeatJitterMinutes: jitterMinutes,
+        offlineThresholdMinutes: thresholdMinutes,
+        currentTaskId: null,
+        currentStep: '',
+      },
+      offlineAlert: {
+        runId: WORKER_OFFLINE_RUN_ID,
+        active: false,
+        unresolved: false,
+        thresholdMinutes,
+      },
+      queue: queueView,
+    }
+  }
+
+  const hbMs = Date.parse(rawWorker.lastHeartbeatAt)
+  const elapsedMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : 0
+  const minutesSince = Math.floor(elapsedMs / 60000)
+  const isOffline = Number.isFinite(hbMs) && elapsedMs > thresholdMinutes * 60000
+
+  let offlineAlert = {
+    runId: WORKER_OFFLINE_RUN_ID,
+    active: false,
+    unresolved: false,
+    thresholdMinutes,
+    lastHeartbeatAt: rawWorker.lastHeartbeatAt,
+  }
+
+  if (isOffline) {
+    const ack = data?.workerOfflineAck
+    const isAcked = Boolean(ack && ack.lastHeartbeatAt === rawWorker.lastHeartbeatAt)
+    const hoursText = minutesSince >= 60
+      ? `${Math.floor(minutesSince / 60)} 小时 ${minutesSince % 60} 分钟`
+      : `${minutesSince} 分钟`
+    offlineAlert = {
+      runId: WORKER_OFFLINE_RUN_ID,
+      active: true,
+      unresolved: !isAcked,
+      thresholdMinutes,
+      minutesSinceHeartbeat: minutesSince,
+      lastHeartbeatAt: rawWorker.lastHeartbeatAt,
+      message: `${rawWorker.name || 'Mac mini'} 已掉线（距上次心跳 ${hoursText}，超过 ${Math.round(thresholdMinutes / 60 * 10) / 10} 小时阈值）`,
+      acknowledgedAt: isAcked ? ack.acknowledgedAt : null,
+      acknowledgedBy: isAcked ? ack.acknowledgedBy : null,
+    }
+  }
+
+  const activeTask = queueView.activeTask
+  const isBusy = !isOffline && (Boolean(activeTask) || rawWorker.state === 'busy')
+  const status = isOffline ? 'offline' : (isBusy ? 'online_busy' : 'online_idle')
+  const lamp = isOffline ? 'red' : (isBusy ? 'blue' : 'green')
+
+  return {
+    worker: {
+      workerId: rawWorker.workerId || 'macmini',
+      name: rawWorker.name || 'Mac mini 抓取节点',
+      host: rawWorker.host || '',
+      status,
+      lamp,
+      healthy: !isOffline,
+      lastHeartbeatAt: rawWorker.lastHeartbeatAt,
+      nextExpectedHeartbeatAt: rawWorker.nextExpectedHeartbeatAt || null,
+      nextScheduledRunAt: rawWorker.nextScheduledRunAt || null,
+      minutesSinceHeartbeat: minutesSince,
+      heartbeatIntervalMinutes: intervalMinutes,
+      heartbeatJitterMinutes: jitterMinutes,
+      offlineThresholdMinutes: thresholdMinutes,
+      currentTaskId: activeTask?.id || rawWorker.currentTaskId || null,
+      currentStep: activeTask?.progress || rawWorker.currentStep || '',
+    },
+    offlineAlert,
+    queue: queueView,
+  }
+}
+
+function claimFirstQueuedTask(queue, worker, nowIso) {
+  if (queue.paused) return null
+  const alreadyRunning = queue.tasks.find(t => t && t.status === 'running')
+  if (alreadyRunning) return null
+  const candidates = orderedQueuedCandidates(queue.tasks)
+  const next = candidates[0]
+  if (!next) return null
+  next.status = 'running'
+  next.startedAt = nowIso
+  next.updatedAt = nowIso
+  next.progress = 'Mac mini 已领单，正在启动执行…'
+  next.progressPercent = 5
+  if (worker) {
+    worker.state = 'busy'
+    worker.currentTaskId = next.id
+    worker.currentStep = next.progress
+  }
+  return { ...next }
+}
+
+function trimQueueTasks(queue) {
+  const active = queue.tasks.filter(t => t && (t.status === 'running' || t.status === 'queued'))
+  const done = queue.tasks
+    .filter(t => t && t.status !== 'running' && t.status !== 'queued')
+    .sort((a, b) => (b.finishedAt || b.updatedAt || b.createdAt || '').localeCompare(a.finishedAt || a.updatedAt || a.createdAt || ''))
+  const maxDone = Math.max(10, MAX_STORED_QUEUE_TASKS - active.length)
+  queue.tasks = [...active, ...done.slice(0, maxDone)]
+}
+
+export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
+  const nowIso = new Date(nowMs).toISOString()
+  const config = await readWeeklyHotConfig()
+
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    data.runs = Array.isArray(data.runs) ? data.runs : []
+    const queue = ensureQueueStruct(data)
+
+    const workerId = cleanIdentifier(input.workerId, 60, 'macmini')
+    const name = sanitizeOpsText(input.workerName || input.name || data.worker?.name || 'Mac mini 抓取节点', 60) || 'Mac mini 抓取节点'
+    const host = sanitizeOpsText(input.host || data.worker?.host || '', 80)
+    const rawState = input.state === 'busy' ? 'busy' : 'idle'
+    const reportedTaskId = cleanIdentifier(input.currentTaskId, 80, '')
+    const reportedStep = sanitizeOpsText(input.progress || input.currentStep || '', 200)
+
+    const defaultNextSec = (config.heartbeatIntervalMinutes || 60) * 60
+    const nextSecRaw = Number(input.nextHeartbeatInSeconds)
+    const nextSec = Number.isFinite(nextSecRaw) && nextSecRaw >= 30 && nextSecRaw <= 86400 ? Math.floor(nextSecRaw) : defaultNextSec
+    const nextExpectedHeartbeatAt = new Date(nowMs + nextSec * 1000).toISOString()
+    const nextScheduledRunAt = input.nextScheduledRunAt ? safeIsoTime(input.nextScheduledRunAt, '') || null : (data.worker?.nextScheduledRunAt || null)
+
+    data.worker = {
+      workerId,
+      name,
+      host,
+      state: rawState,
+      lastHeartbeatAt: nowIso,
+      nextExpectedHeartbeatAt,
+      nextScheduledRunAt,
+      currentTaskId: reportedTaskId || null,
+      currentStep: reportedStep,
+    }
+    // 收到新心跳后自动清除旧的掉线确认状态
+    data.workerOfflineAck = null
+
+    // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（例如进程重启）
+    const runningTask = queue.tasks.find(t => t && t.status === 'running')
+    if (runningTask) {
+      if (reportedTaskId === runningTask.id) {
+        if (reportedStep) runningTask.progress = reportedStep
+        if (Number.isFinite(Number(input.progressPercent))) {
+          runningTask.progressPercent = Math.max(0, Math.min(100, Math.floor(Number(input.progressPercent))))
+        }
+        runningTask.updatedAt = nowIso
+        data.worker.state = 'busy'
+        data.worker.currentTaskId = runningTask.id
+      } else if (rawState === 'idle' && !reportedTaskId) {
+        runningTask.status = 'failed'
+        runningTask.finishedAt = nowIso
+        runningTask.updatedAt = nowIso
+        runningTask.error = 'Mac mini 重启或连接恢复时该任务已中断，可点击重试'
+        runningTask.progress = runningTask.error
+      }
+    }
+
+    let claimedTask = null
+    if (input.claimNext !== false && rawState === 'idle') {
+      claimedTask = claimFirstQueuedTask(queue, data.worker, nowIso)
+    }
+
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+
+    const view = evaluateWorkerStatus(data, nowMs, config)
+    return {
+      ok: true,
+      serverTime: nowIso,
+      queuePaused: queue.paused,
+      config,
+      claimedTask,
+      worker: view.worker,
+    }
+  })
+}
+
+export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
+  if (!input || typeof input !== 'object') fail('请提供有效的任务进度数据')
+  const taskId = cleanIdentifier(input.taskId || input.id, 80, '')
+  if (!taskId) fail('缺少 taskId')
+  const nowIso = new Date(nowMs).toISOString()
+  const config = await readWeeklyHotConfig()
+
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    data.runs = Array.isArray(data.runs) ? data.runs : []
+    const queue = ensureQueueStruct(data)
+    const task = queue.tasks.find(t => t && t.id === taskId)
+    if (!task) fail('找不到对应的队列任务', 404)
+
+    // 任何任务进度上报同时刷新节点活跃心跳时间
+    if (data.worker) {
+      data.worker.lastHeartbeatAt = nowIso
+      data.workerOfflineAck = null
+    }
+
+    const rawStatus = typeof input.status === 'string' ? input.status.trim().toLowerCase() : task.status
+    if (!['running', 'succeeded', 'failed'].includes(rawStatus)) {
+      fail('任务状态无效')
+    }
+
+    const progress = sanitizeOpsText(input.progress || '', 220)
+    const resultSummary = sanitizeOpsText(input.resultSummary || '', 260)
+    const errorText = sanitizeOpsText(input.error || '', 300)
+    const linkedRunId = cleanIdentifier(input.linkedRunId || input.runId, 120, '')
+
+    task.status = rawStatus
+    task.updatedAt = nowIso
+    if (!task.startedAt) task.startedAt = nowIso
+    if (progress) task.progress = progress
+    if (Number.isFinite(Number(input.progressPercent))) {
+      task.progressPercent = Math.max(0, Math.min(100, Math.floor(Number(input.progressPercent))))
+    }
+    if (linkedRunId) task.linkedRunId = linkedRunId
+    if (resultSummary) task.resultSummary = resultSummary
+
+    let nextTask = null
+    if (rawStatus === 'running') {
+      if (data.worker) {
+        data.worker.state = 'busy'
+        data.worker.currentTaskId = task.id
+        data.worker.currentStep = task.progress || '正在执行任务…'
+      }
+    } else {
+      task.finishedAt = nowIso
+      if (rawStatus === 'succeeded') {
+        task.progressPercent = 100
+        task.error = ''
+        if (!progress && resultSummary) task.progress = resultSummary
+        else if (!progress) task.progress = '执行完成'
+      } else if (rawStatus === 'failed') {
+        task.error = errorText || '任务执行失败'
+        if (!progress) task.progress = task.error
+        if (!linkedRunId && input.reportRunError !== false) {
+          const errRun = buildRunRecord({
+            runId: `qfail-${task.id}-${Date.now()}`,
+            triggerSource: task.triggerSource || 'manual',
+            startedAt: task.startedAt,
+            finishedAt: nowIso,
+            platforms: task.platforms || [],
+            status: input.errorKind === 'blocked' ? 'blocked' : 'failed',
+            error: `${task.title}：${task.error}`,
+          })
+          data.runs.unshift(errRun)
+          if (data.runs.length > MAX_STORED_RUNS) data.runs.length = MAX_STORED_RUNS
+        }
+      }
+      if (data.worker && data.worker.currentTaskId === task.id) {
+        data.worker.currentTaskId = null
+        data.worker.state = 'idle'
+        data.worker.currentStep = ''
+      }
+      // 串行续领：当前任务跑完后如队列还有等待任务，直接接着领下一条，全部跑完再进入 1 小时休眠
+      if (input.claimNext === true) {
+        nextTask = claimFirstQueuedTask(queue, data.worker, nowIso)
+      }
+    }
+
+    trimQueueTasks(queue)
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+
+    return {
+      ok: true,
+      task,
+      nextTask,
+      queuePaused: queue.paused,
+    }
+  })
+}
+
+export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  const config = await readWeeklyHotConfig()
+  const nowIso = new Date(nowMs).toISOString()
+
+  const kind = cleanIdentifier(input.kind, 40, 'weekly_hot')
+  const allowedOrder = ['xiaohongshu', 'douyin', 'bilibili']
+  const rawPlats = Array.isArray(input.platforms) && input.platforms.length > 0 ? input.platforms : config.platforms
+  const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
+  const platforms = allowedOrder.filter(p => platSet.has(p))
+  if (kind === 'weekly_hot' && platforms.length === 0) {
+    fail('请至少选择一个要抓取的平台')
+  }
+
+  const keywords = input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim())
+    ? parseKeywordsList(input.keywords)
+    : config.keywords
+  if (kind === 'weekly_hot' && keywords.length === 0) {
+    fail('请至少配置一个搜索关键词')
+  }
+
+  const platText = platforms.map(platformDisplayName).join(' / ')
+  const defaultTitle = kind === 'weekly_hot'
+    ? `高赞抓取（${platText} · ${keywords.length} 个词）`
+    : 'Mac mini 调度任务'
+  const title = sanitizeOpsText(input.title || '', 120) || defaultTitle
+
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const queue = ensureQueueStruct(data)
+
+    const maxPriority = queue.tasks
+      .filter(t => t && t.status === 'queued')
+      .reduce((max, t) => Math.max(max, Number(t.priority) || 0), 0)
+    const priority = input.prioritize ? maxPriority + 1 : 0
+
+    const task = {
+      id: 'qtask-' + randomUUID().slice(0, 8),
+      kind,
+      title,
+      triggerSource: input.triggerSource === 'schedule' ? 'schedule' : 'manual',
+      platforms,
+      keywords,
+      thresholds: config.thresholds,
+      priority,
+      status: 'queued',
+      progress: queue.paused ? '已入队（当前队列已暂停接单）' : '排队等待 Mac mini 领单',
+      progressPercent: 0,
+      linkedRunId: '',
+      resultSummary: '',
+      error: '',
+      createdAt: nowIso,
+      startedAt: null,
+      finishedAt: null,
+      updatedAt: nowIso,
+      createdBy: { id: actor.id, name: actor.name },
+    }
+
+    queue.tasks.push(task)
+    trimQueueTasks(queue)
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+
+    const monitor = formatMonitorView(data, { nowMs, config })
+    const queuedView = monitor.queue.tasks.find(t => t.id === task.id) || task
+    return {
+      ok: true,
+      task: queuedView,
+      monitor,
+    }
+  })
+}
+
+export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  const op = typeof input.operation === 'string' ? input.operation.trim() : ''
+  if (!['pause', 'resume', 'prioritize', 'cancel', 'retry', 'clearFinished'].includes(op)) {
+    fail('不支持的队列管理操作')
+  }
+  const taskId = cleanIdentifier(input.taskId || input.id, 80, '')
+  const nowIso = new Date(nowMs).toISOString()
+  const config = await readWeeklyHotConfig()
+
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const queue = ensureQueueStruct(data)
+
+    if (op === 'pause') {
+      queue.paused = true
+    } else if (op === 'resume') {
+      queue.paused = false
+    } else if (op === 'clearFinished') {
+      queue.tasks = queue.tasks.filter(t => t && (t.status === 'running' || t.status === 'queued'))
+    } else {
+      if (!taskId) fail('请指定要操作的队列任务')
+      const task = queue.tasks.find(t => t && t.id === taskId)
+      if (!task) fail('找不到该队列任务', 404)
+
+      if (op === 'prioritize') {
+        if (task.status !== 'queued') fail('只能对排队等待中的任务执行插队')
+        const maxPriority = queue.tasks
+          .filter(t => t && t.status === 'queued')
+          .reduce((max, t) => Math.max(max, Number(t.priority) || 0), 0)
+        task.priority = maxPriority + 1
+        task.updatedAt = nowIso
+      } else if (op === 'cancel') {
+        if (task.status !== 'queued' && task.status !== 'running') {
+          fail('该任务已结束，无需取消')
+        }
+        task.status = 'canceled'
+        task.finishedAt = nowIso
+        task.updatedAt = nowIso
+        task.progress = `已由 ${actor.name} 取消`
+        if (data.worker && data.worker.currentTaskId === task.id) {
+          data.worker.currentTaskId = null
+          data.worker.state = 'idle'
+          data.worker.currentStep = ''
+        }
+      } else if (op === 'retry') {
+        if (!['failed', 'canceled'].includes(task.status)) {
+          fail('只能重试失败或已取消的任务')
+        }
+        task.status = 'queued'
+        task.startedAt = null
+        task.finishedAt = null
+        task.updatedAt = nowIso
+        task.error = ''
+        task.resultSummary = ''
+        task.linkedRunId = ''
+        task.progressPercent = 0
+        task.progress = `已由 ${actor.name} 重新加入排队`
+      }
+    }
+
+    trimQueueTasks(queue)
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+    return formatMonitorView(data, { nowMs, config })
+  })
+}
+
 function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null } = {}) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
+  const workerState = evaluateWorkerStatus(data, nowMs, config)
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
-  const unresolvedErrorCount = unresolvedRunErrors + (overdueAlert.unresolved ? 1 : 0)
+  const unresolvedErrorCount =
+    unresolvedRunErrors +
+    (overdueAlert.unresolved ? 1 : 0) +
+    (workerState.offlineAlert.unresolved ? 1 : 0)
   const latestRun = runs[0] || null
   const latestSuccess = runs.find(r => !r.hasError && r.status === 'ok') || null
 
@@ -731,6 +1240,9 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     lastRunAt: latestRun ? (latestRun.finishedAt || latestRun.startedAt || null) : null,
     lastSuccessAt: latestSuccess ? (latestSuccess.finishedAt || latestSuccess.startedAt || null) : null,
     overdueAlert,
+    workerOfflineAlert: workerState.offlineAlert,
+    worker: workerState.worker,
+    queue: workerState.queue,
     ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs),
     jobs: buildJobsSummary(runs, overdueAlert),
@@ -753,8 +1265,12 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
   ])
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
+  const workerState = evaluateWorkerStatus(data, nowMs, config)
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
-  const unresolvedErrorCount = unresolvedRunErrors + (overdueAlert.unresolved ? 1 : 0)
+  const unresolvedErrorCount =
+    unresolvedRunErrors +
+    (overdueAlert.unresolved ? 1 : 0) +
+    (workerState.offlineAlert.unresolved ? 1 : 0)
   return {
     unresolvedErrorCount,
     hasUnresolvedError: unresolvedErrorCount > 0,
@@ -779,6 +1295,7 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
     data.runs = Array.isArray(data.runs) ? data.runs : []
     const overdue = evaluateOverdueAlert(data, nowMs, config)
+    const workerState = evaluateWorkerStatus(data, nowMs, config)
     let changed = 0
 
     for (const run of data.runs) {
@@ -794,6 +1311,15 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       if (overdue.unresolved) changed++
       data.overdueAck = {
         referenceIso: overdue.lastReferenceAt,
+        acknowledgedAt: nowIso,
+        acknowledgedBy: operator,
+      }
+    }
+
+    if (workerState.offlineAlert.active && (ackAll || targetIds.has(WORKER_OFFLINE_RUN_ID))) {
+      if (workerState.offlineAlert.unresolved) changed++
+      data.workerOfflineAck = {
+        lastHeartbeatAt: workerState.offlineAlert.lastHeartbeatAt,
         acknowledgedAt: nowIso,
         acknowledgedBy: operator,
       }

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
-  CalendarClock, Check, ChevronDown, Flame, Heart, Plus, RotateCcw, SlidersHorizontal, Sparkles, X,
+  CalendarClock, Check, ChevronDown, Flame, Heart, Play, Plus, RotateCcw, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -11,6 +11,9 @@ export const DEFAULT_WEEKLY_HOT_CONFIG = {
   frequency: 'weekly',
   weekdays: [3],
   runTime: '09:00',
+  scheduleJitterMinutes: 30,
+  heartbeatIntervalMinutes: 60,
+  heartbeatJitterMinutes: 10,
   platforms: ['xiaohongshu', 'douyin', 'bilibili'],
   keywords: ['AI短片', 'Seedance', 'ComfyUI工作流', 'AIGC教程', 'Vibe Coding', 'AI分镜'],
   thresholds: {
@@ -52,6 +55,7 @@ const PLATFORM_OPTIONS = [
 ]
 
 const WINDOW_PRESETS = [7, 14, 30, 90]
+const JITTER_PRESETS = [0, 15, 30, 60]
 
 function mergeWithDefaults(raw) {
   const base = DEFAULT_WEEKLY_HOT_CONFIG
@@ -66,6 +70,9 @@ function mergeWithDefaults(raw) {
       ? [...new Set(raw.weekdays.map(Number).filter(n => n >= 1 && n <= 7))].sort((a, b) => a - b)
       : base.weekdays,
     runTime: typeof raw.runTime === 'string' && /^\d{2}:\d{2}$/.test(raw.runTime) ? raw.runTime : base.runTime,
+    scheduleJitterMinutes: Number.isFinite(Number(raw.scheduleJitterMinutes)) ? Number(raw.scheduleJitterMinutes) : base.scheduleJitterMinutes,
+    heartbeatIntervalMinutes: Number.isFinite(Number(raw.heartbeatIntervalMinutes)) ? Number(raw.heartbeatIntervalMinutes) : base.heartbeatIntervalMinutes,
+    heartbeatJitterMinutes: Number.isFinite(Number(raw.heartbeatJitterMinutes)) ? Number(raw.heartbeatJitterMinutes) : base.heartbeatJitterMinutes,
     platforms: Array.isArray(raw.platforms) ? raw.platforms : base.platforms,
     keywords: Array.isArray(raw.keywords) ? raw.keywords : base.keywords,
     thresholds: {
@@ -88,15 +95,17 @@ export function formatWeeklyHotSchedule(cfg) {
   const normalized = mergeWithDefaults(cfg)
   if (!normalized.enabled) return '已暂停自动抓取'
   const time = normalized.runTime || '09:00'
-  if (normalized.frequency === 'daily') return `每天 ${time}`
-  if (normalized.frequency === 'every_3_days') return `每 3 天 ${time}`
+  const jitter = Number(normalized.scheduleJitterMinutes) || 0
+  const jitterSuffix = jitter > 0 ? ` (±${jitter}分浮动)` : ''
+  if (normalized.frequency === 'daily') return `每天 ${time}${jitterSuffix}`
+  if (normalized.frequency === 'every_3_days') return `每 3 天 ${time}${jitterSuffix}`
   const dayNames = (normalized.weekdays || [3])
     .map(d => WEEKDAY_OPTIONS.find(w => w.value === d)?.short)
     .filter(Boolean)
   if (normalized.frequency === 'weekly') {
-    return `每${dayNames[0] || '周三'} ${time}`
+    return `每${dayNames[0] || '周三'} ${time}${jitterSuffix}`
   }
-  return `每${dayNames.join('、') || '周三'} ${time}`
+  return `每${dayNames.join('、') || '周三'} ${time}${jitterSuffix}`
 }
 
 function formatCompactCount(num) {
@@ -132,6 +141,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
   const [draft, setDraft] = useState(savedConfig)
   const [keywordInput, setKeywordInput] = useState('')
   const [saving, setSaving] = useState(false)
+  const [enqueueing, setEnqueueing] = useState(false)
+  const [queueFeedback, setQueueFeedback] = useState('')
   const [error, setError] = useState('')
   const [savedNotice, setSavedNotice] = useState('')
 
@@ -191,6 +202,12 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
         : PLATFORM_OPTIONS.map(p => p.key).filter(k => k === key || cur.platforms.includes(k))
       return { ...cur, platforms: next }
     })
+  }
+
+  function updateTopInt(field, rawVal, min, max) {
+    setSavedNotice('')
+    const clean = rawVal === '' ? '' : Math.max(min, Math.min(max, Math.floor(Number(rawVal) || 0)))
+    setDraft(cur => ({ ...cur, [field]: clean }))
   }
 
   function updateMinLikes(key, rawVal) {
@@ -253,11 +270,35 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
     setSavedNotice('')
   }
 
+  async function quickEnqueue() {
+    if (enqueueing) return
+    setEnqueueing(true)
+    setError('')
+    try {
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ops.enqueueTask', input: { kind: 'weekly_hot' } }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await refreshAuth?.()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || '加入队列失败')
+      const pos = json.task?.queuePosition || 1
+      setQueueFeedback(`已加入 Mac mini 队列（第 #${pos} 位）`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setEnqueueing(false)
+    }
+  }
+
   async function saveConfig(event) {
     event.preventDefault()
     if (saving) return
 
-    // 若输入框里还有没按回车的词，保存时一并收进去
     let mergedKeywords = draft.keywords
     if (keywordInput.trim()) {
       const extra = parseInputKeywords(keywordInput)
@@ -284,11 +325,16 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
     setError('')
     setSavedNotice('')
     try {
+      const hbInterval = Math.max(5, Math.min(360, Number(draft.heartbeatIntervalMinutes) || 60))
+      const hbJitter = Math.max(0, Math.min(Math.floor(hbInterval / 2), Number(draft.heartbeatJitterMinutes ?? 10)))
       const payload = {
         enabled: draft.enabled,
         frequency: draft.frequency,
         weekdays: draft.weekdays,
         runTime: draft.runTime || '09:00',
+        scheduleJitterMinutes: Math.max(0, Math.min(240, Number(draft.scheduleJitterMinutes ?? 30))),
+        heartbeatIntervalMinutes: hbInterval,
+        heartbeatJitterMinutes: hbJitter,
         platforms: draft.platforms,
         keywords: mergedKeywords,
         thresholds: {
@@ -318,7 +364,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       setDraft(next)
       setKeywordInput('')
       onSaved?.(next)
-      setSavedNotice('抓取规则已保存，抓取端下次执行时自动生效')
+      setSavedNotice('抓取规则已保存，Mac mini 下次心跳领单时自动更新')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -355,7 +401,12 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
               <small>（{savedConfig.keywords.slice(0, 3).join('、')}{savedConfig.keywords.length > 3 ? '…' : ''}）</small>
             )}
           </span>
-          {savedNotice && !open && (
+          {queueFeedback && (
+            <a href="#monitor" className="weekly-hot-saved-inline">
+              <Check size={13}/>{queueFeedback} · 查看队列 →
+            </a>
+          )}
+          {savedNotice && !open && !queueFeedback && (
             <span className="weekly-hot-saved-inline" role="status">
               <Check size={13}/>已保存
             </span>
@@ -363,6 +414,13 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
         </div>
 
         <div className="weekly-hot-config-bar-actions">
+          <Button type="button" size="sm" variant="ghost"
+            disabled={enqueueing || savedConfig.platforms.length === 0 || savedConfig.keywords.length === 0}
+            title="向 Mac mini 任务队列派发一次高赞抓取任务（按序排队不撞车）"
+            onClick={quickEnqueue}>
+            <Play size={13}/>
+            <span>{enqueueing ? '入队中…' : '派发到队列'}</span>
+          </Button>
           <Button type="button" size="sm" variant={open ? 'ghost' : 'outline'}
             aria-expanded={open}
             onClick={() => {
@@ -383,8 +441,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
             <div className="weekly-hot-section">
               <div className="weekly-hot-section-head">
                 <div>
-                  <h3>抓取频率与时间</h3>
-                  <p>自动抓取命中的内容将去重后归入「参考视频库」，并标记为「每周高赞」。</p>
+                  <h3>抓取频率、随机浮动与心跳</h3>
+                  <p>定时触发与心跳均带随机时间浮动，避免整点机械请求触发平台风控。</p>
                 </div>
                 <label className="weekly-hot-enable-toggle">
                   <input type="checkbox" checked={draft.enabled}
@@ -421,9 +479,50 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                   </div>
                 )}
                 <label className="weekly-hot-time-field">
-                  <span>执行时间</span>
+                  <span>基准时间</span>
                   <input type="time" aria-label="执行时间" value={draft.runTime}
                     onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, runTime: e.target.value || '09:00' })) }}/>
+                </label>
+              </div>
+
+              <div className="weekly-hot-field">
+                <span>定时随机浮动范围（在基准时间前后随机偏移触发）</span>
+                <div className="weekly-hot-window-row">
+                  {JITTER_PRESETS.map(mins => (
+                    <button key={mins} type="button"
+                      className={'weekly-hot-preset-btn' + (Number(draft.scheduleJitterMinutes) === mins ? ' is-active' : '')}
+                      onClick={() => updateTopInt('scheduleJitterMinutes', mins, 0, 240)}>
+                      {mins === 0 ? '不浮动' : `±${mins} 分钟`}
+                    </button>
+                  ))}
+                  <label className="weekly-hot-num-inline">
+                    <small>±</small>
+                    <input type="number" min={0} max={240} aria-label="定时随机浮动分钟数"
+                      value={draft.scheduleJitterMinutes}
+                      onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value, 0, 240)}/>
+                    <small>分钟</small>
+                  </label>
+                </div>
+              </div>
+
+              <div className="weekly-hot-limits-pair">
+                <label className="weekly-hot-field">
+                  <span>Mac mini 心跳间隔</span>
+                  <div className="weekly-hot-num-box">
+                    <input type="number" min={5} max={360} aria-label="心跳间隔分钟数"
+                      value={draft.heartbeatIntervalMinutes}
+                      onChange={e => updateTopInt('heartbeatIntervalMinutes', e.target.value, 5, 360)}/>
+                    <small>分钟 / 次</small>
+                  </div>
+                </label>
+                <label className="weekly-hot-field">
+                  <span>心跳随机浮动</span>
+                  <div className="weekly-hot-num-box">
+                    <input type="number" min={0} max={60} aria-label="心跳浮动分钟数"
+                      value={draft.heartbeatJitterMinutes}
+                      onChange={e => updateTopInt('heartbeatJitterMinutes', e.target.value, 0, 60)}/>
+                    <small>± 分钟</small>
+                  </div>
                 </label>
               </div>
             </div>
@@ -585,9 +684,9 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                   上次更新：{savedConfig.updatedBy?.name || '团队成员'} · {formatUpdatedTime(savedConfig.updatedAt)}
                 </span>
               ) : (
-                <span>当前使用默认抓取配置 · Mac mini 抓取端可通过接口实时拉取</span>
+                <span>当前使用默认抓取配置 · Mac mini 每 {savedConfig.heartbeatIntervalMinutes} 分钟（±{savedConfig.heartbeatJitterMinutes}分浮动）同步一次</span>
               )}
-              <a href="#monitor" className="weekly-hot-monitor-link">查看抓取运行记录与报错 →</a>
+              <a href="#monitor" className="weekly-hot-monitor-link">查看 Mac mini 状态与任务队列 →</a>
             </div>
 
             <div className="weekly-hot-foot-actions">

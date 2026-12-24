@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle, Check, CheckCheck, Clock, RefreshCw, ShieldAlert, ShieldCheck,
+  AlertTriangle, ArrowUp, Check, CheckCheck, Clock, Cpu, ListOrdered, Pause, Play,
+  Plus, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Trash2, X,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -49,6 +50,22 @@ function statusLabel(status) {
   return '待首次运行'
 }
 
+function workerStatusMeta(worker) {
+  const st = worker?.status || 'never_connected'
+  if (st === 'online_busy') return { label: '在线 · 正在执行', lamp: 'is-blue' }
+  if (st === 'online_idle') return { label: '在线空闲', lamp: 'is-green' }
+  if (st === 'offline') return { label: '已掉线', lamp: 'is-red' }
+  return { label: '待首次心跳接入', lamp: 'is-idle' }
+}
+
+function queueTaskStatusMeta(task) {
+  if (task.status === 'running') return { label: '正在执行', cls: 'is-running' }
+  if (task.status === 'queued') return { label: `#${task.queuePosition || 1} 排队中`, cls: 'is-queued' }
+  if (task.status === 'succeeded') return { label: '已完成', cls: 'is-ok' }
+  if (task.status === 'failed') return { label: '执行失败', cls: 'is-err' }
+  return { label: '已取消', cls: 'is-canceled' }
+}
+
 function triggerLabel(triggerSource) {
   return triggerSource === 'manual' ? '手动触发' : '定时抓取'
 }
@@ -61,6 +78,10 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
     lastRunAt: null,
     lastSuccessAt: null,
     overdueAlert: null,
+    workerOfflineAlert: null,
+    worker: null,
+    queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
+    config: null,
     platforms: DEFAULT_PLATFORMS,
     jobs: [],
     runs: [],
@@ -69,6 +90,11 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
   const [refreshing, setRefreshing] = useState(false)
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [ackingId, setAckingId] = useState('')
+  const [queueBusyKey, setQueueBusyKey] = useState('')
+  const [customDispatchOpen, setCustomDispatchOpen] = useState(false)
+  const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
+  const [dispatchKeywords, setDispatchKeywords] = useState('')
+  const [dispatchPrioritize, setDispatchPrioritize] = useState(false)
   const [error, setError] = useState('')
   const readVersion = useRef(0)
 
@@ -110,7 +136,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
 
   useEffect(() => {
     refreshOnShow(() => load())
-    const stop = watchRefresh(() => load(), 10000)
+    const stop = watchRefresh(() => load(), 15000)
     return () => {
       readVersion.current++
       stop()
@@ -142,12 +168,87 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
     }
   }
 
+  async function enqueueTask(custom = false) {
+    if (queueBusyKey) return
+    setQueueBusyKey('enqueue')
+    setError('')
+    try {
+      readVersion.current++
+      const input = custom
+        ? {
+          kind: 'weekly_hot',
+          platforms: dispatchPlats,
+          ...(dispatchKeywords.trim() ? { keywords: dispatchKeywords } : {}),
+          prioritize: dispatchPrioritize,
+        }
+        : { kind: 'weekly_hot' }
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ops.enqueueTask', input }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await refreshAuth?.()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || '派发任务失败')
+      if (json.monitor) applySnapshot(json.monitor)
+      else await load()
+      if (custom) {
+        setCustomDispatchOpen(false)
+        setDispatchKeywords('')
+        setDispatchPrioritize(false)
+      }
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setQueueBusyKey('')
+    }
+  }
+
+  async function manageQueue(operation, taskId = '') {
+    const busyKey = `${operation}:${taskId}`
+    if (queueBusyKey) return
+    setQueueBusyKey(busyKey)
+    setError('')
+    try {
+      readVersion.current++
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'ops.manageQueue',
+          input: { operation, ...(taskId ? { taskId } : {}) },
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await refreshAuth?.()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || '队列操作失败')
+      applySnapshot(json)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setQueueBusyKey('')
+    }
+  }
+
   const platforms = data.platforms?.length ? data.platforms : DEFAULT_PLATFORMS
   const runs = Array.isArray(data.runs) ? data.runs : []
   const errorRunsCount = useMemo(() => runs.filter(r => r.hasError).length, [runs])
   const visibleRuns = useMemo(() => (onlyErrors ? runs.filter(r => r.hasError) : runs), [runs, onlyErrors])
   const unresolvedCount = Number(data.unresolvedErrorCount) || 0
   const overdue = data.overdueAlert
+  const workerOffline = data.workerOfflineAlert
+  const worker = data.worker || {}
+  const workerMeta = workerStatusMeta(worker)
+  const queue = data.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, tasks: [] }
+  const queueTasks = Array.isArray(queue.tasks) ? queue.tasks : []
+  const hbInterval = worker.heartbeatIntervalMinutes || data.config?.heartbeatIntervalMinutes || 60
+  const hbJitter = worker.heartbeatJitterMinutes ?? data.config?.heartbeatJitterMinutes ?? 10
 
   return <section className="ops-monitor-workspace">
     <div className="ops-monitor-overview">
@@ -183,7 +284,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
           )}
         </div>
         <small className="ops-monitor-card-sub">
-          {unresolvedCount > 0 ? '侧边栏红点提醒中，排查恢复后请标为已处理' : '当前所有抓取与同步任务均无未处理告警'}
+          {unresolvedCount > 0 ? '侧边栏红点提醒中，排查恢复后请标为已处理' : '当前节点心跳、定时抓取与三平台均无未处理告警'}
         </small>
       </Card>
 
@@ -218,6 +319,28 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
       </Card>
     </div>
 
+    {workerOffline?.active && (
+      <div className={'ops-overdue-banner' + (workerOffline.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
+        <div className="ops-overdue-main">
+          <AlertTriangle size={17}/>
+          <div>
+            <strong>{workerOffline.message}</strong>
+            <small>
+              上次收到心跳：{formatMonitorTime(workerOffline.lastHeartbeatAt)} · Mac mini 恢复发来心跳后将自动解除告警
+              {workerOffline.acknowledgedAt && ` · 已由 ${workerOffline.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(workerOffline.acknowledgedAt)} 确认`}
+            </small>
+          </div>
+        </div>
+        {workerOffline.unresolved && (
+          <Button type="button" size="xs" variant="outline"
+            disabled={Boolean(ackingId)}
+            onClick={() => acknowledge({ runId: workerOffline.runId }, workerOffline.runId)}>
+            <Check size={13}/>{ackingId === workerOffline.runId ? '处理中…' : '标为已处理'}
+          </Button>
+        )}
+      </div>
+    )}
+
     {overdue?.active && (
       <div className={'ops-overdue-banner' + (overdue.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
         <div className="ops-overdue-main">
@@ -241,6 +364,186 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
     )}
 
     {error && <p className="ops-monitor-error" role="alert">{error}</p>}
+
+    {/* Mac mini 节点状态可视化 + 串行任务排队管理 */}
+    <Card className="panel ops-worker-panel">
+      <div className="ops-worker-grid">
+        <div className={'ops-worker-node-card ' + workerMeta.lamp}>
+          <div className="ops-worker-node-head">
+            <div className="ops-worker-title">
+              <Cpu size={16}/>
+              <strong>{worker.name || 'Mac mini 抓取节点'}</strong>
+              {worker.host && <code className="ops-worker-host">{worker.host}</code>}
+            </div>
+            <span className={'ops-worker-status-pill ' + workerMeta.lamp}>
+              <i className={'ops-lamp-dot ' + workerMeta.lamp} aria-hidden="true"/>
+              {workerMeta.label}
+            </span>
+          </div>
+
+          <div className="ops-worker-kv-list numeric">
+            <div>
+              <span>上次心跳</span>
+              <strong>{formatMonitorTime(worker.lastHeartbeatAt)}</strong>
+            </div>
+            <div>
+              <span>预计下次心跳</span>
+              <strong>{worker.nextExpectedHeartbeatAt ? formatMonitorTime(worker.nextExpectedHeartbeatAt) : `每 ${hbInterval} 分钟 (±${hbJitter}分浮动)`}</strong>
+            </div>
+            <div>
+              <span>下次定时抓取</span>
+              <strong>{worker.nextScheduledRunAt ? `${formatMonitorTime(worker.nextScheduledRunAt)}（含浮动）` : formatWeeklyHotSchedule(data.config)}</strong>
+            </div>
+            <div>
+              <span>掉线告警阈值</span>
+              <strong>连续 {Math.round((worker.offlineThresholdMinutes || 140) / 60 * 10) / 10} 小时无心跳亮红点</strong>
+            </div>
+          </div>
+
+          {queue.activeTask && (
+            <div className="ops-worker-active-box">
+              <div className="ops-worker-active-top">
+                <strong>正在执行：{queue.activeTask.title}</strong>
+                <span className="numeric">{queue.activeTask.progressPercent || 5}%</span>
+              </div>
+              <div className="ops-worker-progress-track">
+                <div className="ops-worker-progress-bar" style={{ width: `${Math.max(5, queue.activeTask.progressPercent || 5)}%` }}/>
+              </div>
+              <small>{queue.activeTask.progress || '正在串行执行抓取任务…'}</small>
+            </div>
+          )}
+        </div>
+
+        <div className="ops-queue-box">
+          <div className="ops-queue-head">
+            <div>
+              <h3>
+                <ListOrdered size={15}/>
+                <span>Mac mini 任务队列</span>
+                <span className="count-tag">{queue.queuedCount || 0} 排队 · {queue.runningCount || 0} 执行中</span>
+                {queue.paused && <span className="ops-queue-paused-tag">已暂停接单</span>}
+              </h3>
+              <p>所有抓取任务单机串行排队执行，避免多任务同时抢浏览器触发验证码；Mac mini 每 {hbInterval} 分钟（±{hbJitter}分浮动）心跳领单，跑完当前单自动顺延领下一单。</p>
+            </div>
+
+            <div className="ops-queue-actions">
+              <Button type="button" size="xs"
+                disabled={Boolean(queueBusyKey)}
+                onClick={() => enqueueTask(false)}>
+                <Plus size={13}/>{queueBusyKey === 'enqueue' ? '派发中…' : '立即派发默认抓取'}
+              </Button>
+              <Button type="button" size="xs" variant="outline"
+                disabled={Boolean(queueBusyKey)}
+                aria-expanded={customDispatchOpen}
+                onClick={() => setCustomDispatchOpen(v => !v)}>
+                自选补抓
+              </Button>
+              <Button type="button" size="xs" variant="outline"
+                disabled={Boolean(queueBusyKey)}
+                onClick={() => manageQueue(queue.paused ? 'resume' : 'pause')}>
+                {queue.paused ? <><Play size={12}/>恢复接单</> : <><Pause size={12}/>暂停接单</>}
+              </Button>
+              {(queue.finishedCount > 0) && (
+                <Button type="button" size="xs" variant="ghost"
+                  disabled={Boolean(queueBusyKey)}
+                  onClick={() => manageQueue('clearFinished')}>
+                  <Trash2 size={12}/>清理已结束
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {customDispatchOpen && (
+            <div className="ops-custom-dispatch">
+              <div className="ops-custom-dispatch-row">
+                <div className="ops-custom-plat-checks">
+                  {['xiaohongshu', 'douyin', 'bilibili'].map(key => {
+                    const checked = dispatchPlats.includes(key)
+                    return (
+                      <label key={key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
+                        <input type="checkbox" checked={checked}
+                          onChange={() => setDispatchPlats(cur => checked ? cur.filter(k => k !== key) : [...cur, key])}/>
+                        <span>{PLATFORM_NAMES[key]}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+                <input type="text" className="ops-custom-kw-input"
+                  placeholder="可选：临时指定关键词（逗号分隔，留空则用当前规则全部关键词）"
+                  value={dispatchKeywords}
+                  onChange={e => setDispatchKeywords(e.target.value)}/>
+                <label className="ops-plat-check">
+                  <input type="checkbox" checked={dispatchPrioritize}
+                    onChange={e => setDispatchPrioritize(e.target.checked)}/>
+                  <span>优先插队到第 1 位</span>
+                </label>
+                <Button type="button" size="xs"
+                  disabled={Boolean(queueBusyKey) || dispatchPlats.length === 0}
+                  onClick={() => enqueueTask(true)}>
+                  确认入队
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <div className="ops-queue-list">
+            {queueTasks.length === 0 ? (
+              <div className="ops-queue-empty">
+                当前队列为空，Mac mini 将按定时浮动计划自动执行，也可点击右上角随时派发任务排队。
+              </div>
+            ) : queueTasks.slice(0, 12).map(task => {
+              const meta = queueTaskStatusMeta(task)
+              const platLabels = (task.platforms || []).map(p => PLATFORM_NAMES[p] || p).join(' / ')
+              return (
+                <div key={task.id} className={'ops-queue-item ' + meta.cls}>
+                  <div className="ops-queue-item-main">
+                    <div className="ops-queue-item-top">
+                      <span className={'ops-queue-badge ' + meta.cls}>{meta.label}</span>
+                      <strong>{task.title}</strong>
+                      {platLabels && <small className="ops-queue-plat">{platLabels}</small>}
+                      <small className="ops-queue-by">
+                        {task.createdBy?.name || '系统'} · {formatMonitorTime(task.startedAt || task.createdAt)}
+                      </small>
+                    </div>
+                    <div className="ops-queue-item-sub">
+                      <span>{task.error || task.resultSummary || task.progress || '等待执行'}</span>
+                      {Array.isArray(task.keywords) && task.keywords.length > 0 && (
+                        <small>关键词：{task.keywords.slice(0, 4).join('、')}{task.keywords.length > 4 ? ` 等 ${task.keywords.length} 个` : ''}</small>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="ops-queue-item-btns">
+                    {task.status === 'queued' && (task.queuePosition || 1) > 1 && (
+                      <Button type="button" size="xs" variant="ghost"
+                        disabled={Boolean(queueBusyKey)}
+                        title="插队置顶到第 1 顺位"
+                        onClick={() => manageQueue('prioritize', task.id)}>
+                        <ArrowUp size={12}/>插队
+                      </Button>
+                    )}
+                    {(task.status === 'queued' || task.status === 'running') && (
+                      <Button type="button" size="xs" variant="ghost"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={() => manageQueue('cancel', task.id)}>
+                        <X size={12}/>取消
+                      </Button>
+                    )}
+                    {(task.status === 'failed' || task.status === 'canceled') && (
+                      <Button type="button" size="xs" variant="outline"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={() => manageQueue('retry', task.id)}>
+                        <RotateCcw size={12}/>重新排队
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+    </Card>
 
     <Card className="panel ops-monitor-runs-panel">
       <div className="panel-head ops-monitor-list-head">
@@ -319,7 +622,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
               <span>高赞达标 <b>{stats.aboveThreshold ?? 0}</b></span>
               <span>新增入库 <b>{stats.added ?? 0}</b></span>
               <span>跨源去重 <b>{stats.duplicates ?? 0}</b></span>
-              {(stats.skipped > 0) && <span>本人/无效过滤 <b>{stats.skipped}</b></span>}
+              {(stats.skipped > 0) && <span>本人/低赞过滤 <b>{stats.skipped}</b></span>}
               <span>筛选校验重试 <b>{stats.maxFilterVerifyAttempts ?? 0}/10</b></span>
             </div>
 
