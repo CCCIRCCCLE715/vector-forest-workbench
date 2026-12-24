@@ -562,8 +562,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
             })
             await until(() => find('.ops-qr-dialog .ops-qr-image'), 'second QR image visible before sidebar switch')
           }
-          const sidebarOverviewLink = find('.sidebar-nav a[href="#overview"]')
-          const sidebarMonitorLink = find('.sidebar-nav a[href="#monitor"]')
+          const sidebarOverviewLink = find('a.navitem[href="#overview"]')
+          const sidebarMonitorLink = find('a.navitem[href="#monitor"]')
           if (!sidebarOverviewLink || !sidebarMonitorLink) {
             issues.push('missing real sidebar links for #overview or #monitor')
           } else {
