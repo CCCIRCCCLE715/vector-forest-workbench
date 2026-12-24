@@ -1087,27 +1087,98 @@ if (cfg.platform === "x") {
     const cur = await page.evaluate(() => {
       const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
       const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+      const isAvatarOrIconImg = img => {
+        if (!img || img.tagName !== "IMG") return false;
+        const attrW = Number(img.getAttribute("width") || 0);
+        const attrH = Number(img.getAttribute("height") || 0);
+        if ((attrW > 0 && attrW <= 80) || (attrH > 0 && attrH <= 80)) return true;
+        const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+        if (r && ((r.width > 0 && r.width <= 80) || (r.height > 0 && r.height <= 80))) return true;
+        const hint = `${img.getAttribute("alt") || ""} ${img.getAttribute("class") || ""} ${img.getAttribute("src") || ""}`;
+        if (/(?:^|[^a-z])(avatar|profile[_-]?pic|user[_-]?pic|icon)(?:$|[^a-z])|头像/i.test(hint)) return true;
+        return false;
+      };
+      const getPrimaryMedia = root =>
+        [...(root?.querySelectorAll("video, img") || [])].filter(m => m.tagName === "VIDEO" || !isAvatarOrIconImg(m));
+      const isInside = (ancestor, node) => {
+        let p = node;
+        while (p) {
+          if (p === ancestor) return true;
+          p = p.parentElement;
+        }
+        return false;
+      };
+      const childBranchOf = (ancestor, node) => {
+        let p = node;
+        while (p && p.parentElement && p.parentElement !== ancestor) {
+          p = p.parentElement;
+        }
+        return (p && p.parentElement === ancestor) ? p : null;
+      };
+      const hasPendingMediaPlaceholder = root => {
+        if (!root || getPrimaryMedia(root).length > 0) return false;
+        return [...(root.querySelectorAll("[id], [class], [aria-busy]") || [])].some(el => {
+          const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
+          return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig) || el.getAttribute("aria-busy") === "true";
+        });
+      };
+      const findControlId = saveEl => {
+        let p = saveEl;
+        while (p && p !== document.body && p !== document.documentElement) {
+          const ac = p.getAttribute && p.getAttribute("aria-controls");
+          if (ac && ac.trim()) return ac.trim().split(/\s+/)[0];
+          p = p.parentElement;
+        }
+        return "";
+      };
       const hasMultiPostsInside = el => {
         if (!el) return true;
         if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
-        if (el.querySelectorAll("video").length > 1) return true;
+        if (getPrimaryMedia(el).length > 1) return true;
         if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-        if ([...el.querySelectorAll("article")].filter(c => c.querySelector("video, img")).length > 1) return true;
-        if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => c.querySelector("video, img") && !c.querySelector("section")).length > 1) return true;
+        if ([...el.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0).length > 1) return true;
+        if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => getPrimaryMedia(c).length > 0 && !c.querySelector("section")).length > 1) return true;
         return false;
       };
       const resolveBoundedCard = saveEl => {
         if (!saveEl) return null;
+        const ctrlId = findControlId(saveEl);
+        let ctrlTarget = null;
+        if (ctrlId) {
+          ctrlTarget = [...document.querySelectorAll("[id]")].find(e => (e.id || e.getAttribute("id")) === ctrlId) || null;
+          if (!ctrlTarget) return null;
+          const ctrlIsMedia = ctrlTarget.tagName === "VIDEO" || (ctrlTarget.tagName === "IMG" && !isAvatarOrIconImg(ctrlTarget)) || getPrimaryMedia(ctrlTarget).length > 0;
+          if (!ctrlIsMedia) return null;
+        }
         let curEl = saveEl.parentElement;
         let bestCard = null;
         let bestMediaCount = 0;
         for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
+          if (curEl.tagName === "MAIN" || curEl.getAttribute("role") === "main") break;
           if (hasMultiPostsInside(curEl)) break;
-          const mediaCount = curEl.querySelectorAll("video, img").length;
-          if (bestCard && mediaCount > bestMediaCount) {
-            break;
+          if (ctrlTarget && !isInside(curEl, ctrlTarget)) {
+            curEl = curEl.parentElement;
+            continue;
           }
+          const primaryMedia = getPrimaryMedia(curEl);
+          const mediaCount = primaryMedia.length;
+          if (bestCard && mediaCount > bestMediaCount) break;
           if (mediaCount > 0) {
+            const saveBranch = childBranchOf(curEl, saveEl) || saveEl;
+            const mediaEl = primaryMedia[0];
+            const mediaBranch = mediaEl === curEl ? curEl : childBranchOf(curEl, mediaEl);
+            if (ctrlTarget) {
+              const ctrlBranch = ctrlTarget === curEl ? curEl : childBranchOf(curEl, ctrlTarget);
+              if (mediaBranch !== ctrlBranch) break;
+            }
+            if (mediaBranch && saveBranch && mediaBranch !== saveBranch) {
+              if (hasPendingMediaPlaceholder(saveBranch)) break;
+              if (mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
+                const mediaBranchHasOwnLink = Boolean(mediaBranch.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                const mediaBranchHasOwnLike = [...mediaBranch.querySelectorAll("svg[aria-label]")].some(isLikeSvg);
+                if (mediaBranchHasOwnLink || mediaBranchHasOwnLike) break;
+              }
+            }
             bestCard = curEl;
             bestMediaCount = mediaCount;
             const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
@@ -1117,6 +1188,8 @@ if (cfg.platform === "x") {
             if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
               break;
             }
+          } else if (hasPendingMediaPlaceholder(curEl)) {
+            break;
           }
           curEl = curEl.parentElement;
         }
@@ -1139,7 +1212,8 @@ if (cfg.platform === "x") {
         }
       }
       const card = resolveBoundedCard(bestSave);
-      if (!bestSave || !card || !card.querySelector("video, img")) {
+      const cardPrimaryMedia = card ? getPrimaryMedia(card) : [];
+      if (!bestSave || !card || cardPrimaryMedia.length === 0) {
         return { code: "", noCard: true };
       }
 
@@ -1154,13 +1228,13 @@ if (cfg.platform === "x") {
       if (cardCode && urlCode && cardCode !== urlCode) {
         return { code: "", misaligned: true };
       }
-      // 多作品/多媒体页面（含相邻占位图+视频分块）严禁使用全页 URL 短码兜底
-      const allArticles = [...document.querySelectorAll("article")].filter(c => c.querySelector("video, img"));
-      const cardMediaCount = card.querySelectorAll("video, img").length;
-      const docMediaCount = document.querySelectorAll("video, img").length;
+      // 多作品/多媒体页面（含相邻占位图+视频分块或独立操作栏）严禁使用全页 URL 短码兜底
+      const allArticles = [...document.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0);
+      const docPrimaryMedia = getPrimaryMedia(document);
       const isTrueSinglePostPage =
-        cardMediaCount > 0 &&
-        docMediaCount === cardMediaCount &&
+        !findControlId(bestSave) &&
+        cardPrimaryMedia.length === 1 &&
+        docPrimaryMedia.length === 1 &&
         saveSvgs.length === 1 &&
         document.querySelectorAll("video").length <= 1 &&
         [...document.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length <= 1 &&
@@ -1210,7 +1284,7 @@ if (cfg.platform === "x") {
       const caption = captionLines.join(" ").slice(0, 400);
       const poster =
         card.querySelector("video")?.getAttribute("poster") ||
-        [...(card.querySelectorAll("img") || [])].find(img => (img.width || 200) > 120)?.getAttribute("src") ||
+        [...(card.querySelectorAll("img") || [])].find(img => !isAvatarOrIconImg(img) && (img.width || 200) > 120)?.getAttribute("src") ||
         "";
 
       return { code, author, caption, likeRaw, poster, alreadySaved, canSafelySave };
@@ -1247,27 +1321,98 @@ if (cfg.platform === "x") {
             const clickRes = await page.evaluate(expectedCode => {
               const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
               const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+              const isAvatarOrIconImg = img => {
+                if (!img || img.tagName !== "IMG") return false;
+                const attrW = Number(img.getAttribute("width") || 0);
+                const attrH = Number(img.getAttribute("height") || 0);
+                if ((attrW > 0 && attrW <= 80) || (attrH > 0 && attrH <= 80)) return true;
+                const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+                if (r && ((r.width > 0 && r.width <= 80) || (r.height > 0 && r.height <= 80))) return true;
+                const hint = `${img.getAttribute("alt") || ""} ${img.getAttribute("class") || ""} ${img.getAttribute("src") || ""}`;
+                if (/(?:^|[^a-z])(avatar|profile[_-]?pic|user[_-]?pic|icon)(?:$|[^a-z])|头像/i.test(hint)) return true;
+                return false;
+              };
+              const getPrimaryMedia = root =>
+                [...(root?.querySelectorAll("video, img") || [])].filter(m => m.tagName === "VIDEO" || !isAvatarOrIconImg(m));
+              const isInside = (ancestor, node) => {
+                let p = node;
+                while (p) {
+                  if (p === ancestor) return true;
+                  p = p.parentElement;
+                }
+                return false;
+              };
+              const childBranchOf = (ancestor, node) => {
+                let p = node;
+                while (p && p.parentElement && p.parentElement !== ancestor) {
+                  p = p.parentElement;
+                }
+                return (p && p.parentElement === ancestor) ? p : null;
+              };
+              const hasPendingMediaPlaceholder = root => {
+                if (!root || getPrimaryMedia(root).length > 0) return false;
+                return [...(root.querySelectorAll("[id], [class], [aria-busy]") || [])].some(el => {
+                  const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
+                  return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig) || el.getAttribute("aria-busy") === "true";
+                });
+              };
+              const findControlId = saveEl => {
+                let p = saveEl;
+                while (p && p !== document.body && p !== document.documentElement) {
+                  const ac = p.getAttribute && p.getAttribute("aria-controls");
+                  if (ac && ac.trim()) return ac.trim().split(/\s+/)[0];
+                  p = p.parentElement;
+                }
+                return "";
+              };
               const hasMultiPostsInside = el => {
                 if (!el) return true;
                 if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
-                if (el.querySelectorAll("video").length > 1) return true;
+                if (getPrimaryMedia(el).length > 1) return true;
                 if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-                if ([...el.querySelectorAll("article")].filter(c => c.querySelector("video, img")).length > 1) return true;
-                if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => c.querySelector("video, img") && !c.querySelector("section")).length > 1) return true;
+                if ([...el.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0).length > 1) return true;
+                if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => getPrimaryMedia(c).length > 0 && !c.querySelector("section")).length > 1) return true;
                 return false;
               };
               const resolveBoundedCard = saveEl => {
                 if (!saveEl) return null;
+                const ctrlId = findControlId(saveEl);
+                let ctrlTarget = null;
+                if (ctrlId) {
+                  ctrlTarget = [...document.querySelectorAll("[id]")].find(e => (e.id || e.getAttribute("id")) === ctrlId) || null;
+                  if (!ctrlTarget) return null;
+                  const ctrlIsMedia = ctrlTarget.tagName === "VIDEO" || (ctrlTarget.tagName === "IMG" && !isAvatarOrIconImg(ctrlTarget)) || getPrimaryMedia(ctrlTarget).length > 0;
+                  if (!ctrlIsMedia) return null;
+                }
                 let curEl = saveEl.parentElement;
                 let bestCard = null;
                 let bestMediaCount = 0;
                 for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
+                  if (curEl.tagName === "MAIN" || curEl.getAttribute("role") === "main") break;
                   if (hasMultiPostsInside(curEl)) break;
-                  const mediaCount = curEl.querySelectorAll("video, img").length;
-                  if (bestCard && mediaCount > bestMediaCount) {
-                    break;
+                  if (ctrlTarget && !isInside(curEl, ctrlTarget)) {
+                    curEl = curEl.parentElement;
+                    continue;
                   }
+                  const primaryMedia = getPrimaryMedia(curEl);
+                  const mediaCount = primaryMedia.length;
+                  if (bestCard && mediaCount > bestMediaCount) break;
                   if (mediaCount > 0) {
+                    const saveBranch = childBranchOf(curEl, saveEl) || saveEl;
+                    const mediaEl = primaryMedia[0];
+                    const mediaBranch = mediaEl === curEl ? curEl : childBranchOf(curEl, mediaEl);
+                    if (ctrlTarget) {
+                      const ctrlBranch = ctrlTarget === curEl ? curEl : childBranchOf(curEl, ctrlTarget);
+                      if (mediaBranch !== ctrlBranch) break;
+                    }
+                    if (mediaBranch && saveBranch && mediaBranch !== saveBranch) {
+                      if (hasPendingMediaPlaceholder(saveBranch)) break;
+                      if (mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
+                        const mediaBranchHasOwnLink = Boolean(mediaBranch.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                        const mediaBranchHasOwnLike = [...mediaBranch.querySelectorAll("svg[aria-label]")].some(isLikeSvg);
+                        if (mediaBranchHasOwnLink || mediaBranchHasOwnLike) break;
+                      }
+                    }
                     bestCard = curEl;
                     bestMediaCount = mediaCount;
                     const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
@@ -1277,6 +1422,8 @@ if (cfg.platform === "x") {
                     if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
                       break;
                     }
+                  } else if (hasPendingMediaPlaceholder(curEl)) {
+                    break;
                   }
                   curEl = curEl.parentElement;
                 }
@@ -1297,7 +1444,7 @@ if (cfg.platform === "x") {
                 if (w > 0 && d < bestDist) { bestDist = d; bestSave = s; }
               }
               const card = resolveBoundedCard(bestSave);
-              if (!bestSave || !card || !card.querySelector("video, img")) return { ok: false, reason: "card_missing" };
+              if (!bestSave || !card || getPrimaryMedia(card).length === 0) return { ok: false, reason: "card_missing" };
 
               const cardCodes = new Set();
               for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
@@ -1338,27 +1485,98 @@ if (cfg.platform === "x") {
               const verified = await page.evaluate(expectedCode => {
                 const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
                 const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+                const isAvatarOrIconImg = img => {
+                  if (!img || img.tagName !== "IMG") return false;
+                  const attrW = Number(img.getAttribute("width") || 0);
+                  const attrH = Number(img.getAttribute("height") || 0);
+                  if ((attrW > 0 && attrW <= 80) || (attrH > 0 && attrH <= 80)) return true;
+                  const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+                  if (r && ((r.width > 0 && r.width <= 80) || (r.height > 0 && r.height <= 80))) return true;
+                  const hint = `${img.getAttribute("alt") || ""} ${img.getAttribute("class") || ""} ${img.getAttribute("src") || ""}`;
+                  if (/(?:^|[^a-z])(avatar|profile[_-]?pic|user[_-]?pic|icon)(?:$|[^a-z])|头像/i.test(hint)) return true;
+                  return false;
+                };
+                const getPrimaryMedia = root =>
+                  [...(root?.querySelectorAll("video, img") || [])].filter(m => m.tagName === "VIDEO" || !isAvatarOrIconImg(m));
+                const isInside = (ancestor, node) => {
+                  let p = node;
+                  while (p) {
+                    if (p === ancestor) return true;
+                    p = p.parentElement;
+                  }
+                  return false;
+                };
+                const childBranchOf = (ancestor, node) => {
+                  let p = node;
+                  while (p && p.parentElement && p.parentElement !== ancestor) {
+                    p = p.parentElement;
+                  }
+                  return (p && p.parentElement === ancestor) ? p : null;
+                };
+                const hasPendingMediaPlaceholder = root => {
+                  if (!root || getPrimaryMedia(root).length > 0) return false;
+                  return [...(root.querySelectorAll("[id], [class], [aria-busy]") || [])].some(el => {
+                    const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
+                    return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig) || el.getAttribute("aria-busy") === "true";
+                  });
+                };
+                const findControlId = saveEl => {
+                  let p = saveEl;
+                  while (p && p !== document.body && p !== document.documentElement) {
+                    const ac = p.getAttribute && p.getAttribute("aria-controls");
+                    if (ac && ac.trim()) return ac.trim().split(/\s+/)[0];
+                    p = p.parentElement;
+                  }
+                  return "";
+                };
                 const hasMultiPostsInside = el => {
                   if (!el) return true;
                   if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
-                  if (el.querySelectorAll("video").length > 1) return true;
+                  if (getPrimaryMedia(el).length > 1) return true;
                   if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-                  if ([...el.querySelectorAll("article")].filter(c => c.querySelector("video, img")).length > 1) return true;
-                  if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => c.querySelector("video, img") && !c.querySelector("section")).length > 1) return true;
+                  if ([...el.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0).length > 1) return true;
+                  if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => getPrimaryMedia(c).length > 0 && !c.querySelector("section")).length > 1) return true;
                   return false;
                 };
                 const resolveBoundedCard = saveEl => {
                   if (!saveEl) return null;
+                  const ctrlId = findControlId(saveEl);
+                  let ctrlTarget = null;
+                  if (ctrlId) {
+                    ctrlTarget = [...document.querySelectorAll("[id]")].find(e => (e.id || e.getAttribute("id")) === ctrlId) || null;
+                    if (!ctrlTarget) return null;
+                    const ctrlIsMedia = ctrlTarget.tagName === "VIDEO" || (ctrlTarget.tagName === "IMG" && !isAvatarOrIconImg(ctrlTarget)) || getPrimaryMedia(ctrlTarget).length > 0;
+                    if (!ctrlIsMedia) return null;
+                  }
                   let curEl = saveEl.parentElement;
                   let bestCard = null;
                   let bestMediaCount = 0;
                   for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
+                    if (curEl.tagName === "MAIN" || curEl.getAttribute("role") === "main") break;
                     if (hasMultiPostsInside(curEl)) break;
-                    const mediaCount = curEl.querySelectorAll("video, img").length;
-                    if (bestCard && mediaCount > bestMediaCount) {
-                      break;
+                    if (ctrlTarget && !isInside(curEl, ctrlTarget)) {
+                      curEl = curEl.parentElement;
+                      continue;
                     }
+                    const primaryMedia = getPrimaryMedia(curEl);
+                    const mediaCount = primaryMedia.length;
+                    if (bestCard && mediaCount > bestMediaCount) break;
                     if (mediaCount > 0) {
+                      const saveBranch = childBranchOf(curEl, saveEl) || saveEl;
+                      const mediaEl = primaryMedia[0];
+                      const mediaBranch = mediaEl === curEl ? curEl : childBranchOf(curEl, mediaEl);
+                      if (ctrlTarget) {
+                        const ctrlBranch = ctrlTarget === curEl ? curEl : childBranchOf(curEl, ctrlTarget);
+                        if (mediaBranch !== ctrlBranch) break;
+                      }
+                      if (mediaBranch && saveBranch && mediaBranch !== saveBranch) {
+                        if (hasPendingMediaPlaceholder(saveBranch)) break;
+                        if (mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
+                          const mediaBranchHasOwnLink = Boolean(mediaBranch.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                          const mediaBranchHasOwnLike = [...mediaBranch.querySelectorAll("svg[aria-label]")].some(isLikeSvg);
+                          if (mediaBranchHasOwnLink || mediaBranchHasOwnLike) break;
+                        }
+                      }
                       bestCard = curEl;
                       bestMediaCount = mediaCount;
                       const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
@@ -1368,6 +1586,8 @@ if (cfg.platform === "x") {
                       if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
                         break;
                       }
+                    } else if (hasPendingMediaPlaceholder(curEl)) {
+                      break;
                     }
                     curEl = curEl.parentElement;
                   }
@@ -1387,7 +1607,7 @@ if (cfg.platform === "x") {
                   if (w > 0 && d < bestDist) { bestDist = d; bestSave = s; }
                 }
                 const card = resolveBoundedCard(bestSave);
-                if (!bestSave || !card) return false;
+                if (!bestSave || !card || getPrimaryMedia(card).length === 0) return false;
                 const cardCodes = new Set();
                 for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
                   const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);

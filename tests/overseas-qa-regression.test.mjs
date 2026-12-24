@@ -699,7 +699,10 @@ def audit_guard(event, args):
 
 sys.addaudithook(audit_guard)
 
-def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, dry=False, upd_resp=None):
+compiled_bqw = select_func(collector_src, "vf_overseas_collector.py", "build_x_weekly_queries")
+compiled_main = select_func(scraper_src, "vf_macmini_scraper.py", "main")
+
+def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, dry=False, upd_resp=None, ingest_resp=None):
     with tempfile.TemporaryDirectory() as tmp:
         api_calls, browser_calls, closed_spaces = [], [], []
         states = dict(prev or {})
@@ -707,6 +710,10 @@ def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, d
             api_calls.append((action, data))
             if ingest_fail and action == "simIngest":
                 raise RuntimeError("simulated ingest failure")
+            if action == "simIngest":
+                if ingest_resp is not None:
+                    return ingest_resp(data) if callable(ingest_resp) else ingest_resp
+                return {"ok": True, "runId": data.get("runId", "qtask-qa-1"), "added": len(data.get("items", [])), "duplicates": 0, "skipped": 0}
             if action == "ops.updateWorkerTask":
                 if upd_resp is not None:
                     return upd_resp
@@ -737,8 +744,8 @@ def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, d
             close_ego_space=lambda name: None,
             log=lambda *a: None, normalize_scraped_item=lambda raw, kw: raw,
         )
-        exec(select_func(collector_src, "vf_overseas_collector.py", "build_x_weekly_queries"), scope)
-        exec(select_func(scraper_src, "vf_macmini_scraper.py", "main"), scope)
+        exec(compiled_bqw, scope)
+        exec(compiled_main, scope)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             rc = scope["main"]()
         run_log = json.loads(next(Path(tmp).glob("*.json")).read_text(encoding="utf-8"))
@@ -789,11 +796,23 @@ for bad_upd in [
 ]:
     rc_bad, _, b_bad, _, _, _ = run_isolated(["instagram"], ok, upd_resp=bad_upd)
     assert rc_bad == 1 and len(b_bad) == 0
+# Round 7 P1 #2: 入库 HTTP 200 空响应 {} 或 {"ok": False} 必须立即按入库失败退出 (rc=3) 并补报 failed
+for bad_ing in [{}, {"ok": False}, {"ok": True, "runId": "wrong-id", "added": 1, "duplicates": 0, "skipped": 0}]:
+    rc_bi, api_bi, _, _, _, log_bi = run_isolated(["instagram"], ok, ingest_resp=bad_ing)
+    assert rc_bi == 3 and log_bi["ingestedCount"] == 0
+    assert any(a == "ops.reportJobRun" and d.get("status") == "failed" for a, d in api_bi)
+# Round 7 P2 #6: 已知终态 failed/succeeded/queued 优雅停步时 canceled 必须为 False，仅明确取消时 canceled 为 True
+for term_st, expect_canceled in [("canceled", True), ("failed", False), ("succeeded", False), ("queued", False)]:
+    rc_ts, _, b_ts, _, _, log_ts = run_isolated(
+        ["instagram"], ok,
+        upd_resp={"ok": True, "ignoredTerminalUpdate": True, "canceled": term_st == "canceled", "task": {"id": "qtask-qa-1", "status": term_st, "attemptId": ""}},
+    )
+    assert rc_ts == 0 and len(b_ts) == 0 and log_ts["canceled"] is expect_canceled and log_ts["terminalStatus"] == term_st
 print("PY_SANDBOX_OK")
 `
   const { stdout } = await execFileAsync('python3', ['-c', pyCheck], {
     cwd: process.cwd(),
-    timeout: 15000,
+    timeout: 45000,
   })
   assert.match(stdout, /PY_SANDBOX_OK/)
 })
@@ -945,4 +964,59 @@ test('海外巡航 Round 6 离线回归：刷新/回收站恢复保护人工编�
   }, true)
   assert.equal(capChanged.status, 409)
   assert.equal(capChanged.body.code, 'BATCH_CONTENT_CONFLICT')
+
+  // 5. Round 7 P1 #3: captured_at 与 capturedAt 别名统一用于窗口判定与摘要，冲突别名明确 400 拒绝
+  const aliasOk = await req('topics.importWeeklyHot', {
+    runId: 'r7-alias-cap',
+    batchId: 'b0',
+    finishedAt: '2026-12-23',
+    includeAddedKeys: true,
+    items: [{ url: 'https://x.com/creator/status/1555555555555555505', title: 'AI alias', platform: 'x', publishedAt: '2026-12-10', captured_at: '2026-12-11', likes: 5800 }],
+  }, true)
+  assert.equal(aliasOk.status, 200)
+  assert.equal(aliasOk.body.added, 1)
+  assert.deepEqual(aliasOk.body.addedIndices, [0])
+  const aliasSame = await req('topics.importWeeklyHot', {
+    runId: 'r7-alias-cap',
+    batchId: 'b0',
+    finishedAt: '2026-12-23',
+    items: [{ url: 'https://x.com/creator/status/1555555555555555505', title: 'AI alias', platform: 'x', publishedAt: '2026-12-10', capturedAt: '2026-12-11', likes: 5800 }],
+  }, true)
+  assert.equal(aliasSame.status, 200)
+  assert.equal(aliasSame.body.duplicateBatch, true)
+  const aliasConflict = await req('topics.importWeeklyHot', {
+    runId: 'r7-alias-conflict',
+    batchId: 'b0',
+    items: [{ url: 'https://x.com/creator/status/1555555555555555506', title: 'AI conflict', platform: 'x', publishedAt: '2026-12-10', capturedAt: '2026-12-11', captured_at: '2026-12-23', likes: 5800 }],
+  }, true)
+  assert.equal(aliasConflict.status, 400)
+
+  // 6. Round 7 P2 #4: importWeeklyHot 自动合并短链/长链时继承普通视频缓存（mediaKey / mediaStatus='ready'）且不被 cleanup 误删
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const { existsSync } = await import('node:fs')
+  const { readJson, writeJson } = await import('../storage.mjs')
+  const { cleanupTopicMedia } = await import('../topics.mjs')
+  const r7Pid = '7388888888888888801'
+  const r7Short = 'https://vm.tiktok.com/R7Adopt1/'
+  const r7Long = `https://www.tiktok.com/@creator/video/${r7Pid}`
+  await req('topics.importWeeklyHot', { runId: 'r7-adopt-s', items: [{ platform: 'tiktok', url: r7Short, likes: 9100, title: '短链缓存', author: 'creator' }] }, true)
+  await req('topics.importWeeklyHot', { runId: 'r7-adopt-l', items: [{ platform: 'tiktok', url: r7Long, likes: 9100, title: '长链待合并', author: 'creator' }] }, true)
+  const { data: preAdoptDb, etag: preAdoptEtag } = await readJson('topics.json', () => null, true)
+  const shortRec = preAdoptDb.items.find(it => it.url === r7Short)
+  const longRec = preAdoptDb.items.find(it => it.url === r7Long)
+  assert.ok(shortRec && longRec)
+  await mkdir(join(tempDir, 'topic-media/videos'), { recursive: true })
+  const adoptMediaKey = `topic-media/videos/${shortRec.id}.mp4`
+  const adoptFile = join(tempDir, adoptMediaKey)
+  await writeFile(adoptFile, Buffer.from('offline mock video'))
+  Object.assign(shortRec, { mediaKey: adoptMediaKey, mediaStatus: 'ready', mediaSize: 18, mediaProtected: false })
+  preAdoptDb.revision++
+  await writeJson('topics.json', preAdoptDb, preAdoptEtag)
+  await req('topics.importWeeklyHot', { runId: 'r7-adopt-j', items: [{ platform: 'tiktok', url: r7Short, postId: r7Pid, likes: 9100, title: '短链缓存', author: 'creator' }] }, true)
+  await cleanupTopicMedia()
+  const postAdoptItems = (await readTopics()).items.filter(it => it.id === shortRec.id || it.id === longRec.id)
+  assert.equal(postAdoptItems.length, 1)
+  assert.equal(postAdoptItems[0].mediaKey, adoptMediaKey)
+  assert.equal(postAdoptItems[0].mediaStatus, 'ready')
+  assert.equal(existsSync(adoptFile), true)
 })

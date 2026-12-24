@@ -500,6 +500,29 @@ function normalizeWeeklyCover(rawCover) {
   return {}
 }
 
+function resolveEffectiveRowCapturedIso(row, inputFinishedAt, fallbackIso = '') {
+  const c1 = typeof row?.capturedAt === 'string' ? row.capturedAt.trim() : ''
+  const c2 = typeof row?.captured_at === 'string' ? row.captured_at.trim() : ''
+  if (c1 && c2) {
+    const t1 = Date.parse(c1)
+    const t2 = Date.parse(c2)
+    if (!Number.isFinite(t1) || !Number.isFinite(t2)) fail('采集时间格式无效')
+    if (t1 !== t2) fail('单条记录的 capturedAt 与 captured_at 时间冲突')
+    return new Date(t1).toISOString()
+  }
+  const rawRowCap = c1 || c2
+  if (rawRowCap) {
+    const ts = Date.parse(rawRowCap)
+    if (!Number.isFinite(ts)) fail('采集时间格式无效')
+    return new Date(ts).toISOString()
+  }
+  if (typeof inputFinishedAt === 'string' && inputFinishedAt.trim()) {
+    const fts = Date.parse(inputFinishedAt.trim())
+    if (Number.isFinite(fts)) return new Date(fts).toISOString()
+  }
+  return fallbackIso
+}
+
 export async function importWeeklyHot(input = {}) {
   const runId = cleanText(input?.runId || input?.taskId, 120)
   if (!runId) fail('请提供有效的 runId 或 taskId')
@@ -533,7 +556,7 @@ export async function importWeeklyHot(input = {}) {
           r.likes ?? r.likesLabel ?? null,
           r.publishedAt || '',
           r.publishedLabel || '',
-          r.capturedAt || r.captured_at || '',
+          resolveEffectiveRowCapturedIso(r, input?.finishedAt, ''),
           r.keyword || '',
           r.sourceDescription || r.description || '',
           r.longDescription || r.long_description || '',
@@ -629,11 +652,13 @@ export async function importWeeklyHot(input = {}) {
     const weekStart = topicWeekStart(collectedOn)
     const weekEnd = topicWeekEnd(weekStart)
     const addedItems = []
+    const addedItemSourceIndex = new WeakMap()
     let duplicates = 0
     let skipped = 0
     let mutatedExisting = false
 
-    for (const row of rows) {
+    for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+      const row = rows[rowIdx]
       if (!row || typeof row !== 'object') { skipped++; continue }
       const declaredPlat = normalizePlatformKey(row.platform)
       const url = resolveWeeklyHotUrl(row, declaredPlat)
@@ -685,15 +710,7 @@ export async function importWeeklyHot(input = {}) {
       const rawCapMode = cleanText(row.captureMode || row.capture_mode, 32)
       const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
       const captureMode = rawCapMode || (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
-      const capturedAt = (() => {
-        if (typeof row.capturedAt === 'string' && Number.isFinite(Date.parse(row.capturedAt))) {
-          return new Date(Date.parse(row.capturedAt)).toISOString()
-        }
-        if (typeof input.finishedAt === 'string' && Number.isFinite(Date.parse(input.finishedAt))) {
-          return new Date(Date.parse(input.finishedAt)).toISOString()
-        }
-        return now
-      })()
+      const capturedAt = resolveEffectiveRowCapturedIso(row, input?.finishedAt, now)
       const attemptsNum = Number(row.filterVerifyAttempts)
       const filterVerifyAttempts = Number.isFinite(attemptsNum) && attemptsNum >= 0 ? Math.floor(attemptsNum) : null
       const coverInfo = normalizeWeeklyCover(row.cover || row.thumbnail || row.coverUrl || row.cover_url)
@@ -761,6 +778,18 @@ export async function importWeeklyHot(input = {}) {
           if (!winner.angle && donor.angle) winner.angle = donor.angle
           if (!winner.meetingDecision && donor.meetingDecision) winner.meetingDecision = donor.meetingDecision
           if (!winner.meetingNote && donor.meetingNote) winner.meetingNote = donor.meetingNote
+          if ((!winner.mediaKey || winner.mediaStatus !== 'ready') && donor.mediaKey) {
+            winner.mediaKey = donor.mediaKey
+            winner.mediaStatus = donor.mediaStatus || 'ready'
+            if (donor.mediaSize !== undefined) winner.mediaSize = donor.mediaSize
+            if (donor.mediaCachedAt) winner.mediaCachedAt = donor.mediaCachedAt
+            if (donor.mediaProtected) winner.mediaProtected = true
+            if (!winner.mediaUploadedBy && donor.mediaUploadedBy) winner.mediaUploadedBy = donor.mediaUploadedBy
+          }
+          if (!winner.hasThumb && donor.hasThumb) {
+            winner.hasThumb = true
+            if (!winner.thumbKey && donor.thumbKey) winner.thumbKey = donor.thumbKey
+          }
           if (Array.isArray(donor.tags) && donor.tags.length > 0) {
             winner.tags = [...new Set([...(winner.tags || []), ...donor.tags])].slice(0, 12)
           }
@@ -1045,6 +1074,7 @@ export async function importWeeklyHot(input = {}) {
 
       if (key) knownByKey.set(key, item)
       knownByUrl.set(url, item)
+      addedItemSourceIndex.set(item, rowIdx)
       addedItems.push(item)
     }
 
@@ -1101,6 +1131,8 @@ export async function importWeeklyHot(input = {}) {
       ...(platformResults ? { platformResults } : {}),
     }
     const counts = { added: addedItems.length, duplicates, skipped }
+    const addedIndices = addedItems.map(it => addedItemSourceIndex.get(it)).filter(Number.isInteger)
+    const addedKeys = addedItems.map(it => it.sourcePostId || it.url || it.id).filter(Boolean)
     const runRecord = await commitJobRunAtomic(
       normalizedRunInput,
       counts,
@@ -1115,9 +1147,10 @@ export async function importWeeklyHot(input = {}) {
         }
       },
     )
-    return { duplicateBatch: false, ...counts, runRecord }
+    return { duplicateBatch: false, ...counts, addedIndices, addedKeys, runRecord }
   })
 
+  const wantAddedKeys = Boolean(input?.includeAddedKeys)
   if (txResult.duplicateBatch) {
     return {
       ok: true,
@@ -1126,6 +1159,7 @@ export async function importWeeklyHot(input = {}) {
       added: 0,
       duplicates: 0,
       skipped: 0,
+      ...(wantAddedKeys ? { addedIndices: [], addedKeys: [] } : {}),
       hasError: Boolean(txResult.runRecord?.hasError),
     }
   }
@@ -1232,6 +1266,7 @@ export async function importWeeklyHot(input = {}) {
     added: counts.added,
     duplicates: counts.duplicates,
     skipped: counts.skipped,
+    ...(wantAddedKeys ? { addedIndices: txResult.addedIndices || [], addedKeys: txResult.addedKeys || [] } : {}),
     hasError: runRecord.hasError,
   }
 }
@@ -1447,6 +1482,8 @@ function mergeDuplicateItems(primary, secondary) {
     primary.mediaStatus = secondary.mediaStatus || 'ready'
     primary.mediaSize = secondary.mediaSize
     primary.mediaCachedAt = secondary.mediaCachedAt
+    if (secondary.mediaProtected) primary.mediaProtected = true
+    if (!primary.mediaUploadedBy && secondary.mediaUploadedBy) primary.mediaUploadedBy = secondary.mediaUploadedBy
   }
 }
 

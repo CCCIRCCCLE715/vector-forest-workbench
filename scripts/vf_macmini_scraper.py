@@ -552,6 +552,10 @@ def main() -> int:
     risk_errors: list[str] = []
     exec_errors: list[str] = []
     canceled_by_user = False
+    graceful_stopped = False
+    task_stopped = False
+    stop_terminal_status = ""
+    stop_reason = ""
     comm_aborted = False
 
     def _safe_close_domestic_once(srv: str) -> None:
@@ -595,12 +599,42 @@ def main() -> int:
     def Boolean_status_terminated(st: str) -> bool:
         return st in ("canceled", "succeeded", "failed")
 
+    def _record_graceful_stop(t_status: str = "", resp_obj: dict[str, Any] | None = None, err_msg: str = "") -> None:
+        nonlocal canceled_by_user, graceful_stopped, task_stopped, stop_terminal_status, stop_reason
+        graceful_stopped = True
+        task_stopped = True
+        r = resp_obj if isinstance(resp_obj, dict) else {}
+        if t_status == "canceled" or (r.get("canceled") is True and t_status in ("", "canceled")) or ("已取消" in err_msg or "已被取消" in err_msg):
+            canceled_by_user = True
+            stop_terminal_status = "canceled"
+            stop_reason = "user_canceled"
+        elif r.get("staleAttempt") is True:
+            canceled_by_user = False
+            stop_terminal_status = t_status or "superseded"
+            stop_reason = "stale_attempt"
+        elif r.get("notFound") is True or "不存在" in err_msg or "HTTP 404" in err_msg:
+            canceled_by_user = False
+            stop_terminal_status = "not_found"
+            stop_reason = "task_not_found"
+        elif t_status in ("succeeded", "failed"):
+            canceled_by_user = False
+            stop_terminal_status = t_status
+            stop_reason = f"task_already_{t_status}"
+        elif t_status == "queued" or "待领单" in err_msg:
+            canceled_by_user = False
+            stop_terminal_status = "queued"
+            stop_reason = "task_requeued"
+        else:
+            canceled_by_user = False
+            stop_terminal_status = t_status or "terminated"
+            stop_reason = "inactive_attempt"
+
     def report_progress_and_check_cancel(progress_text: str, pct_val: int) -> bool:
         """上报进度（携带 attemptId）并严格校验工作台回执：
-        - 明确取消 / 已被新尝试接替 / 404 不存在：标记 canceled_by_user 并返回 True；
+        - 明确取消 / 已知终态 / 已被新尝试接替 / 404 不存在：按真实原因标记 graceful_stopped（仅明确取消时标记 canceled_by_user）并返回 True；
         - 通信超时、空 200、ok=false 或返回其他任务编号等异常回执：标记 comm_aborted、记入 exec_errors 并返回 True（使脚本非零退出，绝不误标成功）。
         """
-        nonlocal comm_aborted
+        nonlocal comm_aborted, task_stopped
         if args.dry_run or not base_url or not api_key or not task_id or task_id.startswith(("local-", "sched-")):
             return False
         is_qtask = task_id.startswith("qtask-")
@@ -635,7 +669,8 @@ def main() -> int:
                         or resp.get("ignoredTerminalUpdate") is True
                         or (isinstance(t_obj, dict) and (not t_id or t_id == task_id) and Boolean_status_terminated(t_status))
                     ):
-                        log(f"收到工作台取消或终止信号 ({task_id})，立即中止后续操作并清理空间")
+                        _record_graceful_stop(t_status=t_status, resp_obj=resp)
+                        log(f"收到工作台终止信号 ({task_id}, status={stop_terminal_status}, reason={stop_reason})，立即中止后续操作并清理空间")
                         return True
                     if is_qtask:
                         if resp.get("ok") is not True:
@@ -655,12 +690,14 @@ def main() -> int:
             except Exception as exc:
                 err_s = str(exc)
                 if any(tok in err_s for tok in ("HTTP 404", "HTTP 409", "TASK_ATTEMPT_INACTIVE", "找不到该队列任务", "已取消", "已结束")):
+                    _record_graceful_stop(err_msg=err_s)
                     log(f"队列任务 {task_id} 已不存在或非活跃态 ({err_s[:100]})，立即停止访问")
                     return True
                 last_reason = err_s[:140]
             if try_idx == 0:
                 time.sleep(0.5)
         comm_aborted = True
+        task_stopped = True
         msg = f"[comm] 无法向工作台确认队列任务 {task_id} 的活跃运行态（{last_reason or '通信失败'}），已安全停步防误操作"
         if msg not in exec_errors:
             exec_errors.append(msg)
@@ -669,7 +706,7 @@ def main() -> int:
 
     try:
         for p_idx, plat in enumerate(platforms):
-            if canceled_by_user or len(collected_by_id) >= max_per_run:
+            if task_stopped or len(collected_by_id) >= max_per_run:
                 break
 
             # P0-1 & P2-13: 每次读取实时最新平台状态——若处于 blocked / pending_verify / offline，验证通过前拒绝访问原站
@@ -700,7 +737,7 @@ def main() -> int:
                     f"正在海外低频巡航 [{plat}]（槽位={ov_slot}, 最低赞={plat_min}, 自动收藏={'开' if auto_bookmark else '关'}）",
                     pct,
                 ):
-                    canceled_by_user = True
+                    task_stopped = True
                     break
 
                 ov_srv = ensure_egolite_slot_running(ov_slot)
@@ -738,17 +775,17 @@ def main() -> int:
 
                     for q_idx, (kw_label, full_query) in enumerate(x_queries):
                         rem_run = max_per_run - len(collected_by_id)
-                        if rem_run <= 0 or canceled_by_user:
+                        if rem_run <= 0 or task_stopped:
                             break
                         if q_idx > 0:
                             if report_progress_and_check_cancel(f"准备检索 [x] 关键词「{kw_label}」({q_idx + 1}/{len(x_queries)})", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                                 break
                             q_cool = random.uniform(25.0, 38.0)
                             log(f"[x] 周高赞检索间隔冷却 {q_cool:.1f}s...")
                             time.sleep(q_cool)
                             if report_progress_and_check_cancel(f"正在检索 [x] 关键词「{kw_label}」", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                                 break
 
                         call_max = min(max_per_kw, rem_run)
@@ -775,7 +812,7 @@ def main() -> int:
                             log("❌ " + err_msg)
                             x_failed = True
                             if report_progress_and_check_cancel("[x] 检索阶段已检查取消状态", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                             break
 
                         x_queries_executed += 1
@@ -789,7 +826,7 @@ def main() -> int:
                             platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "failed", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                             x_failed = True
                             if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                             break
 
                         if x_res.get("blocked"):
@@ -805,7 +842,7 @@ def main() -> int:
                             _safe_close_overseas_once(ov_srv)
                             x_blocked = True
                             if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                                 platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": msg})
                                 break
                             kept_pre = ingest_overseas_batch(x_res.get("items") or [], f"周高赞:{kw_label}", call_max)
@@ -814,7 +851,7 @@ def main() -> int:
                             break
 
                         if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
-                            canceled_by_user = True
+                            task_stopped = True
                             break
 
                         x_valid_cards += int(x_res["validCards"]) if "validCards" in x_res else len(x_res.get("items") or [])
@@ -828,20 +865,20 @@ def main() -> int:
                         })
                         log(f"✅ [x]「{kw_label}」扫描 {x_res.get('scanned', 0)} 条，达标收录 {kept_pre} 条（新增书签 {x_res.get('bookmarkedCount', 0)} 条）")
 
-                    if len(cleaned_x_kws) > 1 and x_queries_executed > 0 and not canceled_by_user and not comm_aborted:
+                    if len(cleaned_x_kws) > 1 and x_queries_executed > 0 and not task_stopped and not comm_aborted:
                         update_platform_state("_meta", {"status": "meta", "xKwOffset": (x_rot_offset + x_queries_executed) % len(cleaned_x_kws)})
 
                     rem_for_feed = max_per_run - len(collected_by_id)
-                    if not x_blocked and not x_failed and not canceled_by_user and rem_for_feed > 0:
+                    if not x_blocked and not x_failed and not task_stopped and rem_for_feed > 0:
                         if report_progress_and_check_cancel("准备执行 [x] For You 推荐流巡航", pct):
-                            canceled_by_user = True
+                            task_stopped = True
                             break
                         if x_queries:
                             f_cool = random.uniform(20.0, 30.0)
                             log(f"[x] 切换 For You 刷流前冷却 {f_cool:.1f}s...")
                             time.sleep(f_cool)
                             if report_progress_and_check_cancel("正在执行 [x] For You 推荐流巡航", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                                 break
                         call_max = min(max_per_kw, rem_for_feed)
                         try:
@@ -867,7 +904,7 @@ def main() -> int:
                                 platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "failed", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                                 x_failed = True
                                 if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
-                                    canceled_by_user = True
+                                    task_stopped = True
                                     break
                             elif xf_res.get("blocked"):
                                 b_reason = xf_res.get("reason") or "触发安全验证"
@@ -882,14 +919,14 @@ def main() -> int:
                                 _safe_close_overseas_once(ov_srv)
                                 x_blocked = True
                                 if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
-                                    canceled_by_user = True
+                                    task_stopped = True
                                     platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": msg})
                                     break
                                 kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
                                 platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or kept_xf), "kept": kept_xf, "error": msg})
                             else:
                                 if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
-                                    canceled_by_user = True
+                                    task_stopped = True
                                     break
                                 x_valid_cards += int(xf_res["validCards"]) if "validCards" in xf_res else len(xf_res.get("items") or [])
                                 kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
@@ -908,10 +945,10 @@ def main() -> int:
                             log("❌ " + err_msg)
                             x_failed = True
                             if report_progress_and_check_cancel("[x] 推荐流异常后检查取消状态", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                                 break
 
-                    if not canceled_by_user and not x_blocked and not x_failed and x_valid_cards > 0:
+                    if not task_stopped and not x_blocked and not x_failed and x_valid_cards > 0:
                         update_platform_state("x", {
                             "status": "ok",
                             "slot": ov_slot,
@@ -944,7 +981,7 @@ def main() -> int:
                     platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "error": err_msg})
                     log("❌ " + err_msg)
                     if report_progress_and_check_cancel(f"[{plat}] 异常后检查取消状态", pct):
-                        canceled_by_user = True
+                        task_stopped = True
                         break
                     continue
 
@@ -954,7 +991,7 @@ def main() -> int:
                     platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                     log("❌ " + err_msg)
                     if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
-                        canceled_by_user = True
+                        task_stopped = True
                         break
                     continue
 
@@ -971,7 +1008,7 @@ def main() -> int:
                     _safe_close_overseas_once(ov_srv)
                     log("⚠️ " + msg)
                     if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
-                        canceled_by_user = True
+                        task_stopped = True
                         platform_logs.append({"platform": plat, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": msg})
                         break
                     kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
@@ -979,7 +1016,7 @@ def main() -> int:
                     continue
 
                 if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
-                    canceled_by_user = True
+                    task_stopped = True
                     break
 
                 kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
@@ -1006,7 +1043,7 @@ def main() -> int:
             douyin_slot = resolve_douyin_ego_slot("default") if plat == "douyin" else "default"
             for k_idx, kw in enumerate(keywords or []):
                 rem_run = max_per_run - len(collected_by_id)
-                if rem_run <= 0 or canceled_by_user:
+                if rem_run <= 0 or task_stopped:
                     break
                 if k_idx > 0:
                     cool = random.uniform(24.0, 38.0)
@@ -1016,7 +1053,7 @@ def main() -> int:
                 step_done += 1
                 pct = min(90, 15 + int(75 * step_done / total_steps))
                 if report_progress_and_check_cancel(f"正在低频检索 [{plat}] 关键词「{kw}」({step_done}/{total_steps})", pct):
-                    canceled_by_user = True
+                    task_stopped = True
                     break
 
                 call_max = min(max_per_kw, rem_run)
@@ -1069,7 +1106,7 @@ def main() -> int:
                             _safe_close_domestic_once(srv_name)
                             log("⚠️ " + bmsg)
                             if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
-                                canceled_by_user = True
+                                task_stopped = True
                                 break
                             still_ok = [
                                 sl for sl in XHS_ACCOUNT_SLOTS if (slots_meta.get(sl) or {}).get("status") not in ("blocked", "pending_verify")
@@ -1082,7 +1119,7 @@ def main() -> int:
                             break
 
                         if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
-                            canceled_by_user = True
+                            task_stopped = True
                             break
 
                         if not cand_res.get("filter_failed"):
@@ -1094,7 +1131,7 @@ def main() -> int:
                         ego_res = cand_res
                         break
 
-                    if canceled_by_user:
+                    if task_stopped:
                         break
                     if ego_res is None:
                         platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked"})
@@ -1149,11 +1186,11 @@ def main() -> int:
                         log("⚠️ " + msg)
                         _safe_close_domestic_once(dy_srv)
                         if report_progress_and_check_cancel(f"已完成 [douyin] 检索「{kw}」", pct):
-                            canceled_by_user = True
+                            task_stopped = True
                         break
 
                     if report_progress_and_check_cancel(f"已完成 [douyin] 检索「{kw}」", pct):
-                        canceled_by_user = True
+                        task_stopped = True
                         break
 
                     if ego_res.get("items"):
@@ -1197,10 +1234,10 @@ def main() -> int:
                         platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked", "error": msg})
                         log("⚠️ " + msg)
                         if report_progress_and_check_cancel(f"已完成 [bilibili] 检索「{kw}」", pct):
-                            canceled_by_user = True
+                            task_stopped = True
                         break
                     if report_progress_and_check_cancel(f"已完成 [bilibili] 检索「{kw}」", pct):
-                        canceled_by_user = True
+                        task_stopped = True
                         break
                     if bres["status"] != "ok":
                         err_b = bres.get("error", "B站采集失败")
@@ -1227,15 +1264,16 @@ def main() -> int:
             _safe_close_overseas_once(ov_srv)
 
     raw_collected_count = len(collected_by_id)
-    if not canceled_by_user and not comm_aborted and report_progress_and_check_cancel("准备提交本轮入库数据", 94):
-        if not comm_aborted:
-            canceled_by_user = True
+    if not task_stopped and not comm_aborted and report_progress_and_check_cancel("准备提交本轮入库数据", 94):
+        collected_by_id.clear()
+    if graceful_stopped or canceled_by_user or task_stopped:
         collected_by_id.clear()
     if comm_aborted:
         canceled_by_user = False
+        graceful_stopped = False
         collected_by_id.clear()
 
-    items_list = [] if (canceled_by_user or comm_aborted) else list(collected_by_id.values())
+    items_list = [] if (graceful_stopped or canceled_by_user or comm_aborted) else list(collected_by_id.values())
     has_exec_failure = bool(exec_errors)
     effective_platform_logs = list(platform_logs)
     if has_exec_failure and not any(r.get("status") not in ("ok", None) for r in effective_platform_logs):
@@ -1249,25 +1287,39 @@ def main() -> int:
 
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     run_file = RUNS_DIR / f"{datetime.now(SH_TZ).strftime('%Y%m%d_%H%M%S')}_{task_id}.json"
-    confirmed_items: list[dict[str, Any]] = []
+    acknowledged_items: list[dict[str, Any]] = []
+    confirmed_added_items: list[dict[str, Any]] = []
+    added_items_exact = True
+    total_ingested_duplicates = 0
+    total_ingested_skipped = 0
 
     def _persist_local_run_file(ingested_cnt: int = 0) -> None:
-        effective_items = confirmed_items if (canceled_by_user or comm_aborted) else items_list
+        stopped_or_aborted = graceful_stopped or canceled_by_user or comm_aborted
+        effective_items = confirmed_added_items if stopped_or_aborted else items_list
         safe_ingested = max(0, int(ingested_cnt or 0))
         run_payload = {
             "taskId": task_id,
             "attemptId": attempt_id,
             "triggerSource": trigger_source,
             "canceled": canceled_by_user,
+            "stopped": graceful_stopped,
+            "terminalStatus": stop_terminal_status,
+            "stopReason": stop_reason,
             "finishedAt": datetime.now(SH_TZ).isoformat(),
             "platforms": platforms,
             "keywords": keywords,
             "collectedCount": raw_collected_count,
+            "acknowledgedCount": len(acknowledged_items),
             "ingestedCount": safe_ingested,
-            "count": safe_ingested if (canceled_by_user or comm_aborted) else len(items_list),
+            "duplicateCount": total_ingested_duplicates,
+            "skippedCount": total_ingested_skipped,
+            "count": safe_ingested if stopped_or_aborted else len(items_list),
+            "addedItemsExact": added_items_exact,
             "riskErrors": risk_errors,
             "execErrors": exec_errors,
             "platformLogs": effective_platform_logs,
+            "acknowledgedItems": acknowledged_items,
+            "addedItems": confirmed_added_items,
             "items": effective_items,
         }
         run_file.write_text(json.dumps(run_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1342,11 +1394,20 @@ def main() -> int:
                 return 42
             if has_exec_failure:
                 return 1
-        print(f"任务 {task_id} 已响应用户取消并安全关闭空间")
+        if canceled_by_user:
+            print(f"任务 {task_id} 已响应用户取消并安全关闭空间")
+        elif stop_reason == "stale_attempt":
+            print(f"任务 {task_id} 已被新执行尝试接替，已停止旧执行并安全关闭空间")
+        elif stop_reason == "task_not_found":
+            print(f"任务 {task_id} 在工作台已不存在，已停止后续操作并安全关闭空间")
+        elif stop_reason == "task_requeued":
+            print(f"任务 {task_id} 已切入排队状态 ({stop_terminal_status or 'queued'})，已停止当前执行并安全关闭空间")
+        else:
+            print(f"任务 {task_id} 已处于终态 ({stop_terminal_status or 'terminated'})，已停止后续操作并安全关闭空间")
         return 0
 
-    # P0-6 & P1-8: 若用户取消时同时发生了风控拦截或空间关闭失败，禁止任何内容入库，但必须独立同步账号锁定状态与收尾告警，绝不静默返回 0
-    if canceled_by_user:
+    # P0-6 & P1-8: 若用户取消或任务已入终态时同时发生了风控拦截或空间关闭失败，禁止任何内容入库，但必须独立同步账号锁定状态与收尾告警，绝不静默返回 0
+    if graceful_stopped or canceled_by_user:
         return _emit_canceled_exit()
 
     # 1) 按 UTF-8 序列化字节数（<=750KB/批）分批入库保全数据，多张内嵌封面不触发请求体超限
@@ -1371,6 +1432,9 @@ def main() -> int:
         else:
             batches = [[]]
 
+        def _is_nonneg_int(val: Any) -> bool:
+            return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
         batch_prefix = attempt_id or task_id
         total_ingested_added = 0
         try:
@@ -1388,14 +1452,54 @@ def main() -> int:
                         "triggerSource": trigger_source,
                         "platforms": platforms,
                         "items": batch_items,
+                        "includeAddedKeys": True,
                         "platformLogs": effective_platform_logs if b_idx == 0 else [],
                         "xhsAccounts": slots_meta_now,
                         "source": "macmini_worker",
                     },
                 )
-                if isinstance(ing_res, dict):
-                    total_ingested_added += int(ing_res.get("added") or 0)
-                confirmed_items.extend(batch_items)
+                is_dup_batch = isinstance(ing_res, dict) and ing_res.get("duplicateBatch") is True
+                valid_ing_res = (
+                    isinstance(ing_res, dict)
+                    and ing_res.get("ok") is True
+                    and str(ing_res.get("runId") or "") == task_id
+                    and _is_nonneg_int(ing_res.get("added"))
+                    and _is_nonneg_int(ing_res.get("duplicates"))
+                    and _is_nonneg_int(ing_res.get("skipped"))
+                    and (
+                        is_dup_batch
+                        or len(batch_items) == 0
+                        or (int(ing_res["added"]) + int(ing_res["duplicates"]) + int(ing_res["skipped"]) > 0)
+                    )
+                )
+                if not valid_ing_res:
+                    raise RuntimeError(
+                        f"入库回执缺少有效 ok=true/runId/计数确认 (batch={b_idx}): {json.dumps(ing_res, ensure_ascii=False)[:140]}"
+                    )
+                b_added = int(ing_res["added"])
+                b_dups = int(ing_res["duplicates"])
+                b_skips = int(ing_res["skipped"])
+                total_ingested_added += b_added
+                total_ingested_duplicates += b_dups
+                total_ingested_skipped += b_skips
+                if not is_dup_batch:
+                    acknowledged_items.extend(batch_items)
+                if isinstance(ing_res.get("addedIndices"), list):
+                    for raw_idx in ing_res["addedIndices"]:
+                        if _is_nonneg_int(raw_idx) and raw_idx < len(batch_items):
+                            confirmed_added_items.append(batch_items[raw_idx])
+                elif isinstance(ing_res.get("addedKeys"), list):
+                    key_set = {str(k) for k in ing_res["addedKeys"] if k}
+                    for bit in batch_items:
+                        b_key = str(bit.get("sourcePostId") or bit.get("url") or "")
+                        if b_key and b_key in key_set:
+                            confirmed_added_items.append(bit)
+                elif b_added == 0:
+                    pass
+                elif b_added == len(batch_items):
+                    confirmed_added_items.extend(batch_items)
+                else:
+                    added_items_exact = False
                 log(f"中台入库 ({args.ingest_action} 批次 {b_idx + 1}/{len(batches)}) 响应: {json.dumps(ing_res, ensure_ascii=False)[:240]}")
             ingested_run_recorded = True
             _persist_local_run_file(total_ingested_added)
@@ -1408,9 +1512,9 @@ def main() -> int:
                 or ("HTTP 409" in err_s and any(tok in err_s for tok in ("已拦截", "已取消", "已结束", "非活跃", "不存在", "待领单", "尝试")))
             )
             if is_inactive_reject:
-                canceled_by_user = True
+                _record_graceful_stop(err_msg=err_s)
                 _persist_local_run_file(total_ingested_added)
-                log(f"入库中途任务已取消或切入新尝试 ({err_s[:160]})，已保留取消前已确认入库 {total_ingested_added} 条并停止上传剩余批次")
+                log(f"入库中途任务已终止或切入新尝试 ({err_s[:160]})，已保留终止前已确认新增 {total_ingested_added} 条并停止上传剩余批次")
                 return _emit_canceled_exit()
             _persist_local_run_file(total_ingested_added)
             ingest_failed_err = f"中台入库接口 ({args.ingest_action}) 调用失败: {err_s[:180]}"
