@@ -25,7 +25,7 @@ import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import { cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
-import { acknowledgeOpsErrors, hasAutomationHeader, readOpsAlertSummary, readOpsMonitor, reportJobRun, verifyAutomationKey } from './ops-monitor.mjs'
+import { acknowledgeOpsErrors, hasAutomationHeader, readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun, saveWeeklyHotConfig, verifyAutomationKey } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
@@ -314,6 +314,11 @@ export async function api(request, response) {
         if (!scoped) await currentAccount(request)
         return json(response, 200, { tools: workbenchToolSpecs })
       }
+      if (query.has('weeklyHotConfig')) {
+        if (hasAutomationHeader(request)) verifyAutomationKey(request)
+        else await currentAccount(request)
+        return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
+      }
       actor = await currentAccount(request)
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
       if (query.has('deals')) return json(response, 200, await readDeals())
@@ -325,7 +330,10 @@ export async function api(request, response) {
       if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor())
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
-      if (query.has('topics')) return json(response, 200, await readTopics())
+      if (query.has('topics')) {
+        const [topics, weeklyHotConfig] = await Promise.all([readTopics(), readWeeklyHotConfig()])
+        return json(response, 200, { ...topics, weeklyHotConfig })
+      }
       if (query.has('topicMedia')) {
         const topics = await readTopics()
         const item = topics.items.find(row => row.id === query.get('id') && !row.deletedAt)
@@ -407,6 +415,11 @@ export async function api(request, response) {
       if ((await loadData()).exists) fail('工作台已有数据',409)
       await persist({ revision: 0, projects: body.data.projects, stages: body.data.stages, members: body.data.members })
       return json(response, 201, { projects:body.data.projects.length, stages:body.data.stages.length, members:body.data.members.length })
+    }
+    if (body?.action === 'topics.getWeeklyHotConfig') {
+      if (hasAutomationHeader(request)) verifyAutomationKey(request)
+      else await currentAccount(request)
+      return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
     }
     if (body?.action === 'topics.importWeeklyHot' || body?.action === 'ops.reportJobRun') {
       actor = verifyAutomationKey(request)
@@ -789,6 +802,11 @@ export async function api(request, response) {
       const result = await importFavorites(body.input, actor)
       activityTarget = '新增 ' + result.added + ' 条'
       return await success(result)
+    }
+    if (body.action === 'topics.saveWeeklyHotConfig') {
+      const savedConfig = await saveWeeklyHotConfig(body.input, actor)
+      activityTarget = `${savedConfig.enabled ? '已开启' : '已暂停'} · ${savedConfig.platforms.length} 个平台 · ${savedConfig.keywords.length} 个关键词`
+      return await success({ ok: true, config: savedConfig })
     }
     if (body.action === 'topics.add') {
       const result = await addTopic(body.input, actor)

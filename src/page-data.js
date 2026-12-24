@@ -42,6 +42,7 @@ export function pageResult(key, data) {
       lastRunAt: data?.lastRunAt || null,
       lastSuccessAt: data?.lastSuccessAt || null,
       overdueAlert: data?.overdueAlert || null,
+      config: data?.config || null,
       platforms: Array.isArray(data?.platforms) ? data.platforms : [],
       jobs: Array.isArray(data?.jobs) ? data.jobs : [],
       runs: Array.isArray(data?.runs) ? data.runs : [],

@@ -2,11 +2,39 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
+const configPath = storagePrefix + 'weekly-hot-config.json'
 const emptyMonitor = () => ({ revision: 0, runs: [], overdueAck: null })
 const MAX_STORED_RUNS = 200
 const DEFAULT_Returned_RUNS = 60
 const DEFAULT_OVERDUE_DAYS = 8
 const OVERDUE_RUN_ID = 'overdue:weekly_hot_topics'
+
+export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
+
+export function defaultWeeklyHotConfig() {
+  return {
+    revision: 0,
+    enabled: true,
+    frequency: 'weekly',
+    weekdays: [3],
+    runTime: '09:00',
+    platforms: ['xiaohongshu', 'douyin', 'bilibili'],
+    keywords: ['AI短片', 'Seedance', 'ComfyUI工作流', 'AIGC教程', 'Vibe Coding', 'AI分镜'],
+    thresholds: {
+      minLikes: {
+        xiaohongshu: 1000,
+        douyin: 5000,
+        bilibili: 2000,
+      },
+      publishWindowDays: 7,
+      maxItemsPerKeyword: 10,
+      maxItemsPerRun: 50,
+      enforceMinLikes: true,
+    },
+    updatedAt: null,
+    updatedBy: null,
+  }
+}
 
 export const MONITORED_PLATFORMS = [
   { key: 'xiaohongshu', label: '小红书' },
@@ -23,6 +51,165 @@ const PLATFORM_LABELS = {
 const VALID_STATUSES = new Set(['ok', 'blocked', 'failed', 'filter_failed', 'empty_or_failed', 'partial'])
 
 let monitorWrites = Promise.resolve()
+let configWrites = Promise.resolve()
+
+function queueConfigWrite(updater) {
+  const attempt = async () => {
+    const maxAttempts = cloud ? 3 : 1
+    for (let i = 1; i <= maxAttempts; i++) {
+      try {
+        return await updater()
+      } catch (error) {
+        if (cloud && error?.status === 409 && i < maxAttempts) continue
+        throw error
+      }
+    }
+  }
+  const op = configWrites.then(attempt)
+  configWrites = op.catch(() => {})
+  return op
+}
+
+function parseKeywordsList(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[,，、;\n\r]+/)
+      : []
+  const out = []
+  const seen = new Set()
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue
+    const clean = entry.trim().replace(/^#+/, '').trim().slice(0, 40)
+    if (!clean) continue
+    const lower = clean.toLowerCase()
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    out.push(clean)
+    if (out.length >= 40) break
+  }
+  return out
+}
+
+function parseBoundedInt(raw, min, max, label) {
+  const num = Number(raw)
+  if (!Number.isFinite(num) || !Number.isInteger(Math.floor(num)) || num < min || num > max) {
+    fail(`${label}需在 ${min} 到 ${max} 之间`)
+  }
+  return Math.floor(num)
+}
+
+export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConfig(), strict = false) {
+  const merged = { ...defaultWeeklyHotConfig(), ...base }
+  const enabled = input.enabled !== undefined ? Boolean(input.enabled) : Boolean(merged.enabled)
+
+  const rawFreq = typeof input.frequency === 'string' ? input.frequency.trim() : merged.frequency
+  if (strict && !VALID_FREQUENCIES.has(rawFreq)) fail('请选择有效的抓取频率')
+  const frequency = VALID_FREQUENCIES.has(rawFreq) ? rawFreq : 'weekly'
+
+  const rawWeekdays = Array.isArray(input.weekdays) ? input.weekdays : merged.weekdays
+  const weekdays = [...new Set(
+    (Array.isArray(rawWeekdays) ? rawWeekdays : [])
+      .map(d => Number(d))
+      .filter(d => Number.isInteger(d) && d >= 1 && d <= 7)
+  )].sort((a, b) => a - b)
+  if (strict && (frequency === 'weekly' || frequency === 'twice_weekly') && weekdays.length === 0) {
+    fail('请至少选择一个每周执行的星期')
+  }
+  const finalWeekdays = weekdays.length > 0 ? weekdays : [3]
+
+  const rawTime = typeof input.runTime === 'string' ? input.runTime.trim() : merged.runTime
+  if (strict && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime)) {
+    fail('请填写有效的执行时间（格式 HH:mm，如 09:00）')
+  }
+  const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : '09:00'
+
+  const rawPlats = Array.isArray(input.platforms) ? input.platforms : merged.platforms
+  const allowedOrder = ['xiaohongshu', 'douyin', 'bilibili']
+  const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
+  const platforms = allowedOrder.filter(p => platSet.has(p))
+  if (strict && enabled && platforms.length === 0) {
+    fail('启用自动抓取时，请至少勾选一个抓取平台')
+  }
+
+  const keywords = input.keywords !== undefined
+    ? parseKeywordsList(input.keywords)
+    : parseKeywordsList(merged.keywords)
+  if (strict && enabled && keywords.length === 0) {
+    fail('启用自动抓取时，请至少配置一个搜索关键词')
+  }
+
+  const inThresh = (input.thresholds && typeof input.thresholds === 'object') ? input.thresholds : {}
+  const baseThresh = merged.thresholds || defaultWeeklyHotConfig().thresholds
+  const inMinLikes = (inThresh.minLikes && typeof inThresh.minLikes === 'object') ? inThresh.minLikes : {}
+  const baseMinLikes = baseThresh.minLikes || { xiaohongshu: 1000, douyin: 5000, bilibili: 2000 }
+
+  const resolveLike = (plat, label) => {
+    const rawVal = inMinLikes[plat] !== undefined ? inMinLikes[plat] : baseMinLikes[plat]
+    if (strict) return parseBoundedInt(rawVal, 0, 10000000, `${label}最低点赞门槛`)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= 0 && n <= 10000000 ? Math.floor(n) : baseMinLikes[plat]
+  }
+
+  const minLikes = {
+    xiaohongshu: resolveLike('xiaohongshu', '小红书'),
+    douyin: resolveLike('douyin', '抖音'),
+    bilibili: resolveLike('bilibili', 'B站'),
+  }
+
+  const resolveNum = (field, min, max, label) => {
+    const rawVal = inThresh[field] !== undefined ? inThresh[field] : baseThresh[field]
+    if (strict) return parseBoundedInt(rawVal, min, max, label)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : baseThresh[field]
+  }
+
+  const publishWindowDays = resolveNum('publishWindowDays', 1, 365, '发布时间范围（天）')
+  const maxItemsPerKeyword = resolveNum('maxItemsPerKeyword', 1, 100, '单关键词抓取上限')
+  const maxItemsPerRun = resolveNum('maxItemsPerRun', 1, 500, '单次总入库上限')
+  const enforceMinLikes = inThresh.enforceMinLikes !== undefined
+    ? Boolean(inThresh.enforceMinLikes)
+    : Boolean(baseThresh.enforceMinLikes ?? true)
+
+  return {
+    revision: Number(merged.revision) || 0,
+    enabled,
+    frequency,
+    weekdays: finalWeekdays,
+    runTime,
+    platforms,
+    keywords,
+    thresholds: {
+      minLikes,
+      publishWindowDays,
+      maxItemsPerKeyword,
+      maxItemsPerRun,
+      enforceMinLikes,
+    },
+    updatedAt: merged.updatedAt || null,
+    updatedBy: merged.updatedBy || null,
+  }
+}
+
+export async function readWeeklyHotConfig() {
+  const { data, exists } = await readJson(configPath, defaultWeeklyHotConfig)
+  return normalizeWeeklyHotConfig(exists ? data : {}, exists ? data : defaultWeeklyHotConfig(), false)
+}
+
+export async function saveWeeklyHotConfig(input = {}, actor) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (!input || typeof input !== 'object') fail('请提供有效的抓取配置')
+  return queueConfigWrite(async () => {
+    const { data, exists, etag } = await readJson(configPath, defaultWeeklyHotConfig, true)
+    const current = normalizeWeeklyHotConfig(exists ? data : {}, exists ? data : defaultWeeklyHotConfig(), false)
+    const next = normalizeWeeklyHotConfig(input, current, true)
+    next.revision = (current.revision || 0) + 1
+    next.updatedAt = new Date().toISOString()
+    next.updatedBy = { id: actor.id, name: actor.name }
+    await writeJson(configPath, next, etag)
+    return next
+  })
+}
 
 function queueMonitorWrite(updater) {
   const attempt = async () => {
@@ -343,13 +530,23 @@ export async function reportJobRun(input = {}) {
   }
 }
 
-function evaluateOverdueAlert(data, nowMs = Date.now()) {
+function overdueDaysForFrequency(frequency) {
+  if (frequency === 'daily') return 3
+  if (frequency === 'every_3_days' || frequency === 'twice_weekly') return 5
+  return DEFAULT_OVERDUE_DAYS
+}
+
+function evaluateOverdueAlert(data, nowMs = Date.now(), config = null) {
   const envEnabled = process.env.VF_WEEKLY_MONITOR_ENABLED?.trim().toLowerCase()
   if (envEnabled === '0' || envEnabled === 'false') {
     return { active: false, unresolved: false, thresholdDays: DEFAULT_OVERDUE_DAYS }
   }
+  if (config && config.enabled === false && envEnabled !== '1' && envEnabled !== 'true') {
+    return { active: false, unresolved: false, paused: true, thresholdDays: overdueDaysForFrequency(config.frequency) }
+  }
   const rawDays = Number(process.env.VF_WEEKLY_MONITOR_MAX_DAYS)
-  const thresholdDays = Number.isFinite(rawDays) && rawDays > 0 ? rawDays : DEFAULT_OVERDUE_DAYS
+  const fallbackDays = config ? overdueDaysForFrequency(config.frequency) : DEFAULT_OVERDUE_DAYS
+  const thresholdDays = Number.isFinite(rawDays) && rawDays > 0 ? rawDays : fallbackDays
   const thresholdMs = thresholdDays * 86400 * 1000
 
   const runs = Array.isArray(data?.runs) ? data.runs : []
@@ -519,9 +716,9 @@ function buildJobsSummary(runs = [], overdueAlert) {
   return [...byJob.values()]
 }
 
-function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now() } = {}) {
+function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null } = {}) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
-  const overdueAlert = evaluateOverdueAlert(data, nowMs)
+  const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
   const unresolvedErrorCount = unresolvedRunErrors + (overdueAlert.unresolved ? 1 : 0)
   const latestRun = runs[0] || null
@@ -534,6 +731,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     lastRunAt: latestRun ? (latestRun.finishedAt || latestRun.startedAt || null) : null,
     lastSuccessAt: latestSuccess ? (latestSuccess.finishedAt || latestSuccess.startedAt || null) : null,
     overdueAlert,
+    ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs),
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
@@ -541,14 +739,20 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
 }
 
 export async function readOpsMonitor(options = {}) {
-  const { data } = await readJson(monitorPath, emptyMonitor)
-  return formatMonitorView(data, options)
+  const [{ data }, config] = await Promise.all([
+    readJson(monitorPath, emptyMonitor),
+    readWeeklyHotConfig(),
+  ])
+  return formatMonitorView(data, { ...options, config })
 }
 
 export async function readOpsAlertSummary(nowMs = Date.now()) {
-  const { data } = await readJson(monitorPath, emptyMonitor)
+  const [{ data }, config] = await Promise.all([
+    readJson(monitorPath, emptyMonitor),
+    readWeeklyHotConfig(),
+  ])
   const runs = Array.isArray(data?.runs) ? data.runs : []
-  const overdueAlert = evaluateOverdueAlert(data, nowMs)
+  const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
   const unresolvedErrorCount = unresolvedRunErrors + (overdueAlert.unresolved ? 1 : 0)
   return {
@@ -569,11 +773,12 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
   }
   const nowIso = new Date(nowMs).toISOString()
   const operator = { id: actor.id, name: actor.name }
+  const config = await readWeeklyHotConfig()
 
   return queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
     data.runs = Array.isArray(data.runs) ? data.runs : []
-    const overdue = evaluateOverdueAlert(data, nowMs)
+    const overdue = evaluateOverdueAlert(data, nowMs, config)
     let changed = 0
 
     for (const run of data.runs) {
@@ -599,7 +804,7 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       await writeJson(monitorPath, data, etag)
     }
     return {
-      ...formatMonitorView(data, { nowMs }),
+      ...formatMonitorView(data, { nowMs, config }),
       acknowledgedCount: changed,
     }
   })

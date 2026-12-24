@@ -7,6 +7,7 @@ import { Button } from './components/ui/button.jsx'
 import { usePageState } from './Account.jsx'
 import { pageResult } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
+import { formatWeeklyHotSchedule } from './WeeklyHotConfigPanel.jsx'
 import './ops-monitor.css'
 
 const DEFAULT_PLATFORMS = [
@@ -158,6 +159,10 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
         <strong className="ops-monitor-card-val numeric">{formatMonitorTime(data.lastRunAt)}</strong>
         <small className="ops-monitor-card-sub">
           {data.lastSuccessAt ? `最近完整成功：${formatMonitorTime(data.lastSuccessAt)}` : '尚无完整成功运行记录'}
+        </small>
+        <small className="ops-monitor-card-rule">
+          <span>规则：{formatWeeklyHotSchedule(data.config)}</span>
+          <a href="#topics">修改规则 →</a>
         </small>
       </Card>
 

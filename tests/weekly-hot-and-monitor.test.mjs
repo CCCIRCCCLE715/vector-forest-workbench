@@ -567,3 +567,156 @@ test('红点状态流转、严格凭据脱敏与 8 天漏跑检测：无报错(0
   assert.equal(overdueView.unresolvedErrorCount, 1)
   assert.equal(overdueView.hasUnresolvedError, true)
 })
+
+test('每周高赞抓取配置：读写鉴权、参数校验、门户门槛拦截与暂停时挂起漏跑告警', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+
+  // 1. 未登录且无 API Key 访问 weeklyHotConfig 返回 401；错 Key 也返回 401
+  const guestCfg = await call('/api/workbench?weeklyHotConfig=1', { useCookie: false })
+  assert.equal(guestCfg.status, 401)
+  const wrongKeyCfg = await call('/api/workbench?weeklyHotConfig=1', {
+    useCookie: false,
+    headers: { 'X-VF-Automation-Key': 'wrong-key' },
+  })
+  assert.equal(wrongKeyCfg.status, 401)
+
+  // 2. 网页登录态与自动化 API Key 均可读取默认抓取规则
+  const sessionCfg = await call('/api/workbench?weeklyHotConfig=1')
+  assert.equal(sessionCfg.status, 200)
+  assert.equal(sessionCfg.json.config.enabled, true)
+  assert.equal(sessionCfg.json.config.frequency, 'weekly')
+  assert.deepEqual(sessionCfg.json.config.platforms, ['xiaohongshu', 'douyin', 'bilibili'])
+
+  const apiKeyCfg = await call('/api/workbench?weeklyHotConfig=1', {
+    useCookie: false,
+    headers: { Authorization: 'Bearer vf-auto-secret-2026-test-key' },
+  })
+  assert.equal(apiKeyCfg.status, 200)
+  assert.equal(apiKeyCfg.json.config.runTime, '09:00')
+
+  // 3. 保存校验：启用状态下清空关键词应返回 400
+  const invalidSave = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.saveWeeklyHotConfig',
+      input: { enabled: true, keywords: [] },
+    },
+  })
+  assert.equal(invalidSave.status, 400)
+
+  // 4. 网页登录用户更新抓取频率、平台、关键词与点赞门槛（含单次上限 maxItemsPerRun=2）
+  const saveRes = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.saveWeeklyHotConfig',
+      input: {
+        enabled: true,
+        frequency: 'twice_weekly',
+        weekdays: [2, 5],
+        runTime: '10:30',
+        platforms: ['xiaohongshu', 'bilibili'],
+        keywords: ['Seedance 2.5', 'AI纪录片', 'seedance 2.5'],
+        thresholds: {
+          minLikes: { xiaohongshu: 3000, douyin: 8000, bilibili: 5000 },
+          publishWindowDays: 14,
+          maxItemsPerKeyword: 8,
+          maxItemsPerRun: 2,
+          enforceMinLikes: true,
+        },
+      },
+    },
+  })
+  assert.equal(saveRes.status, 200)
+  assert.equal(saveRes.json.config.frequency, 'twice_weekly')
+  assert.deepEqual(saveRes.json.config.weekdays, [2, 5])
+  assert.equal(saveRes.json.config.runTime, '10:30')
+  assert.deepEqual(saveRes.json.config.platforms, ['xiaohongshu', 'bilibili'])
+  assert.deepEqual(saveRes.json.config.keywords, ['Seedance 2.5', 'AI纪录片'])
+  assert.equal(saveRes.json.config.thresholds.minLikes.xiaohongshu, 3000)
+  assert.equal(saveRes.json.config.thresholds.maxItemsPerRun, 2)
+  assert.equal(saveRes.json.config.updatedBy.name, '黄白')
+
+  // 外部抓取端立刻拉取到最新配置
+  const pulled = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' },
+    body: { action: 'topics.getWeeklyHotConfig', input: {} },
+  })
+  assert.equal(pulled.status, 200)
+  assert.equal(pulled.json.config.thresholds.publishWindowDays, 14)
+
+  // 5. topics.importWeeklyHot 自动按最新 minLikes 与 maxItemsPerRun 二次把关
+  const filteredImport = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' },
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        runId: 'weekly-threshold-test-01',
+        platforms: ['xiaohongshu', 'bilibili'],
+        items: [
+          // 低于小红书 3000 赞门槛 -> skipped
+          {
+            platform: 'xiaohongshu',
+            url: 'https://www.xiaohongshu.com/explore/66b1b2c3d4e5f60123450001',
+            title: '低赞小红书笔记应被门槛拦截',
+            author: '创作者A',
+            likes: 1800,
+            keyword: 'Seedance 2.5',
+          },
+          // 达标 1 -> added
+          {
+            platform: 'xiaohongshu',
+            url: 'https://www.xiaohongshu.com/explore/66b1b2c3d4e5f60123450002',
+            title: '达标小红书笔记 1',
+            author: '创作者B',
+            likes: 4200,
+            keyword: 'Seedance 2.5',
+          },
+          // 达标 2 -> added
+          {
+            platform: 'bilibili',
+            url: 'https://www.bilibili.com/video/BV1cfg11c7mA',
+            title: '达标B站视频 2',
+            author: 'UP主C',
+            likes: 6800,
+            keyword: 'AI纪录片',
+          },
+          // 达标 3，但超过 maxItemsPerRun=2 -> skipped
+          {
+            platform: 'bilibili',
+            url: 'https://www.bilibili.com/video/BV1cfg11c7mB',
+            title: '超出单次总入库上限的视频',
+            author: 'UP主D',
+            likes: 9500,
+            keyword: 'AI纪录片',
+          },
+        ],
+        platformResults: [
+          { platform: 'xiaohongshu', keyword: 'Seedance 2.5', status: 'ok', found: 10, aboveThreshold: 1, filterVerifyAttempts: 1 },
+          { platform: 'bilibili', keyword: 'AI纪录片', status: 'ok', found: 10, aboveThreshold: 2, filterVerifyAttempts: 1 },
+        ],
+      },
+    },
+  })
+  assert.equal(filteredImport.status, 200)
+  assert.equal(filteredImport.json.added, 2)
+  assert.equal(filteredImport.json.skipped, 2)
+
+  // 6. 暂停自动抓取后，超时未跑告警也同步挂起不亮红点
+  const pauseRes = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.saveWeeklyHotConfig',
+      input: { enabled: false },
+    },
+  })
+  assert.equal(pauseRes.status, 200)
+  const twentyDaysLater = Date.now() + 20 * 86400 * 1000
+  const pausedMonitor = await readOpsMonitor({ nowMs: twentyDaysLater })
+  assert.equal(pausedMonitor.overdueAlert.active, false)
+  assert.equal(pausedMonitor.overdueAlert.paused, true)
+  assert.equal(pausedMonitor.unresolvedErrorCount, 0)
+})
