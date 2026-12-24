@@ -13,7 +13,7 @@ process.env.WORKBENCH_RED_UID = '600000000000000000000001'
 process.env.WORKBENCH_BILIBILI_UID = '354658999'
 
 const { api } = await import('../server.mjs')
-const { readOpsMonitor } = await import('../ops-monitor.mjs')
+const { readOpsAlertSummary, readOpsMonitor, workerHeartbeat } = await import('../ops-monitor.mjs')
 const { readJson } = await import('../storage.mjs')
 const {
   isAutoSyncedTopic,
@@ -719,4 +719,191 @@ test('每周高赞抓取配置：读写鉴权、参数校验、门户门槛拦�
   assert.equal(pausedMonitor.overdueAlert.active, false)
   assert.equal(pausedMonitor.overdueAlert.paused, true)
   assert.equal(pausedMonitor.unresolvedErrorCount, 0)
+})
+
+test('Mac mini 1小时浮动心跳、掉线亮红点与恢复自动消红点、串行任务排队与插队/暂停/重试', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
+
+  // 1. 保存定时随机浮动（±45 分钟）与 1 小时心跳（60 分钟 ±10 分钟浮动）
+  const cfgSave = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.saveWeeklyHotConfig',
+      input: {
+        enabled: true,
+        frequency: 'weekly',
+        weekdays: [3],
+        runTime: '09:00',
+        scheduleJitterMinutes: 45,
+        heartbeatIntervalMinutes: 60,
+        heartbeatJitterMinutes: 10,
+        platforms: ['xiaohongshu', 'douyin', 'bilibili'],
+        keywords: ['Seedance', 'AI短片'],
+      },
+    },
+  })
+  assert.equal(cfgSave.status, 200)
+  assert.equal(cfgSave.json.config.scheduleJitterMinutes, 45)
+  assert.equal(cfgSave.json.config.heartbeatIntervalMinutes, 60)
+  assert.equal(cfgSave.json.config.heartbeatJitterMinutes, 10)
+
+  // 2. 网页端连续派发 2 个抓取任务进队列，验证顺序与插队（prioritize）
+  const q1 = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.enqueueTask',
+      input: { kind: 'weekly_hot', platforms: ['xiaohongshu'], keywords: ['Seedance'], title: '第一单：小红书补抓' },
+    },
+  })
+  assert.equal(q1.status, 200)
+  assert.equal(q1.json.task.queuePosition, 1)
+
+  const q2 = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.enqueueTask',
+      input: { kind: 'weekly_hot', platforms: ['bilibili'], keywords: ['AI短片'], title: '第二单：B站补抓' },
+    },
+  })
+  assert.equal(q2.status, 200)
+  assert.equal(q2.json.task.queuePosition, 2)
+
+  // 把第二单优先插队到第 1 位
+  const prioRes = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'prioritize', taskId: q2.json.task.id } },
+  })
+  assert.equal(prioRes.status, 200)
+  assert.equal(prioRes.json.queue.tasks[0].id, q2.json.task.id)
+  assert.equal(prioRes.json.queue.tasks[0].queuePosition, 1)
+
+  // 3. 暂停接单期间：Mac mini 发来心跳只报在线，不领走任何任务
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'pause' } },
+  })
+  const pausedHb = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerName: 'Mac mini 抓取机',
+        host: 'huangbaideMac-mini.local',
+        state: 'idle',
+        nextHeartbeatInSeconds: 3840, // 64 分钟（1 小时 +4 分随机浮动）
+        nextScheduledRunAt: '2026-12-30T01:18:00Z',
+      },
+    },
+  })
+  assert.equal(pausedHb.status, 200)
+  assert.equal(pausedHb.json.queuePaused, true)
+  assert.equal(pausedHb.json.claimedTask, null)
+
+  // 4. 恢复接单：下次心跳自动串行领走排第 1 位的 q2（绝不同时领走 q1）
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'resume' } },
+  })
+  const claimHb = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerName: 'Mac mini 抓取机',
+        host: 'huangbaideMac-mini.local',
+        state: 'idle',
+        nextHeartbeatInSeconds: 3420,
+      },
+    },
+  })
+  assert.equal(claimHb.status, 200)
+  assert.equal(claimHb.json.claimedTask.id, q2.json.task.id)
+  assert.equal(claimHb.json.worker.status, 'online_busy')
+  assert.equal(claimHb.json.worker.lamp, 'blue')
+
+  // 执行过程中更新进度（含敏感凭据脱敏校验）
+  const progRes = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.updateWorkerTask',
+      input: {
+        taskId: q2.json.task.id,
+        status: 'running',
+        progress: '正在抓取 B站（1/1 关键词） Cookie: SESSDATA=should_never_leak',
+        progressPercent: 60,
+      },
+    },
+  })
+  assert.equal(progRes.status, 200)
+  assert.equal(progRes.json.task.progress.includes('should_never_leak'), false)
+
+  // 完成 q2 并携带 claimNext=true，自动串行续领排在后面的 q1
+  const finishQ2 = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.updateWorkerTask',
+      input: {
+        taskId: q2.json.task.id,
+        status: 'succeeded',
+        resultSummary: '新增 2 条高赞参考',
+        claimNext: true,
+      },
+    },
+  })
+  assert.equal(finishQ2.status, 200)
+  assert.equal(finishQ2.json.task.status, 'succeeded')
+  assert.equal(finishQ2.json.nextTask.id, q1.json.task.id)
+
+  // 取消 q1 再测试一键重新排队
+  const cancelQ1 = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'cancel', taskId: q1.json.task.id } },
+  })
+  assert.equal(cancelQ1.status, 200)
+  assert.equal(cancelQ1.json.queue.tasks.find(t => t.id === q1.json.task.id).status, 'canceled')
+
+  const retryQ1 = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'retry', taskId: q1.json.task.id } },
+  })
+  assert.equal(retryQ1.status, 200)
+  assert.equal(retryQ1.json.queue.tasks.find(t => t.id === q1.json.task.id).status, 'queued')
+
+  // 5. 掉线监控测试：1 小时心跳（±10 分钟浮动 -> 阈值 140 分钟），若 3 小时没收到心跳自动判定掉线并亮红点
+  const baseHbMs = Date.parse('2026-12-24T06:00:00Z')
+  await workerHeartbeat({ workerName: 'Mac mini 抓取机', host: 'huangbaideMac-mini.local', state: 'idle', claimNext: false }, baseHbMs)
+
+  // 75 分钟后：仍在 1 小时浮动心跳正常窗口内，在线绿灯，无报错
+  const withinWindow = await readOpsMonitor({ nowMs: baseHbMs + 75 * 60 * 1000 })
+  assert.equal(withinWindow.worker.status, 'online_idle')
+  assert.equal(withinWindow.worker.lamp, 'green')
+  assert.equal(withinWindow.workerOfflineAlert.active, false)
+
+  // 180 分钟（3 小时）后未收到心跳：判定已掉线，红灯 + 侧边栏红点计数 +1
+  const threeHoursLater = baseHbMs + 180 * 60 * 1000
+  const offlineView = await readOpsMonitor({ nowMs: threeHoursLater })
+  assert.equal(offlineView.worker.status, 'offline')
+  assert.equal(offlineView.worker.lamp, 'red')
+  assert.equal(offlineView.workerOfflineAlert.active, true)
+  assert.equal(offlineView.workerOfflineAlert.unresolved, true)
+  const offlineSummary = await readOpsAlertSummary(threeHoursLater)
+  assert.ok(offlineSummary.unresolvedErrorCount >= 1)
+  assert.equal(offlineSummary.hasUnresolvedError, true)
+
+  // Mac mini 重新上线发来一次心跳后，掉线红点自动熄灭并恢复绿灯
+  const recoverMs = threeHoursLater + 5 * 60 * 1000
+  await workerHeartbeat({ workerName: 'Mac mini 抓取机', state: 'idle', claimNext: false }, recoverMs)
+  const recoveredView = await readOpsMonitor({ nowMs: recoverMs + 60 * 1000 })
+  assert.equal(recoveredView.worker.status, 'online_idle')
+  assert.equal(recoveredView.worker.lamp, 'green')
+  assert.equal(recoveredView.workerOfflineAlert.active, false)
 })

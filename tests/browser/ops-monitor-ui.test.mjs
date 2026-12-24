@@ -193,20 +193,49 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       saveBtn?.click()
       await until(() => find('.weekly-hot-config-card')?.innerText.includes('抓取规则已保存'), 'config saved notice')
       const summaryText = find('.weekly-hot-config-bar')?.innerText || ''
-      if (!summaryText.includes('小红书 ≥2,500赞')) {
-        issues.push('updated threshold not reflected in summary bar: ' + summaryText)
+      if (!summaryText.includes('小红书 ≥2,500赞') || !summaryText.includes('±30分浮动')) {
+        issues.push('updated threshold or jitter not reflected in summary bar: ' + summaryText)
       }
     }
 
-    // 4. 进入运维监控页面，核验三平台状态灯、仅看报错筛选与消红点操作
+    // 3.8 模拟 Mac mini 上报 1 小时浮动心跳，并在选题中台点「派发到队列」
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerName: 'Mac mini 抓取机',
+          host: 'huangbaideMac-mini.local',
+          state: 'idle',
+          nextHeartbeatInSeconds: 3720,
+          nextScheduledRunAt: '2026-12-30T01:22:00Z',
+          claimNext: false,
+        },
+      }),
+    })
+    const quickQueueBtn = Array.from(document.querySelectorAll('.weekly-hot-config-bar button')).find(b => b.textContent.includes('派发到队列'))
+    quickQueueBtn?.click()
+    await until(() => find('.weekly-hot-config-bar')?.innerText.includes('已加入 Mac mini 队列'), 'quick queue feedback')
+
+    // 4. 进入运维监控页面，核验 Mac mini 在线卡片、排队列表、三平台状态灯与消红点操作
     find('.navitem[href="#monitor"]').click()
-    await until(() => find('.ops-monitor-workspace'), 'ops monitor workspace')
+    await until(() => find('.ops-monitor-workspace') && find('.ops-worker-panel'), 'ops monitor workspace')
     const monitorText = find('.ops-monitor-workspace').innerText
+    if (!monitorText.includes('在线空闲') || !monitorText.includes('#1 排队中')) {
+      issues.push('worker online status or queued item missing: ' + monitorText.slice(0, 400))
+    }
     if (!monitorText.includes('小红书筛选校验失败（已重试 10 次）') || !monitorText.includes('抖音触发登录/验证码已停机') || !monitorText.includes('10/10')) {
       issues.push('ops monitor error text missing')
     }
-    if (document.querySelectorAll('.ops-lamp-dot.is-red').length !== 2 || document.querySelectorAll('.ops-lamp-dot.is-green').length !== 1) {
+    if (document.querySelectorAll('.ops-monitor-lamps .ops-lamp-dot.is-red').length !== 2 || document.querySelectorAll('.ops-monitor-lamps .ops-lamp-dot.is-green').length !== 1) {
       issues.push('platform lamps mismatch')
+    }
+    if (document.querySelectorAll('.ops-worker-status-pill .ops-lamp-dot.is-green').length !== 1) {
+      issues.push('worker online green lamp missing')
     }
 
     // 点击「全部标为已处理」，红点应立即消失

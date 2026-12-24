@@ -25,7 +25,11 @@ import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, categories, projectStates, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import { cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic, addTopicComment, enrichTopic, findTopicById, markTopicPromoted, readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic } from './topics.mjs'
-import { acknowledgeOpsErrors, hasAutomationHeader, readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun, saveWeeklyHotConfig, verifyAutomationKey } from './ops-monitor.mjs'
+import {
+  acknowledgeOpsErrors, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
+  readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun,
+  saveWeeklyHotConfig, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+} from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal } from './deals.mjs'
@@ -421,6 +425,26 @@ export async function api(request, response) {
       else await currentAccount(request)
       return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
     }
+    if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {
+      actor = verifyAutomationKey(request)
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      if (body.action === 'ops.workerHeartbeat') {
+        const result = await workerHeartbeat(payload)
+        if (result.claimedTask) {
+          activityAction = 'ops.workerClaim'
+          activityTarget = result.claimedTask.title
+          return await success(result)
+        }
+        return json(response, 200, result)
+      }
+      const result = await updateWorkerTask(payload)
+      if (result.task?.status === 'succeeded' || result.task?.status === 'failed') {
+        activityAction = 'ops.workerTaskDone'
+        activityTarget = `${result.task.title} (${result.task.status})`
+        return await success(result)
+      }
+      return json(response, 200, result)
+    }
     if (body?.action === 'topics.importWeeklyHot' || body?.action === 'ops.reportJobRun') {
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
@@ -784,6 +808,15 @@ export async function api(request, response) {
     if (body.action === 'ops.acknowledgeErrors') {
       activityTarget = body.input.all ? '全部未处理报错' : (typeof body.input.runId === 'string' ? body.input.runId : '')
       return await success(await acknowledgeOpsErrors(body.input, actor))
+    }
+    if (body.action === 'ops.enqueueTask') {
+      const result = await enqueueWorkerTask(body.input, actor)
+      activityTarget = result.task?.title || '抓取队列任务'
+      return await success(result)
+    }
+    if (body.action === 'ops.manageQueue') {
+      activityTarget = `${body.input.operation || ''}${body.input.taskId ? ' · ' + body.input.taskId : ''}`
+      return await success(await manageWorkerQueue(body.input, actor))
     }
     if (body.action === 'skills.save') {
       activityAction = body.input.id ? 'skills.update' : 'skills.save'
