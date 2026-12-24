@@ -60,17 +60,15 @@ def save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
-def post_workbench(base_url: str, api_key: str, action: str, payload: dict) -> dict:
-    endpoint = base_url.rstrip("/") + "/api/workbench"
-    body_str = json.dumps({"action": action, "input": payload}, ensure_ascii=False)
-    proc = subprocess.run(
+def _run_curl_post(endpoint: str, api_key: str, body_str: str, timeout_s: int = 25) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [
             "/usr/bin/curl",
             "--noproxy",
             "*",
             "-sS",
             "--max-time",
-            "25",
+            str(timeout_s),
             "-w",
             "\n__HTTP_STATUS__:%{http_code}",
             "-X",
@@ -89,8 +87,17 @@ def post_workbench(base_url: str, api_key: str, action: str, payload: dict) -> d
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=30,
+        timeout=timeout_s + 5,
     )
+
+
+def post_workbench(base_url: str, api_key: str, action: str, payload: dict) -> dict:
+    endpoint = base_url.rstrip("/") + "/api/workbench"
+    body_str = json.dumps({"action": action, "input": payload}, ensure_ascii=False)
+    proc = _run_curl_post(endpoint, api_key, body_str, timeout_s=25)
+    # 火山引擎大陆机房 443 端口未备案域名 SNI 重置时，自动回退直连同机正式端口 118.196.95.140:4173
+    if proc.returncode != 0 and "work.huangbai.online" in endpoint:
+        proc = _run_curl_post("http://118.196.95.140:4173/api/workbench", api_key, body_str, timeout_s=25)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"curl exit {proc.returncode}").strip())
     out = proc.stdout or ""
