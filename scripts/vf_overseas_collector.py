@@ -1061,22 +1061,29 @@ if (cfg.platform === "x") {
         if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
         if (el.querySelectorAll("video").length > 1) return true;
         if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-        if ([...el.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length > 1) return true;
+        if ([...el.querySelectorAll("article")].filter(c => c.querySelector("video, img")).length > 1) return true;
+        if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => c.querySelector("video, img") && !c.querySelector("section")).length > 1) return true;
         return false;
       };
       const resolveBoundedCard = saveEl => {
         if (!saveEl) return null;
-        const container = saveEl.closest("article, section");
-        if (container && container.querySelector("video, img")) {
-          return hasMultiPostsInside(container) ? null : container;
-        }
         let curEl = saveEl.parentElement;
         let bestCard = null;
+        let bestMediaCount = 0;
         for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
           if (hasMultiPostsInside(curEl)) break;
-          if (curEl.querySelector("video, img")) {
+          const mediaCount = curEl.querySelectorAll("video, img").length;
+          if (bestCard && mediaCount > bestMediaCount) {
+            break;
+          }
+          if (mediaCount > 0) {
             bestCard = curEl;
-            if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+            bestMediaCount = mediaCount;
+            const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+            if (hasOwnPostLink || curEl.tagName === "ARTICLE") {
+              break;
+            }
+            if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
               break;
             }
           }
@@ -1116,12 +1123,19 @@ if (cfg.platform === "x") {
       if (cardCode && urlCode && cardCode !== urlCode) {
         return { code: "", misaligned: true };
       }
-      // 多作品/多视频页面（即使其他卡片的收藏图标缺失或仍在加载）严禁使用全页 URL 短码兜底
+      // 多作品/多媒体页面（含相邻占位图+视频分块）严禁使用全页 URL 短码兜底
+      const allArticles = [...document.querySelectorAll("article")].filter(c => c.querySelector("video, img"));
+      const cardMediaCount = card.querySelectorAll("video, img").length;
+      const docMediaCount = document.querySelectorAll("video, img").length;
       const isTrueSinglePostPage =
+        cardMediaCount > 0 &&
+        docMediaCount === cardMediaCount &&
         saveSvgs.length === 1 &&
         document.querySelectorAll("video").length <= 1 &&
         [...document.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length <= 1 &&
-        [...document.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length <= 1;
+        (allArticles.length === 1
+          ? !hasMultiPostsInside(allArticles[0])
+          : allArticles.length === 0);
       const code = cardCode || (isTrueSinglePostPage ? urlCode : "");
       if (!code) return { code: "", noCard: true };
 
@@ -1207,22 +1221,29 @@ if (cfg.platform === "x") {
                 if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
                 if (el.querySelectorAll("video").length > 1) return true;
                 if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-                if ([...el.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length > 1) return true;
+                if ([...el.querySelectorAll("article")].filter(c => c.querySelector("video, img")).length > 1) return true;
+                if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => c.querySelector("video, img") && !c.querySelector("section")).length > 1) return true;
                 return false;
               };
               const resolveBoundedCard = saveEl => {
                 if (!saveEl) return null;
-                const container = saveEl.closest("article, section");
-                if (container && container.querySelector("video, img")) {
-                  return hasMultiPostsInside(container) ? null : container;
-                }
                 let curEl = saveEl.parentElement;
                 let bestCard = null;
+                let bestMediaCount = 0;
                 for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
                   if (hasMultiPostsInside(curEl)) break;
-                  if (curEl.querySelector("video, img")) {
+                  const mediaCount = curEl.querySelectorAll("video, img").length;
+                  if (bestCard && mediaCount > bestMediaCount) {
+                    break;
+                  }
+                  if (mediaCount > 0) {
                     bestCard = curEl;
-                    if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                    bestMediaCount = mediaCount;
+                    const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                    if (hasOwnPostLink || curEl.tagName === "ARTICLE") {
+                      break;
+                    }
+                    if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
                       break;
                     }
                   }
@@ -1291,22 +1312,29 @@ if (cfg.platform === "x") {
                   if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
                   if (el.querySelectorAll("video").length > 1) return true;
                   if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-                  if ([...el.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length > 1) return true;
+                  if ([...el.querySelectorAll("article")].filter(c => c.querySelector("video, img")).length > 1) return true;
+                  if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => c.querySelector("video, img") && !c.querySelector("section")).length > 1) return true;
                   return false;
                 };
                 const resolveBoundedCard = saveEl => {
                   if (!saveEl) return null;
-                  const container = saveEl.closest("article, section");
-                  if (container && container.querySelector("video, img")) {
-                    return hasMultiPostsInside(container) ? null : container;
-                  }
                   let curEl = saveEl.parentElement;
                   let bestCard = null;
+                  let bestMediaCount = 0;
                   for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
                     if (hasMultiPostsInside(curEl)) break;
-                    if (curEl.querySelector("video, img")) {
+                    const mediaCount = curEl.querySelectorAll("video, img").length;
+                    if (bestCard && mediaCount > bestMediaCount) {
+                      break;
+                    }
+                    if (mediaCount > 0) {
                       bestCard = curEl;
-                      if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                      bestMediaCount = mediaCount;
+                      const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                      if (hasOwnPostLink || curEl.tagName === "ARTICLE") {
+                        break;
+                      }
+                      if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
                         break;
                       }
                     }

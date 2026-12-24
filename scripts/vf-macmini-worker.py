@@ -2245,7 +2245,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
         or start_res.get("staleAttempt") is True
         or start_res.get("notFound") is True
         or start_res.get("ignoredTerminalUpdate") is True
-        or (isinstance(start_t, dict) and (not start_tid or start_tid == task_id) and bool(start_tstatus) and start_tstatus != "running")
+        or (isinstance(start_t, dict) and (not start_tid or start_tid == task_id) and start_tstatus in ("canceled", "succeeded", "failed"))
     ):
         log(f"队列任务 {task_id} 在启动前已被工作台取消或接替，安全跳过执行")
         return start_res.get("nextTask")

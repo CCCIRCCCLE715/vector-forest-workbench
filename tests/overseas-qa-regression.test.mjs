@@ -779,8 +779,14 @@ assert budgets == [4, 2, 0, 0] and b_xbm[2]["autoBookmark"] is False and b_xbm[3
 # dry-run 模式强制关闭原站收藏
 _, _, b_dry, _, _, _ = run_isolated(["x"], ok, dry=True)
 assert all(c["autoBookmark"] is False for c in b_dry)
-# P0 #6 & P1 #7: 进度回执为空 200 / ok=False / 错配任务号时，qtask-* 必须 0 次浏览器调用且非 0 退出 (rc=1)
-for bad_upd in [{}, {"ok": False}, {"task": {"id": "other-qtask", "status": "running"}}]:
+# P0 #6 & P1 #5 / #7: 进度回执为空 200 / ok=False / 未知状态 unknown / 大小写错状态 Running / 错配任务号时，qtask-* 必须 0 次浏览器调用且非 0 退出 (rc=1)
+for bad_upd in [
+    {},
+    {"ok": False},
+    {"task": {"id": "other-qtask", "status": "running"}},
+    {"ok": True, "task": {"id": "qtask-qa-1", "status": "unknown", "attemptId": ""}},
+    {"ok": True, "task": {"id": "qtask-qa-1", "status": "Running", "attemptId": ""}},
+]:
     rc_bad, _, b_bad, _, _, _ = run_isolated(["instagram"], ok, upd_resp=bad_upd)
     assert rc_bad == 1 and len(b_bad) == 0
 print("PY_SANDBOX_OK")
@@ -790,4 +796,153 @@ print("PY_SANDBOX_OK")
     timeout: 15000,
   })
   assert.match(stdout, /PY_SANDBOX_OK/)
+})
+
+test('海外巡航 Round 6 离线回归：刷新/回收站恢复保护人工编辑与引用、单事务原子回滚、分批取消部分入库与采集时间摘要冲突', async t => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'workbench-overseas-r6-'))
+  process.env.WORKBENCH_DATA = tempDir
+  process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+  process.env.VF_AUTOMATION_API_KEY = 'vf-r6-offline-key'
+
+  const { api } = await import('../server.mjs')
+  const { enrichTopic, setTopicDeleted, updateTopic, addTopic, readTopics } = await import('../topics.mjs')
+  const { closeDatabase } = await import('../db.mjs')
+  const { DatabaseSync } = await import('node:sqlite')
+
+  const server = createServer(api)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  let cookie = ''
+
+  t.after(async () => {
+    closeDatabase()
+    delete process.env.VF_AUTOMATION_API_KEY
+    delete process.env.VF_DISABLE_ASYNC_ENRICH
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
+  })
+
+  async function req(action, input = {}, machine = false) {
+    const isGet = action.startsWith('?')
+    const res = await fetch(`${base}/api/workbench${isGet ? action : ''}`, {
+      method: isGet ? 'GET' : 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(machine ? { 'X-VF-Automation-Key': 'vf-r6-offline-key' } : cookie ? { Cookie: cookie } : {}),
+      },
+      ...(isGet ? {} : { body: JSON.stringify({ action, input }) }),
+    })
+    if (res.headers.has('set-cookie')) cookie = res.headers.get('set-cookie').split(';')[0]
+    const body = await res.json()
+    return { status: res.status, body }
+  }
+
+  await req('account.register', { name: '黄白', email: 'qa-r6@example.org', password: 'testpassword123' })
+  const actor = { id: 'offline-r6', name: '模拟编辑', username: 'offline-r6' }
+
+  // 1. P0 #1: 刷新媒体与回收站恢复时，双编辑卡与选题间引用均完整保留，不误删长链卡
+  for (const [idx, mode] of ['enrich', 'restore'].entries()) {
+    const pid = `739999999999999990${idx}`
+    const shortUrl = `https://vm.tiktok.com/R6Short${idx}/`
+    const longUrl = `https://www.tiktok.com/@creator/video/${pid}`
+    await req('topics.importWeeklyHot', { runId: `r6-${mode}-s`, items: [{ platform: 'tiktok', url: shortUrl, likes: 8800, title: '短链', author: 'creator' }] }, true)
+    await req('topics.importWeeklyHot', { runId: `r6-${mode}-l`, items: [{ platform: 'tiktok', url: longUrl, likes: 8800, title: '长链', author: 'creator' }] }, true)
+    const beforeItems = (await readTopics()).items
+    const shortCard = beforeItems.find(it => it.url === shortUrl)
+    const longCard = beforeItems.find(it => it.url === longUrl)
+    assert.ok(shortCard && longCard)
+    await updateTopic({ id: shortCard.id, title: '编辑短链', longDescription: '编辑详情短链', meetingNote: '会议短链' }, actor)
+    await updateTopic({ id: longCard.id, title: '编辑长链', longDescription: '编辑详情长链', meetingNote: '会议长链' }, actor)
+    const owner = await addTopic({ url: `https://x.com/abc/status/144444444444444440${idx}`, category: '选题', title: '关联选题', description: '引用长链参考卡' }, actor)
+    await updateTopic({ id: owner.collectedId, referenceTopicIds: [longCard.id] }, actor)
+    await req('topics.importWeeklyHot', { runId: `r6-${mode}-j`, items: [{ platform: 'tiktok', url: shortUrl, postId: pid, likes: 8800, title: '短链', author: 'creator' }] }, true)
+
+    if (mode === 'enrich') {
+      await enrichTopic({ id: longCard.id, force: true })
+    } else {
+      await setTopicDeleted({ id: longCard.id }, actor)
+      await setTopicDeleted({ id: longCard.id, restore: true }, actor)
+    }
+    closeDatabase()
+    const afterItems = (await readTopics()).items
+    const keptShort = afterItems.find(it => it.id === shortCard.id)
+    const keptLong = afterItems.find(it => it.id === longCard.id)
+    assert.ok(keptShort && keptLong, `${mode} 后两张人工编辑卡均须保留`)
+    assert.equal(keptLong.title, '编辑长链')
+    assert.equal(keptLong.longDescription, '编辑详情长链')
+    assert.equal(keptLong.meetingNote, '会议长链')
+    const ownerNow = afterItems.find(it => it.id === owner.collectedId)
+    assert.ok(ownerNow.referenceTopicIds.every(refId => afterItems.some(it => it.id === refId)))
+  }
+
+  // 2. P1 #3: SQLite 单事务原子回滚（ops-monitor.json 写入失败时 topics.json 同步回滚，消除故障后原样重发新增 1 且去重 0）
+  const beforeCount = (await req('?topics')).body.items.length
+  const txTask = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).body.task
+  const txClaim = (await req('ops.workerHeartbeat', { claimNext: true, xAccount: { status: 'ok' } }, true)).body.claimedTask
+  const sqlitePath = join(tempDir, 'workbench.sqlite')
+  const extDb = new DatabaseSync(sqlitePath)
+  extDb.exec("CREATE TRIGGER r6_abort_monitor BEFORE UPDATE ON kv_documents WHEN NEW.key='ops-monitor.json' BEGIN SELECT RAISE(ABORT,'simulated monitor write failure'); END;")
+  const txPayload = {
+    runId: txTask.id,
+    attemptId: txClaim.attemptId,
+    batchId: 'b0',
+    items: [{ url: 'https://x.com/creator/status/1555555555555555501', title: 'AI film tx', platform: 'x', likes: 6200 }],
+  }
+  const failedTx = await req('topics.importWeeklyHot', txPayload, true)
+  assert.equal(failedTx.status, 500)
+  assert.equal((await req('?topics')).body.items.length, beforeCount)
+  assert.equal((await req('?opsMonitor')).body.runs.some(r => r.runId === txTask.id), false)
+  extDb.exec('DROP TRIGGER r6_abort_monitor')
+  extDb.close()
+  const replayedTx = await req('topics.importWeeklyHot', txPayload, true)
+  assert.equal(replayedTx.status, 200)
+  assert.equal(replayedTx.body.added, 1)
+  assert.equal(replayedTx.body.duplicates, 0)
+  assert.equal((await req('?topics')).body.items.length, beforeCount + 1)
+
+  // 3. P1 #4: 分批入库中途取消保留已确认入库数，运行记录状态同步标记为 canceled_partial 且不误报红点
+  await req('ops.updateWorkerTask', { taskId: txTask.id, attemptId: txClaim.attemptId, status: 'succeeded', linkedRunId: txTask.id }, true)
+  const partTask = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).body.task
+  const partClaim = (await req('ops.workerHeartbeat', { claimNext: true, xAccount: { status: 'ok' } }, true)).body.claimedTask
+  const b0Res = await req('topics.importWeeklyHot', {
+    runId: partTask.id,
+    attemptId: partClaim.attemptId,
+    batchId: 'b0',
+    items: [{ url: 'https://x.com/creator/status/1555555555555555502', title: 'AI batch 0', platform: 'x', likes: 7100 }],
+    platformLogs: [{ platform: 'x', status: 'ok', found: 2, aboveThreshold: 2 }],
+  }, true)
+  assert.equal(b0Res.status, 200)
+  assert.equal(b0Res.body.added, 1)
+  await req('ops.manageQueue', { operation: 'cancel', taskId: partTask.id })
+  const b1Res = await req('topics.importWeeklyHot', {
+    runId: partTask.id,
+    attemptId: partClaim.attemptId,
+    batchId: 'b1',
+    accumulateBatch: true,
+    items: [{ url: 'https://x.com/creator/status/1555555555555555503', title: 'AI batch 1', platform: 'x', likes: 7200 }],
+  }, true)
+  assert.equal(b1Res.status, 409)
+  assert.equal(b1Res.body.code, 'TASK_ATTEMPT_INACTIVE')
+  const monAfterCancel = (await req('?opsMonitor')).body
+  const partRun = monAfterCancel.runs.find(r => r.runId === partTask.id)
+  assert.equal(partRun?.status, 'canceled_partial')
+  assert.equal(partRun?.stats?.added, 1)
+  assert.equal(monAfterCancel.unresolvedErrorCount, 0)
+
+  // 4. P1 #6: 同 batchId 修改影响入库资格的 capturedAt / finishedAt 必须返回 409 BATCH_CONTENT_CONFLICT
+  const capFirst = await req('topics.importWeeklyHot', {
+    runId: 'r6-digest-cap',
+    batchId: 'b0',
+    items: [{ url: 'https://x.com/creator/status/1555555555555555504', title: 'AI window', platform: 'x', publishedAt: '2026-12-10', capturedAt: '2026-12-23', likes: 5800 }],
+  }, true)
+  assert.equal(capFirst.status, 200)
+  assert.equal(capFirst.body.added, 0)
+  const capChanged = await req('topics.importWeeklyHot', {
+    runId: 'r6-digest-cap',
+    batchId: 'b0',
+    items: [{ url: 'https://x.com/creator/status/1555555555555555504', title: 'AI window', platform: 'x', publishedAt: '2026-12-10', capturedAt: '2026-12-11', likes: 5800 }],
+  }, true)
+  assert.equal(capChanged.status, 409)
+  assert.equal(capChanged.body.code, 'BATCH_CONTENT_CONFLICT')
 })

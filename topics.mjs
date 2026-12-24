@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson, writeJsonBatch } from './storage.mjs'
 import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
@@ -21,7 +21,7 @@ import {
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
-import { assertTaskAttemptActive, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
+import { assertTaskAttemptActive, commitJobRunAtomic, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -39,6 +39,50 @@ export function isTopicProjectProtected(item) {
     (Array.isArray(item?.promotedProjectIds) && item.promotedProjectIds.length > 0) ||
     (Array.isArray(item?.projectIds) && item.projectIds.length > 0)
   )
+}
+
+function collectLinkedReferenceTopicIds(items = [], excludeItemId = '') {
+  const refs = new Set()
+  for (const it of items) {
+    if (!it || it.deletedAt || it.id === excludeItemId || !Array.isArray(it.referenceTopicIds)) continue
+    for (const rid of it.referenceTopicIds) {
+      if (rid) refs.add(rid)
+    }
+  }
+  return refs
+}
+
+function isCardProtectedOrEdited(item, linkedProjectIds = new Set(), linkedRefIds = new Set()) {
+  return Boolean(
+    isTopicProjectProtected(item) ||
+    linkedProjectIds.has(item?.id) ||
+    linkedRefIds.has(item?.id) ||
+    item?.category === '选题' ||
+    item?.manuallyEditedAt ||
+    (Number(item?.itemRevision) || 0) > 1 ||
+    (item?.topicSource !== 'weekly_hot' && item?.owner?.id && item.owner.id !== 'weekly-hot') ||
+    Boolean(item?.description || item?.angle || item?.meetingDecision || item?.meetingNote) ||
+    (Array.isArray(item?.tags) && item.tags.length > 0) ||
+    (Array.isArray(item?.referenceTopicIds) && item.referenceTopicIds.length > 0) ||
+    (Array.isArray(item?.recommendations) && item.recommendations.some(r => r && r.sourceType !== 'weekly-hot' && r.accountId !== 'weekly-hot')) ||
+    (Array.isArray(item?.comments) && item.comments.length > 0) ||
+    (Array.isArray(item?.favorites) && item.favorites.length > 0) ||
+    Boolean(item?.mediaProtected || item?.mediaUploadedBy)
+  )
+}
+
+function remapTopicReferences(items = [], fromId = '', toId = '') {
+  if (!fromId || !toId || fromId === toId) return
+  for (const refOwner of items) {
+    if (!refOwner || refOwner.id === fromId || !Array.isArray(refOwner.referenceTopicIds)) continue
+    if (refOwner.referenceTopicIds.includes(fromId)) {
+      refOwner.referenceTopicIds = [...new Set(
+        refOwner.referenceTopicIds
+          .map(rid => (rid === fromId ? toId : rid))
+          .filter(rid => rid && rid !== refOwner.id)
+      )]
+    }
+  }
 }
 
 function drainVideoCacheQueue() {
@@ -489,6 +533,7 @@ export async function importWeeklyHot(input = {}) {
           r.likes ?? r.likesLabel ?? null,
           r.publishedAt || '',
           r.publishedLabel || '',
+          r.capturedAt || r.captured_at || '',
           r.keyword || '',
           r.sourceDescription || r.description || '',
           r.longDescription || r.long_description || '',
@@ -503,6 +548,7 @@ export async function importWeeklyHot(input = {}) {
           coverSig,
         ]
       }),
+      finishedAt: input?.finishedAt || '',
       logs: Array.isArray(input?.platformLogs) ? input.platformLogs : (Array.isArray(input?.platformResults) ? input.platformResults : []),
     }))
     .digest('hex')
@@ -536,29 +582,8 @@ export async function importWeeklyHot(input = {}) {
 
     const linkedProjectTopicIds = await projectSourceIds()
     const { data, etag } = await readJson(path, empty, true)
-    const linkedReferenceTopicIds = new Set()
-    for (const it of data.items) {
-      if (!it || it.deletedAt || !Array.isArray(it.referenceTopicIds)) continue
-      for (const refId of it.referenceTopicIds) {
-        if (refId) linkedReferenceTopicIds.add(refId)
-      }
-    }
-    const isProtectedOrManualCard = item => Boolean(
-      isTopicProjectProtected(item) ||
-      linkedProjectTopicIds.has(item?.id) ||
-      linkedReferenceTopicIds.has(item?.id) ||
-      item?.category === '选题' ||
-      item?.manuallyEditedAt ||
-      (Number(item?.itemRevision) || 0) > 1 ||
-      (item?.topicSource !== 'weekly_hot' && item?.owner?.id && item.owner.id !== 'weekly-hot') ||
-      Boolean(item?.description || item?.angle || item?.meetingDecision || item?.meetingNote) ||
-      (Array.isArray(item?.tags) && item.tags.length > 0) ||
-      (Array.isArray(item?.referenceTopicIds) && item.referenceTopicIds.length > 0) ||
-      (Array.isArray(item?.recommendations) && item.recommendations.some(r => r && r.sourceType !== 'weekly-hot' && r.accountId !== 'weekly-hot')) ||
-      (Array.isArray(item?.comments) && item.comments.length > 0) ||
-      (Array.isArray(item?.favorites) && item.favorites.length > 0) ||
-      item?.mediaKey
-    )
+    const linkedReferenceTopicIds = collectLinkedReferenceTopicIds(data.items)
+    const isProtectedOrManualCard = item => isCardProtectedOrEdited(item, linkedProjectTopicIds, linkedReferenceTopicIds)
     const knownByKey = new Map()
     const knownByUrl = new Map()
     for (const item of data.items) {
@@ -1023,10 +1048,10 @@ export async function importWeeklyHot(input = {}) {
       addedItems.push(item)
     }
 
-    if (addedItems.length > 0 || mutatedExisting) {
+    const topicsChanged = addedItems.length > 0 || mutatedExisting
+    if (topicsChanged) {
       if (addedItems.length > 0) data.items = [...addedItems, ...data.items]
       data.revision++
-      await writeJson(path, data, etag)
     }
 
     const derivedTrigger = input?.triggerSource === 'manual'
@@ -1076,7 +1101,20 @@ export async function importWeeklyHot(input = {}) {
       ...(platformResults ? { platformResults } : {}),
     }
     const counts = { added: addedItems.length, duplicates, skipped }
-    const runRecord = await recordJobRun(normalizedRunInput, counts)
+    const runRecord = await commitJobRunAtomic(
+      normalizedRunInput,
+      counts,
+      async ({ monitorPath, monitorData, monitorEtag }) => {
+        if (topicsChanged) {
+          await writeJsonBatch([
+            { path, data, etag },
+            { path: monitorPath, data: monitorData, etag: monitorEtag },
+          ])
+        } else {
+          await writeJson(monitorPath, monitorData, monitorEtag)
+        }
+      },
+    )
     return { duplicateBatch: false, ...counts, runRecord }
   })
 
@@ -1379,6 +1417,27 @@ function mergeDuplicateItems(primary, secondary) {
   if (secondary.favoriteIds?.length) {
     primary.favoriteIds = [...new Set([...(primary.favoriteIds || []), ...secondary.favoriteIds])]
   }
+  if (!primary.sourcePostId && secondary.sourcePostId) primary.sourcePostId = secondary.sourcePostId
+  if (!primary.sourcePlatform && secondary.sourcePlatform) primary.sourcePlatform = secondary.sourcePlatform
+  if (secondary.sourceBookmarked && !primary.sourceBookmarked) primary.sourceBookmarked = true
+  if (secondary.sourceBookmarkType && !primary.sourceBookmarkType) primary.sourceBookmarkType = secondary.sourceBookmarkType
+  const mergedAliases = [...new Set([
+    ...(primary.aliasUrls || []),
+    ...(secondary.aliasUrls || []),
+    secondary.url,
+    secondary.resolvedUrl,
+  ].filter(u => u && u !== primary.url))].slice(0, 12)
+  if (mergedAliases.length > 0) primary.aliasUrls = mergedAliases
+  const mergedHotKws = [...new Set([
+    ...(primary.weeklyHotKeywords || []),
+    primary.weeklyHotKeyword,
+    ...(secondary.weeklyHotKeywords || []),
+    secondary.weeklyHotKeyword,
+  ].filter(Boolean))].slice(0, 12)
+  if (mergedHotKws.length > 0) {
+    primary.weeklyHotKeywords = mergedHotKws
+    if (!primary.weeklyHotKeyword) primary.weeklyHotKeyword = mergedHotKws[0]
+  }
   if (!primary.description && secondary.description) primary.description = secondary.description
   if (!primary.angle && secondary.angle) primary.angle = secondary.angle
   if (!primary.meetingDecision && secondary.meetingDecision) primary.meetingDecision = secondary.meetingDecision
@@ -1643,7 +1702,8 @@ export async function enrichTopic(input) {
     const item = data.items.find(row => row.id === id)
     if (!item || item.deletedAt) return libraryView(data)
     const linked = await projectSourceIds()
-    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
+    const linkedRefs = collectLinkedReferenceTopicIds(data.items)
+    const protectedTopic = isCardProtectedOrEdited(item, linked, linkedRefs)
     delete item.parsingStartedAt
     if (excluded && !protectedTopic) {
       cleanupArtifactsForId = id
@@ -1658,24 +1718,35 @@ export async function enrichTopic(input) {
       return { ...libraryView(data), excludedOwn: true, excludedId: id }
     }
     const resolvedKey = canonicalPostKey({ url: resolved })
-    // 短链解开后若发现库内已有同一原帖卡片，自动合并推荐理由与评论，消除短链重复卡
+    // 短链解开后若发现库内已有同一原帖卡片：两卡均受保护/人工编辑/被引用时保留两卡；仅单卡受保护时保留受保护卡并迁移引用
     if (resolvedKey) {
       const existingSame = data.items.find(row => row.id !== id && !row.deletedAt && canonicalPostKey(row) === resolvedKey)
-      if (existingSame && !protectedTopic) {
-        const adoptedMedia = !existingSame.mediaKey && Boolean(item.mediaKey)
-        mergeDuplicateItems(existingSame, item)
-        if (!existingSame.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(existingSame.url || '')) {
-          existingSame.resolvedUrl = resolved
+      if (existingSame) {
+        const existingProtected = isCardProtectedOrEdited(existingSame, linked, linkedRefs)
+        if (!(protectedTopic && existingProtected)) {
+          const winner = protectedTopic && !existingProtected ? item : existingSame
+          const donor = winner === item ? existingSame : item
+          const adoptedMedia = !winner.mediaKey && Boolean(donor.mediaKey)
+          mergeDuplicateItems(winner, donor)
+          if (!winner.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(winner.url || '')) {
+            winner.resolvedUrl = resolved
+          }
+          remapTopicReferences(data.items, donor.id, winner.id)
+          const unresolvedRefsRemain = collectLinkedReferenceTopicIds(data.items, donor.id).has(donor.id)
+          if (!unresolvedRefsRemain) {
+            if (!adoptedMedia) {
+              cleanupArtifactsForId = donor.id
+              cleanupMediaKey = donor.mediaKey || ''
+            }
+            data.items = data.items.filter(row => row.id !== donor.id)
+            if (winner === existingSame) {
+              data.revision++
+              const protectMerged = isTopicProjectProtected(winner) || linked.has(winner.id)
+              await saveWithProtection(data, etag, protectMerged ? [winner] : [])
+              return { ...libraryView(data), mergedIntoId: winner.id }
+            }
+          }
         }
-        if (!adoptedMedia) {
-          cleanupArtifactsForId = id
-          cleanupMediaKey = item.mediaKey || ''
-        }
-        data.items = data.items.filter(row => row.id !== id)
-        data.revision++
-        const protectMerged = isTopicProjectProtected(existingSame) || linked.has(existingSame.id)
-        await saveWithProtection(data, etag, protectMerged ? [existingSame] : [])
-        return { ...libraryView(data), mergedIntoId: existingSame.id }
       }
     }
     if (meta.title && (!item.title || isPlaceholderShareTitle(item.title))) item.title = meta.title.slice(0, 300)
@@ -2019,7 +2090,9 @@ export function setTopicDeleted(input, actor) {
     const item = data.items.find(row => row.id === id)
     if (!item) fail('找不到这条记录', 404)
     const linked = await projectSourceIds()
-    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
+    const linkedRefs = collectLinkedReferenceTopicIds(data.items)
+    const projectLinked = isTopicProjectProtected(item) || linked.has(id)
+    const protectedTopic = isCardProtectedOrEdited(item, linked, linkedRefs)
     let mediaToClean = null
     const toProtect = []
     if (restore) {
@@ -2029,25 +2102,40 @@ export function setTopicDeleted(input, actor) {
       const duplicateActive = data.items.find(other =>
         other.id !== id && !other.deletedAt && (
           (!item.url && !other.url && item.title && other.title === item.title) ||
-          (item.url && (other.url === item.url || (key && canonicalPostKey(other) === key)))
+          (item.url && (
+            other.url === item.url ||
+            (Array.isArray(other.aliasUrls) && other.aliasUrls.includes(item.url)) ||
+            (Array.isArray(item.aliasUrls) && item.aliasUrls.includes(other.url)) ||
+            (key && canonicalPostKey(other) === key)
+          ))
         )
       )
-      if (duplicateActive && !protectedTopic) {
-        const adoptedMedia = !duplicateActive.mediaKey && Boolean(item.mediaKey)
-        mergeDuplicateItems(duplicateActive, item)
-        if (isTopicProjectProtected(duplicateActive) || linked.has(duplicateActive.id)) toProtect.push(duplicateActive)
-        if (!adoptedMedia) mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
-        data.items = data.items.filter(other => other.id !== id)
+      if (duplicateActive) {
+        const dupProtected = isCardProtectedOrEdited(duplicateActive, linked, linkedRefs)
+        // 两卡均受立项/人工编辑/选题反向引用保护时，完整保留两卡；仅单卡受保护时保留受保护卡并迁移引用
+        if (!(protectedTopic && dupProtected)) {
+          const winner = protectedTopic && !dupProtected ? item : duplicateActive
+          const donor = winner === item ? duplicateActive : item
+          const adoptedMedia = !winner.mediaKey && Boolean(donor.mediaKey)
+          mergeDuplicateItems(winner, donor)
+          remapTopicReferences(data.items, donor.id, winner.id)
+          const unresolvedRefsRemain = collectLinkedReferenceTopicIds(data.items, donor.id).has(donor.id)
+          if (!unresolvedRefsRemain) {
+            if (isTopicProjectProtected(winner) || linked.has(winner.id)) toProtect.push(winner)
+            if (!adoptedMedia) mediaToClean = { id: donor.id, keepThumb: false, mediaKey: donor.mediaKey || '' }
+            data.items = data.items.filter(other => other.id !== donor.id)
+          }
+        }
       }
     } else if (purge) {
-      if (protectedTopic) fail('该记录仍关联项目，请先解除关联再彻底删除', 409)
+      if (projectLinked) fail('该记录仍关联项目，请先解除关联再彻底删除', 409)
       if (!item.deletedAt) fail('请先将记录移入回收站', 409)
       mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
       data.items = data.items.filter(other => other.id !== id)
     } else {
       item.deletedAt = new Date().toISOString()
       if (actor) item.deletedBy = { id: actor.id, name: actor.name }
-      if (!protectedTopic && item.mediaKey) {
+      if (!projectLinked && item.mediaKey) {
         mediaToClean = { id, keepThumb: true, mediaKey: item.mediaKey }
         delete item.mediaKey
         delete item.mediaSize

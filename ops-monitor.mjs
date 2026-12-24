@@ -1146,7 +1146,7 @@ export async function inspectBatchBeforeWrite(runId, attemptId = '', batchId = '
   return { duplicate: false, prevRun }
 }
 
-export async function recordJobRun(input = {}, extraStats = {}) {
+export async function commitJobRunAtomic(input = {}, extraStats = {}, customCommit = null) {
   const hasExplicitPlatformLogs = typeof input?.hasCallerPlatformLogs === 'boolean'
     ? input.hasCallerPlatformLogs
     : Boolean(
@@ -1341,9 +1341,17 @@ export async function recordJobRun(input = {}, extraStats = {}) {
       data.overdueAck = null
     }
     data.revision = (data.revision || 0) + 1
-    await writeJson(monitorPath, data, etag)
+    if (typeof customCommit === 'function') {
+      await customCommit({ monitorPath, monitorData: data, monitorEtag: etag, record })
+    } else {
+      await writeJson(monitorPath, data, etag)
+    }
   })
   return record
+}
+
+export async function recordJobRun(input = {}, extraStats = {}) {
+  return commitJobRunAtomic(input, extraStats, null)
 }
 
 export async function reportJobRun(input = {}) {
@@ -3125,7 +3133,19 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
         task.status = 'canceled'
         task.finishedAt = nowIso
         task.updatedAt = nowIso
-        task.progress = `已由 ${actor.name} 取消`
+        const existingRun = (Array.isArray(data.runs) ? data.runs : []).find(r =>
+          r && (r.runId === task.id || (task.linkedRunId && r.runId === task.linkedRunId))
+        )
+        if (existingRun && !existingRun.hasError) {
+          const confirmedAdded = safeNonNegInt(existingRun.stats?.added, 0)
+          existingRun.status = confirmedAdded > 0 ? 'canceled_partial' : 'canceled'
+          existingRun.updatedAt = nowIso
+          task.progress = confirmedAdded > 0
+            ? `已由 ${actor.name} 取消（已保留取消前入库 ${confirmedAdded} 条）`
+            : `已由 ${actor.name} 取消`
+        } else {
+          task.progress = `已由 ${actor.name} 取消`
+        }
         if (data.worker && data.worker.currentTaskId === task.id) {
           data.worker.currentTaskId = null
           data.worker.state = 'idle'

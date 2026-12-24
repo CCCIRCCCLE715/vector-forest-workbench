@@ -593,7 +593,7 @@ def main() -> int:
     step_done = 0
 
     def Boolean_status_terminated(st: str) -> bool:
-        return bool(st and st != "running")
+        return st in ("canceled", "succeeded", "failed")
 
     def report_progress_and_check_cancel(progress_text: str, pct_val: int) -> bool:
         """上报进度（携带 attemptId）并严格校验工作台回执：
@@ -1249,9 +1249,11 @@ def main() -> int:
 
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     run_file = RUNS_DIR / f"{datetime.now(SH_TZ).strftime('%Y%m%d_%H%M%S')}_{task_id}.json"
+    confirmed_items: list[dict[str, Any]] = []
 
     def _persist_local_run_file(ingested_cnt: int = 0) -> None:
-        effective_items = [] if (canceled_by_user or comm_aborted) else items_list
+        effective_items = confirmed_items if (canceled_by_user or comm_aborted) else items_list
+        safe_ingested = max(0, int(ingested_cnt or 0))
         run_payload = {
             "taskId": task_id,
             "attemptId": attempt_id,
@@ -1261,8 +1263,8 @@ def main() -> int:
             "platforms": platforms,
             "keywords": keywords,
             "collectedCount": raw_collected_count,
-            "ingestedCount": 0 if (canceled_by_user or comm_aborted) else ingested_cnt,
-            "count": len(effective_items),
+            "ingestedCount": safe_ingested,
+            "count": safe_ingested if (canceled_by_user or comm_aborted) else len(items_list),
             "riskErrors": risk_errors,
             "execErrors": exec_errors,
             "platformLogs": effective_platform_logs,
@@ -1393,6 +1395,7 @@ def main() -> int:
                 )
                 if isinstance(ing_res, dict):
                     total_ingested_added += int(ing_res.get("added") or 0)
+                confirmed_items.extend(batch_items)
                 log(f"中台入库 ({args.ingest_action} 批次 {b_idx + 1}/{len(batches)}) 响应: {json.dumps(ing_res, ensure_ascii=False)[:240]}")
             ingested_run_recorded = True
             _persist_local_run_file(total_ingested_added)
@@ -1406,9 +1409,8 @@ def main() -> int:
             )
             if is_inactive_reject:
                 canceled_by_user = True
-                items_list = []
-                _persist_local_run_file(0)
-                log(f"入库前任务已取消或切入新尝试 ({err_s[:160]})，已更新本地终态并转为取消收尾路径")
+                _persist_local_run_file(total_ingested_added)
+                log(f"入库中途任务已取消或切入新尝试 ({err_s[:160]})，已保留取消前已确认入库 {total_ingested_added} 条并停止上传剩余批次")
                 return _emit_canceled_exit()
             _persist_local_run_file(total_ingested_added)
             ingest_failed_err = f"中台入库接口 ({args.ingest_action}) 调用失败: {err_s[:180]}"

@@ -55,6 +55,8 @@ function statusLabel(status) {
   if (status === 'empty_or_failed') return '空结果 / 校验异常'
   if (status === 'partial') return '部分平台报错'
   if (status === 'failed') return '执行报错'
+  if (status === 'canceled_partial') return '已取消，部分入库'
+  if (status === 'canceled') return '已取消'
   return '待首次运行'
 }
 
@@ -1893,12 +1895,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             ? run.errorReasons
             : (run.errorSummary ? [run.errorSummary] : [])
 
+          const isCanceledRun = !run.hasError && (run.status === 'canceled_partial' || run.status === 'canceled')
           return <article key={run.runId} className={'ops-run-card' + (isUnresolved ? ' is-unresolved' : run.hasError ? ' is-acked-error' : '')}>
             <div className="ops-run-head">
               <div className="ops-run-meta">
-                <span className={'ops-run-badge ' + (isUnresolved ? 'is-err' : run.hasError ? 'is-acked' : 'is-ok')}>
+                <span className={'ops-run-badge ' + (isUnresolved ? 'is-err' : (run.hasError || isCanceledRun) ? 'is-acked' : 'is-ok')}>
                   <i aria-hidden="true"/>
-                  {isUnresolved ? `未处理 · ${statusLabel(run.status)}` : run.hasError ? `已处理 · ${statusLabel(run.status)}` : '运行正常'}
+                  {isUnresolved ? `未处理 · ${statusLabel(run.status)}` : run.hasError ? `已处理 · ${statusLabel(run.status)}` : isCanceledRun ? statusLabel(run.status) : '运行正常'}
                 </span>
                 <span className="ops-run-trigger">{triggerLabel(run.triggerSource)}</span>
                 <time className="ops-run-time numeric">{formatMonitorTime(run.finishedAt || run.startedAt)}</time>
