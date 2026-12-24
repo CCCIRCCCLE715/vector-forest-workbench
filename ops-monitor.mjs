@@ -11,6 +11,9 @@ const emptyMonitor = () => ({
   workerOfflineAck: null,
   xhsDualBlockedAck: null,
   douyinOfflineAck: null,
+  xOfflineAck: null,
+  tiktokOfflineAck: null,
+  instagramOfflineAck: null,
   queue: { paused: false, tasks: [] },
 })
 const MAX_STORED_RUNS = 200
@@ -21,9 +24,14 @@ const OVERDUE_RUN_ID = 'overdue:weekly_hot_topics'
 export const WORKER_OFFLINE_RUN_ID = 'worker_offline:macmini'
 export const XHS_DUAL_BLOCKED_RUN_ID = 'xhs_accounts:all_blocked'
 export const DOUYIN_OFFLINE_RUN_ID = 'douyin_account:offline'
+export const X_OFFLINE_RUN_ID = 'x_account:offline'
+export const TIKTOK_OFFLINE_RUN_ID = 'tiktok_account:offline'
+export const INSTAGRAM_OFFLINE_RUN_ID = 'instagram_account:offline'
 const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
+export const ALL_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram']
+export const OVERSEAS_PLATFORMS = new Set(['x', 'tiktok', 'instagram'])
 
 export function defaultWeeklyHotConfig() {
   return {
@@ -42,11 +50,19 @@ export function defaultWeeklyHotConfig() {
         xiaohongshu: 1000,
         douyin: 5000,
         bilibili: 2000,
+        x: 500,
+        tiktok: 5000,
+        instagram: 2000,
       },
       publishWindowDays: 7,
       maxItemsPerKeyword: 10,
       maxItemsPerRun: 50,
       enforceMinLikes: true,
+    },
+    overseas: {
+      autoBookmark: true,
+      feedStepsPerPlatform: 16,
+      xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
     },
     updatedAt: null,
     updatedBy: null,
@@ -57,12 +73,18 @@ export const MONITORED_PLATFORMS = [
   { key: 'xiaohongshu', label: '小红书' },
   { key: 'douyin', label: '抖音' },
   { key: 'bilibili', label: 'B站' },
+  { key: 'x', label: 'X' },
+  { key: 'tiktok', label: 'TikTok' },
+  { key: 'instagram', label: 'Instagram' },
 ]
 
 const PLATFORM_LABELS = {
   xiaohongshu: '小红书',
   douyin: '抖音',
   bilibili: 'B站',
+  x: 'X',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
 }
 
 const VALID_STATUSES = new Set(['ok', 'blocked', 'failed', 'filter_failed', 'empty_or_failed', 'partial'])
@@ -159,28 +181,32 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   )
 
   const rawPlats = Array.isArray(input.platforms) ? input.platforms : merged.platforms
-  const allowedOrder = ['xiaohongshu', 'douyin', 'bilibili']
+  const allowedOrder = ALL_ALLOWED_PLATFORMS
   const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
   if (strict && enabled && platforms.length === 0) {
     fail('启用自动抓取时，请至少勾选一个抓取平台')
   }
 
+  const hasDomesticSearchPlat = platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
   const keywords = input.keywords !== undefined
     ? parseKeywordsList(input.keywords)
     : parseKeywordsList(merged.keywords)
-  if (strict && enabled && keywords.length === 0) {
-    fail('启用自动抓取时，请至少配置一个搜索关键词')
+  if (strict && enabled && hasDomesticSearchPlat && keywords.length === 0) {
+    fail('启用国内搜索平台自动抓取时，请至少配置一个搜索关键词')
   }
 
   const inThresh = (input.thresholds && typeof input.thresholds === 'object') ? input.thresholds : {}
   const baseThresh = merged.thresholds || defaultWeeklyHotConfig().thresholds
   const inMinLikes = (inThresh.minLikes && typeof inThresh.minLikes === 'object') ? inThresh.minLikes : {}
-  const baseMinLikes = baseThresh.minLikes || { xiaohongshu: 1000, douyin: 5000, bilibili: 2000 }
+  const baseMinLikes = {
+    ...defaultWeeklyHotConfig().thresholds.minLikes,
+    ...(baseThresh.minLikes || {}),
+  }
 
   const resolveLike = (plat, label) => {
     const rawVal = inMinLikes[plat] !== undefined ? inMinLikes[plat] : baseMinLikes[plat]
-    if (strict) return parseBoundedInt(rawVal, 0, 10000000, `${label}最低点赞门槛`)
+    if (strict && inMinLikes[plat] !== undefined) return parseBoundedInt(rawVal, 0, 10000000, `${label}最低点赞门槛`)
     const n = Number(rawVal)
     return Number.isFinite(n) && n >= 0 && n <= 10000000 ? Math.floor(n) : baseMinLikes[plat]
   }
@@ -189,6 +215,9 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     xiaohongshu: resolveLike('xiaohongshu', '小红书'),
     douyin: resolveLike('douyin', '抖音'),
     bilibili: resolveLike('bilibili', 'B站'),
+    x: resolveLike('x', 'X'),
+    tiktok: resolveLike('tiktok', 'TikTok'),
+    instagram: resolveLike('instagram', 'Instagram'),
   }
 
   const resolveNum = (field, min, max, label) => {
@@ -204,6 +233,20 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   const enforceMinLikes = inThresh.enforceMinLikes !== undefined
     ? Boolean(inThresh.enforceMinLikes)
     : Boolean(baseThresh.enforceMinLikes ?? true)
+
+  const baseOverseas = {
+    ...defaultWeeklyHotConfig().overseas,
+    ...(merged.overseas && typeof merged.overseas === 'object' ? merged.overseas : {}),
+  }
+  const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
+  const autoBookmark = inOverseas.autoBookmark !== undefined ? Boolean(inOverseas.autoBookmark) : Boolean(baseOverseas.autoBookmark)
+  const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : baseOverseas.feedStepsPerPlatform
+  const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
+    ? parseBoundedInt(rawSteps, 3, 60, '海外单次刷流条数')
+    : (Number.isFinite(Number(rawSteps)) && Number(rawSteps) >= 3 && Number(rawSteps) <= 60 ? Math.floor(Number(rawSteps)) : 16)
+  const xSearchKeywords = inOverseas.xSearchKeywords !== undefined
+    ? parseKeywordsList(inOverseas.xSearchKeywords)
+    : parseKeywordsList(baseOverseas.xSearchKeywords)
 
   return {
     revision: Number(merged.revision) || 0,
@@ -222,6 +265,11 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
       maxItemsPerKeyword,
       maxItemsPerRun,
       enforceMinLikes,
+    },
+    overseas: {
+      autoBookmark,
+      feedStepsPerPlatform,
+      xSearchKeywords,
     },
     updatedAt: merged.updatedAt || null,
     updatedBy: merged.updatedBy || null,
@@ -271,6 +319,9 @@ export function normalizePlatformKey(raw) {
   if (clean === 'xiaohongshu' || clean === 'xhs' || clean === 'red' || clean === '小红书') return 'xiaohongshu'
   if (clean === 'douyin' || clean === 'dy' || clean === '抖音') return 'douyin'
   if (clean === 'bilibili' || clean === 'bili' || clean === 'b站' || clean === '哔哩哔哩') return 'bilibili'
+  if (clean === 'x' || clean === 'twitter' || clean === '推特') return 'x'
+  if (clean === 'tiktok' || clean === 'tt') return 'tiktok'
+  if (clean === 'instagram' || clean === 'ins' || clean === 'ig') return 'instagram'
   const safe = clean.replace(/[^a-z0-9_-]/g, '').slice(0, 32)
   return safe
 }
@@ -319,7 +370,7 @@ export function verifyAutomationKey(request) {
   }
 }
 
-const SENSITIVE_KV_PATTERN = /(?:^|[\s,;?&"'({\[])((?:set-cookie|cookie|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|passport[-_]?csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|websectiga|sec[-_]?poison[-_]?id|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|buvid[34]|mstoken|ttwid|s_v_web_id|workbench_account|password|passwd|secret|token)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"')}\]]+)/gi
+const SENSITIVE_KV_PATTERN = /(?:^|[\s,;?&"'({\[])((?:set-cookie|cookie|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|passport[-_]?csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|websectiga|sec[-_]?poison[-_]?id|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|buvid[34]|mstoken|ttwid|s_v_web_id|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"')}\]]+)/gi
 
 // 严格脱敏：严禁把任何 Cookie、Token、页面 HTML 或隐私凭据存入日志或返回给前端。
 export function sanitizeOpsText(raw, maxLength = 320) {
@@ -437,7 +488,15 @@ function normalizePlatformResults(rawList, topLevel = {}) {
 function buildRunRecord(input = {}, extraStats = {}) {
   const nowIso = new Date().toISOString()
   const runId = cleanIdentifier(input.runId, 120, '') || ('run-' + randomUUID())
-  if ([OVERDUE_RUN_ID, WORKER_OFFLINE_RUN_ID, XHS_DUAL_BLOCKED_RUN_ID, DOUYIN_OFFLINE_RUN_ID].includes(runId)) fail('该 runId 为系统保留标识')
+  if ([
+    OVERDUE_RUN_ID,
+    WORKER_OFFLINE_RUN_ID,
+    XHS_DUAL_BLOCKED_RUN_ID,
+    DOUYIN_OFFLINE_RUN_ID,
+    X_OFFLINE_RUN_ID,
+    TIKTOK_OFFLINE_RUN_ID,
+    INSTAGRAM_OFFLINE_RUN_ID,
+  ].includes(runId)) fail('该 runId 为系统保留标识')
   const jobName = cleanIdentifier(input.jobName, 80, 'weekly_hot_topics')
   const triggerSource = input.triggerSource === 'manual' ? 'manual' : 'schedule'
   const startedAt = safeIsoTime(input.startedAt, nowIso)
@@ -635,7 +694,13 @@ function evaluateOverdueAlert(data, nowMs = Date.now(), config = null) {
   }
 }
 
-function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null, bilibiliHealth = null) {
+function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null, bilibiliHealth = null, overseasHealth = {}) {
+  const singleHealthByKey = {
+    douyin: douyinHealth,
+    x: overseasHealth?.x || null,
+    tiktok: overseasHealth?.tiktok || null,
+    instagram: overseasHealth?.instagram || null,
+  }
   return MONITORED_PLATFORMS.map(({ key, label }) => {
     let latestEntry = null
     let latestRun = null
@@ -678,22 +743,23 @@ function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null
       )
     ).length
 
-    if (key === 'douyin' && douyinHealth?.level === 'error') {
+    const singleHealth = singleHealthByKey[key]
+    if (singleHealth?.level === 'error') {
       return {
         platform: key,
         label,
         status: 'blocked',
         healthy: false,
         lamp: 'red',
-        acknowledged: !douyinHealth.unresolved && unresolvedForPlatform === 0,
+        acknowledged: !singleHealth.unresolved && unresolvedForPlatform === 0,
         lastRunAt: latestRun?.finishedAt || latestRun?.startedAt || null,
         lastRunId: latestRun?.runId || '',
-        unresolvedErrors: unresolvedForPlatform + (douyinHealth.unresolved ? 1 : 0),
-        error: douyinHealth.message || '抖音账号掉线或需重新登录验证',
+        unresolvedErrors: unresolvedForPlatform + (singleHealth.unresolved ? 1 : 0),
+        error: singleHealth.message || `${label}账号掉线或需重新登录验证`,
         found: latestEntry?.found || 0,
         aboveThreshold: latestEntry?.aboveThreshold || 0,
         filterVerifyAttempts: latestEntry?.filterVerifyAttempts || 0,
-        accountSummary: douyinHealth.summary,
+        accountSummary: singleHealth.summary,
       }
     }
 
@@ -753,20 +819,20 @@ function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null
           xhsSummary: xhsHealth.summary,
         }
       }
-      if (key === 'douyin' && douyinHealth?.level === 'ok') {
+      if (singleHealth?.level === 'ok') {
         return {
           platform: key,
           label,
           status: 'ok',
           healthy: true,
           lamp: 'green',
-          lastRunAt: douyinHealth.lastCheckedAt || null,
+          lastRunAt: singleHealth.lastCheckedAt || null,
           unresolvedErrors: 0,
           error: '',
           found: 0,
           aboveThreshold: 0,
           filterVerifyAttempts: 0,
-          accountSummary: `心跳在线（${douyinHealth.slotLabel}）`,
+          accountSummary: `心跳在线（${singleHealth.slotLabel}）`,
         }
       }
       if (key === 'bilibili' && bilibiliHealth?.level === 'ok') {
@@ -801,8 +867,8 @@ function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null
     }
 
     const isError = latestEntry.status !== 'ok' || Boolean(latestEntry.error)
-    const hbSummary = !isError && key === 'douyin' && douyinHealth?.level === 'ok'
-      ? `心跳在线`
+    const hbSummary = !isError && singleHealth?.level === 'ok'
+      ? '心跳在线'
       : (!isError && key === 'bilibili' && bilibiliHealth?.level === 'ok' ? '心跳在线' : '')
     return {
       platform: key,
@@ -1079,9 +1145,19 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
   }
 }
 
-function evaluateDouyinAccount(rawDy, data = null) {
-  if (!rawDy || !rawDy.status || rawDy.status === 'idle') {
+const SINGLE_ACCOUNT_META = {
+  douyin: { label: '抖音小号', runId: DOUYIN_OFFLINE_RUN_ID, ackField: 'douyinOfflineAck', workerField: 'douyinAccount' },
+  x: { label: 'X 账号', runId: X_OFFLINE_RUN_ID, ackField: 'xOfflineAck', workerField: 'xAccount' },
+  tiktok: { label: 'TikTok 账号', runId: TIKTOK_OFFLINE_RUN_ID, ackField: 'tiktokOfflineAck', workerField: 'tiktokAccount' },
+  instagram: { label: 'Instagram 账号', runId: INSTAGRAM_OFFLINE_RUN_ID, ackField: 'instagramOfflineAck', workerField: 'instagramAccount' },
+}
+
+function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
+  const meta = SINGLE_ACCOUNT_META[platKey] || SINGLE_ACCOUNT_META.douyin
+  if (!rawAcc || !rawAcc.status || rawAcc.status === 'idle') {
     return {
+      platform: platKey,
+      label: meta.label,
       runId: '',
       level: 'idle',
       lamp: 'idle',
@@ -1093,39 +1169,47 @@ function evaluateDouyinAccount(rawDy, data = null) {
       lastCheckedAt: null,
     }
   }
-  const slotLabel = rawDy.slot === 'xhs-backup' ? '备用槽' : '默认槽'
-  if (rawDy.status === 'blocked') {
-    const fingerprint = `douyin:${rawDy.blockedAt || 'blocked'}`
-    const ack = data?.douyinOfflineAck
+  const slotLabel = rawAcc.slot === 'xhs-backup' ? '备用槽' : '默认槽'
+  if (rawAcc.status === 'blocked') {
+    const fingerprint = `${platKey}:${rawAcc.blockedAt || 'blocked'}`
+    const ack = data?.[meta.ackField]
     const isAcked = Boolean(ack && ack.fingerprint === fingerprint)
     return {
-      runId: DOUYIN_OFFLINE_RUN_ID,
+      platform: platKey,
+      label: meta.label,
+      runId: meta.runId,
       level: 'error',
       lamp: 'red',
       status: 'blocked',
-      slot: rawDy.slot || 'default',
+      slot: rawAcc.slot || 'default',
       slotLabel,
       summary: '掉线 / 需验证',
-      reason: rawDy.reason || '',
-      message: `抖音小号掉线或触发验证（${slotLabel}${rawDy.reason ? ' · ' + rawDy.reason : ''}），请在 Mac mini 浏览器确认登录态`,
+      reason: rawAcc.reason || '',
+      message: `${meta.label}掉线或触发验证（${slotLabel}${rawAcc.reason ? ' · ' + rawAcc.reason : ''}），请在 Mac mini 浏览器确认登录态`,
       fingerprint,
       unresolved: !isAcked,
-      lastCheckedAt: rawDy.lastCheckedAt || rawDy.blockedAt || null,
+      lastCheckedAt: rawAcc.lastCheckedAt || rawAcc.blockedAt || null,
       acknowledgedAt: isAcked ? ack.acknowledgedAt : null,
       acknowledgedBy: isAcked ? ack.acknowledgedBy : null,
     }
   }
   return {
+    platform: platKey,
+    label: meta.label,
     runId: '',
     level: 'ok',
     lamp: 'green',
     status: 'ok',
-    slot: rawDy.slot || 'default',
+    slot: rawAcc.slot || 'default',
     slotLabel,
     summary: '在线正常',
     unresolved: false,
-    lastCheckedAt: rawDy.lastCheckedAt || null,
+    lastCheckedAt: rawAcc.lastCheckedAt || null,
   }
+}
+
+function evaluateDouyinAccount(rawDy, data = null) {
+  return evaluateSinglePlatformAccount('douyin', rawDy, data)
 }
 
 function evaluateBilibiliAccount(rawBili) {
@@ -1145,8 +1229,12 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const rawWorker = data?.worker
   const queueView = formatQueueView(data?.queue)
   const xhsAccounts = evaluateXhsAccounts(rawWorker?.xhsAccounts, data)
-  const douyinAccount = evaluateDouyinAccount(rawWorker?.douyinAccount, data)
+  const douyinAccount = evaluateSinglePlatformAccount('douyin', rawWorker?.douyinAccount, data)
   const bilibiliAccount = evaluateBilibiliAccount(rawWorker?.bilibiliAccount)
+  const xAccount = evaluateSinglePlatformAccount('x', rawWorker?.xAccount, data)
+  const tiktokAccount = evaluateSinglePlatformAccount('tiktok', rawWorker?.tiktokAccount, data)
+  const instagramAccount = evaluateSinglePlatformAccount('instagram', rawWorker?.instagramAccount, data)
+  const overseasAccounts = { x: xAccount, tiktok: tiktokAccount, instagram: instagramAccount }
 
   if (!rawWorker || !rawWorker.lastHeartbeatAt) {
     return {
@@ -1170,6 +1258,9 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
         xhsAccounts,
         douyinAccount,
         bilibiliAccount,
+        xAccount,
+        tiktokAccount,
+        instagramAccount,
       },
       offlineAlert: {
         runId: WORKER_OFFLINE_RUN_ID,
@@ -1180,6 +1271,10 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       xhsAccounts,
       douyinAccount,
       bilibiliAccount,
+      xAccount,
+      tiktokAccount,
+      instagramAccount,
+      overseasAccounts,
       queue: queueView,
     }
   }
@@ -1216,6 +1311,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
     }
   }
 
+  const anySingleError = [douyinAccount, xAccount, tiktokAccount, instagramAccount].some(a => a.level === 'error')
   const activeTask = queueView.activeTask
   const isBusy = !isOffline && (Boolean(activeTask) || rawWorker.state === 'busy')
   const status = isOffline ? 'offline' : (isBusy ? 'online_busy' : 'online_idle')
@@ -1223,7 +1319,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
     ? 'red'
     : isBusy
       ? 'blue'
-      : (xhsAccounts.level === 'error' || douyinAccount.level === 'error')
+      : (xhsAccounts.level === 'error' || anySingleError)
         ? 'red'
         : xhsAccounts.level === 'warning'
           ? 'yellow'
@@ -1236,7 +1332,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       host: rawWorker.host || '',
       status,
       lamp,
-      healthy: !isOffline && xhsAccounts.level !== 'error' && douyinAccount.level !== 'error',
+      healthy: !isOffline && xhsAccounts.level !== 'error' && !anySingleError,
       lastHeartbeatAt: rawWorker.lastHeartbeatAt,
       nextExpectedHeartbeatAt: rawWorker.nextExpectedHeartbeatAt || null,
       nextScheduledRunAt: rawWorker.nextScheduledRunAt || null,
@@ -1250,11 +1346,18 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       xhsAccounts,
       douyinAccount,
       bilibiliAccount,
+      xAccount,
+      tiktokAccount,
+      instagramAccount,
     },
     offlineAlert,
     xhsAccounts,
     douyinAccount,
     bilibiliAccount,
+    xAccount,
+    tiktokAccount,
+    instagramAccount,
+    overseasAccounts,
     queue: queueView,
   }
 }
@@ -1310,6 +1413,9 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const xhsAccountsMap = normalizeXhsAccountsMap(input.xhsAccounts, data.worker?.xhsAccounts)
     const douyinAccount = normalizeSinglePlatformAccount(input.douyinAccount, data.worker?.douyinAccount)
     const bilibiliAccount = normalizeSinglePlatformAccount(input.bilibiliAccount, data.worker?.bilibiliAccount)
+    const xAccount = normalizeSinglePlatformAccount(input.xAccount, data.worker?.xAccount)
+    const tiktokAccount = normalizeSinglePlatformAccount(input.tiktokAccount, data.worker?.tiktokAccount)
+    const instagramAccount = normalizeSinglePlatformAccount(input.instagramAccount, data.worker?.instagramAccount)
 
     const defaultNextSec = (config.heartbeatIntervalMinutes || 60) * 60
     const nextSecRaw = Number(input.nextHeartbeatInSeconds)
@@ -1333,16 +1439,20 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       xhsAccounts: xhsAccountsMap,
       ...(douyinAccount ? { douyinAccount } : {}),
       ...(bilibiliAccount ? { bilibiliAccount } : {}),
+      ...(xAccount ? { xAccount } : {}),
+      ...(tiktokAccount ? { tiktokAccount } : {}),
+      ...(instagramAccount ? { instagramAccount } : {}),
     }
-    // 收到新心跳后自动清除旧的掉线确认状态；若双小号或抖音已恢复，自动清除对应确认状态
+    // 收到新心跳后自动清除旧的掉线确认状态；若双小号或任意平台账号已恢复，自动清除对应确认状态
     data.workerOfflineAck = null
     const xhsEval = evaluateXhsAccounts(xhsAccountsMap, data)
     if (xhsEval.level !== 'error') {
       data.xhsDualBlockedAck = null
     }
-    if (evaluateDouyinAccount(douyinAccount, data).level !== 'error') {
-      data.douyinOfflineAck = null
-    }
+    if (evaluateSinglePlatformAccount('douyin', douyinAccount, data).level !== 'error') data.douyinOfflineAck = null
+    if (evaluateSinglePlatformAccount('x', xAccount, data).level !== 'error') data.xOfflineAck = null
+    if (evaluateSinglePlatformAccount('tiktok', tiktokAccount, data).level !== 'error') data.tiktokOfflineAck = null
+    if (evaluateSinglePlatformAccount('instagram', instagramAccount, data).level !== 'error') data.instagramOfflineAck = null
 
     // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（error 上报时不误杀正在收尾的任务）
     const runningTask = queue.tasks.find(t => t && t.status === 'running')
@@ -1416,6 +1526,15 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       }
       if (input.bilibiliAccount) {
         data.worker.bilibiliAccount = normalizeSinglePlatformAccount(input.bilibiliAccount, data.worker.bilibiliAccount)
+      }
+      for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
+        if (pKey === 'douyin') continue
+        if (input[meta.workerField]) {
+          data.worker[meta.workerField] = normalizeSinglePlatformAccount(input[meta.workerField], data.worker[meta.workerField])
+          if (evaluateSinglePlatformAccount(pKey, data.worker[meta.workerField], data).level !== 'error') {
+            data[meta.ackField] = null
+          }
+        }
       }
     }
 
@@ -1519,25 +1638,30 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString()
 
   const kind = cleanIdentifier(input.kind, 40, 'weekly_hot')
-  const allowedOrder = ['xiaohongshu', 'douyin', 'bilibili']
-  const rawPlats = Array.isArray(input.platforms) && input.platforms.length > 0 ? input.platforms : config.platforms
+  const allowedOrder = ALL_ALLOWED_PLATFORMS
+  const defaultPlats = kind === 'overseas_feed' ? ['x', 'tiktok', 'instagram'] : config.platforms
+  const rawPlats = Array.isArray(input.platforms) && input.platforms.length > 0 ? input.platforms : defaultPlats
   const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
-  if (kind === 'weekly_hot' && platforms.length === 0) {
-    fail('请至少选择一个要抓取的平台')
+  if ((kind === 'weekly_hot' || kind === 'overseas_feed') && platforms.length === 0) {
+    fail('请至少选择一个要执行的平台')
   }
 
+  const hasDomesticPlat = platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
   const keywords = input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim())
     ? parseKeywordsList(input.keywords)
     : config.keywords
-  if (kind === 'weekly_hot' && keywords.length === 0) {
-    fail('请至少配置一个搜索关键词')
+  if (kind === 'weekly_hot' && hasDomesticPlat && keywords.length === 0) {
+    fail('包含国内搜索平台时，请至少配置一个搜索关键词')
   }
 
+  const allOverseasOnly = platforms.length > 0 && platforms.every(p => OVERSEAS_PLATFORMS.has(p))
   const platText = platforms.map(platformDisplayName).join(' / ')
-  const defaultTitle = kind === 'weekly_hot'
-    ? `高赞抓取（${platText} · ${keywords.length} 个词）`
-    : 'Mac mini 调度任务'
+  const defaultTitle = (kind === 'overseas_feed' || allOverseasOnly)
+    ? `海外低频刷流与收藏（${platText}）`
+    : kind === 'weekly_hot'
+      ? `高赞抓取（${platText}${hasDomesticPlat ? ` · ${keywords.length} 个词` : ''}）`
+      : 'Mac mini 调度任务'
   const title = sanitizeOpsText(input.title || '', 120) || defaultTitle
 
   return queueMonitorWrite(async () => {
@@ -1557,6 +1681,10 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       platforms,
       keywords,
       thresholds: config.thresholds,
+      overseas: {
+        ...config.overseas,
+        ...(input.overseas && typeof input.overseas === 'object' ? input.overseas : {}),
+      },
       priority,
       status: 'queued',
       progress: queue.paused ? '已入队（当前队列已暂停接单）' : '排队等待 Mac mini 领单',
@@ -1589,7 +1717,7 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
 export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
   if (!actor?.id) fail('请先登录账号', 401)
   const op = typeof input.operation === 'string' ? input.operation.trim() : ''
-  if (!['pause', 'resume', 'prioritize', 'cancel', 'retry', 'clearFinished', 'resetXhsSlot', 'resetDouyinAccount'].includes(op)) {
+  if (!['pause', 'resume', 'prioritize', 'cancel', 'retry', 'clearFinished', 'resetXhsSlot', 'resetDouyinAccount', 'resetPlatformAccount'].includes(op)) {
     fail('不支持的队列管理操作')
   }
   const taskId = cleanIdentifier(input.taskId || input.id, 80, '')
@@ -1606,16 +1734,19 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       queue.paused = false
     } else if (op === 'clearFinished') {
       queue.tasks = queue.tasks.filter(t => t && (t.status === 'running' || t.status === 'queued'))
-    } else if (op === 'resetDouyinAccount') {
+    } else if (op === 'resetDouyinAccount' || op === 'resetPlatformAccount') {
+      const targetPlat = op === 'resetDouyinAccount' ? 'douyin' : normalizePlatformKey(input.platform)
+      const meta = SINGLE_ACCOUNT_META[targetPlat]
+      if (!meta) fail('不支持重置该平台账号状态')
       if (data.worker) {
-        data.worker.douyinAccount = {
-          ...(data.worker.douyinAccount || { slot: 'default' }),
+        data.worker[meta.workerField] = {
+          ...(data.worker[meta.workerField] || { slot: 'default' }),
           status: 'ok',
           lastCheckedAt: nowIso,
         }
-        delete data.worker.douyinAccount.blockedAt
-        delete data.worker.douyinAccount.reason
-        data.douyinOfflineAck = null
+        delete data.worker[meta.workerField].blockedAt
+        delete data.worker[meta.workerField].reason
+        data[meta.ackField] = null
       }
     } else if (op === 'resetXhsSlot') {
       const targetSlot = cleanIdentifier(input.slot, 40, 'all')
@@ -1688,13 +1819,19 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
   const xhsHealth = workerState.xhsAccounts
   const douyinHealth = workerState.douyinAccount
   const bilibiliHealth = workerState.bilibiliAccount
+  const xHealth = workerState.xAccount
+  const tiktokHealth = workerState.tiktokAccount
+  const instagramHealth = workerState.instagramAccount
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
   const unresolvedErrorCount =
     unresolvedRunErrors +
     (overdueAlert.unresolved ? 1 : 0) +
     (workerState.offlineAlert.unresolved ? 1 : 0) +
     (xhsHealth.unresolved ? 1 : 0) +
-    (douyinHealth.unresolved ? 1 : 0)
+    (douyinHealth.unresolved ? 1 : 0) +
+    (xHealth.unresolved ? 1 : 0) +
+    (tiktokHealth.unresolved ? 1 : 0) +
+    (instagramHealth.unresolved ? 1 : 0)
   const warningCount = xhsHealth.warning ? 1 : 0
   const warningSummary = xhsHealth.warning ? `小红书双小号：${xhsHealth.summary}` : ''
   const latestRun = runs[0] || null
@@ -1713,10 +1850,13 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     workerOfflineAlert: workerState.offlineAlert,
     xhsAccountsAlert: xhsHealth,
     douyinAccountAlert: douyinHealth,
+    xAccountAlert: xHealth,
+    tiktokAccountAlert: tiktokHealth,
+    instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
     queue: workerState.queue,
     ...(config ? { config } : {}),
-    platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth),
+    platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
   }
@@ -1740,13 +1880,19 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
   const workerState = evaluateWorkerStatus(data, nowMs, config)
   const xhsHealth = workerState.xhsAccounts
   const douyinHealth = workerState.douyinAccount
+  const xHealth = workerState.xAccount
+  const tiktokHealth = workerState.tiktokAccount
+  const instagramHealth = workerState.instagramAccount
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
   const unresolvedErrorCount =
     unresolvedRunErrors +
     (overdueAlert.unresolved ? 1 : 0) +
     (workerState.offlineAlert.unresolved ? 1 : 0) +
     (xhsHealth.unresolved ? 1 : 0) +
-    (douyinHealth.unresolved ? 1 : 0)
+    (douyinHealth.unresolved ? 1 : 0) +
+    (xHealth.unresolved ? 1 : 0) +
+    (tiktokHealth.unresolved ? 1 : 0) +
+    (instagramHealth.unresolved ? 1 : 0)
   const warningCount = xhsHealth.warning ? 1 : 0
   return {
     unresolvedErrorCount,
@@ -1816,12 +1962,15 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       }
     }
 
-    if (douyinHealth.level === 'error' && (ackAll || targetIds.has(DOUYIN_OFFLINE_RUN_ID))) {
-      if (douyinHealth.unresolved) changed++
-      data.douyinOfflineAck = {
-        fingerprint: douyinHealth.fingerprint,
-        acknowledgedAt: nowIso,
-        acknowledgedBy: operator,
+    for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
+      const pHealth = workerState[meta.workerField]
+      if (pHealth?.level === 'error' && (ackAll || targetIds.has(meta.runId))) {
+        if (pHealth.unresolved) changed++
+        data[meta.ackField] = {
+          fingerprint: pHealth.fingerprint,
+          acknowledgedAt: nowIso,
+          acknowledgedBy: operator,
+        }
       }
     }
 

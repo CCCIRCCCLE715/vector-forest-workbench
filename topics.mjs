@@ -393,6 +393,16 @@ function resolveWeeklyHotUrl(row, platform) {
     const [bvid, pageTag] = id.split(':p')
     return 'https://www.bilibili.com/video/' + bvid + (pageTag ? '?p=' + pageTag : '')
   }
+  if (plat === 'x' && /^\d{10,24}$/.test(id)) {
+    return 'https://x.com/i/status/' + id
+  }
+  if (plat === 'instagram' && /^[\w-]{5,24}$/.test(id)) {
+    return 'https://www.instagram.com/reel/' + id + '/'
+  }
+  if (plat === 'tiktok' && /^\d{15,24}$/.test(id)) {
+    const handle = String(row?.author || row?.sourceAuthor || '').trim().replace(/^@+/, '')
+    return handle ? `https://www.tiktok.com/@${handle}/video/${id}` : `https://www.tiktok.com/video/${id}`
+  }
   return ''
 }
 
@@ -418,7 +428,7 @@ function normalizeWeeklyCover(rawCover) {
     return { dataUrl: `data:${mime};base64,${match[2]}`, bytes }
   }
   if (trimmed.length <= 2048 && isSafePublicUrl(trimmed)) {
-    const normalized = /^http:\/\/[a-z\d.-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com|byteimg\.com|hdslb\.com|bilivideo\.com)\//i.test(trimmed)
+    const normalized = /^http:\/\/[a-z\d.-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com|byteimg\.com|hdslb\.com|bilivideo\.com|twimg\.com|cdninstagram\.com|tiktokcdn\.com|tiktokcdn-us\.com)\//i.test(trimmed)
       ? trimmed.replace(/^http:/i, 'https:')
       : trimmed
     return { coverUrl: normalized }
@@ -620,6 +630,13 @@ export async function importWeeklyHot(input = {}) {
       const hasCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
       const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
 
+      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
+      const isFeedMode = row.captureMode === 'feed_scroll' || row.captureMode === 'overseas_feed' || (isOverseasPlatform && /^刷流/.test(keyword))
+      const bookmarkedOnSource = Boolean(row.bookmarked)
+      const recBadge = isOverseasPlatform
+        ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
+        : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')
+
       const item = {
         id,
         url,
@@ -629,6 +646,8 @@ export async function importWeeklyHot(input = {}) {
         ...(permanentSearchUrl ? { permanentSearchUrl } : {}),
         category: '参考',
         topicSource: 'weekly_hot',
+        ...(isOverseasPlatform ? { isOverseasHot: true } : {}),
+        ...(bookmarkedOnSource ? { sourceBookmarked: true } : {}),
         ...(platform ? { sourcePlatform: platform } : {}),
         ...(title ? { title } : {}),
         ...(author ? { sourceAuthor: author } : {}),
@@ -646,7 +665,7 @@ export async function importWeeklyHot(input = {}) {
         ...(embedUrl ? { embedUrl } : {}),
         parseStatus: hasCoreFields && hasCover ? 'done' : 'partial',
         mediaStatus: embedUrl ? 'link_only' : 'pending',
-        owner: { id: 'weekly-hot', name: '每周高赞' },
+        owner: { id: 'weekly-hot', name: isOverseasPlatform ? '海外高赞' : '每周高赞' },
         collectedOn,
         weekStart,
         weekEnd,
@@ -656,9 +675,9 @@ export async function importWeeklyHot(input = {}) {
           id: randomUUID(),
           accountId: 'weekly-hot',
           username: 'automation',
-          author: '每周高赞',
+          author: isOverseasPlatform ? '海外高赞' : '每周高赞',
           sourceType: 'weekly-hot',
-          text: keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录',
+          text: recBadge,
           createdAt: now,
         }],
         favorites: [],

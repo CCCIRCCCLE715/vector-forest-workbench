@@ -1089,3 +1089,186 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   assert.equal(dyRecView.json.douyinAccountAlert.lamp, 'green')
   assert.equal(dyRecView.json.unresolvedErrorCount, 0)
 })
+
+test('海外三平台（X / TikTok / Instagram）刷流收藏入库、六平台心跳在线绿灯与掉线红点流转', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
+
+  // 1. 保存含海外平台的规则（X / TikTok / Instagram）以及自动收藏与刷流步数
+  const cfgRes = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.saveWeeklyHotConfig',
+      input: {
+        enabled: true,
+        frequency: 'daily',
+        runTime: '10:00',
+        platforms: ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram'],
+        keywords: ['Seedance', 'Vibe Coding'],
+        thresholds: {
+          minLikes: {
+            xiaohongshu: 1000,
+            douyin: 5000,
+            bilibili: 2000,
+            x: 500,
+            tiktok: 5000,
+            instagram: 2000,
+          },
+          publishWindowDays: 7,
+          maxItemsPerKeyword: 10,
+          maxItemsPerRun: 50,
+          enforceMinLikes: true,
+        },
+        overseas: {
+          autoBookmark: true,
+          feedStepsPerPlatform: 12,
+          xSearchKeywords: ['AI video', 'Vibe Coding'],
+        },
+      },
+    },
+  })
+  assert.equal(cfgRes.status, 200)
+  assert.deepEqual(cfgRes.json.config.platforms, ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram'])
+  assert.equal(cfgRes.json.config.overseas.autoBookmark, true)
+  assert.equal(cfgRes.json.config.overseas.feedStepsPerPlatform, 12)
+
+  // 2. 派发独立「海外刷流」串行队列任务（无需国内关键词校验阻断）
+  const enqOv = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.enqueueTask',
+      input: { kind: 'overseas_feed', platforms: ['x', 'tiktok', 'instagram'] },
+    },
+  })
+  assert.equal(enqOv.status, 200)
+  assert.deepEqual(enqOv.json.task.platforms, ['x', 'tiktok', 'instagram'])
+  assert.match(enqOv.json.task.title, /海外低频刷流与收藏/)
+
+  // 3. 心跳上报 X / TikTok / Instagram 三平台全部在线 -> 六平台状态灯全部就绪绿灯
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        xAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T13:00:00Z' },
+        tiktokAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T13:00:00Z' },
+        instagramAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T13:00:00Z' },
+      },
+    },
+  })
+  const sixGreen = await call('/api/workbench?opsMonitor=1')
+  assert.equal(sixGreen.json.platforms.length, 6)
+  for (const k of ['x', 'tiktok', 'instagram']) {
+    const p = sixGreen.json.platforms.find(row => row.platform === k)
+    assert.equal(p.lamp, 'green', `${k} should be green`)
+  }
+  assert.equal(sixGreen.json.unresolvedErrorCount, 0)
+
+  // 4. 导入海外三平台高赞记录（验证 canonicalPostKey 去重、黄白本人 @huangbai_ 过滤、sourceBookmarked 标记与海外来源筛选）
+  const ovImport = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        runId: 'overseas-cruise-test-01',
+        platforms: ['x', 'tiktok', 'instagram'],
+        items: [
+          {
+            platform: 'x',
+            url: 'https://x.com/RezAIT00/status/2135379666839933154',
+            sourcePostId: 'x:2135379666839933154',
+            postId: '2135379666839933154',
+            title: 'Opus 5.6 photorealistic POV video workflow',
+            author: 'RezAIT00',
+            likes: 3225,
+            publishedAt: '2026-12-22',
+            keyword: '周高赞:AI video',
+            bookmarked: true,
+            captureMode: 'weekly_search',
+          },
+          {
+            platform: 'tiktok',
+            url: 'https://www.tiktok.com/@hackswithbanks4/video/7722072000088362246',
+            sourcePostId: 'tiktok:7722072000088362246',
+            postId: '7722072000088362246',
+            title: 'New AI coding agent workflow demo',
+            author: 'hackswithbanks4',
+            likes: 88500,
+            keyword: 'ForYou刷流',
+            bookmarked: true,
+            captureMode: 'feed_scroll',
+          },
+          {
+            platform: 'instagram',
+            url: 'https://www.instagram.com/reel/Dg2nB2OCvce/',
+            sourcePostId: 'instagram:Dg2nB2OCvce',
+            postId: 'Dg2nB2OCvce',
+            title: 'Explaining vibe coding in 3 sentences',
+            author: 'kipbuildss',
+            likes: 228000,
+            keyword: 'Reels刷流',
+            bookmarked: true,
+            captureMode: 'feed_scroll',
+          },
+          // 黄白本人 TikTok 账号 @huangbai_ 作品应被自动过滤
+          {
+            platform: 'tiktok',
+            url: 'https://www.tiktok.com/@huangbai_/video/7722072000088399999',
+            title: '黄白自己的海外视频不应混入参考库',
+            author: 'huangbai_',
+            likes: 50000,
+            keyword: 'ForYou刷流',
+          },
+        ],
+        platformResults: [
+          { platform: 'x', keyword: '周高赞:AI video', status: 'ok', found: 8, aboveThreshold: 1 },
+          { platform: 'tiktok', keyword: 'ForYou刷流', status: 'ok', found: 10, aboveThreshold: 1 },
+          { platform: 'instagram', keyword: 'Reels刷流', status: 'ok', found: 10, aboveThreshold: 1 },
+        ],
+      },
+    },
+  })
+  assert.equal(ovImport.status, 200)
+  assert.equal(ovImport.json.added, 3)
+  assert.equal(ovImport.json.skipped, 1)
+
+  const allTopics = (await call('/api/workbench?topics=1')).json.items
+  const ovMatched = allTopics.filter(i => matchesTopicSourceChannel(i, 'overseas_hot'))
+  assert.equal(ovMatched.length, 3)
+  assert.ok(ovMatched.every(i => i.sourceBookmarked === true))
+
+  // 5. 模拟 TikTok 刷流遇到滑块验证码掉线 -> TikTok 变红灯且侧边栏红点 +1；恢复后灭红点
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'error',
+        claimNext: false,
+        tiktokAccount: { status: 'blocked', slot: 'default', checkedAt: '2026-12-24T13:20:00Z', reason: 'TikTok 触发滑块验证' },
+      },
+    },
+  })
+  const ttBlocked = await call('/api/workbench?opsMonitor=1')
+  assert.equal(ttBlocked.json.tiktokAccountAlert.lamp, 'red')
+  assert.equal(ttBlocked.json.platforms.find(p => p.platform === 'tiktok').lamp, 'red')
+  assert.equal(ttBlocked.json.unresolvedErrorCount, 1)
+
+  const resetTt = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'resetPlatformAccount', platform: 'tiktok' } },
+  })
+  assert.equal(resetTt.status, 200)
+  assert.equal(resetTt.json.tiktokAccountAlert.lamp, 'green')
+  assert.equal(resetTt.json.unresolvedErrorCount, 0)
+})

@@ -56,9 +56,20 @@ export function topicWeeklyKeywords(item) {
   return [...new Set(list.filter(Boolean))]
 }
 
+export function isOverseasTopic(item) {
+  if (!item) return false
+  if (item.isOverseasHot) return true
+  const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
+  if (sp.startsWith('x:') || sp === 'x' || sp.startsWith('tiktok') || sp.startsWith('instagram')) return true
+  const u = String(item.url || '').toLowerCase()
+  return /(?:^|[./])(x\.com|twitter\.com|tiktok\.com|instagram\.com)(?:\/|$)/.test(u)
+}
+
 export function matchesTopicSourceChannel(item, channel) {
   if (!channel || channel === 'all') return true
   if (channel === 'weekly_hot') return isWeeklyHotTopic(item)
+  if (channel === 'overseas_hot') return isWeeklyHotTopic(item) && isOverseasTopic(item)
+  if (channel === 'domestic_hot') return isWeeklyHotTopic(item) && !isOverseasTopic(item)
   if (channel === 'favorite_sync') return Boolean(item?.favoriteTheme)
   if (channel === 'manual') return !isWeeklyHotTopic(item) && !item?.favoriteTheme
   return true

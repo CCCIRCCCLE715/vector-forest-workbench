@@ -42,6 +42,9 @@ function normalizePlatformAlias(raw) {
   if (clean === 'xiaohongshu' || clean === 'xhs' || clean === 'red' || clean === '小红书') return 'xiaohongshu'
   if (clean === 'douyin' || clean === 'dy' || clean === '抖音') return 'douyin'
   if (clean === 'bilibili' || clean === 'bili' || clean === 'b站' || clean === '哔哩哔哩') return 'bilibili'
+  if (clean === 'x' || clean === 'twitter' || clean === '推特') return 'x'
+  if (clean === 'tiktok' || clean === 'tt') return 'tiktok'
+  if (clean === 'instagram' || clean === 'ins' || clean === 'ig') return 'instagram'
   return clean
 }
 
@@ -112,6 +115,15 @@ export function canonicalPostKey(input) {
       const normBili = normalizeBilibiliVideoId(rawId)
       if (normBili) return 'bilibili:' + normBili
     }
+    if (plat === 'x' && /^\d{10,24}$/.test(rawId)) {
+      return 'x:' + rawId
+    }
+    if (plat === 'tiktok' && /^\d{15,24}$/.test(rawId)) {
+      return 'tiktok:' + rawId
+    }
+    if (plat === 'instagram' && /^[\w-]{5,24}$/.test(rawId)) {
+      return 'instagram:' + rawId
+    }
   }
   return ''
 }
@@ -135,6 +147,8 @@ const baseOwnAuthorNames = [
   '黄白ai',
   '黃白ai',
   'huangbaiaigc',
+  'huangbai_',
+  'huangbai',
 ]
 
 export function isOwnAuthor(author, authorId, platform) {

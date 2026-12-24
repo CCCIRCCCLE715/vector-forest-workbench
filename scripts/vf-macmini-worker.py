@@ -58,7 +58,14 @@ def load_platform_accounts_state() -> dict:
 
 def _check_chromium_cookie_presence(app_dir: Path) -> dict[str, bool]:
     """只读检查 Ego Lite 本地 Cookies 元数据表是否存在未过期登录会话名（不读取任何 cookie 值，不触发网络请求）。"""
-    res = {"douyin": False, "xiaohongshu": False, "bilibili": False}
+    res = {
+        "douyin": False,
+        "xiaohongshu": False,
+        "bilibili": False,
+        "x": False,
+        "tiktok": False,
+        "instagram": False,
+    }
     if not app_dir.is_dir():
         return res
     now_chrome = int((time.time() + 11644473600) * 1_000_000)
@@ -67,7 +74,9 @@ def _check_chromium_cookie_presence(app_dir: Path) -> dict[str, bool]:
             con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=1.5)
             rows = con.execute(
                 "SELECT host_key, name, expires_utc FROM cookies "
-                "WHERE host_key LIKE '%douyin.com' OR host_key LIKE '%xiaohongshu.com' OR host_key LIKE '%bilibili.com'"
+                "WHERE host_key LIKE '%douyin.com' OR host_key LIKE '%xiaohongshu.com' "
+                "OR host_key LIKE '%bilibili.com' OR host_key LIKE '%x.com' "
+                "OR host_key LIKE '%tiktok.com' OR host_key LIKE '%instagram.com'"
             ).fetchall()
             con.close()
         except Exception:
@@ -76,21 +85,31 @@ def _check_chromium_cookie_presence(app_dir: Path) -> dict[str, bool]:
         dy_names = {n for h, n in active if "douyin.com" in h}
         xhs_names = {n for h, n in active if "xiaohongshu.com" in h}
         bili_names = {n for h, n in active if "bilibili.com" in h}
+        x_names = {n for h, n in active if h == "x.com" or h.endswith(".x.com")}
+        tt_names = {n for h, n in active if "tiktok.com" in h}
+        ig_names = {n for h, n in active if "instagram.com" in h}
         if dy_names & {"sessionid", "sessionid_ss", "sid_tt", "uid_tt"}:
             res["douyin"] = True
         if "web_session" in xhs_names:
             res["xiaohongshu"] = True
         if bili_names & {"SESSDATA", "DedeUserID"}:
             res["bilibili"] = True
+        if "auth_token" in x_names and "ct0" in x_names:
+            res["x"] = True
+        if tt_names & {"sessionid", "sessionid_ss", "sid_tt"}:
+            res["tiktok"] = True
+        if "sessionid" in ig_names and ("ds_user_id" in ig_names or "csrftoken" in ig_names):
+            res["instagram"] = True
     return res
 
 
 def probe_all_accounts_health() -> dict:
-    """汇总三平台（小红书双小号、抖音小号、B站采集通道）实时在线状态随心跳上报。"""
+    """汇总国内外六平台（小红书双小号、抖音、B站、X、TikTok、Instagram）实时在线状态随心跳上报。"""
     now_iso = datetime.now(SH_TZ).isoformat()
     citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
     default_presence = _check_chromium_cookie_presence(citro_base / "ego lite")
     backup_presence = _check_chromium_cookie_presence(citro_base / "ego-lite-backup")
+    has_ego_dir = (citro_base / "ego lite").is_dir() or (citro_base / "ego-lite-backup").is_dir()
 
     saved_xhs = load_xhs_accounts_slots()
     xhs_out: dict = {}
@@ -107,17 +126,23 @@ def probe_all_accounts_health() -> dict:
             xhs_out[slot] = prev
 
     plat_state = load_platform_accounts_state()
-    dy_prev = plat_state.get("douyin") if isinstance(plat_state.get("douyin"), dict) else {}
-    if dy_prev.get("status") == "blocked":
-        douyin_account = dy_prev
-    elif default_presence.get("douyin"):
-        douyin_account = {"status": "ok", "slot": "default", "checkedAt": now_iso}
-    elif backup_presence.get("douyin"):
-        douyin_account = {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
-    elif (citro_base / "ego lite").is_dir() or (citro_base / "ego-lite-backup").is_dir():
-        douyin_account = {"status": "offline", "slot": "default", "checkedAt": now_iso, "reason": "未检测到有效抖音登录态"}
-    else:
-        douyin_account = {}
+
+    def _eval_single(plat_key: str, label: str) -> dict:
+        prev = plat_state.get(plat_key) if isinstance(plat_state.get(plat_key), dict) else {}
+        if prev.get("status") == "blocked":
+            return prev
+        if default_presence.get(plat_key):
+            return {"status": "ok", "slot": "default", "checkedAt": now_iso}
+        if backup_presence.get(plat_key):
+            return {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
+        if has_ego_dir:
+            return {"status": "offline", "slot": "default", "checkedAt": now_iso, "reason": f"未检测到有效 {label} 登录态"}
+        return {}
+
+    douyin_account = _eval_single("douyin", "抖音")
+    x_account = _eval_single("x", "X")
+    tiktok_account = _eval_single("tiktok", "TikTok")
+    instagram_account = _eval_single("instagram", "Instagram")
 
     bili_py = Path("/Users/huangbai/orca/projects/Home/topic-assistant-public/backend/.venv/bin/python")
     bili_prev = plat_state.get("bilibili") if isinstance(plat_state.get("bilibili"), dict) else {}
@@ -133,6 +158,12 @@ def probe_all_accounts_health() -> dict:
         out["douyinAccount"] = douyin_account
     if bilibili_account:
         out["bilibiliAccount"] = bilibili_account
+    if x_account:
+        out["xAccount"] = x_account
+    if tiktok_account:
+        out["tiktokAccount"] = tiktok_account
+    if instagram_account:
+        out["instagramAccount"] = instagram_account
     return out
 
 
@@ -404,6 +435,7 @@ def main() -> int:
                         "platforms": cached_config.get("platforms") or [],
                         "keywords": cached_config.get("keywords") or [],
                         "thresholds": cached_config.get("thresholds") or {},
+                        "overseas": cached_config.get("overseas") or {},
                     }
                     try:
                         env = os.environ.copy()

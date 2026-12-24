@@ -21,11 +21,19 @@ export const DEFAULT_WEEKLY_HOT_CONFIG = {
       xiaohongshu: 1000,
       douyin: 5000,
       bilibili: 2000,
+      x: 500,
+      tiktok: 5000,
+      instagram: 2000,
     },
     publishWindowDays: 7,
     maxItemsPerKeyword: 10,
     maxItemsPerRun: 50,
     enforceMinLikes: true,
+  },
+  overseas: {
+    autoBookmark: true,
+    feedStepsPerPlatform: 16,
+    xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
   },
   updatedAt: null,
   updatedBy: null,
@@ -50,9 +58,12 @@ const WEEKDAY_OPTIONS = [
 ]
 
 const PLATFORM_OPTIONS = [
-  { key: 'xiaohongshu', label: '小红书', placeholder: '1000' },
-  { key: 'douyin', label: '抖音', placeholder: '5000' },
-  { key: 'bilibili', label: 'B站', placeholder: '2000' },
+  { key: 'xiaohongshu', label: '小红书', placeholder: '1000', modeHint: '关键词周高赞' },
+  { key: 'douyin', label: '抖音', placeholder: '5000', modeHint: '关键词周高赞' },
+  { key: 'bilibili', label: 'B站', placeholder: '2000', modeHint: '关键词周高赞' },
+  { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: '周高赞检索 + 刷流自动书签', overseas: true },
+  { key: 'tiktok', label: 'TikTok', placeholder: '5000', modeHint: 'For You 慢速刷流 + 自动收藏', overseas: true },
+  { key: 'instagram', label: 'Instagram', placeholder: '2000', modeHint: 'Reels 慢速刷流 + 自动收藏', overseas: true },
 ]
 
 const WINDOW_PRESETS = [7, 14, 30]
@@ -80,11 +91,19 @@ function mergeWithDefaults(raw) {
         xiaohongshu: Number.isFinite(Number(minLikes.xiaohongshu)) ? Number(minLikes.xiaohongshu) : base.thresholds.minLikes.xiaohongshu,
         douyin: Number.isFinite(Number(minLikes.douyin)) ? Number(minLikes.douyin) : base.thresholds.minLikes.douyin,
         bilibili: Number.isFinite(Number(minLikes.bilibili)) ? Number(minLikes.bilibili) : base.thresholds.minLikes.bilibili,
+        x: Number.isFinite(Number(minLikes.x)) ? Number(minLikes.x) : base.thresholds.minLikes.x,
+        tiktok: Number.isFinite(Number(minLikes.tiktok)) ? Number(minLikes.tiktok) : base.thresholds.minLikes.tiktok,
+        instagram: Number.isFinite(Number(minLikes.instagram)) ? Number(minLikes.instagram) : base.thresholds.minLikes.instagram,
       },
       publishWindowDays: Number.isFinite(Number(thresh.publishWindowDays)) ? Number(thresh.publishWindowDays) : base.thresholds.publishWindowDays,
       maxItemsPerKeyword: Number.isFinite(Number(thresh.maxItemsPerKeyword)) ? Number(thresh.maxItemsPerKeyword) : base.thresholds.maxItemsPerKeyword,
       maxItemsPerRun: Number.isFinite(Number(thresh.maxItemsPerRun)) ? Number(thresh.maxItemsPerRun) : base.thresholds.maxItemsPerRun,
       enforceMinLikes: thresh.enforceMinLikes !== undefined ? Boolean(thresh.enforceMinLikes) : base.thresholds.enforceMinLikes,
+    },
+    overseas: {
+      autoBookmark: raw.overseas?.autoBookmark !== undefined ? Boolean(raw.overseas.autoBookmark) : base.overseas.autoBookmark,
+      feedStepsPerPlatform: Number.isFinite(Number(raw.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : base.overseas.feedStepsPerPlatform,
+      xSearchKeywords: Array.isArray(raw.overseas?.xSearchKeywords) ? raw.overseas.xSearchKeywords : base.overseas.xSearchKeywords,
     },
     updatedAt: raw.updatedAt || null,
     updatedBy: raw.updatedBy || null,
@@ -291,12 +310,13 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       }
     }
 
+    const hasDomestic = draft.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k))
     if (draft.enabled && draft.platforms.length === 0) {
       setError('启用自动抓取时，请至少开启一个抓取平台')
       return
     }
-    if (draft.enabled && mergedKeywords.length === 0) {
-      setError('启用自动抓取时，请至少添加一个搜索关键词')
+    if (draft.enabled && hasDomestic && mergedKeywords.length === 0) {
+      setError('开启国内搜索平台时，请至少添加一个搜索关键词')
       return
     }
 
@@ -321,11 +341,19 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
             xiaohongshu: Number(draft.thresholds.minLikes.xiaohongshu) || 0,
             douyin: Number(draft.thresholds.minLikes.douyin) || 0,
             bilibili: Number(draft.thresholds.minLikes.bilibili) || 0,
+            x: Number(draft.thresholds.minLikes.x) || 0,
+            tiktok: Number(draft.thresholds.minLikes.tiktok) || 0,
+            instagram: Number(draft.thresholds.minLikes.instagram) || 0,
           },
           publishWindowDays: Number(draft.thresholds.publishWindowDays) || 7,
           maxItemsPerKeyword: Number(draft.thresholds.maxItemsPerKeyword) || 10,
           maxItemsPerRun: Number(draft.thresholds.maxItemsPerRun) || 50,
           enforceMinLikes: Boolean(draft.thresholds.enforceMinLikes),
+        },
+        overseas: {
+          autoBookmark: Boolean(draft.overseas?.autoBookmark ?? true),
+          feedStepsPerPlatform: Math.max(3, Math.min(60, Number(draft.overseas?.feedStepsPerPlatform) || 16)),
+          xSearchKeywords: draft.overseas?.xSearchKeywords || DEFAULT_WEEKLY_HOT_CONFIG.overseas.xSearchKeywords,
         },
       }
       const res = await fetch('/api/workbench', {
@@ -455,9 +483,9 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                 </div>
               </div>
 
-              {/* 2. 平台与点赞门槛（紧凑三行，勾选后渐进显示门槛输入框） */}
+              {/* 2. 平台与点赞门槛（国内搜索 + 海外低频刷流自动收藏） */}
               <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-title">平台与点赞门槛</div>
+                <div className="weekly-hot-group-title">国内外平台与点赞门槛</div>
                 <div className="weekly-hot-plat-rows">
                   {PLATFORM_OPTIONS.map(plat => {
                     const enabled = draft.platforms.includes(plat.key)
@@ -466,6 +494,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                         <label className="weekly-hot-plat-check">
                           <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
                           <strong>{plat.label}</strong>
+                          <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
                         </label>
                         {enabled ? (
                           <label className="weekly-hot-plat-threshold">
@@ -561,6 +590,37 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                           value={draft.thresholds.maxItemsPerRun}
                           onChange={e => updateThresholdField('maxItemsPerRun', e.target.value, 500)}/>
                         <span>条</span>
+                      </label>
+                    </div>
+                    <div className="weekly-hot-adv-row">
+                      <span>海外原站自动收藏</span>
+                      <label className="weekly-hot-plat-check" style={{ fontSize: 12 }}>
+                        <input type="checkbox"
+                          checked={Boolean(draft.overseas?.autoBookmark ?? true)}
+                          onChange={e => {
+                            setSavedNotice('')
+                            setDraft(cur => ({
+                              ...cur,
+                              overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), autoBookmark: e.target.checked },
+                            }))
+                          }}/>
+                        <span>刷到高赞达标帖时顺手点原站收藏 / 书签（养号训算法）</span>
+                      </label>
+                    </div>
+                    <div className="weekly-hot-adv-row">
+                      <span>海外单平台刷流上限</span>
+                      <label className="weekly-hot-plat-threshold">
+                        <input type="number" min={3} max={60} aria-label="海外单平台刷流条数"
+                          value={draft.overseas?.feedStepsPerPlatform ?? 16}
+                          onChange={e => {
+                            setSavedNotice('')
+                            const v = e.target.value === '' ? '' : Math.max(3, Math.min(60, Math.floor(Number(e.target.value) || 12)))
+                            setDraft(cur => ({
+                              ...cur,
+                              overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), feedStepsPerPlatform: v },
+                            }))
+                          }}/>
+                        <span>条 / 轮</span>
                       </label>
                     </div>
                     <div className="weekly-hot-adv-row">

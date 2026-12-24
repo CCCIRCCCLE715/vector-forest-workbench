@@ -19,7 +19,7 @@ import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, platforms as allPlatforms, todayDate, topicDecisions } from './model.js'
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
-  TOPIC_TYPE_TAGS, extractVideoShare, formatLikes, isAutoSyncedTopic, isPlayableTopicMedia, isSystemTopicSourceType,
+  TOPIC_TYPE_TAGS, extractVideoShare, formatLikes, isAutoSyncedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType,
   isTopicFavorited, isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth,
   itemWeekStart, matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
   normalizeTopicTags, normalizeTopicTypeTags, orderedMemberNames, ownManualRecommendation, sourceLabel, topicCategoryLabel,
@@ -757,6 +757,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     partitionScoped.filter(item => isWeeklyHotTopic(item)).length,
   [partitionScoped])
 
+  const overseasHotInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isWeeklyHotTopic(item) && isOverseasTopic(item)).length,
+  [partitionScoped])
+
   const activeSourceChannel = activePartition === '选题' ? '' : sourceChannel
 
   // 预聚合各周与各月条数，避免左侧栏每个周按钮重复遍历全库
@@ -1488,7 +1492,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             {activePartition !== '选题' && (
               <select aria-label="入库来源筛选" className="topic-platform-select" value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
                 <option value="">全部来源</option>
-                <option value="weekly_hot">每周高赞{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
+                <option value="weekly_hot">每周高赞（全部）{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
+                <option value="overseas_hot">海外刷流高赞{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}</option>
+                <option value="domestic_hot">国内搜索高赞</option>
                 <option value="favorite_sync">收藏夹同步</option>
                 <option value="manual">人工收录</option>
               </select>
@@ -1500,6 +1506,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 onClick={() => setSourceChannel(sourceChannel === 'weekly_hot' ? '' : 'weekly_hot')}>
                 <Flame size={13}/>
                 每周高赞{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}
+              </button>
+            )}
+
+            {activePartition !== '选题' && (overseasHotInScopeCount > 0 || sourceChannel === 'overseas_hot') && (
+              <button type="button" className="topic-weekly-filter-btn" aria-pressed={sourceChannel === 'overseas_hot'}
+                title="只看 Mac mini 海外刷流与周高赞自动收藏的内容（X / TikTok / INS）"
+                onClick={() => setSourceChannel(sourceChannel === 'overseas_hot' ? '' : 'overseas_hot')}>
+                <Sparkles size={13}/>
+                海外刷流{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}
               </button>
             )}
 
@@ -1604,7 +1619,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <div className="topic-row-main">
                 <div className="topic-row-meta">
                   {isWeeklyHot
-                    ? <span className="topic-weekly-hot-chip"><Flame size={11}/>每周高赞</span>
+                    ? <span className="topic-weekly-hot-chip"><Flame size={11}/>{isOverseasTopic(item) ? (item.sourceBookmarked ? '海外高赞·已藏' : '海外高赞') : '每周高赞'}</span>
                     : <span className="topic-owner-chip" title={contributorsList.length > 1 ? `推荐人：${contributorsList.join('、')}` : owner}>
                       <span className="topic-avatar">{owner.slice(-2)}</span>
                       {contributorsList.length > 1 ? contributorsList.slice(0, 2).join('、') : (owner.length > 2 && owner)}

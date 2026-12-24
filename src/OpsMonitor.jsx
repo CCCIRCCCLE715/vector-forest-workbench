@@ -15,12 +15,18 @@ const DEFAULT_PLATFORMS = [
   { platform: 'xiaohongshu', label: '小红书', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
   { platform: 'douyin', label: '抖音', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
   { platform: 'bilibili', label: 'B站', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
+  { platform: 'x', label: 'X', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
+  { platform: 'tiktok', label: 'TikTok', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
+  { platform: 'instagram', label: 'Instagram', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
 ]
 
 const PLATFORM_NAMES = {
   xiaohongshu: '小红书',
   douyin: '抖音',
   bilibili: 'B站',
+  x: 'X',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
 }
 
 const dateTimeFormatter = new Intl.DateTimeFormat('sv-SE', {
@@ -90,6 +96,9 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     workerOfflineAlert: null,
     xhsAccountsAlert: null,
     douyinAccountAlert: null,
+    xAccountAlert: null,
+    tiktokAccountAlert: null,
+    instagramAccountAlert: null,
     worker: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
     config: null,
@@ -181,20 +190,22 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     }
   }
 
-  async function enqueueTask(custom = false) {
+  async function enqueueTask(mode = 'default') {
     if (queueBusyKey) return
-    setQueueBusyKey('enqueue')
+    setQueueBusyKey(mode === 'overseas' ? 'enqueue_overseas' : 'enqueue')
     setError('')
     try {
       readVersion.current++
-      const input = custom
+      const input = mode === 'custom'
         ? {
           kind: 'weekly_hot',
           platforms: dispatchPlats,
           ...(dispatchKeywords.trim() ? { keywords: dispatchKeywords } : {}),
           prioritize: dispatchPrioritize,
         }
-        : { kind: 'weekly_hot' }
+        : mode === 'overseas'
+          ? { kind: 'overseas_feed', platforms: ['x', 'tiktok', 'instagram'] }
+          : { kind: 'weekly_hot' }
       const res = await fetch('/api/workbench', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -208,7 +219,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
       if (!res.ok) throw new Error(json.error || '派发任务失败')
       if (json.monitor) applySnapshot(json.monitor)
       else await load()
-      if (custom) {
+      if (mode === 'custom') {
         setCustomDispatchOpen(false)
         setDispatchKeywords('')
         setDispatchPrioritize(false)
@@ -260,6 +271,15 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
   const xhsSlots = Array.isArray(xhsAlert?.slots) ? xhsAlert.slots : []
   const douyinAlert = data.douyinAccountAlert || data.worker?.douyinAccount || null
   const bilibiliAlert = data.worker?.bilibiliAccount || null
+  const xAlert = data.xAccountAlert || data.worker?.xAccount || null
+  const tiktokAlert = data.tiktokAccountAlert || data.worker?.tiktokAccount || null
+  const instagramAlert = data.instagramAccountAlert || data.worker?.instagramAccount || null
+  const singlePlatformErrorAlerts = [
+    { key: 'douyin', label: '抖音', alert: douyinAlert },
+    { key: 'x', label: 'X', alert: xAlert },
+    { key: 'tiktok', label: 'TikTok', alert: tiktokAlert },
+    { key: 'instagram', label: 'Instagram', alert: instagramAlert },
+  ].filter(entry => entry.alert?.level === 'error')
   const worker = data.worker || {}
   const workerMeta = workerStatusMeta(worker)
   const queue = data.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, tasks: [] }
@@ -301,13 +321,13 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
           )}
         </div>
         <small className="ops-monitor-card-sub">
-          {unresolvedCount > 0 ? '侧边栏红点提醒中，排查恢复后请标为已处理' : '当前节点心跳、定时抓取与三平台均无未处理告警'}
+          {unresolvedCount > 0 ? '侧边栏红点提醒中，排查恢复后请标为已处理' : '当前节点心跳、定时抓取与国内外六平台均无未处理告警'}
         </small>
       </Card>
 
       <Card className="panel ops-monitor-platforms-card">
         <div className="ops-monitor-card-label">
-          <span>三平台当前健康状态</span>
+          <span>国内外六平台当前健康状态</span>
           <button type="button" className="ops-monitor-refresh-btn" disabled={refreshing}
             onClick={() => load({ manual: true })} title="刷新监控状态">
             <RefreshCw size={13} className={refreshing ? 'spin' : ''}/>
@@ -368,34 +388,34 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
       </div>
     )}
 
-    {douyinAlert?.level === 'error' && (
-      <div className={'ops-overdue-banner' + (douyinAlert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
+    {singlePlatformErrorAlerts.map(({ key, label, alert }) => (
+      <div key={key} className={'ops-overdue-banner' + (alert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
         <div className="ops-overdue-main">
           <AlertTriangle size={17}/>
           <div>
-            <strong>{douyinAlert.message}</strong>
+            <strong>{alert.message}</strong>
             <small>
-              抖音心跳状态：{douyinAlert.summary}
-              {douyinAlert.acknowledgedAt && ` · 已由 ${douyinAlert.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(douyinAlert.acknowledgedAt)} 确认`}
+              {label} 心跳状态：{alert.summary}
+              {alert.acknowledgedAt && ` · 已由 ${alert.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(alert.acknowledgedAt)} 确认`}
             </small>
           </div>
         </div>
         <div className="ops-banner-btns">
           <Button type="button" size="xs" variant="outline"
             disabled={Boolean(queueBusyKey)}
-            onClick={() => manageQueue('resetDouyinAccount')}>
-            已登录恢复抖音
+            onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
+            已登录恢复 {label}
           </Button>
-          {douyinAlert.unresolved && (
+          {alert.unresolved && (
             <Button type="button" size="xs" variant="outline"
               disabled={Boolean(ackingId)}
-              onClick={() => acknowledge({ runId: douyinAlert.runId }, douyinAlert.runId)}>
-              <Check size={13}/>{ackingId === douyinAlert.runId ? '处理中…' : '标为已处理'}
+              onClick={() => acknowledge({ runId: alert.runId }, alert.runId)}>
+              <Check size={13}/>{ackingId === alert.runId ? '处理中…' : '标为已处理'}
             </Button>
           )}
         </div>
       </div>
-    )}
+    ))}
 
     {xhsAlert?.level === 'error' && (
       <div className={'ops-overdue-banner' + (xhsAlert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
@@ -505,7 +525,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
           {xhsSlots.length > 0 && (
             <div className="ops-xhs-accounts-box">
               <div className="ops-xhs-accounts-head">
-                <span>三平台账号心跳池</span>
+                <span>国内外六平台账号心跳池</span>
                 <strong className={'ops-xhs-summary-tag is-' + (xhsAlert?.lamp || 'idle')}>
                   小红书 {xhsAlert?.summary || '1号待命 / 2号待命'}
                 </strong>
@@ -538,38 +558,38 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
                   )
                 })}
 
-                <div className={'ops-xhs-slot-pill ' + (douyinAlert?.lamp === 'red' ? 'is-red' : douyinAlert?.lamp === 'green' ? 'is-green' : 'is-idle')}>
-                  <div className="ops-xhs-slot-top">
-                    <i className={'ops-lamp-dot ' + (douyinAlert?.lamp === 'red' ? 'is-red' : douyinAlert?.lamp === 'green' ? 'is-green' : 'is-idle')} aria-hidden="true"/>
-                    <strong>抖音小号</strong>
-                    <span>{douyinAlert?.summary || '待检测'}</span>
-                  </div>
-                  {douyinAlert?.status === 'blocked' ? (
-                    <div className="ops-xhs-slot-sub">
-                      <small>{douyinAlert.reason || '需确认登录态'}</small>
-                      <button type="button" className="ops-xhs-recover-link"
-                        disabled={Boolean(queueBusyKey)}
-                        onClick={() => manageQueue('resetDouyinAccount')}>
-                        已恢复
-                      </button>
+                {[
+                  { key: 'douyin', title: '抖音小号', alert: douyinAlert },
+                  { key: 'bilibili', title: 'B站通道', alert: bilibiliAlert, readOnly: true },
+                  { key: 'x', title: 'X (Twitter)', alert: xAlert },
+                  { key: 'tiktok', title: 'TikTok', alert: tiktokAlert },
+                  { key: 'instagram', title: 'Instagram', alert: instagramAlert },
+                ].map(({ key, title, alert, readOnly }) => {
+                  const cls = alert?.lamp === 'red' ? 'is-red' : alert?.lamp === 'green' ? 'is-green' : 'is-idle'
+                  return (
+                    <div key={key} className={'ops-xhs-slot-pill ' + cls}>
+                      <div className="ops-xhs-slot-top">
+                        <i className={'ops-lamp-dot ' + cls} aria-hidden="true"/>
+                        <strong>{title}</strong>
+                        <span>{alert?.summary || '待检测'}</span>
+                      </div>
+                      {!readOnly && alert?.status === 'blocked' ? (
+                        <div className="ops-xhs-slot-sub">
+                          <small>{alert.reason || '需确认登录态'}</small>
+                          <button type="button" className="ops-xhs-recover-link"
+                            disabled={Boolean(queueBusyKey)}
+                            onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
+                            已恢复
+                          </button>
+                        </div>
+                      ) : (
+                        <small className="ops-xhs-slot-time numeric">
+                          {alert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(alert.lastCheckedAt)}` : '随 1 小时心跳检测'}
+                        </small>
+                      )}
                     </div>
-                  ) : (
-                    <small className="ops-xhs-slot-time numeric">
-                      {douyinAlert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随 1 小时心跳检测'}
-                    </small>
-                  )}
-                </div>
-
-                <div className={'ops-xhs-slot-pill ' + (bilibiliAlert?.lamp === 'red' ? 'is-red' : bilibiliAlert?.lamp === 'green' ? 'is-green' : 'is-idle')}>
-                  <div className="ops-xhs-slot-top">
-                    <i className={'ops-lamp-dot ' + (bilibiliAlert?.lamp === 'red' ? 'is-red' : bilibiliAlert?.lamp === 'green' ? 'is-green' : 'is-idle')} aria-hidden="true"/>
-                    <strong>B站通道</strong>
-                    <span>{bilibiliAlert?.summary || '正常'}</span>
-                  </div>
-                  <small className="ops-xhs-slot-time numeric">
-                    {bilibiliAlert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '采集环境就绪'}
-                  </small>
-                </div>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -603,8 +623,14 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
             <div className="ops-queue-actions">
               <Button type="button" size="xs"
                 disabled={Boolean(queueBusyKey)}
-                onClick={() => enqueueTask(false)}>
-                <Plus size={13}/>{queueBusyKey === 'enqueue' ? '派发中…' : '立即派发默认抓取'}
+                onClick={() => enqueueTask('default')}>
+                <Plus size={13}/>{queueBusyKey === 'enqueue' ? '派发中…' : '派发默认抓取'}
+              </Button>
+              <Button type="button" size="xs" variant="outline"
+                disabled={Boolean(queueBusyKey)}
+                title="派发一次海外三平台（X 周高赞 + TikTok / INS 慢速刷流与自动收藏）串行任务"
+                onClick={() => enqueueTask('overseas')}>
+                <Plus size={13}/>{queueBusyKey === 'enqueue_overseas' ? '派发中…' : '派发海外刷流'}
               </Button>
               <Button type="button" size="xs" variant="outline"
                 disabled={Boolean(queueBusyKey)}
@@ -631,7 +657,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
             <div className="ops-custom-dispatch">
               <div className="ops-custom-dispatch-row">
                 <div className="ops-custom-plat-checks">
-                  {['xiaohongshu', 'douyin', 'bilibili'].map(key => {
+                  {['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram'].map(key => {
                     const checked = dispatchPlats.includes(key)
                     return (
                       <label key={key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
@@ -653,7 +679,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
                 </label>
                 <Button type="button" size="xs"
                   disabled={Boolean(queueBusyKey) || dispatchPlats.length === 0}
-                  onClick={() => enqueueTask(true)}>
+                  onClick={() => enqueueTask('custom')}>
                   确认入队
                 </Button>
               </div>
