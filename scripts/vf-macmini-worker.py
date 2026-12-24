@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import random
+import re
 import shlex
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -26,6 +28,15 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
+
+PLATFORM_LOGIN_URLS = {
+    "xiaohongshu": "https://www.xiaohongshu.com/explore",
+    "douyin": "https://www.douyin.com/",
+    "bilibili": "https://www.bilibili.com/",
+    "x": "https://x.com/home",
+    "tiktok": "https://www.tiktok.com/",
+    "instagram": "https://www.instagram.com/",
+}
 
 
 def log(msg: str) -> None:
@@ -167,6 +178,161 @@ def probe_all_accounts_health() -> dict:
     return out
 
 
+def collect_system_metrics() -> dict:
+    """使用 Python 标准库与 macOS 原生命令采集 CPU/负载/内存/本机磁盘/外接 NAS 盘与 Ego Lite 进程占用。"""
+    now_iso = datetime.now(SH_TZ).isoformat()
+    cores = os.cpu_count() or 1
+    try:
+        la1, la5, la15 = os.getloadavg()
+    except Exception:
+        la1, la5, la15 = 0.0, 0.0, 0.0
+
+    # CPU 实时总占用（按核心数折算到 0..100%）
+    cpu_pct: float | None = None
+    try:
+        ps_cpu = subprocess.run(
+            ["/bin/ps", "-A", "-o", "%cpu="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if ps_cpu.returncode == 0:
+            total_core_pct = sum(float(x) for x in ps_cpu.stdout.split() if x.strip())
+            cpu_pct = round(min(100.0, max(0.0, total_core_pct / max(1, cores))), 1)
+    except Exception:
+        cpu_pct = round(min(100.0, max(0.0, (la1 / max(1, cores)) * 100.0)), 1)
+
+    # 物理总内存与已用内存（macOS vm_stat）
+    mem_total_gb: float | None = None
+    mem_used_gb: float | None = None
+    mem_pct: float | None = None
+    try:
+        sys_mem = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        total_bytes = int(sys_mem.stdout.strip())
+        mem_total_gb = round(total_bytes / (1024 ** 3), 2)
+
+        vm_out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=2).stdout
+        ps_match = re.search(r"page size of (\d+) bytes", vm_out)
+        page_size = int(ps_match.group(1)) if ps_match else 16384
+        pages: dict[str, int] = {}
+        for line in vm_out.splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            num_str = v.strip().rstrip(".")
+            if num_str.isdigit():
+                pages[k.strip()] = int(num_str)
+        used_pages = (
+            pages.get("Pages active", 0)
+            + pages.get("Pages wired down", 0)
+            + pages.get("Pages occupied by compressor", 0)
+        )
+        used_bytes = min(total_bytes, used_pages * page_size)
+        mem_used_gb = round(used_bytes / (1024 ** 3), 2)
+        mem_pct = round((used_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else None
+    except Exception:
+        pass
+
+    # 本机磁盘空间
+    disk_free_gb: float | None = None
+    disk_total_gb: float | None = None
+    disk_used_pct: float | None = None
+    try:
+        du = shutil.disk_usage("/")
+        disk_total_gb = round(du.total / (1024 ** 3), 1)
+        disk_free_gb = round(du.free / (1024 ** 3), 1)
+        disk_used_pct = round(((du.total - du.free) / du.total) * 100.0, 1) if du.total > 0 else None
+    except Exception:
+        pass
+
+    # 外接 NAS 素材盘（SANDISK ELE）挂载检测
+    nas_candidates = [
+        Path(os.environ.get("VF_NAS_MOUNT_PATH", "/Volumes/SANDISK ELE")),
+        Path("/Volumes/SANDISK_ELE"),
+    ]
+    nas_mounted = False
+    nas_free_gb: float | None = None
+    nas_total_gb: float | None = None
+    nas_name = "SANDISK ELE"
+    for cand in nas_candidates:
+        try:
+            if cand.exists() and os.path.ismount(cand):
+                nas_mounted = True
+                nas_name = cand.name
+                ndu = shutil.disk_usage(cand)
+                nas_total_gb = round(ndu.total / (1024 ** 3), 1)
+                nas_free_gb = round(ndu.free / (1024 ** 3), 1)
+                break
+        except Exception:
+            continue
+
+    # 系统开机连续运行时长
+    uptime_seconds: int | None = None
+    try:
+        bt = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout
+        m_sec = re.search(r"sec\s*=\s*(\d+)", bt)
+        if m_sec:
+            uptime_seconds = max(0, int(time.time()) - int(m_sec.group(1)))
+    except Exception:
+        pass
+
+    # Ego Lite 浏览器进程数与 RSS 内存汇总
+    ego_proc_count = 0
+    ego_mem_mb = 0
+    try:
+        ps_ego = subprocess.run(
+            ["/bin/ps", "-axo", "rss=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if ps_ego.returncode == 0:
+            rss_kb_sum = 0
+            for raw_line in ps_ego.stdout.splitlines():
+                parts = raw_line.strip().split(None, 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                comm_lower = parts[1].lower()
+                if "ego lite" in comm_lower or "ego-browser" in comm_lower:
+                    ego_proc_count += 1
+                    rss_kb_sum += int(parts[0])
+            ego_mem_mb = int(round(rss_kb_sum / 1024.0))
+    except Exception:
+        pass
+
+    return {
+        "cpuPercent": cpu_pct,
+        "loadAvg1m": round(la1, 2),
+        "loadAvg5m": round(la5, 2),
+        "loadAvg15m": round(la15, 2),
+        "cpuCores": cores,
+        "memUsedGb": mem_used_gb,
+        "memTotalGb": mem_total_gb,
+        "memPercent": mem_pct,
+        "diskFreeGb": disk_free_gb,
+        "diskTotalGb": disk_total_gb,
+        "diskUsedPercent": disk_used_pct,
+        "nasMounted": nas_mounted,
+        "nasName": nas_name,
+        "nasFreeGb": nas_free_gb,
+        "nasTotalGb": nas_total_gb,
+        "uptimeSeconds": uptime_seconds,
+        "egoProcessCount": ego_proc_count,
+        "egoMemMb": ego_mem_mb,
+        "collectedAt": now_iso,
+    }
+
+
 def load_state(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -214,13 +380,13 @@ def _run_curl_post(endpoint: str, api_key: str, body_str: str, timeout_s: int = 
     )
 
 
-def post_workbench(base_url: str, api_key: str, action: str, payload: dict) -> dict:
+def post_workbench(base_url: str, api_key: str, action: str, payload: dict, timeout_s: int = 25) -> dict:
     endpoint = base_url.rstrip("/") + "/api/workbench"
     body_str = json.dumps({"action": action, "input": payload}, ensure_ascii=False)
-    proc = _run_curl_post(endpoint, api_key, body_str, timeout_s=25)
+    proc = _run_curl_post(endpoint, api_key, body_str, timeout_s=timeout_s)
     # 火山引擎大陆机房 443 端口未备案域名 SNI 重置时，自动回退直连同机正式端口 118.196.95.140:4173
     if proc.returncode != 0 and "work.huangbai.online" in endpoint:
-        proc = _run_curl_post("http://118.196.95.140:4173/api/workbench", api_key, body_str, timeout_s=25)
+        proc = _run_curl_post("http://118.196.95.140:4173/api/workbench", api_key, body_str, timeout_s=timeout_s)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"curl exit {proc.returncode}").strip())
     out = proc.stdout or ""
@@ -229,6 +395,137 @@ def post_workbench(base_url: str, api_key: str, action: str, payload: dict) -> d
     if status_code >= 400:
         raise RuntimeError(f"HTTP {status_code}: {raw_body[:240]}")
     return json.loads(raw_body) if raw_body.strip() else {}
+
+
+def resolve_ego_browser_bin() -> str:
+    found = shutil.which("ego-browser")
+    if found:
+        return found
+    for cand in [Path.home() / ".local" / "bin" / "ego-browser", Path("/usr/local/bin/ego-browser")]:
+        if cand.is_file():
+            return str(cand)
+    return "ego-browser"
+
+
+def open_platform_on_macmini(platform: str, slot: str, target_url: str) -> str:
+    """在 Mac mini 对应隔离 Ego Lite 槽位（default / xhs-backup）打开目标平台页面并保留标签页供人工查看/扫码登录。"""
+    url = target_url or PLATFORM_LOGIN_URLS.get(platform, "https://www.xiaohongshu.com/explore")
+    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    ego_bin = resolve_ego_browser_bin()
+
+    if clean_slot == "xhs-backup":
+        backup_launcher = Path("/Users/huangbai/orca/projects/Home/topic-reference-kb/scripts/open_backup_egolite.sh")
+        if backup_launcher.is_file():
+            subprocess.run(["/bin/bash", str(backup_launcher)], capture_output=True, timeout=15)
+        cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"]
+    else:
+        subprocess.run(["/usr/bin/open", "-a", "Ego Lite"], capture_output=True, timeout=10)
+        cmd = [ego_bin, "nodejs"]
+
+    space_name = f"vf-login-{platform}-{clean_slot}"
+    js_script = f"""
+const NAME = {json.dumps(space_name)};
+const URL_TARGET = {json.dumps(url)};
+const spaces = await listTaskSpaces();
+const entry = spaces.find((s) => s.name === NAME);
+const task = !entry
+  ? await createTaskSpace(NAME)
+  : entry.ownership === "user"
+    ? await claimTaskSpace(NAME)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(NAME)
+      : await useTaskSpace(NAME);
+const tabs = await task.tabs();
+const firstLabel = (tabs.find((t) => t.label) || {{}}).label || "p1";
+const page = task.page(firstLabel);
+await page.goto(URL_TARGET);
+await task.finish({{ keep: [firstLabel] }});
+console.log("OPENED_OK:" + firstLabel);
+"""
+    proc = subprocess.run(
+        cmd,
+        input=js_script,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=45,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or f"ego-browser exit {proc.returncode}").strip().splitlines()[-1]
+        raise RuntimeError(err_msg[:180])
+
+    slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
+    return f"已在 Mac mini 拉起 {slot_label} 并打开 {platform} 页面，可直接扫码或确认登录态"
+
+
+def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict) -> None:
+    cmd_id = cmd_obj.get("id", "")
+    cmd_type = cmd_obj.get("command", "")
+    platform = cmd_obj.get("platform", "")
+    slot = cmd_obj.get("slot", "default")
+    target_url = cmd_obj.get("targetUrl", "")
+    log(f"收到工作台远程控制指令 {cmd_id}: {cmd_type} | platform={platform} | slot={slot}")
+
+    try:
+        if cmd_type == "open_platform":
+            summary = open_platform_on_macmini(platform, slot, target_url)
+        elif cmd_type == "refresh_metrics":
+            summary = "已实时采集 Mac mini 机器负载与六平台登录状态"
+        else:
+            summary = f"已忽略未知指令 {cmd_type}"
+
+        post_workbench(base_url, api_key, "ops.reportWorkerCommand", {
+            "commandId": cmd_id,
+            "status": "succeeded",
+            "host": host,
+            "resultSummary": summary,
+            "systemMetrics": collect_system_metrics(),
+            **probe_all_accounts_health(),
+        })
+        log(f"远程指令 {cmd_id} 执行完成: {summary}")
+    except Exception as exc:
+        log(f"远程指令 {cmd_id} 执行失败: {exc}")
+        try:
+            post_workbench(base_url, api_key, "ops.reportWorkerCommand", {
+                "commandId": cmd_id,
+                "status": "failed",
+                "host": host,
+                "error": str(exc)[:200],
+                "systemMetrics": collect_system_metrics(),
+                **probe_all_accounts_health(),
+            })
+        except Exception:
+            pass
+
+
+def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sleep_sec: int) -> None:
+    """在 1 小时低频心跳休眠期间，通过轻量长轮询（每次 20s）秒级响应前台的一键打开窗口与刷新负载指令。"""
+    deadline = time.monotonic() + max(5, total_sleep_sec)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        wait_ms = int(min(20.0, max(1.0, remaining)) * 1000)
+        try:
+            resp = post_workbench(
+                base_url,
+                api_key,
+                "ops.pollWorkerCommands",
+                {"workerId": "macmini", "waitMs": wait_ms},
+                timeout_s=max(10, int(wait_ms / 1000) + 10),
+            )
+            commands = resp.get("commands") if isinstance(resp, dict) else []
+            if isinstance(commands, list) and commands:
+                for cmd_obj in commands:
+                    if isinstance(cmd_obj, dict) and cmd_obj.get("id"):
+                        handle_control_command(base_url, api_key, host, cmd_obj)
+        except Exception as exc:
+            # 网络抖动或远端暂未升级该接口时退回安静本地 sleep，不刷屏、不中断守护循环
+            err_str = str(exc)
+            if "HTTP 404" in err_str or "找不到该操作" in err_str:
+                time.sleep(min(30.0, max(1.0, deadline - time.monotonic())))
+            else:
+                time.sleep(min(15.0, max(1.0, deadline - time.monotonic())))
 
 
 def slot_jitter_seconds(slot_key: str, jitter_minutes: int) -> int:
@@ -334,6 +631,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                 "status": "succeeded",
                 "resultSummary": summary_line[0][:200],
                 "progressPercent": 100,
+                "systemMetrics": collect_system_metrics(),
                 **probe_all_accounts_health(),
                 "claimNext": True,
             })
@@ -345,6 +643,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             "taskId": task_id,
             "status": "failed",
             "error": f"抓取脚本异常退出：{err_tail[:220]}",
+            "systemMetrics": collect_system_metrics(),
             **probe_all_accounts_health(),
             "claimNext": True,
         })
@@ -393,6 +692,7 @@ def main() -> int:
                 "state": "idle",
                 "nextHeartbeatInSeconds": hb_delay,
                 "nextScheduledRunAt": next_sched_dt.isoformat() if next_sched_dt else "",
+                "systemMetrics": collect_system_metrics(),
                 **probe_all_accounts_health(),
                 "claimNext": True,
             })
@@ -449,7 +749,7 @@ def main() -> int:
             elif sec_until_sched > 0:
                 sleep_sec = min(hb_delay, int(sec_until_sched) + 2)
 
-        time.sleep(max(15, sleep_sec))
+        sleep_with_command_polling(args.url, args.api_key, host, max(15, sleep_sec))
 
 
 if __name__ == "__main__":

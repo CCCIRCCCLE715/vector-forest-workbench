@@ -15,9 +15,12 @@ const emptyMonitor = () => ({
   tiktokOfflineAck: null,
   instagramOfflineAck: null,
   queue: { paused: false, tasks: [] },
+  controlCommands: [],
 })
 const MAX_STORED_RUNS = 200
 const MAX_STORED_QUEUE_TASKS = 80
+const MAX_STORED_CONTROL_COMMANDS = 30
+const CONTROL_COMMAND_TTL_MS = 10 * 60 * 1000
 const DEFAULT_Returned_RUNS = 60
 const DEFAULT_OVERDUE_DAYS = 8
 const OVERDUE_RUN_ID = 'overdue:weekly_hot_topics'
@@ -44,7 +47,7 @@ export function defaultWeeklyHotConfig() {
     heartbeatIntervalMinutes: 60,
     heartbeatJitterMinutes: 10,
     platforms: ['xiaohongshu', 'douyin', 'bilibili'],
-    keywords: ['AI短片', 'Seedance', 'ComfyUI工作流', 'AIGC教程', 'Vibe Coding', 'AI分镜'],
+    keywords: ['AI', 'AI教程', 'AI工具', 'Coding', '编程', 'Vibe Coding', 'AI 视频', 'AI 视频教程', 'AIGC', 'AI 设计'],
     thresholds: {
       minLikes: {
         xiaohongshu: 1000,
@@ -85,6 +88,25 @@ const PLATFORM_LABELS = {
   x: 'X',
   tiktok: 'TikTok',
   instagram: 'Instagram',
+}
+
+export const PLATFORM_LOGIN_URLS = {
+  xiaohongshu: 'https://www.xiaohongshu.com/explore',
+  douyin: 'https://www.douyin.com/',
+  bilibili: 'https://www.bilibili.com/',
+  x: 'https://x.com/home',
+  tiktok: 'https://www.tiktok.com/',
+  instagram: 'https://www.instagram.com/',
+}
+
+const VALID_EGO_SLOTS = new Set(['default', 'xhs-backup'])
+const commandWaiters = new Set()
+
+function wakeCommandWaiters() {
+  for (const notify of [...commandWaiters]) {
+    commandWaiters.delete(notify)
+    try { notify() } catch {}
+  }
 }
 
 const VALID_STATUSES = new Set(['ok', 'blocked', 'failed', 'filter_failed', 'empty_or_failed', 'partial'])
@@ -1222,6 +1244,106 @@ function evaluateBilibiliAccount(rawBili) {
   return { level: 'ok', lamp: 'green', status: 'ok', summary: '在线正常', lastCheckedAt: rawBili.lastCheckedAt || null }
 }
 
+function safeMetricFloat(raw, min, max, digits = 1) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return null
+  const clamped = Math.max(min, Math.min(max, num))
+  const factor = 10 ** digits
+  return Math.round(clamped * factor) / factor
+}
+
+export function normalizeSystemMetrics(rawInput, prevObj = null) {
+  if (!rawInput || typeof rawInput !== 'object') return prevObj || null
+  const cpuPercent = safeMetricFloat(rawInput.cpuPercent, 0, 100, 1)
+  const loadAvg1m = safeMetricFloat(rawInput.loadAvg1m, 0, 999, 2)
+  const loadAvg5m = safeMetricFloat(rawInput.loadAvg5m, 0, 999, 2)
+  const loadAvg15m = safeMetricFloat(rawInput.loadAvg15m, 0, 999, 2)
+  const cpuCores = safeMetricFloat(rawInput.cpuCores, 1, 512, 0)
+  const memUsedGb = safeMetricFloat(rawInput.memUsedGb, 0, 4096, 2)
+  const memTotalGb = safeMetricFloat(rawInput.memTotalGb, 0.1, 4096, 2)
+  const explicitMemPct = safeMetricFloat(rawInput.memPercent, 0, 100, 1)
+  const memPercent = explicitMemPct !== null
+    ? explicitMemPct
+    : (memUsedGb !== null && memTotalGb ? Math.round((memUsedGb / memTotalGb) * 1000) / 10 : null)
+  const diskFreeGb = safeMetricFloat(rawInput.diskFreeGb, 0, 1000000, 1)
+  const diskTotalGb = safeMetricFloat(rawInput.diskTotalGb, 0.1, 1000000, 1)
+  const explicitDiskPct = safeMetricFloat(rawInput.diskUsedPercent ?? rawInput.diskPercent, 0, 100, 1)
+  const diskUsedPercent = explicitDiskPct !== null
+    ? explicitDiskPct
+    : (diskFreeGb !== null && diskTotalGb ? Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 1000) / 10 : null)
+  const nasMounted = rawInput.nasMounted !== undefined
+    ? Boolean(rawInput.nasMounted)
+    : (prevObj?.nasMounted ?? null)
+  const nasName = sanitizeOpsText(String(rawInput.nasName || prevObj?.nasName || 'SANDISK ELE'), 60) || 'SANDISK ELE'
+  const nasFreeGb = nasMounted === false ? null : safeMetricFloat(rawInput.nasFreeGb, 0, 1000000, 1)
+  const nasTotalGb = nasMounted === false ? null : safeMetricFloat(rawInput.nasTotalGb, 0.1, 1000000, 1)
+  const uptimeSeconds = rawInput.uptimeSeconds !== undefined ? safeNonNegInt(rawInput.uptimeSeconds, 0) : (prevObj?.uptimeSeconds ?? null)
+  const egoProcessCount = rawInput.egoProcessCount !== undefined ? safeNonNegInt(rawInput.egoProcessCount, 0) : (prevObj?.egoProcessCount ?? null)
+  const egoMemMb = rawInput.egoMemMb !== undefined ? safeNonNegInt(rawInput.egoMemMb, 0) : (prevObj?.egoMemMb ?? null)
+  const collectedAt = safeIsoTime(rawInput.collectedAt, new Date().toISOString())
+
+  return {
+    cpuPercent,
+    loadAvg1m,
+    loadAvg5m,
+    loadAvg15m,
+    cpuCores,
+    memUsedGb,
+    memTotalGb,
+    memPercent,
+    diskFreeGb,
+    diskTotalGb,
+    diskUsedPercent,
+    nasMounted,
+    nasName,
+    nasFreeGb,
+    nasTotalGb,
+    uptimeSeconds,
+    egoProcessCount,
+    egoMemMb,
+    collectedAt,
+  }
+}
+
+export function evaluateSystemMetrics(rawMetrics) {
+  if (!rawMetrics || typeof rawMetrics !== 'object') return null
+  const warnings = []
+  let level = 'normal'
+
+  if (typeof rawMetrics.cpuPercent === 'number') {
+    if (rawMetrics.cpuPercent >= 85) {
+      level = 'high'
+      warnings.push(`CPU 占用偏高（${Math.round(rawMetrics.cpuPercent)}%）`)
+    } else if (rawMetrics.cpuPercent >= 70 && level === 'normal') {
+      level = 'warning'
+    }
+  }
+  if (typeof rawMetrics.memPercent === 'number') {
+    if (rawMetrics.memPercent >= 88) {
+      level = 'high'
+      warnings.push(`内存占用偏高（${Math.round(rawMetrics.memPercent)}%）`)
+    } else if (rawMetrics.memPercent >= 78 && level === 'normal') {
+      level = 'warning'
+    }
+  }
+  if (typeof rawMetrics.diskFreeGb === 'number' && rawMetrics.diskFreeGb < 10) {
+    level = 'high'
+    warnings.push(`本机磁盘空间不足（仅剩 ${rawMetrics.diskFreeGb} GB）`)
+  }
+  if (rawMetrics.nasMounted === false) {
+    if (level === 'normal') level = 'warning'
+    warnings.push(`外接素材盘 ${rawMetrics.nasName || 'SANDISK ELE'} 未挂载`)
+  }
+
+  return {
+    ...rawMetrics,
+    level,
+    lamp: level === 'high' ? 'red' : level === 'warning' ? 'yellow' : 'green',
+    warnings,
+  }
+}
+
 function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const thresholdMinutes = computeWorkerOfflineThresholdMinutes(config)
   const intervalMinutes = Number(config?.heartbeatIntervalMinutes) || 60
@@ -1235,6 +1357,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const tiktokAccount = evaluateSinglePlatformAccount('tiktok', rawWorker?.tiktokAccount, data)
   const instagramAccount = evaluateSinglePlatformAccount('instagram', rawWorker?.instagramAccount, data)
   const overseasAccounts = { x: xAccount, tiktok: tiktokAccount, instagram: instagramAccount }
+  const systemMetrics = evaluateSystemMetrics(rawWorker?.systemMetrics)
 
   if (!rawWorker || !rawWorker.lastHeartbeatAt) {
     return {
@@ -1255,6 +1378,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
         currentTaskId: null,
         currentStep: '',
         lastAlert: '',
+        systemMetrics: null,
         xhsAccounts,
         douyinAccount,
         bilibiliAccount,
@@ -1343,6 +1467,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       currentTaskId: activeTask?.id || rawWorker.currentTaskId || null,
       currentStep: activeTask?.progress || rawWorker.currentStep || '',
       lastAlert: rawWorker.lastAlert || '',
+      systemMetrics,
       xhsAccounts,
       douyinAccount,
       bilibiliAccount,
@@ -1416,6 +1541,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const xAccount = normalizeSinglePlatformAccount(input.xAccount, data.worker?.xAccount)
     const tiktokAccount = normalizeSinglePlatformAccount(input.tiktokAccount, data.worker?.tiktokAccount)
     const instagramAccount = normalizeSinglePlatformAccount(input.instagramAccount, data.worker?.instagramAccount)
+    const systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker?.systemMetrics)
 
     const defaultNextSec = (config.heartbeatIntervalMinutes || 60) * 60
     const nextSecRaw = Number(input.nextHeartbeatInSeconds)
@@ -1436,6 +1562,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       currentTaskId: reportedTaskId || (isErrorReport ? data.worker?.currentTaskId || null : null),
       currentStep: reportedStep || (isErrorReport ? data.worker?.currentStep || '' : ''),
       lastAlert,
+      ...(systemMetrics ? { systemMetrics } : {}),
       xhsAccounts: xhsAccountsMap,
       ...(douyinAccount ? { douyinAccount } : {}),
       ...(bilibiliAccount ? { bilibiliAccount } : {}),
@@ -1526,6 +1653,9 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       }
       if (input.bilibiliAccount) {
         data.worker.bilibiliAccount = normalizeSinglePlatformAccount(input.bilibiliAccount, data.worker.bilibiliAccount)
+      }
+      if (input.systemMetrics) {
+        data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
       }
       for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
         if (pKey === 'douyin') continue
@@ -1812,6 +1942,245 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
   })
 }
 
+function ensureControlCommands(data, nowMs = Date.now()) {
+  if (!Array.isArray(data.controlCommands)) data.controlCommands = []
+  let expiredChanged = false
+  for (const cmd of data.controlCommands) {
+    if (!cmd || (cmd.status !== 'pending' && cmd.status !== 'executing')) continue
+    const refMs = Date.parse(cmd.claimedAt || cmd.createdAt || '')
+    if (Number.isFinite(refMs) && nowMs - refMs > CONTROL_COMMAND_TTL_MS) {
+      cmd.status = 'expired'
+      cmd.finishedAt = new Date(nowMs).toISOString()
+      cmd.error = 'Mac mini 超时未响应，请检查节点是否在线'
+      expiredChanged = true
+    }
+  }
+  return { list: data.controlCommands, expiredChanged }
+}
+
+export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (!input || typeof input !== 'object') fail('请提供有效的控制指令参数')
+  const rawCmd = typeof input.command === 'string' ? input.command.trim() : ''
+  if (!['open_platform', 'refresh_metrics'].includes(rawCmd)) {
+    fail('不支持的远程控制指令')
+  }
+
+  let platform = ''
+  let slot = ''
+  let targetUrl = ''
+  let title = '立即刷新 Mac mini 负载与全平台登录态'
+
+  if (rawCmd === 'open_platform') {
+    platform = normalizePlatformKey(input.platform)
+    if (!ALL_ALLOWED_PLATFORMS.includes(platform)) {
+      fail('请选择有效的目标平台')
+    }
+    slot = cleanIdentifier(input.slot, 40, 'default')
+    if (!VALID_EGO_SLOTS.has(slot)) {
+      fail('不支持的浏览器账号槽位')
+    }
+    const slotLabel = slot === 'xhs-backup'
+      ? '小号2 · 备用槽'
+      : (platform === 'xiaohongshu' ? '小号1 · 默认槽' : '默认槽')
+    targetUrl = PLATFORM_LOGIN_URLS[platform]
+    title = `在 Mac mini 打开${platformDisplayName(platform)}（${slotLabel}）`
+  }
+
+  const nowIso = new Date(nowMs).toISOString()
+  const config = await readWeeklyHotConfig()
+
+  const result = await queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
+
+    const duplicate = list.find(c =>
+      c &&
+      (c.status === 'pending' || c.status === 'executing') &&
+      c.command === rawCmd &&
+      (c.platform || '') === platform &&
+      (c.slot || '') === slot &&
+      Number.isFinite(Date.parse(c.createdAt)) &&
+      (nowMs - Date.parse(c.createdAt)) < 30_000
+    )
+
+    if (duplicate) {
+      if (expiredChanged) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+      return {
+        ok: true,
+        deduplicated: true,
+        command: duplicate,
+        monitor: formatMonitorView(data, { nowMs, config }),
+      }
+    }
+
+    const commandRecord = {
+      id: 'cmd-' + randomUUID().slice(0, 8),
+      command: rawCmd,
+      platform,
+      slot,
+      targetUrl,
+      title,
+      status: 'pending',
+      resultSummary: '',
+      error: '',
+      createdAt: nowIso,
+      claimedAt: null,
+      finishedAt: null,
+      createdBy: { id: actor.id, name: actor.name },
+    }
+    list.unshift(commandRecord)
+    if (list.length > MAX_STORED_CONTROL_COMMANDS) list.length = MAX_STORED_CONTROL_COMMANDS
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+
+    return {
+      ok: true,
+      deduplicated: false,
+      command: commandRecord,
+      monitor: formatMonitorView(data, { nowMs, config }),
+    }
+  })
+
+  wakeCommandWaiters()
+  return result
+}
+
+async function claimPendingControlCommands(nowMs = Date.now()) {
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
+    const pending = list.filter(c => c && c.status === 'pending').reverse()
+    if (pending.length === 0) {
+      if (expiredChanged) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+      return []
+    }
+    const nowIso = new Date(nowMs).toISOString()
+    for (const cmd of pending) {
+      cmd.status = 'executing'
+      cmd.claimedAt = nowIso
+    }
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+    return pending.map(cmd => ({ ...cmd }))
+  })
+}
+
+export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Date.now() } = {}) {
+  const firstClaim = await claimPendingControlCommands(nowMs)
+  if (firstClaim.length > 0) {
+    return { ok: true, commands: firstClaim }
+  }
+  const waitMs = Math.max(0, Math.min(25000, safeNonNegInt(input?.waitMs, 0)))
+  if (waitMs <= 0 || signal?.aborted) {
+    return { ok: true, commands: [] }
+  }
+
+  await new Promise(resolve => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      commandWaiters.delete(finish)
+      signal?.removeEventListener?.('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, waitMs)
+    commandWaiters.add(finish)
+    signal?.addEventListener?.('abort', finish, { once: true })
+  })
+
+  if (signal?.aborted) {
+    return { ok: true, commands: [] }
+  }
+  const secondClaim = await claimPendingControlCommands(Date.now())
+  return { ok: true, commands: secondClaim }
+}
+
+export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
+  if (!input || typeof input !== 'object') fail('请提供有效的控制指令回执')
+  const commandId = cleanIdentifier(input.commandId || input.id, 80, '')
+  if (!commandId) fail('缺少 commandId')
+  const rawStatus = typeof input.status === 'string' ? input.status.trim().toLowerCase() : 'succeeded'
+  if (!['succeeded', 'failed'].includes(rawStatus)) {
+    fail('控制指令回执状态无效')
+  }
+  const nowIso = new Date(nowMs).toISOString()
+
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const { list } = ensureControlCommands(data, nowMs)
+    const cmd = list.find(c => c && c.id === commandId)
+    if (!cmd) fail('找不到对应的远程控制指令', 404)
+
+    cmd.status = rawStatus
+    cmd.finishedAt = nowIso
+    cmd.resultSummary = sanitizeOpsText(input.resultSummary || input.message || '', 240)
+    cmd.error = rawStatus === 'failed'
+      ? sanitizeOpsText(input.error || input.message || 'Mac mini 执行远程指令失败', 240)
+      : ''
+
+    if (!data.worker && (input.systemMetrics || input.xhsAccounts || input.host)) {
+      data.worker = {
+        workerId: cleanIdentifier(input.workerId, 60, 'macmini'),
+        name: sanitizeOpsText(input.workerName || 'Mac mini 抓取节点', 60) || 'Mac mini 抓取节点',
+        host: sanitizeOpsText(input.host || '', 80),
+        state: 'idle',
+        lastHeartbeatAt: nowIso,
+        nextExpectedHeartbeatAt: null,
+        nextScheduledRunAt: null,
+        currentTaskId: null,
+        currentStep: '',
+        lastAlert: '',
+        xhsAccounts: {},
+      }
+    }
+    if (data.worker) {
+      data.worker.lastHeartbeatAt = nowIso
+      data.workerOfflineAck = null
+      if (input.host) data.worker.host = sanitizeOpsText(input.host, 80)
+      if (input.systemMetrics) {
+        data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
+      }
+      if (input.xhsAccounts) {
+        data.worker.xhsAccounts = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
+        if (evaluateXhsAccounts(data.worker.xhsAccounts, data).level !== 'error') {
+          data.xhsDualBlockedAck = null
+        }
+      }
+      if (input.douyinAccount) {
+        data.worker.douyinAccount = normalizeSinglePlatformAccount(input.douyinAccount, data.worker.douyinAccount)
+        if (evaluateDouyinAccount(data.worker.douyinAccount, data).level !== 'error') {
+          data.douyinOfflineAck = null
+        }
+      }
+      if (input.bilibiliAccount) {
+        data.worker.bilibiliAccount = normalizeSinglePlatformAccount(input.bilibiliAccount, data.worker.bilibiliAccount)
+      }
+      for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
+        if (pKey === 'douyin') continue
+        if (input[meta.workerField]) {
+          data.worker[meta.workerField] = normalizeSinglePlatformAccount(input[meta.workerField], data.worker[meta.workerField])
+          if (evaluateSinglePlatformAccount(pKey, data.worker[meta.workerField], data).level !== 'error') {
+            data[meta.ackField] = null
+          }
+        }
+      }
+    }
+
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+    return { ok: true, command: cmd }
+  })
+}
+
 function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null } = {}) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
@@ -1855,6 +2224,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
     queue: workerState.queue,
+    controlCommands: (Array.isArray(data?.controlCommands) ? data.controlCommands : []).slice(0, 12),
     ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
     jobs: buildJobsSummary(runs, overdueAlert),

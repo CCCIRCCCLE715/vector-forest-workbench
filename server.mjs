@@ -42,8 +42,8 @@ import {
 } from './topics.mjs'
 import {
   acknowledgeOpsErrors, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
-  readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun,
-  saveWeeklyHotConfig, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  pollWorkerCommands, readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun,
+  reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -723,6 +723,24 @@ export async function api(request, response) {
       else await currentAccount(request)
       return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
     }
+    if (body?.action === 'ops.pollWorkerCommands' || body?.action === 'ops.reportWorkerCommand') {
+      actor = verifyAutomationKey(request)
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      if (body.action === 'ops.pollWorkerCommands') {
+        const ac = new AbortController()
+        const onClose = () => ac.abort()
+        request.on('close', onClose)
+        try {
+          const result = await pollWorkerCommands(payload, { signal: ac.signal })
+          if (response.writableEnded || response.destroyed) return
+          return json(response, 200, result)
+        } finally {
+          request.off('close', onClose)
+        }
+      }
+      const result = await reportWorkerCommand(payload)
+      return json(response, 200, result)
+    }
     if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
@@ -1253,6 +1271,11 @@ export async function api(request, response) {
     if (body.action === 'ops.manageQueue') {
       activityTarget = `${body.input.operation || ''}${body.input.taskId ? ' · ' + body.input.taskId : ''}`
       return await success(await manageWorkerQueue(body.input, actor))
+    }
+    if (body.action === 'ops.sendWorkerCommand') {
+      const result = await sendWorkerCommand(body.input, actor)
+      activityTarget = result.command?.title || body.input.command || ''
+      return await success(result)
     }
     if (body.action === 'skills.save') {
       try {

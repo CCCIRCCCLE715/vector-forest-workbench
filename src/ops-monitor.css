@@ -4,6 +4,380 @@
   min-width: 0;
 }
 
+.ops-top-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ops-view-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ops-tab-alert-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.ops-tab-warn-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--vf-warning-soft, #fffbeb);
+  border: 1px solid var(--vf-warning-border, #fde68a);
+  color: var(--vf-warning, #b45309);
+  font-size: 11px;
+  font-weight: 620;
+  line-height: 1.35;
+}
+
+.ops-top-tabs-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-quick-load-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.ops-cmd-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--vf-success-border, #a7f3d0);
+  background: var(--vf-success-soft, #ecfdf5);
+  color: var(--vf-success, #065f46);
+  font-size: 12.5px;
+  font-weight: 540;
+}
+
+.ops-cmd-notice button {
+  color: inherit;
+  opacity: 0.75;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ops-cmd-notice button:hover {
+  opacity: 1;
+}
+
+.ops-worker-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-goto-node-link {
+  font-size: 11.5px;
+  font-weight: 580;
+  color: var(--primary);
+  white-space: nowrap;
+}
+
+.ops-goto-node-link:hover {
+  text-decoration: underline;
+}
+
+/* Mac mini 负载与账号远程控制 Tab */
+.ops-node-control-view {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.ops-node-metrics-panel,
+.ops-accounts-control-panel,
+.ops-commands-log-panel {
+  padding: 16px 18px;
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ops-node-hero-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ops-node-hero-title {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ops-node-hero-sub {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.ops-node-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-node-load-warnings {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+  color: var(--vf-warning, #92400e);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.ops-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ops-metric-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ops-metric-card.is-warn {
+  border-color: var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+}
+
+.ops-metric-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  min-width: 0;
+}
+
+.ops-metric-top span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 570;
+  min-width: 0;
+}
+
+.ops-metric-top strong {
+  font-size: 15px;
+  font-weight: 670;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.ops-metric-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  overflow: hidden;
+}
+
+.ops-metric-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #9ca3af;
+  transition: width 240ms ease;
+}
+
+.ops-metric-bar-fill.is-green {
+  background: #10b981;
+}
+
+.ops-metric-bar-fill.is-yellow {
+  background: #f59e0b;
+}
+
+.ops-metric-bar-fill.is-red {
+  background: #ef4444;
+}
+
+.ops-metric-card small {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  line-height: 1.4;
+}
+
+.ops-nas-badge {
+  font-size: 11.5px !important;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.ops-nas-badge.is-ok {
+  background: var(--vf-success-soft, #ecfdf5);
+  color: var(--vf-success, #047857) !important;
+  border: 1px solid var(--vf-success-border, #a7f3d0);
+}
+
+.ops-nas-badge.is-warn {
+  background: var(--vf-warning-soft, #fffbeb);
+  color: var(--vf-warning, #b45309) !important;
+  border: 1px solid var(--vf-warning-border, #fde68a);
+}
+
+.ops-nas-badge.is-idle {
+  background: var(--muted);
+  color: var(--muted-foreground) !important;
+}
+
+.ops-accounts-control-head h2,
+.ops-accounts-control-head h3 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--foreground);
+}
+
+.ops-accounts-control-head p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+
+.ops-accounts-matrix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+  gap: 12px;
+}
+
+.ops-account-control-card {
+  padding: 13px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card, var(--background));
+  display: grid;
+  align-content: space-between;
+  gap: 9px;
+  min-width: 0;
+}
+
+.ops-account-control-card.is-green {
+  border-color: var(--vf-success-border, #a7f3d0);
+}
+
+.ops-account-control-card.is-red {
+  border-color: var(--vf-danger-border, #fca5a5);
+  background: var(--vf-danger-soft, #fef2f2);
+}
+
+.ops-account-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ops-account-card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ops-account-card-title strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ops-account-state-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.ops-account-state-tag.is-green {
+  background: var(--vf-success-soft, #ecfdf5);
+  color: var(--vf-success, #047857);
+}
+
+.ops-account-state-tag.is-red {
+  background: #fee2e2;
+  color: var(--vf-danger, #dc2626);
+}
+
+.ops-account-slot-row code {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.ops-account-detail {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  line-height: 1.45;
+}
+
+.ops-account-control-card.is-red .ops-account-detail {
+  color: var(--vf-danger, #b91c1c);
+}
+
+.ops-account-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.ops-commands-list {
+  display: grid;
+  gap: 8px;
+}
+
 .ops-monitor-overview {
   display: grid;
   grid-template-columns: minmax(210px, 0.75fr) minmax(220px, 0.85fr) minmax(340px, 1.5fr);
@@ -1014,6 +1388,9 @@
   .ops-worker-grid {
     grid-template-columns: 1fr;
   }
+  .ops-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 720px) {
@@ -1024,6 +1401,9 @@
     grid-template-columns: 1fr;
   }
   .ops-worker-grid {
+    grid-template-columns: 1fr;
+  }
+  .ops-metrics-grid {
     grid-template-columns: 1fr;
   }
   .ops-runs-list {

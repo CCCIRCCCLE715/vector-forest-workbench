@@ -586,6 +586,9 @@ test('每周高赞抓取配置：读写鉴权、参数校验、门户门槛拦�
   assert.equal(sessionCfg.json.config.enabled, true)
   assert.equal(sessionCfg.json.config.frequency, 'weekly')
   assert.deepEqual(sessionCfg.json.config.platforms, ['xiaohongshu', 'douyin', 'bilibili'])
+  assert.deepEqual(sessionCfg.json.config.keywords, [
+    'AI', 'AI教程', 'AI工具', 'Coding', '编程', 'Vibe Coding', 'AI 视频', 'AI 视频教程', 'AIGC', 'AI 设计',
+  ])
 
   const apiKeyCfg = await call('/api/workbench?weeklyHotConfig=1', {
     useCookie: false,
@@ -1271,4 +1274,178 @@ test('海外三平台（X / TikTok / Instagram）刷流收藏入库、六平台�
   assert.equal(resetTt.status, 200)
   assert.equal(resetTt.json.tiktokAccountAlert.lamp, 'green')
   assert.equal(resetTt.json.unresolvedErrorCount, 0)
+})
+
+test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / 秒级长轮询指令通道', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
+
+  // 1. 未登录访客不可下发远程控制指令；无 API Key 不可拉取或回执指令
+  const guestSend = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'refresh_metrics' } },
+  })
+  assert.equal(guestSend.status, 401)
+
+  const noKeyPoll = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  assert.equal(noKeyPoll.status, 401)
+
+  // 2. 心跳上报机器负载指标（含高内存 + NAS 未挂载告警评估）
+  const hbLoad = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        host: 'huangbaideMac-mini.local',
+        state: 'idle',
+        claimNext: false,
+        systemMetrics: {
+          cpuPercent: 34.6,
+          loadAvg1m: 2.15,
+          loadAvg5m: 1.84,
+          cpuCores: 10,
+          memUsedGb: 14.2,
+          memTotalGb: 16.0,
+          diskFreeGb: 182.5,
+          diskTotalGb: 460.4,
+          nasMounted: false,
+          nasName: 'SANDISK ELE',
+          uptimeSeconds: 172900,
+          egoProcessCount: 18,
+          egoMemMb: 2640,
+        },
+      },
+    },
+  })
+  assert.equal(hbLoad.status, 200)
+  assert.equal(hbLoad.json.worker.systemMetrics.cpuPercent, 34.6)
+  assert.equal(hbLoad.json.worker.systemMetrics.memPercent, 88.8)
+  assert.equal(hbLoad.json.worker.systemMetrics.level, 'high')
+  assert.equal(hbLoad.json.worker.systemMetrics.lamp, 'red')
+  assert.ok(hbLoad.json.worker.systemMetrics.warnings.some(w => w.includes('内存占用偏高')))
+  assert.ok(hbLoad.json.worker.systemMetrics.warnings.some(w => w.includes('SANDISK ELE 未挂载')))
+
+  // 3. 管理员点击「在 Mac mini 打开小红书小号2（备用槽）」+ 30 秒内重复点击去重防连开
+  const openCmd1 = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'open_platform', platform: 'xiaohongshu', slot: 'xhs-backup' },
+    },
+  })
+  assert.equal(openCmd1.status, 200)
+  assert.equal(openCmd1.json.deduplicated, false)
+  assert.equal(openCmd1.json.command.platform, 'xiaohongshu')
+  assert.equal(openCmd1.json.command.slot, 'xhs-backup')
+  assert.equal(openCmd1.json.command.targetUrl, 'https://www.xiaohongshu.com/explore')
+
+  const openCmdDup = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'open_platform', platform: 'xiaohongshu', slot: 'xhs-backup' },
+    },
+  })
+  assert.equal(openCmdDup.status, 200)
+  assert.equal(openCmdDup.json.deduplicated, true)
+  assert.equal(openCmdDup.json.command.id, openCmd1.json.command.id)
+
+  // Mac mini 拉取并执行该打开窗口指令
+  const poll1 = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  assert.equal(poll1.status, 200)
+  assert.equal(poll1.json.commands.length, 1)
+  assert.equal(poll1.json.commands[0].id, openCmd1.json.command.id)
+  assert.equal(poll1.json.commands[0].status, 'executing')
+
+  // 回执执行结果（验证自动脱敏 + 同步刷新正常负载和双号登录态）
+  const report1 = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: openCmd1.json.command.id,
+        status: 'succeeded',
+        resultSummary: '已在备用槽打开小红书 web_session=secret_cookie_should_be_masked',
+        systemMetrics: {
+          cpuPercent: 18.2,
+          loadAvg1m: 1.12,
+          loadAvg5m: 1.05,
+          cpuCores: 10,
+          memUsedGb: 9.6,
+          memTotalGb: 16.0,
+          diskFreeGb: 182.4,
+          diskTotalGb: 460.4,
+          nasMounted: true,
+          nasName: 'SANDISK ELE',
+          nasFreeGb: 1860.5,
+          nasTotalGb: 1862.8,
+          uptimeSeconds: 173000,
+          egoProcessCount: 20,
+          egoMemMb: 2810,
+        },
+        xhsAccounts: {
+          default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },
+          'xhs-backup': { status: 'ok', lastSuccessAt: '2026-12-24T14:01:00Z' },
+        },
+      },
+    },
+  })
+  assert.equal(report1.status, 200)
+  assert.ok(!report1.json.command.resultSummary.includes('secret_cookie_should_be_masked'))
+
+  // 4. 验证长轮询秒级唤醒：Mac mini 先挂起 waitMs=6000 等待，80ms 后前台点击「立即刷新」，应在 800ms 内立即唤醒返回
+  const t0 = Date.now()
+  const longPollPromise = call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 6000 } },
+  })
+  await new Promise(r => setTimeout(r, 80))
+  const refreshCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'refresh_metrics' } },
+  })
+  assert.equal(refreshCmd.status, 200)
+  const woken = await longPollPromise
+  const elapsedMs = Date.now() - t0
+  assert.ok(elapsedMs < 1500, `Expected instant wakeup <1500ms, got ${elapsedMs}ms`)
+  assert.equal(woken.json.commands.length, 1)
+  assert.equal(woken.json.commands[0].command, 'refresh_metrics')
+
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: refreshCmd.json.command.id,
+        status: 'succeeded',
+        resultSummary: '已实时采集 Mac mini 机器负载与六平台登录状态',
+      },
+    },
+  })
+
+  const finalView = await call('/api/workbench?opsMonitor=1')
+  assert.equal(finalView.json.worker.systemMetrics.level, 'normal')
+  assert.equal(finalView.json.worker.systemMetrics.lamp, 'green')
+  assert.equal(finalView.json.worker.systemMetrics.nasMounted, true)
+  assert.equal(finalView.json.controlCommands.length, 2)
+  assert.equal(finalView.json.controlCommands[0].status, 'succeeded')
 })

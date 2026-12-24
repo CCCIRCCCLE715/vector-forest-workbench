@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle, ArrowUp, Check, CheckCheck, Clock, Cpu, ListOrdered, Pause, Play,
-  Plus, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Trash2, X,
+  Activity, AlertTriangle, ArrowUp, Check, CheckCheck, Clock, Cpu, ExternalLink,
+  HardDrive, ListOrdered, Monitor, Pause, Play, Plus, RefreshCw, RotateCcw,
+  Server, ShieldAlert, ShieldCheck, Trash2, X,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -82,6 +83,33 @@ function triggerLabel(triggerSource) {
   return triggerSource === 'manual' ? '手动触发' : '定时抓取'
 }
 
+function formatUptime(seconds) {
+  const sec = Number(seconds)
+  if (!Number.isFinite(sec) || sec <= 0) return '待采集'
+  const days = Math.floor(sec / 86400)
+  const hours = Math.floor((sec % 86400) / 3600)
+  const mins = Math.floor((sec % 3600) / 60)
+  if (days > 0) return `${days} 天 ${hours} 小时`
+  if (hours > 0) return `${hours} 小时 ${mins} 分钟`
+  return `${Math.max(1, mins)} 分钟`
+}
+
+function metricBarTone(percent, warnAt = 75, highAt = 88) {
+  const p = Number(percent)
+  if (!Number.isFinite(p)) return 'is-idle'
+  if (p >= highAt) return 'is-red'
+  if (p >= warnAt) return 'is-yellow'
+  return 'is-green'
+}
+
+function controlCmdStatusMeta(cmd) {
+  if (cmd.status === 'succeeded') return { label: '已执行', cls: 'is-ok' }
+  if (cmd.status === 'executing') return { label: '节点执行中…', cls: 'is-running' }
+  if (cmd.status === 'pending') return { label: '等待 Mac mini 响应…', cls: 'is-queued' }
+  if (cmd.status === 'expired') return { label: '响应超时', cls: 'is-canceled' }
+  return { label: '执行失败', cls: 'is-err' }
+}
+
 export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, onWarningStateChange }) {
   const [snapshot, setSnapshot, refreshOnShow] = usePageState('opsMonitor', null)
   const data = snapshot ?? {
@@ -101,22 +129,27 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     instagramAccountAlert: null,
     worker: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
+    controlCommands: [],
     config: null,
     platforms: DEFAULT_PLATFORMS,
     jobs: [],
     runs: [],
   }
+  const [activeTab, setActiveTab] = useState('runs')
   const [loading, setLoading] = useState(!snapshot)
   const [refreshing, setRefreshing] = useState(false)
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [ackingId, setAckingId] = useState('')
   const [queueBusyKey, setQueueBusyKey] = useState('')
+  const [cmdBusyKey, setCmdBusyKey] = useState('')
+  const [cmdNotice, setCmdNotice] = useState('')
   const [customDispatchOpen, setCustomDispatchOpen] = useState(false)
   const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
   const [dispatchKeywords, setDispatchKeywords] = useState('')
   const [dispatchPrioritize, setDispatchPrioritize] = useState(false)
   const [error, setError] = useState('')
   const readVersion = useRef(0)
+  const fastPollTimers = useRef([])
 
   function applySnapshot(next) {
     const normalized = pageResult('opsMonitor', next)
@@ -161,6 +194,8 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     const stop = watchRefresh(() => load(), 15000)
     return () => {
       readVersion.current++
+      for (const t of fastPollTimers.current) clearTimeout(t)
+      fastPollTimers.current = []
       stop()
     }
   }, [])
@@ -232,7 +267,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
   }
 
   async function manageQueue(operation, taskId = '', extraInput = {}) {
-    const busyKey = `${operation}:${taskId || extraInput.slot || ''}`
+    const busyKey = `${operation}:${taskId || extraInput.slot || extraInput.platform || ''}`
     if (queueBusyKey) return
     setQueueBusyKey(busyKey)
     setError('')
@@ -260,6 +295,42 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     }
   }
 
+  function scheduleFastFollowupLoads() {
+    for (const t of fastPollTimers.current) clearTimeout(t)
+    fastPollTimers.current = [1500, 3800, 7500].map(delay => setTimeout(() => load(), delay))
+  }
+
+  async function sendControlCommand(input, busyKey) {
+    if (cmdBusyKey) return
+    setCmdBusyKey(busyKey)
+    setError('')
+    setCmdNotice('')
+    try {
+      readVersion.current++
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ops.sendWorkerCommand', input }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await refreshAuth?.()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || '发送远程控制指令失败')
+      if (json.monitor) applySnapshot(json.monitor)
+      const cmdTitle = json.command?.title || '远程指令'
+      setCmdNotice(json.deduplicated
+        ? `指令已在队列等待响应：${cmdTitle}`
+        : `已发送给 Mac mini：${cmdTitle}（约 1~3 秒内自动响应）`)
+      scheduleFastFollowupLoads()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setCmdBusyKey('')
+    }
+  }
+
   const platforms = data.platforms?.length ? data.platforms : DEFAULT_PLATFORMS
   const runs = Array.isArray(data.runs) ? data.runs : []
   const errorRunsCount = useMemo(() => runs.filter(r => r.hasError).length, [runs])
@@ -282,12 +353,388 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
   ].filter(entry => entry.alert?.level === 'error')
   const worker = data.worker || {}
   const workerMeta = workerStatusMeta(worker)
+  const metrics = worker.systemMetrics || null
+  const controlCommands = Array.isArray(data.controlCommands) ? data.controlCommands : []
   const queue = data.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, tasks: [] }
   const queueTasks = Array.isArray(queue.tasks) ? queue.tasks : []
   const hbInterval = worker.heartbeatIntervalMinutes || data.config?.heartbeatIntervalMinutes || 60
   const hbJitter = worker.heartbeatJitterMinutes ?? data.config?.heartbeatJitterMinutes ?? 10
 
+  const xhsSlot1 = xhsSlots.find(s => s.slot === 'default') || xhsSlots[0] || {
+    slot: 'default', shortLabel: '1号', status: 'idle', statusText: '待命', lamp: 'idle',
+  }
+  const xhsSlot2 = xhsSlots.find(s => s.slot === 'xhs-backup') || xhsSlots[1] || {
+    slot: 'xhs-backup', shortLabel: '2号', status: 'idle', statusText: '待命', lamp: 'idle',
+  }
+
+  const accountMatrix = [
+    {
+      id: 'xiaohongshu:default',
+      platform: 'xiaohongshu',
+      slot: 'default',
+      title: '小红书 · 小号 1',
+      slotBadge: '默认槽 · ego lite',
+      lamp: xhsSlot1.status === 'blocked' ? 'red' : xhsSlot1.status === 'ok' ? 'green' : 'idle',
+      statusText: xhsSlot1.status === 'blocked' ? '需扫码验证' : xhsSlot1.status === 'ok' ? '已登录正常' : '待检测',
+      detail: xhsSlot1.status === 'blocked'
+        ? (xhsSlot1.keyword ? `在关键词「${xhsSlot1.keyword}」触发验证，请点下方打开窗口扫码` : '触发登录或安全验证，请打开窗口扫码恢复')
+        : (xhsSlot1.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot1.lastSuccessAt)}` : '独立默认槽浏览器会话'),
+      isBlocked: xhsSlot1.status === 'blocked',
+      onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'default' }),
+    },
+    {
+      id: 'xiaohongshu:xhs-backup',
+      platform: 'xiaohongshu',
+      slot: 'xhs-backup',
+      title: '小红书 · 小号 2',
+      slotBadge: '备用槽 · ego-lite-backup',
+      lamp: xhsSlot2.status === 'blocked' ? 'red' : xhsSlot2.status === 'ok' ? 'green' : 'idle',
+      statusText: xhsSlot2.status === 'blocked' ? '需扫码验证' : xhsSlot2.status === 'ok' ? '已登录正常' : '待检测',
+      detail: xhsSlot2.status === 'blocked'
+        ? (xhsSlot2.keyword ? `在关键词「${xhsSlot2.keyword}」触发验证，请点下方打开备用槽扫码` : '触发登录或安全验证，请打开备用槽扫码恢复')
+        : (xhsSlot2.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot2.lastSuccessAt)}` : '独立备用槽浏览器会话（防串号隔离）'),
+      isBlocked: xhsSlot2.status === 'blocked',
+      onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'xhs-backup' }),
+    },
+    {
+      id: 'douyin:default',
+      platform: 'douyin',
+      slot: douyinAlert?.slot || 'default',
+      title: '抖音（飞翔的海燕）',
+      slotBadge: (douyinAlert?.slot === 'xhs-backup' ? '备用槽' : '默认槽') + ' · ego lite',
+      lamp: douyinAlert?.lamp || 'idle',
+      statusText: douyinAlert?.status === 'blocked' ? '未登录 / 需验证' : douyinAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      detail: douyinAlert?.status === 'blocked'
+        ? (douyinAlert.reason || '未检测到有效抖音会话或触发验证码')
+        : (douyinAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
+      isBlocked: douyinAlert?.status === 'blocked',
+      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'douyin' }),
+    },
+    {
+      id: 'bilibili:default',
+      platform: 'bilibili',
+      slot: 'default',
+      title: 'B站（哔哩哔哩）',
+      slotBadge: '默认槽 · ego lite',
+      lamp: bilibiliAlert?.lamp || 'idle',
+      statusText: bilibiliAlert?.status === 'blocked' ? '需登录验证' : bilibiliAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      detail: bilibiliAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '随心跳只读校验本地会话',
+      isBlocked: false,
+      onRecover: null,
+    },
+    {
+      id: 'x:default',
+      platform: 'x',
+      slot: xAlert?.slot || 'default',
+      title: 'X (Twitter)',
+      slotBadge: '默认槽 · ego lite',
+      lamp: xAlert?.lamp || 'idle',
+      statusText: xAlert?.status === 'blocked' ? '未登录 / 需验证' : xAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      detail: xAlert?.status === 'blocked'
+        ? (xAlert.reason || '未检测到有效 X 会话，请打开窗口登录')
+        : (xAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(xAlert.lastCheckedAt)}` : '海外周高赞搜索与自动书签账号'),
+      isBlocked: xAlert?.status === 'blocked',
+      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'x' }),
+    },
+    {
+      id: 'tiktok:default',
+      platform: 'tiktok',
+      slot: tiktokAlert?.slot || 'default',
+      title: 'TikTok',
+      slotBadge: '默认槽 · ego lite',
+      lamp: tiktokAlert?.lamp || 'idle',
+      statusText: tiktokAlert?.status === 'blocked' ? '未登录 / 需验证' : tiktokAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      detail: tiktokAlert?.status === 'blocked'
+        ? (tiktokAlert.reason || '触发滑块或登录失效，请打开窗口处理')
+        : (tiktokAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(tiktokAlert.lastCheckedAt)}` : '海外 For You 慢速刷流与收藏账号'),
+      isBlocked: tiktokAlert?.status === 'blocked',
+      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'tiktok' }),
+    },
+    {
+      id: 'instagram:default',
+      platform: 'instagram',
+      slot: instagramAlert?.slot || 'default',
+      title: 'Instagram',
+      slotBadge: '默认槽 · ego lite',
+      lamp: instagramAlert?.lamp || 'idle',
+      statusText: instagramAlert?.status === 'blocked' ? '未登录 / 需验证' : instagramAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      detail: instagramAlert?.status === 'blocked'
+        ? (instagramAlert.reason || '未检测到有效 Instagram 会话，请打开窗口登录')
+        : (instagramAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(instagramAlert.lastCheckedAt)}` : '海外 Reels 慢速刷流与收藏账号'),
+      isBlocked: instagramAlert?.status === 'blocked',
+      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'instagram' }),
+    },
+  ]
+
+  const blockedAccountsCount = accountMatrix.filter(a => a.lamp === 'red').length
+  const nodeTabLamp = worker.status === 'offline' || blockedAccountsCount >= 2 || metrics?.lamp === 'red'
+    ? 'is-red'
+    : (blockedAccountsCount > 0 || metrics?.lamp === 'yellow')
+      ? 'is-yellow'
+      : (worker.lastHeartbeatAt ? 'is-green' : 'is-idle')
+
   return <section className="ops-monitor-workspace">
+    <div className="ops-top-tabs-bar">
+      <div className="tabs ops-view-tabs" role="tablist" aria-label="运维视图切换">
+        <button type="button" role="tab"
+          className={activeTab === 'runs' ? 'active' : ''}
+          aria-selected={activeTab === 'runs'}
+          onClick={() => setActiveTab('runs')}>
+          <span>抓取运行与队列</span>
+          {unresolvedCount > 0 && <span className="ops-tab-alert-pill numeric">{unresolvedCount}</span>}
+        </button>
+        <button type="button" role="tab"
+          className={'ops-node-tab-btn' + (activeTab === 'node' ? ' active' : '')}
+          aria-selected={activeTab === 'node'}
+          onClick={() => setActiveTab('node')}>
+          <i className={'ops-lamp-dot ' + nodeTabLamp} aria-hidden="true"/>
+          <span>Mac mini 负载与账号控制</span>
+          {blockedAccountsCount > 0 && (
+            <span className="ops-tab-warn-pill numeric">{blockedAccountsCount} 待登录</span>
+          )}
+        </button>
+      </div>
+
+      <div className="ops-top-tabs-meta">
+        {metrics && (
+          <span className="ops-quick-load-chip numeric">
+            CPU {metrics.cpuPercent !== null ? `${Math.round(metrics.cpuPercent)}%` : '--'} · 内存 {metrics.memPercent !== null ? `${Math.round(metrics.memPercent)}%` : '--'}
+            {metrics.nasMounted === false ? ' · 素材盘未挂载' : ''}
+          </span>
+        )}
+        <button type="button" className="ops-monitor-refresh-btn" disabled={refreshing}
+          onClick={() => load({ manual: true })} title="刷新运维面板数据">
+          <RefreshCw size={13} className={refreshing ? 'spin' : ''}/>
+          <span>刷新面板</span>
+        </button>
+      </div>
+    </div>
+
+    {error && <p className="ops-monitor-error" role="alert">{error}</p>}
+    {cmdNotice && (
+      <div className="ops-cmd-notice" role="status">
+        <span>{cmdNotice}</span>
+        <button type="button" onClick={() => setCmdNotice('')} aria-label="关闭提示"><X size={13}/></button>
+      </div>
+    )}
+
+    {activeTab === 'node' ? (
+      <div className="ops-node-control-view">
+        <Card className="panel ops-node-metrics-panel">
+          <div className="ops-node-hero-head">
+            <div className="ops-node-hero-title">
+              <div className="ops-worker-title">
+                <Server size={17}/>
+                <strong>{worker.name || 'Mac mini 抓取节点'}</strong>
+                {worker.host && <code className="ops-worker-host">{worker.host}</code>}
+                <span className={'ops-worker-status-pill ' + workerMeta.lamp}>
+                  <i className={'ops-lamp-dot ' + workerMeta.lamp} aria-hidden="true"/>
+                  {workerMeta.label}
+                </span>
+              </div>
+              <small className="ops-node-hero-sub numeric">
+                上次采样：{formatMonitorTime(metrics?.collectedAt || worker.lastHeartbeatAt)}
+                {metrics?.uptimeSeconds ? ` · 连续开机 ${formatUptime(metrics.uptimeSeconds)}` : ''}
+                {worker.nextScheduledRunAt ? ` · 下次定时抓取 ${formatMonitorTime(worker.nextScheduledRunAt)}` : ''}
+              </small>
+            </div>
+
+            <div className="ops-node-hero-actions">
+              <Button type="button" size="sm"
+                disabled={Boolean(cmdBusyKey)}
+                onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
+                <RefreshCw size={13} className={cmdBusyKey === 'refresh_metrics' ? 'spin' : ''}/>
+                {cmdBusyKey === 'refresh_metrics' ? '发送指令中…' : '立即刷新负载与登录态'}
+              </Button>
+            </div>
+          </div>
+
+          {metrics?.warnings?.length > 0 && (
+            <div className="ops-node-load-warnings" role="status">
+              <AlertTriangle size={15}/>
+              <span>负载提醒：{metrics.warnings.join('；')}</span>
+            </div>
+          )}
+
+          <div className="ops-metrics-grid">
+            <div className="ops-metric-card">
+              <div className="ops-metric-top">
+                <span><Cpu size={14}/> CPU 与系统负载</span>
+                <strong className="numeric">
+                  {metrics?.cpuPercent !== null && metrics?.cpuPercent !== undefined
+                    ? `${metrics.cpuPercent}%`
+                    : (metrics?.loadAvg1m !== null && metrics?.loadAvg1m !== undefined ? `负载 ${metrics.loadAvg1m}` : '待采集')}
+                </strong>
+              </div>
+              <div className="ops-metric-bar-track">
+                <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.cpuPercent, 70, 85)}
+                  style={{ width: `${Math.max(4, Math.min(100, metrics?.cpuPercent || 0))}%` }}/>
+              </div>
+              <small className="numeric">
+                {metrics
+                  ? `1m / 5m 均值：${metrics.loadAvg1m ?? '--'} / ${metrics.loadAvg5m ?? '--'}${metrics.cpuCores ? `（${metrics.cpuCores} 核）` : ''}`
+                  : '等待 Mac mini 上报实时 CPU 负载'}
+              </small>
+            </div>
+
+            <div className="ops-metric-card">
+              <div className="ops-metric-top">
+                <span><Activity size={14}/> 物理内存与浏览器</span>
+                <strong className="numeric">
+                  {metrics?.memPercent !== null && metrics?.memPercent !== undefined ? `${metrics.memPercent}%` : '待采集'}
+                </strong>
+              </div>
+              <div className="ops-metric-bar-track">
+                <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.memPercent, 78, 88)}
+                  style={{ width: `${Math.max(4, Math.min(100, metrics?.memPercent || 0))}%` }}/>
+              </div>
+              <small className="numeric">
+                {metrics?.memUsedGb !== null && metrics?.memTotalGb
+                  ? `已用 ${metrics.memUsedGb} / ${metrics.memTotalGb} GB · Ego Lite ${metrics.egoProcessCount ?? 0} 进程 (${metrics.egoMemMb ?? 0} MB)`
+                  : '等待 Mac mini 上报内存与浏览器进程占用'}
+              </small>
+            </div>
+
+            <div className="ops-metric-card">
+              <div className="ops-metric-top">
+                <span><HardDrive size={14}/> 本机磁盘空间</span>
+                <strong className="numeric">
+                  {metrics?.diskFreeGb !== null && metrics?.diskFreeGb !== undefined ? `剩 ${metrics.diskFreeGb} GB` : '待采集'}
+                </strong>
+              </div>
+              <div className="ops-metric-bar-track">
+                <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.diskUsedPercent, 80, 92)}
+                  style={{ width: `${Math.max(4, Math.min(100, metrics?.diskUsedPercent || 0))}%` }}/>
+              </div>
+              <small className="numeric">
+                {metrics?.diskTotalGb
+                  ? `总容量 ${metrics.diskTotalGb} GB · 已用 ${metrics.diskUsedPercent ?? '--'}%`
+                  : '等待 Mac mini 上报系统盘空间'}
+              </small>
+            </div>
+
+            <div className={'ops-metric-card' + (metrics?.nasMounted === false ? ' is-warn' : '')}>
+              <div className="ops-metric-top">
+                <span><Monitor size={14}/> 外接素材盘 ({metrics?.nasName || 'SANDISK ELE'})</span>
+                <strong className={'ops-nas-badge ' + (metrics?.nasMounted === true ? 'is-ok' : metrics?.nasMounted === false ? 'is-warn' : 'is-idle')}>
+                  {metrics?.nasMounted === true ? '已挂载' : metrics?.nasMounted === false ? '未挂载' : '待采集'}
+                </strong>
+              </div>
+              <div className="ops-metric-bar-track">
+                <div className={'ops-metric-bar-fill ' + (metrics?.nasMounted === true ? 'is-green' : metrics?.nasMounted === false ? 'is-yellow' : 'is-idle')}
+                  style={{
+                    width: metrics?.nasMounted && metrics?.nasTotalGb && metrics?.nasFreeGb !== null
+                      ? `${Math.max(4, Math.min(100, Math.round(((metrics.nasTotalGb - metrics.nasFreeGb) / metrics.nasTotalGb) * 100)))}%`
+                      : '0%',
+                  }}/>
+              </div>
+              <small className="numeric">
+                {metrics?.nasMounted === true
+                  ? `可用 ${metrics.nasFreeGb ?? '--'} GB / 总计 ${metrics.nasTotalGb ?? '--'} GB`
+                  : metrics?.nasMounted === false
+                    ? '未检测到共享存储盘挂载，请检查外接硬盘连接'
+                    : '随心跳检测 /Volumes/SANDISK ELE 挂载状态'}
+              </small>
+            </div>
+          </div>
+        </Card>
+
+        <Card className="panel ops-accounts-control-panel">
+          <div className="ops-accounts-control-head">
+            <div>
+              <h2>多平台多账号状态与远程一键登录 <span className="count-tag">{accountMatrix.length} 个槽位</span></h2>
+              <p>每个账号绑定固定隔离的 Ego Lite 浏览器目录。当某平台未登录或触发验证时，点击「在 Mac mini 打开登录」即可直接在 Mac mini 桌面拉起对应小号浏览器窗口供扫码，不会混用主号。</p>
+            </div>
+          </div>
+
+          <div className="ops-accounts-matrix-grid">
+            {accountMatrix.map(acc => {
+              const lampCls = acc.lamp === 'red' ? 'is-red' : acc.lamp === 'green' ? 'is-green' : 'is-idle'
+              const busyOpenKey = `open:${acc.platform}:${acc.slot}`
+              return (
+                <div key={acc.id} className={'ops-account-control-card ' + lampCls}>
+                  <div className="ops-account-card-top">
+                    <div className="ops-account-card-title">
+                      <i className={'ops-lamp-dot ' + lampCls} aria-hidden="true"/>
+                      <strong>{acc.title}</strong>
+                    </div>
+                    <span className={'ops-account-state-tag ' + lampCls}>{acc.statusText}</span>
+                  </div>
+
+                  <div className="ops-account-slot-row">
+                    <code>{acc.slotBadge}</code>
+                  </div>
+
+                  <p className="ops-account-detail">{acc.detail}</p>
+
+                  <div className="ops-account-actions">
+                    <Button type="button" size="xs"
+                      variant={acc.isBlocked ? 'default' : 'outline'}
+                      disabled={Boolean(cmdBusyKey)}
+                      onClick={() => sendControlCommand(
+                        { command: 'open_platform', platform: acc.platform, slot: acc.slot },
+                        busyOpenKey
+                      )}>
+                      <ExternalLink size={12}/>
+                      {cmdBusyKey === busyOpenKey
+                        ? '正在唤醒…'
+                        : (acc.isBlocked ? '在 Mac mini 打开登录' : '在 Mac mini 打开页面')}
+                    </Button>
+
+                    {acc.isBlocked && acc.onRecover && (
+                      <Button type="button" size="xs" variant="outline"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={acc.onRecover}>
+                        <Check size={12}/>已登录恢复
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </Card>
+
+        <Card className="panel ops-commands-log-panel">
+          <div className="ops-accounts-control-head">
+            <div>
+              <h3>最近远程控制指令回执 <span className="count-tag">{controlCommands.length}</span></h3>
+              <p>工作台下发给 Mac mini 的打开浏览器与实时刷新记录（Mac mini 守护进程通过轻量长轮询秒级接收）。</p>
+            </div>
+          </div>
+
+          {controlCommands.length === 0 ? (
+            <div className="ops-queue-empty">
+              暂无远程控制指令记录。点击上方「在 Mac mini 打开登录」或「立即刷新负载与登录态」即可实时下发。
+            </div>
+          ) : (
+            <div className="ops-commands-list">
+              {controlCommands.slice(0, 8).map(cmd => {
+                const meta = controlCmdStatusMeta(cmd)
+                return (
+                  <div key={cmd.id} className={'ops-queue-item ' + meta.cls}>
+                    <div className="ops-queue-item-main">
+                      <div className="ops-queue-item-top">
+                        <span className={'ops-queue-badge ' + meta.cls}>{meta.label}</span>
+                        <strong>{cmd.title}</strong>
+                        <small className="ops-queue-by numeric">
+                          {cmd.createdBy?.name || '管理员'} · {formatMonitorTime(cmd.finishedAt || cmd.createdAt)}
+                        </small>
+                      </div>
+                      {(cmd.resultSummary || cmd.error) && (
+                        <div className="ops-queue-item-sub">
+                          <span>{cmd.error || cmd.resultSummary}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </Card>
+      </div>
+    ) : <>
     <div className="ops-monitor-overview">
       <Card className="panel ops-monitor-summary-card">
         <div className="ops-monitor-card-label">
@@ -485,8 +932,6 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
       </div>
     )}
 
-    {error && <p className="ops-monitor-error" role="alert">{error}</p>}
-
     {/* Mac mini 节点状态可视化 + 串行任务排队管理 */}
     <Card className="panel ops-worker-panel">
       <div className="ops-worker-grid">
@@ -497,10 +942,15 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
               <strong>{worker.name || 'Mac mini 抓取节点'}</strong>
               {worker.host && <code className="ops-worker-host">{worker.host}</code>}
             </div>
-            <span className={'ops-worker-status-pill ' + workerMeta.lamp}>
-              <i className={'ops-lamp-dot ' + workerMeta.lamp} aria-hidden="true"/>
-              {workerMeta.label}
-            </span>
+            <div className="ops-worker-head-right">
+              <span className={'ops-worker-status-pill ' + workerMeta.lamp}>
+                <i className={'ops-lamp-dot ' + workerMeta.lamp} aria-hidden="true"/>
+                {workerMeta.label}
+              </span>
+              <button type="button" className="ops-goto-node-link" onClick={() => setActiveTab('node')}>
+                负载与登录控制 →
+              </button>
+            </div>
           </div>
 
           <div className="ops-worker-kv-list numeric">
@@ -854,5 +1304,6 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
         })}
       </div>
     </Card>
+    </>}
   </section>
 }

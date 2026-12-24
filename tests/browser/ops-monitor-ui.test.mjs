@@ -153,7 +153,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
 
     // 触发焦点同步（模拟全局轮询在不进入运维页的情况下感知红点）
     window.dispatchEvent(new Event('focus'))
-    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot'), 'red dot appears on sidebar')
+    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot')?.title.includes('2 条未处理报错'), 'red dot appears on sidebar')
 
     const dot = find('.navitem[href="#monitor"] .nav-alert-dot')
     const dotStyle = getComputedStyle(dot)
@@ -347,6 +347,78 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     await until(() => find('.navitem[href="#monitor"] .nav-alert-dot:not(.is-warning)'), 'red error dot appears when both XHS blocked')
     if (!find('.ops-monitor-workspace').innerText.includes('双号均需验证')) {
       issues.push('missing 双号均需验证 text in OpsMonitor')
+    }
+
+    // 6. 切换到新 Tab「Mac mini 负载与账号控制」，验证机器负载四宫格、7 槽位账号矩阵与远程一键打开登录窗口
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerId: 'macmini',
+          host: 'huangbaideMac-mini.local',
+          state: 'idle',
+          claimNext: false,
+          systemMetrics: {
+            cpuPercent: 21.4,
+            loadAvg1m: 1.62,
+            loadAvg5m: 1.35,
+            cpuCores: 10,
+            memUsedGb: 10.4,
+            memTotalGb: 16.0,
+            diskFreeGb: 215.8,
+            diskTotalGb: 460.4,
+            nasMounted: true,
+            nasName: 'SANDISK ELE',
+            nasFreeGb: 1858.2,
+            nasTotalGb: 1862.8,
+            uptimeSeconds: 264000,
+            egoProcessCount: 16,
+            egoMemMb: 2350,
+          },
+          xhsAccounts: {
+            default: { status: 'ok', lastSuccessAt: '2026-12-24T10:10:00Z' },
+            'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:01:00Z', keyword: 'Seedance' },
+          },
+          douyinAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+          bilibiliAccount: { status: 'ok', checkedAt: '2026-12-24T10:10:00Z' },
+          xAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+          tiktokAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+          instagramAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+        },
+      }),
+    })
+    window.dispatchEvent(new Event('focus'))
+    await until(() => find('.ops-quick-load-chip')?.innerText.includes('CPU 21%'), 'heartbeat systemMetrics synced to UI')
+    const nodeTabBtn = find('.ops-node-tab-btn')
+    if (!nodeTabBtn) issues.push('missing Mac mini 负载与账号控制 tab button')
+    else {
+      nodeTabBtn.click()
+      await until(() => find('.ops-node-control-view') && find('.ops-metrics-grid'), 'node control tab rendered')
+      const nodeText = find('.ops-node-control-view').innerText
+      if (!nodeText.includes('21.4%') || !nodeText.includes('Ego Lite 16 进程') || !nodeText.includes('已挂载')) {
+        issues.push('system metrics card text mismatch: ' + nodeText.slice(0, 500))
+      }
+      if (document.querySelectorAll('.ops-account-control-card').length !== 7) {
+        issues.push('expected 7 account control cards, got ' + document.querySelectorAll('.ops-account-control-card').length)
+      }
+      if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+        issues.push('node control tab horizontal overflow: ' + document.documentElement.scrollWidth)
+      }
+      const openLoginBtn = Array.from(document.querySelectorAll('.ops-account-control-card button'))
+        .find(b => b.textContent.includes('在 Mac mini 打开登录'))
+      if (!openLoginBtn) issues.push('missing 在 Mac mini 打开登录 button for blocked xhs-backup slot')
+      else {
+        openLoginBtn.click()
+        await until(() => find('.ops-cmd-notice')?.innerText.includes('在 Mac mini 打开小红书（小号2 · 备用槽）'), 'remote open command dispatched')
+        if (!find('.ops-commands-log-panel')?.innerText.includes('等待 Mac mini 响应')) {
+          issues.push('command log item missing after dispatch')
+        }
+      }
     }
 
     window.navigationIssues = issues
