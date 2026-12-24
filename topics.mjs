@@ -11,7 +11,8 @@ import { inferTopicPlatform, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled } from './volc-tos.mjs'
 import {
   extractVideoShare, isPlaceholderShareTitle, matchesAccount, normalizeTopicTags,
-  shanghaiDate, topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
+  normalizeTopicTypeTags, shanghaiDate, topicDescriptionIssue, topicReasonIssue,
+  topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
@@ -824,6 +825,33 @@ function mergeDuplicateItems(primary, secondary) {
   if (secondary.tags?.length) {
     primary.tags = [...new Set([...(primary.tags || []), ...secondary.tags])].slice(0, 12)
   }
+  if (secondary.typeTags?.length) {
+    primary.typeTags = normalizeTopicTypeTags([...(primary.typeTags || []), ...secondary.typeTags])
+  }
+  if (secondary.toolsMentioned?.length) {
+    primary.toolsMentioned = [...new Set([...(primary.toolsMentioned || []), ...secondary.toolsMentioned])].slice(0, 16)
+  }
+  if (secondary.hashtags?.length) {
+    primary.hashtags = [...new Set([...(primary.hashtags || []), ...secondary.hashtags])].slice(0, 16)
+  }
+  if (secondary.contributors?.length) {
+    primary.contributors = [...new Set([...(primary.contributors || []), ...secondary.contributors])]
+  }
+  if (secondary.months?.length) {
+    primary.months = [...new Set([...(primary.months || []), ...secondary.months])].sort()
+  }
+  if (!primary.longDescription && secondary.longDescription) primary.longDescription = secondary.longDescription
+  if (!primary.whatItDoes && secondary.whatItDoes) primary.whatItDoes = secondary.whatItDoes
+  if (!primary.whatItTeaches && secondary.whatItTeaches) primary.whatItTeaches = secondary.whatItTeaches
+  if (!primary.whyItsGood && secondary.whyItsGood) primary.whyItsGood = secondary.whyItsGood
+  if (!primary.spokenAndVisualNotes && secondary.spokenAndVisualNotes) primary.spokenAndVisualNotes = secondary.spokenAndVisualNotes
+  if (primary.sourceComments == null && secondary.sourceComments != null) primary.sourceComments = secondary.sourceComments
+  if (primary.sourceViews == null && secondary.sourceViews != null) primary.sourceViews = secondary.sourceViews
+  if (!primary.postId && secondary.postId) primary.postId = secondary.postId
+  if (!primary.appDeeplink && secondary.appDeeplink) primary.appDeeplink = secondary.appDeeplink
+  if (!primary.permanentSearchUrl && secondary.permanentSearchUrl) primary.permanentSearchUrl = secondary.permanentSearchUrl
+  if (!primary.analysisStatus && secondary.analysisStatus) primary.analysisStatus = secondary.analysisStatus
+  if (!primary.analysisBasis && secondary.analysisBasis) primary.analysisBasis = secondary.analysisBasis
   if (secondary.projectIds?.length) {
     primary.projectIds = [...new Set([...(primary.projectIds || []), ...secondary.projectIds])]
   }
@@ -881,6 +909,7 @@ export function addTopic(input, actor) {
   }
 
   const tags = normalizeTopicTags(input.tags)
+  const typeTags = normalizeTopicTypeTags(input.typeTags)
   // 参考视频不保存隐藏残留的切入角度
   const angle = rawCategory === '选题' ? cleanText(input.angle, 300) : ''
   const meetingDecision = topicDecisions.includes(input.meetingDecision) ? input.meetingDecision : ''
@@ -914,6 +943,7 @@ export function addTopic(input, actor) {
         upsertOrPushRecommendation(existing, entry, actor, upsertOwn)
         if (description && !existing.description) existing.description = description
         if (tags.length) existing.tags = [...new Set([...(existing.tags || []), ...tags])].slice(0, 12)
+        if (typeTags.length) existing.typeTags = normalizeTopicTypeTags([...(existing.typeTags || []), ...typeTags])
         if (angle && !existing.angle) existing.angle = angle
         if (meetingDecision) existing.meetingDecision = meetingDecision
         if (meetingNote) existing.meetingNote = meetingNote
@@ -928,6 +958,7 @@ export function addTopic(input, actor) {
           title,
           description,
           ...(tags.length ? { tags } : {}),
+          ...(typeTags.length ? { typeTags } : {}),
           ...(angle ? { angle } : {}),
           ...(meetingDecision ? { meetingDecision } : {}),
           ...(meetingNote ? { meetingNote } : {}),
@@ -1002,6 +1033,7 @@ export function addTopic(input, actor) {
       if (sourceAuthor && !existing.sourceAuthor) existing.sourceAuthor = sourceAuthor
       if (existing.category === '选题' && description && !existing.description) existing.description = description
       if (tags.length) existing.tags = [...new Set([...(existing.tags || []), ...tags])].slice(0, 12)
+      if (typeTags.length) existing.typeTags = normalizeTopicTypeTags([...(existing.typeTags || []), ...typeTags])
       if (existing.category === '选题' && angle && !existing.angle) existing.angle = angle
       if (meetingDecision) existing.meetingDecision = meetingDecision
       if (meetingNote) existing.meetingNote = meetingNote
@@ -1017,6 +1049,7 @@ export function addTopic(input, actor) {
         ...(title ? { title } : {}),
         ...(sourceAuthor ? { sourceAuthor } : {}),
         ...(tags.length ? { tags } : {}),
+        ...(typeTags.length ? { typeTags } : {}),
         ...(angle ? { angle } : {}),
         ...(meetingDecision ? { meetingDecision } : {}),
         ...(meetingNote ? { meetingNote } : {}),
@@ -1282,6 +1315,8 @@ export function updateTopic(input, actor) {
     if (rawCategory) item.category = rawCategory
     if (typeof input.title === 'string') item.title = nextTitle
     if (input.tags !== undefined) item.tags = normalizeTopicTags(input.tags)
+    if (input.typeTags !== undefined) item.typeTags = normalizeTopicTypeTags(input.typeTags)
+    if (typeof input.longDescription === 'string') item.longDescription = cleanText(input.longDescription, 3000)
     if (typeof input.angle === 'string') item.angle = cleanText(input.angle, 300)
     if (typeof input.meetingDecision === 'string') {
       if (input.meetingDecision && !topicDecisions.includes(input.meetingDecision)) fail('请选择有效的选题会结论')
@@ -1552,6 +1587,10 @@ export function getTopicsAgentIndex(searchParams) {
   const month = getParam('month')
   const member = getParam('member')
   const platform = getParam('platform')
+  const typeTag = getParam('typeTag') || getParam('tag')
+  const analysisStatus = getParam('analysisStatus') || getParam('status')
+  const rawMinLikes = getParam('minLikes')
+  const minLikes = rawMinLikes && Number.isFinite(Number(rawMinLikes)) ? Number(rawMinLikes) : undefined
   const q = getParam('q') || getParam('keyword')
   const rawCached = getParam('hasCachedVideo')
   const hasCachedVideo = rawCached === '1' || rawCached === 'true'
@@ -1568,6 +1607,9 @@ export function getTopicsAgentIndex(searchParams) {
     month,
     member,
     platform,
+    typeTag,
+    analysisStatus,
+    minLikes,
     q,
     hasCachedVideo,
     limit,
@@ -1583,10 +1625,27 @@ export function getTopicsAgentIndex(searchParams) {
       libraryKind: row.libraryKind,
       title: row.title,
       platform: row.platform,
+      postId: row.postId,
+      appDeeplink: row.appDeeplink,
+      permanentSearchUrl: row.permanentSearchUrl,
       author: row.author,
       likes: row.likes,
+      sourceComments: row.sourceComments,
+      sourceViews: row.sourceViews,
       publishedAt: row.publishedAt,
       collectedOn: row.collectedOn,
+      month: row.month,
+      months: row.months,
+      contributors: row.contributors,
+      typeTags: row.typeTags,
+      longDescription: row.longDescription,
+      whatItDoes: row.whatItDoes,
+      whatItTeaches: row.whatItTeaches,
+      whyItsGood: row.whyItsGood,
+      spokenAndVisualNotes: row.spokenAndVisualNotes,
+      toolsMentioned: row.toolsMentioned,
+      hashtags: row.hashtags,
+      analysisStatus: row.analysisStatus,
       sourceDescription: row.sourceDescription,
       topicDescription: row.topicDescription,
       reasons: row.reasons,
@@ -1624,6 +1683,8 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
     expiresIn: mediaInfo.expiresIn,
     sizeBytes: mediaInfo.sizeBytes,
     sourceUrl: item.resolvedUrl || item.url || '',
+    appDeeplink: item.appDeeplink || '',
+    permanentSearchUrl: item.permanentSearchUrl || '',
     fallbackVideoUrl: item.videoUrl || '',
     embedUrl: item.embedUrl || '',
     metadata: {
@@ -1632,12 +1693,27 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
       title: item.title || '',
       platform: inferTopicPlatform(item),
       sourcePostId: item.sourcePostId || '',
+      postId: item.postId || '',
       author: item.sourceAuthor || '',
       likes: item.likes ?? null,
+      sourceComments: item.sourceComments ?? null,
+      sourceViews: item.sourceViews ?? null,
       publishedAt: item.publishedAt || '',
       collectedOn: item.collectedOn || '',
+      month: item.month || '',
+      months: Array.isArray(item.months) ? item.months : [],
+      contributors: Array.isArray(item.contributors) ? item.contributors : [],
       duration: item.duration ?? null,
       mediaType: item.mediaType || (item.url ? 'video' : 'original'),
+      typeTags: Array.isArray(item.typeTags) ? item.typeTags : [],
+      longDescription: item.longDescription || '',
+      whatItDoes: item.whatItDoes || '',
+      whatItTeaches: item.whatItTeaches || '',
+      whyItsGood: item.whyItsGood || '',
+      spokenAndVisualNotes: item.spokenAndVisualNotes || '',
+      toolsMentioned: Array.isArray(item.toolsMentioned) ? item.toolsMentioned : [],
+      hashtags: Array.isArray(item.hashtags) ? item.hashtags : [],
+      analysisStatus: item.analysisStatus || '',
       sourceDescription: item.sourceDescription || '',
       topicDescription: item.description || '',
       angle: item.angle || '',

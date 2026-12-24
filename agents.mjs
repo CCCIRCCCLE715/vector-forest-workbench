@@ -126,12 +126,14 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'list_topics',
-    description: '查看选题中台已收集的选题库或参考视频库列表。',
+    description: '查看选题中台已收集的选题库或参考视频库列表，支持按6大类型标签或关键词过滤（含AI深度看片拆解、借鉴点与提及工具）。',
     parameters: {
       type: 'object',
       properties: {
         limit: { type: 'number', description: '返回条数上限，默认 20' },
         category: { type: 'string', description: '可选分库过滤：选题 或 参考' },
+        typeTag: { type: 'string', description: '可选类型标签过滤：AIGC教程、设计教程、VibeCoding教程、AI办公教程、AI内容（非教程）、其他灵感' },
+        keyword: { type: 'string', description: '可选关键词过滤（匹配标题、深度拆解、工具名、标签等）' },
       },
     },
   },
@@ -601,7 +603,22 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
       ? context.topicPartition
       : ''
     const filterCategory = explicitCategory || contextCategory
-    const items = result.items.filter(item => !item.deletedAt && (!filterCategory || item.category === filterCategory))
+    const typeTag = typeof args.typeTag === 'string' ? args.typeTag.trim() : ''
+    const kw = typeof args.keyword === 'string' ? args.keyword.trim().toLowerCase() : ''
+    const items = result.items.filter(item => {
+      if (item.deletedAt) return false
+      if (filterCategory && item.category !== filterCategory) return false
+      if (typeTag && !(Array.isArray(item.typeTags) && item.typeTags.includes(typeTag))) return false
+      if (kw) {
+        const hay = [
+          item.title, item.description, item.longDescription, item.whyItsGood,
+          item.whatItDoes, item.whatItTeaches, item.sourceAuthor, item.sourceDescription,
+          ...(item.typeTags || []), ...(item.toolsMentioned || []), ...(item.tags || []), ...(item.hashtags || []),
+        ].filter(Boolean).join(' ').toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
     const limit = Math.min(50, Math.max(1, Number(args.limit) || 20))
     return { result: { total: items.length, ...(filterCategory ? { category: filterCategory } : {}), items: items.slice(0, limit) }, dataChanged: false }
   }

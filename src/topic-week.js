@@ -74,8 +74,37 @@ export function itemActiveWeeks(item) {
   return [...weeks]
 }
 
+export const TOPIC_TYPE_TAGS = [
+  'AIGC教程',
+  '设计教程',
+  'VibeCoding教程',
+  'AI办公教程',
+  'AI内容（非教程）',
+  '其他灵感',
+]
+
+export function normalizeTopicTypeTags(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[,，、;|#\n]+/)
+      : []
+  const allowed = new Set(TOPIC_TYPE_TAGS)
+  const out = []
+  for (const entry of list) {
+    const clean = typeof entry === 'string' ? entry.trim() : ''
+    if (clean && allowed.has(clean) && !out.includes(clean)) out.push(clean)
+  }
+  return out
+}
+
 export function itemActiveMonths(item) {
   const months = new Set([itemMonth(item)])
+  if (Array.isArray(item?.months)) {
+    for (const m of item.months) {
+      if (typeof m === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(m.trim())) months.add(m.trim())
+    }
+  }
   for (const rec of item.recommendations || []) {
     if (!rec || isSystemTopicSourceType(rec.sourceType) || !rec.createdAt) continue
     try { months.add(shanghaiDate(rec.createdAt).slice(0, 7)) } catch {}
@@ -150,10 +179,13 @@ export function normalizeTopicTags(raw) {
 
 export function topicEditDraft(item, user) {
   const own = ownManualRecommendation(item, user)
+  const typeTags = normalizeTopicTypeTags(item.typeTags)
   const original = {
     category: item.category,
     title: item.title || '',
     description: item.description || '',
+    longDescription: item.longDescription || '',
+    typeTagsKey: typeTags.join('|'),
     tagsText: (item.tags || []).join('、'),
     angle: item.angle || '',
     meetingDecision: item.meetingDecision || '',
@@ -164,16 +196,20 @@ export function topicEditDraft(item, user) {
     id: item.id,
     url: item.url || '',
     itemRevision: item.itemRevision || 1,
+    typeTags,
     ...original,
     original,
   }
 }
 
-export function topicEditChanges({ id, url, itemRevision, original, ...values }) {
+export function topicEditChanges({ id, url, itemRevision, original, typeTags, ...values }) {
   const input = { id }
+  const nextTypeTags = normalizeTopicTypeTags(typeTags)
+  values.typeTagsKey = nextTypeTags.join('|')
   for (const key of Object.keys(original)) {
     if (values[key] !== original[key]) {
       if (key === 'tagsText') input.tags = normalizeTopicTags(values.tagsText)
+      else if (key === 'typeTagsKey') input.typeTags = nextTypeTags
       else input[key] = values[key]
     }
   }
@@ -188,6 +224,9 @@ export function matchesTopicMember(item, name, members = []) {
   if (targetId && item.owner?.id) {
     if (item.owner.id === targetId) return true
   } else if (item.owner?.name === targetName) {
+    return true
+  }
+  if (Array.isArray(item?.contributors) && targetName && item.contributors.includes(targetName)) {
     return true
   }
   return Boolean(item.recommendations?.some(rec =>
@@ -349,6 +388,11 @@ export function orderedMemberNames(members = [], items = []) {
   }
   for (const item of items) {
     if (item.owner?.name && item.owner?.id !== 'weekly-hot') names.add(item.owner.name)
+    if (Array.isArray(item.contributors)) {
+      for (const c of item.contributors) {
+        if (typeof c === 'string' && c.trim() && c.trim() !== '每周高赞') names.add(c.trim())
+      }
+    }
     for (const rec of item.recommendations || []) {
       if (rec?.author && !isSystemTopicSourceType(rec.sourceType)) names.add(rec.author)
     }

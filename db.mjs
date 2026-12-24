@@ -106,12 +106,20 @@ function syncTopicsIndexInTx(db, topicsData, nowIso = new Date().toISOString(), 
     INSERT INTO topics_index (
       id, library_kind, platform, source_post_id, title, source_author,
       source_description, topic_description, reasons_text, tags_json,
+      type_tags_json, long_description, what_it_does, what_it_teaches, why_its_good,
+      spoken_and_visual_notes, tools_mentioned_json, hashtags_json,
+      source_comments, source_views, post_id, app_deeplink, permanent_search_url,
+      contributors_json, months_json, analysis_status,
       likes, published_at, collected_on, owner_id, owner_name, month, week_start,
       url, resolved_url, media_type, media_key, thumb_key, media_status,
       linked_project_ids, is_deleted, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?
@@ -129,9 +137,16 @@ function syncTopicsIndexInTx(db, topicsData, nowIso = new Date().toISOString(), 
           .join('\n')
       : ''
     const tags = Array.isArray(item.tags) ? item.tags : []
+    const typeTags = Array.isArray(item.typeTags) ? item.typeTags : []
+    const toolsMentioned = Array.isArray(item.toolsMentioned) ? item.toolsMentioned : []
+    const hashtags = Array.isArray(item.hashtags) ? item.hashtags : []
+    const contributors = Array.isArray(item.contributors) ? item.contributors : []
     const likes = Number.isFinite(item.likes) ? Math.floor(item.likes) : null
+    const sourceComments = Number.isFinite(item.sourceComments) ? Math.floor(item.sourceComments) : null
+    const sourceViews = Number.isFinite(item.sourceViews) ? Math.floor(item.sourceViews) : null
     const collectedOn = item.collectedOn || (typeof item.createdAt === 'string' ? item.createdAt.slice(0, 10) : '')
     const month = item.month || (collectedOn ? collectedOn.slice(0, 7) : '')
+    const monthsList = [...new Set([...(Array.isArray(item.months) ? item.months : []), month].filter(Boolean))]
     const ownerId = item.owner?.id || item.recommendations?.[0]?.accountId || ''
     const ownerName = item.owner?.name || item.recommendations?.[0]?.author || ''
     const mediaType = item.mediaType || (item.url ? 'video' : 'original')
@@ -157,6 +172,22 @@ function syncTopicsIndexInTx(db, topicsData, nowIso = new Date().toISOString(), 
       String(item.description || ''),
       reasons,
       JSON.stringify(tags),
+      JSON.stringify(typeTags),
+      String(item.longDescription || ''),
+      String(item.whatItDoes || ''),
+      String(item.whatItTeaches || ''),
+      String(item.whyItsGood || ''),
+      String(item.spokenAndVisualNotes || ''),
+      JSON.stringify(toolsMentioned),
+      JSON.stringify(hashtags),
+      sourceComments,
+      sourceViews,
+      String(item.postId || ''),
+      String(item.appDeeplink || ''),
+      String(item.permanentSearchUrl || ''),
+      JSON.stringify(contributors),
+      JSON.stringify(monthsList),
+      String(item.analysisStatus || ''),
       likes,
       String(item.publishedAt || ''),
       String(collectedOn || ''),
@@ -261,6 +292,37 @@ function migrateLegacyJsonIfNeeded(db, dataDir) {
   return { migrated: parsedRecords.length }
 }
 
+const TOPICS_INDEX_EXTRA_COLUMNS = [
+  ['type_tags_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ['long_description', "TEXT NOT NULL DEFAULT ''"],
+  ['what_it_does', "TEXT NOT NULL DEFAULT ''"],
+  ['what_it_teaches', "TEXT NOT NULL DEFAULT ''"],
+  ['why_its_good', "TEXT NOT NULL DEFAULT ''"],
+  ['spoken_and_visual_notes', "TEXT NOT NULL DEFAULT ''"],
+  ['tools_mentioned_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ['hashtags_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ['source_comments', 'INTEGER'],
+  ['source_views', 'INTEGER'],
+  ['post_id', "TEXT NOT NULL DEFAULT ''"],
+  ['app_deeplink', "TEXT NOT NULL DEFAULT ''"],
+  ['permanent_search_url', "TEXT NOT NULL DEFAULT ''"],
+  ['contributors_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ['months_json', "TEXT NOT NULL DEFAULT '[]'"],
+  ['analysis_status', "TEXT NOT NULL DEFAULT ''"],
+]
+
+function ensureTopicsIndexColumns(db) {
+  const cols = new Set(db.prepare('PRAGMA table_info(topics_index)').all().map(r => r.name))
+  let added = 0
+  for (const [col, def] of TOPICS_INDEX_EXTRA_COLUMNS) {
+    if (!cols.has(col)) {
+      db.exec(`ALTER TABLE topics_index ADD COLUMN ${col} ${def}`)
+      added++
+    }
+  }
+  return added
+}
+
 function initDatabase(dataDir) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const dbPath = join(dataDir, 'workbench.sqlite')
@@ -290,6 +352,22 @@ function initDatabase(dataDir) {
       topic_description TEXT NOT NULL DEFAULT '',
       reasons_text TEXT NOT NULL DEFAULT '',
       tags_json TEXT NOT NULL DEFAULT '[]',
+      type_tags_json TEXT NOT NULL DEFAULT '[]',
+      long_description TEXT NOT NULL DEFAULT '',
+      what_it_does TEXT NOT NULL DEFAULT '',
+      what_it_teaches TEXT NOT NULL DEFAULT '',
+      why_its_good TEXT NOT NULL DEFAULT '',
+      spoken_and_visual_notes TEXT NOT NULL DEFAULT '',
+      tools_mentioned_json TEXT NOT NULL DEFAULT '[]',
+      hashtags_json TEXT NOT NULL DEFAULT '[]',
+      source_comments INTEGER,
+      source_views INTEGER,
+      post_id TEXT NOT NULL DEFAULT '',
+      app_deeplink TEXT NOT NULL DEFAULT '',
+      permanent_search_url TEXT NOT NULL DEFAULT '',
+      contributors_json TEXT NOT NULL DEFAULT '[]',
+      months_json TEXT NOT NULL DEFAULT '[]',
+      analysis_status TEXT NOT NULL DEFAULT '',
       likes INTEGER,
       published_at TEXT NOT NULL DEFAULT '',
       collected_on TEXT NOT NULL DEFAULT '',
@@ -328,7 +406,24 @@ function initDatabase(dataDir) {
     CREATE INDEX IF NOT EXISTS idx_media_expire ON media_objects(status, expire_after_at);
   `)
 
+  const addedCols = ensureTopicsIndexColumns(db)
   const migration = migrateLegacyJsonIfNeeded(db, dataDir)
+  if (addedCols > 0 && migration.migrated === 0) {
+    const topicsRow = db.prepare("SELECT payload FROM kv_documents WHERE key IN ('topics.json', 'preview-review/topics.json') LIMIT 1").get()
+    if (topicsRow?.payload) {
+      try {
+        const topicsData = JSON.parse(topicsRow.payload)
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          syncTopicsIndexInTx(db, topicsData, new Date().toISOString())
+          db.exec('COMMIT')
+        } catch (err) {
+          try { db.exec('ROLLBACK') } catch {}
+          throw err
+        }
+      } catch {}
+    }
+  }
   return { db, dbPath, dataDir, migratedCount: migration.migrated }
 }
 
@@ -523,6 +618,9 @@ export function queryTopicsIndex({
   month = '',
   member = '',
   platform = '',
+  typeTag = '',
+  analysisStatus = '',
+  minLikes,
   q = '',
   hasCachedVideo,
   limit = 5000,
@@ -550,16 +648,32 @@ export function queryTopicsIndex({
     }
   }
   if (month && month !== 'all') {
-    clauses.push('month = ?')
-    params.push(month)
+    clauses.push('(month = ? OR months_json LIKE ?)')
+    params.push(month, `%"${month}"%`)
   }
   if (platform) {
     clauses.push('platform = ?')
     params.push(platform.toLowerCase())
   }
+  if (typeTag) {
+    clauses.push('type_tags_json LIKE ?')
+    params.push(`%"${typeTag}"%`)
+  }
+  if (analysisStatus && analysisStatus !== 'all') {
+    if (analysisStatus === 'available') {
+      clauses.push("analysis_status != 'unavailable'")
+    } else {
+      clauses.push('analysis_status = ?')
+      params.push(analysisStatus)
+    }
+  }
+  if (Number.isFinite(Number(minLikes)) && Number(minLikes) > 0) {
+    clauses.push('COALESCE(likes, 0) >= ?')
+    params.push(Math.floor(Number(minLikes)))
+  }
   if (member && member !== 'all') {
-    clauses.push('(owner_id = ? OR owner_name = ? OR reasons_text LIKE ?)')
-    params.push(member, member, `%${member}：%`)
+    clauses.push('(owner_id = ? OR owner_name = ? OR reasons_text LIKE ? OR contributors_json LIKE ?)')
+    params.push(member, member, `%${member}：%`, `%"${member}"%`)
   }
   if (typeof hasCachedVideo === 'boolean') {
     clauses.push(hasCachedVideo ? "media_status = 'ready' AND media_key != ''" : "(media_status != 'ready' OR media_key = '')")
@@ -568,8 +682,8 @@ export function queryTopicsIndex({
     const terms = q.trim().split(/\s+/).filter(Boolean).slice(0, 8)
     for (const term of terms) {
       const like = `%${term}%`
-      clauses.push('(title LIKE ? OR source_author LIKE ? OR source_description LIKE ? OR topic_description LIKE ? OR reasons_text LIKE ? OR tags_json LIKE ?)')
-      params.push(like, like, like, like, like, like)
+      clauses.push('(title LIKE ? OR source_author LIKE ? OR source_description LIKE ? OR topic_description LIKE ? OR reasons_text LIKE ? OR tags_json LIKE ? OR type_tags_json LIKE ? OR long_description LIKE ? OR why_its_good LIKE ? OR what_it_does LIKE ? OR what_it_teaches LIKE ? OR tools_mentioned_json LIKE ? OR hashtags_json LIKE ? OR post_id LIKE ?)')
+      params.push(like, like, like, like, like, like, like, like, like, like, like, like, like, like)
     }
   }
 
@@ -580,20 +694,36 @@ export function queryTopicsIndex({
     SELECT
       id, library_kind, platform, source_post_id, title, source_author,
       source_description, topic_description, reasons_text, tags_json,
+      type_tags_json, long_description, what_it_does, what_it_teaches, why_its_good,
+      spoken_and_visual_notes, tools_mentioned_json, hashtags_json,
+      source_comments, source_views, post_id, app_deeplink, permanent_search_url,
+      contributors_json, months_json, analysis_status,
       likes, published_at, collected_on, owner_id, owner_name, month, week_start,
       url, resolved_url, media_type, media_key, thumb_key, media_status,
       linked_project_ids, is_deleted, updated_at
     FROM topics_index
     ${whereSql}
-    ORDER BY collected_on DESC, published_at DESC, rowid ASC
+    ORDER BY collected_on DESC, published_at DESC, COALESCE(likes, 0) DESC, rowid ASC
     LIMIT ? OFFSET ?
   `).all(...params, safeLimit, safeOffset)
 
+  const parseJsonList = raw => {
+    try {
+      const val = JSON.parse(raw || '[]')
+      return Array.isArray(val) ? val : []
+    } catch {
+      return []
+    }
+  }
+
   const items = rows.map(row => {
-    let tags = []
-    let linkedProjectIds = []
-    try { tags = JSON.parse(row.tags_json || '[]') } catch {}
-    try { linkedProjectIds = JSON.parse(row.linked_project_ids || '[]') } catch {}
+    const tags = parseJsonList(row.tags_json)
+    const typeTags = parseJsonList(row.type_tags_json)
+    const toolsMentioned = parseJsonList(row.tools_mentioned_json)
+    const hashtags = parseJsonList(row.hashtags_json)
+    const contributors = parseJsonList(row.contributors_json)
+    const months = parseJsonList(row.months_json)
+    const linkedProjectIds = parseJsonList(row.linked_project_ids)
     const reasons = row.reasons_text ? row.reasons_text.split('\n').filter(Boolean) : []
     return {
       id: row.id,
@@ -602,16 +732,32 @@ export function queryTopicsIndex({
       title: row.title,
       platform: row.platform,
       sourcePostId: row.source_post_id,
+      postId: row.post_id || '',
+      appDeeplink: row.app_deeplink || '',
+      permanentSearchUrl: row.permanent_search_url || '',
       author: row.source_author,
       likes: row.likes,
+      sourceComments: row.source_comments,
+      sourceViews: row.source_views,
       publishedAt: row.published_at,
       collectedOn: row.collected_on,
       month: row.month,
+      months,
+      contributors,
       owner: row.owner_name || row.owner_id ? { id: row.owner_id, name: row.owner_name } : null,
       url: row.resolved_url || row.url,
       mediaType: row.media_type,
       sourceDescription: row.source_description,
       topicDescription: row.topic_description,
+      typeTags,
+      longDescription: row.long_description || '',
+      whatItDoes: row.what_it_does || '',
+      whatItTeaches: row.what_it_teaches || '',
+      whyItsGood: row.why_its_good || '',
+      spokenAndVisualNotes: row.spoken_and_visual_notes || '',
+      toolsMentioned,
+      hashtags,
+      analysisStatus: row.analysis_status || '',
       reasons,
       tags,
       linkedProjectIds,

@@ -53,8 +53,10 @@ export function OriginalTopicLink({ item, children, ...props }) {
   }
   const post = playbackPost(item.resolvedUrl || item.url)
   const red = post?.platform === 'xiaohongshu'
-  const search = red && !post.hasToken && item.title
-  const href = search ? 'https://www.xiaohongshu.com/search_result?keyword=' + encodeURIComponent(item.title) : red ? post.link : item.url
+  const search = red && !post.hasToken && (item.permanentSearchUrl || item.title)
+  const href = search
+    ? (item.permanentSearchUrl || ('https://www.xiaohongshu.com/search_result?keyword=' + encodeURIComponent(item.title)))
+    : red ? post.link : item.url
   async function open(event) {
     event.stopPropagation()
     if (!red || !reader()) return
