@@ -62,20 +62,43 @@ def save_state(path: Path, state: dict) -> None:
 
 def post_workbench(base_url: str, api_key: str, action: str, payload: dict) -> dict:
     endpoint = base_url.rstrip("/") + "/api/workbench"
-    body = json.dumps({"action": action, "input": payload}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "X-VF-Automation-Key": api_key,
-            "User-Agent": "VF-MacMini-Worker/1.0",
-        },
+    body_str = json.dumps({"action": action, "input": payload}, ensure_ascii=False)
+    proc = subprocess.run(
+        [
+            "/usr/bin/curl",
+            "--noproxy",
+            "*",
+            "-sS",
+            "--max-time",
+            "25",
+            "-w",
+            "\n__HTTP_STATUS__:%{http_code}",
+            "-X",
+            "POST",
+            endpoint,
+            "-H",
+            "Content-Type: application/json; charset=utf-8",
+            "-H",
+            f"X-VF-Automation-Key: {api_key}",
+            "-H",
+            "User-Agent: VF-MacMini-Worker/1.0",
+            "--data-binary",
+            "@-",
+        ],
+        input=body_str,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"curl exit {proc.returncode}").strip())
+    out = proc.stdout or ""
+    raw_body, _, code_part = out.rpartition("\n__HTTP_STATUS__:")
+    status_code = int(code_part.strip()) if code_part.strip().isdigit() else 0
+    if status_code >= 400:
+        raise RuntimeError(f"HTTP {status_code}: {raw_body[:240]}")
+    return json.loads(raw_body) if raw_body.strip() else {}
 
 
 def slot_jitter_seconds(slot_key: str, jitter_minutes: int) -> int:
