@@ -9,8 +9,8 @@ export const directory = process.env.WORKBENCH_DATA ? resolve(process.env.WORKBE
 export const getDataDirectory = () => resolveDataDirectory()
 export const storagePrefix = cloud && process.env.VERCEL_ENV === 'preview' ? 'preview-review/' : ''
 
-export function fail(message, status = 400) {
-  throw Object.assign(new Error(message), { status })
+export function fail(message, status = 400, code = '') {
+  throw Object.assign(new Error(message), { status, ...(code ? { code } : {}) })
 }
 
 export async function readJson(path, empty = () => null, forWrite = false) {

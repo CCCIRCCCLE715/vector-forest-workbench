@@ -201,8 +201,10 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal((await req('?opsMonitor=1')).data.unresolvedErrorCount, beforeCrashAlerts + 1)
   await req('ops.acknowledgeErrors', { all: true })
 
-  // 解除 X 挂起（核验 ok，时间戳晚于 resetRequestedAt）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
+  // 解除 X 挂起（仅认可明确 verifiedAt 且晚于 resetRequestedAt，普通 checkedAt 不解锁）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
   await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
+  assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.pendingVerification, true)
+  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
   const claimed1 = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   assert.equal(claimed1.id, enqX.data.task.id)
   await req('ops.workerHeartbeat', { state: 'idle', claimNext: false }, true)
@@ -357,7 +359,7 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
 
   // Round 3 P0 #1/#2/#3 & P1 #9: 取消并清理后拒写、缺 attemptId 拒写、已结单后拒重复写、旧回报零副作用不解锁不续领、旧时间戳 ok 不解锁待核验、分批入库统计不倍增
   const r3Task = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).data.task
-  const r3Claim = (await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 8000).toISOString() }, claimNext: true }, true)).data.claimedTask
+  const r3Claim = (await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 8000).toISOString() }, claimNext: true }, true)).data.claimedTask
   assert.equal(r3Claim.id, r3Task.id)
   // 缺少 attemptId 时拒绝写库与结单
   const noAttWrite = await req('topics.importWeeklyHot', {
@@ -425,8 +427,110 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   }, true)
   assert.equal(staleOkHb.data.worker.xAccount.pendingVerification, true)
   assert.equal(staleOkHb.data.claimedTask, null)
+  // P0 #5: 客户端伪造 pendingVerification=false、错槽 checkedAt、核验失败后的中间时段旧 checkedAt 均严禁解锁
+  const spoofHb = await req('ops.workerHeartbeat', {
+    claimNext: true,
+    xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 2000).toISOString(), pendingVerification: false },
+  }, true)
+  assert.equal(spoofHb.data.worker.xAccount.pendingVerification, true)
+  assert.equal(spoofHb.data.claimedTask, null)
+  const wrongSlotHb = await req('ops.workerHeartbeat', {
+    claimNext: true,
+    xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 3000).toISOString(), slot: 'xhs-backup' },
+  }, true)
+  assert.equal(wrongSlotHb.data.worker.xAccount.pendingVerification, true)
+  assert.equal(wrongSlotHb.data.claimedTask, null)
+  const verifyFailIso = new Date(Date.now() + 4000).toISOString()
+  await req('ops.workerHeartbeat', {
+    claimNext: false,
+    xAccount: { status: 'blocked', blockedAt: blockIso, verifyFailedAt: verifyFailIso, reason: '仍未登录' },
+  }, true)
+  const midStaleOk = await req('ops.workerHeartbeat', {
+    claimNext: true,
+    xAccount: { status: 'ok', checkedAt: new Date(Date.parse(blockIso) + 500).toISOString() },
+  }, true)
+  assert.equal(midStaleOk.data.worker.xAccount.status, 'blocked')
+  assert.equal(midStaleOk.data.claimedTask, null)
+  // P2 #11: 已取消任务写库返回明确 TASK_ATTEMPT_INACTIVE 错误码
+  assert.equal(afterClearWrite.data.code, 'TASK_ATTEMPT_INACTIVE')
   await req('ops.manageQueue', { operation: 'cancel', taskId: queuedWhileBlocked.id })
   await req('ops.acknowledgeErrors', { all: true })
+
+  // P0 #1 & P1 #10: 已定题/立项保护的人工短链选题在长链+短链补号合并时必须 100% 保留原 ID、选题分类、描述、评论与项目关联，且后续手工再贴短链命中别名去重
+  const manualShort = await req('topics.add', {
+    url: 'https://vm.tiktok.com/ZMProtected99/',
+    category: '选题',
+    title: '手工立项定题卡',
+    description: '人工整理的完整拆解描述与实操镜头节奏分析',
+    recommendation: '这段演示可用于解释完整视频剪辑与合成方法',
+  })
+  assert.equal(manualShort.status, 200)
+  const protectedId = manualShort.data.collectedId
+  await req('topics.comment', { id: protectedId, text: '保留这条关键评论' })
+  await req('topics.importWeeklyHot', {
+    runId: 'qa-prot-long-01',
+    items: [{
+      platform: 'tiktok',
+      url: 'https://www.tiktok.com/@creator/video/7399999999999999901',
+      postId: '7399999999999999901',
+      title: '自动抓取长链参考',
+      author: 'creator',
+      likes: 18000,
+    }],
+  }, true)
+  const mergeJoin = await req('topics.importWeeklyHot', {
+    runId: 'qa-prot-join-02',
+    items: [{
+      platform: 'tiktok',
+      url: 'https://vm.tiktok.com/ZMProtected99/',
+      postId: '7399999999999999901',
+      title: '短链补号',
+      author: 'creator',
+      likes: 18000,
+    }],
+  }, true)
+  assert.equal(mergeJoin.data.added, 0)
+  assert.equal(mergeJoin.data.duplicates, 1)
+  const afterMergeTopics = (await req('?topics=1')).data.items
+  const preservedTopic = afterMergeTopics.find(t => t.id === protectedId)
+  assert.ok(preservedTopic, '受保护人工定题卡原始 ID 必须保留')
+  assert.equal(preservedTopic.category, '选题')
+  assert.equal(preservedTopic.title, '手工立项定题卡')
+  assert.equal(preservedTopic.description, '人工整理的完整拆解描述与实操镜头节奏分析')
+  assert.equal(preservedTopic.comments.length, 1)
+  assert.ok(preservedTopic.aliasUrls.includes('https://vm.tiktok.com/ZMProtected99/'))
+  const manualReaddShort = await req('topics.add', {
+    url: 'https://vm.tiktok.com/ZMProtected99/',
+    category: '参考',
+    recommendation: '二次手工补充这段视频的分镜拆解与参考价值说明',
+  })
+  assert.equal(manualReaddShort.status, 200)
+  assert.equal(manualReaddShort.data.duplicate, true)
+  assert.equal(manualReaddShort.data.collectedId, protectedId)
+
+  // P1 #8: 首批幂等重发不虚增 duplicates、同批号异内容写前 409 拦截、以及跨重试按 attemptId 隔离单次与累计统计
+  const idemFirst = await req('topics.importWeeklyHot', {
+    runId: 'qa-batch-idem-01',
+    platformLogs: [{ platform: 'x', status: 'ok', found: 2, aboveThreshold: 2 }],
+    items: [{ platform: 'x', url: 'https://x.com/creator/status/1966666666666666001', title: 'Idem 1', author: 'creator', likes: 2200 }],
+  }, true)
+  assert.equal(idemFirst.data.added, 1)
+  const idemRepeatFirst = await req('topics.importWeeklyHot', {
+    runId: 'qa-batch-idem-01',
+    platformLogs: [{ platform: 'x', status: 'ok', found: 2, aboveThreshold: 2 }],
+    items: [{ platform: 'x', url: 'https://x.com/creator/status/1966666666666666001', title: 'Idem 1', author: 'creator', likes: 2200 }],
+  }, true)
+  assert.equal(idemRepeatFirst.data.added, 0)
+  assert.equal(idemRepeatFirst.data.duplicates, 0)
+  const idemConflict = await req('topics.importWeeklyHot', {
+    runId: 'qa-batch-idem-01',
+    batchId: 'qa-batch-idem-01:b0',
+    platformLogs: [{ platform: 'x', status: 'ok', found: 2, aboveThreshold: 2 }],
+    items: [{ platform: 'x', url: 'https://x.com/creator/status/1966666666666666002', title: 'Changed Content', author: 'creator', likes: 2200 }],
+  }, true)
+  assert.equal(idemConflict.status, 409)
+  assert.equal(idemConflict.data.code, 'BATCH_CONTENT_CONFLICT')
+  assert.equal((await req('?topics=1')).data.items.some(t => t.url.endsWith('1966666666666666002')), false)
 
   await req('topics.importWeeklyHot', {
     runId: 'qa-dup-lowlike-05',
@@ -528,7 +632,7 @@ def audit_guard(event, args):
 
 sys.addaudithook(audit_guard)
 
-def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, dry=False):
+def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, dry=False, upd_resp=None):
     with tempfile.TemporaryDirectory() as tmp:
         api_calls, browser_calls, closed_spaces = [], [], []
         states = dict(prev or {})
@@ -536,7 +640,11 @@ def run_isolated(platforms, responder, limit=50, prev=None, ingest_fail=False, d
             api_calls.append((action, data))
             if ingest_fail and action == "simIngest":
                 raise RuntimeError("simulated ingest failure")
-            return {}
+            if action == "ops.updateWorkerTask":
+                if upd_resp is not None:
+                    return upd_resp
+                return {"ok": True, "task": {"id": data.get("taskId", "qtask-qa-1"), "status": "running", "attemptId": data.get("attemptId", "")}}
+            return {"ok": True}
         def mocked_ego(server, cfg):
             browser_calls.append(cfg)
             return responder(cfg)
@@ -604,6 +712,10 @@ assert budgets == [4, 2, 0, 0] and b_xbm[2]["autoBookmark"] is False and b_xbm[3
 # dry-run 模式强制关闭原站收藏
 _, _, b_dry, _, _, _ = run_isolated(["x"], ok, dry=True)
 assert all(c["autoBookmark"] is False for c in b_dry)
+# P0 #6 & P1 #7: 进度回执为空 200 / ok=False / 错配任务号时，qtask-* 必须 0 次浏览器调用且非 0 退出 (rc=1)
+for bad_upd in [{}, {"ok": False}, {"task": {"id": "other-qtask", "status": "running"}}]:
+    rc_bad, _, b_bad, _, _, _ = run_isolated(["instagram"], ok, upd_resp=bad_upd)
+    assert rc_bad == 1 and len(b_bad) == 0
 print("PY_SANDBOX_OK")
 `
   const { stdout } = await execFileAsync('python3', ['-c', pyCheck], {

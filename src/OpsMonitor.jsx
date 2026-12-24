@@ -158,6 +158,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [cmdNotice, setCmdNotice] = useState('')
   const [qrModal, setQrModal] = useState(null)
   const [qrSnapshot, setQrSnapshot] = useState(null)
+  const [qrImageDecoded, setQrImageDecoded] = useState(false)
   const [qrCaptureError, setQrCaptureError] = useState('')
   const [qrVerifying, setQrVerifying] = useState(false)
   const [qrFeedback, setQrFeedback] = useState('')
@@ -172,9 +173,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const isVisibleRef = useRef(active)
   const fastPollTimers = useRef([])
   const qrSessionSeqRef = useRef(0)
+  const qrAbortRef = useRef(null)
   const qrModalRef = useRef(null)
   const qrSnapshotRef = useRef(null)
   const qrAutoCloseTimerRef = useRef(null)
+  const qrExpiryTimerRef = useRef(null)
   const qrDialogRef = useRef(null)
   const lastFocusElRef = useRef(null)
 
@@ -182,24 +185,51 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   qrModalRef.current = qrModal
   qrSnapshotRef.current = qrSnapshot
 
+  function abortActiveQrRequests() {
+    if (qrAbortRef.current) {
+      try { qrAbortRef.current.abort() } catch {}
+      qrAbortRef.current = null
+    }
+  }
+
+  async function fetchWithDeadline(url, init, deadlineMs, parentSignal) {
+    const remainingMs = deadlineMs - Date.now()
+    if (remainingMs <= 0) throw new Error('DEADLINE_EXCEEDED')
+    const ac = new AbortController()
+    const onParentAbort = () => ac.abort()
+    if (parentSignal) {
+      if (parentSignal.aborted) throw new Error('SESSION_ABORTED')
+      parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const timer = setTimeout(() => ac.abort(), Math.max(80, remainingMs))
+    try {
+      return await fetch(url, { ...init, signal: ac.signal })
+    } finally {
+      clearTimeout(timer)
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort)
+    }
+  }
+
   function clearFastPollTimers() {
     for (const t of fastPollTimers.current) clearTimeout(t)
     fastPollTimers.current = []
   }
 
   function applySnapshot(next) {
-    if (!next || typeof next !== 'object') return
-    const nextRev = typeof next.revision === 'number' ? next.revision : null
-    if (nextRev !== null && nextRev > 0 && nextRev < latestRevisionRef.current) {
-      return
+    if (!next || typeof next !== 'object') return false
+    const rawRev = Number(next.revision)
+    const hasPosRev = Number.isFinite(rawRev) && rawRev > 0
+    if (latestRevisionRef.current > 0 && (!hasPosRev || rawRev < latestRevisionRef.current)) {
+      return false
     }
-    if (nextRev !== null && nextRev > latestRevisionRef.current) {
-      latestRevisionRef.current = nextRev
+    if (hasPosRev && rawRev > latestRevisionRef.current) {
+      latestRevisionRef.current = rawRev
     }
     const normalized = pageResult('opsMonitor', next)
     setSnapshot(normalized)
     onAlertCountChange?.(normalized.unresolvedErrorCount || 0)
     onWarningStateChange?.(normalized.warningCount || 0, normalized.warningSummary || '')
+    return true
   }
 
   async function load({ manual = false } = {}) {
@@ -236,16 +266,57 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     const stop = watchRefresh(() => {
       if (isVisibleRef.current) load()
     }, 15000)
+    const onRouteLeaveMonitor = () => {
+      if (typeof window === 'undefined') return
+      const hashPage = (window.location.hash || '').replace(/^#\/?/, '').split('/')[0]
+      if (hashPage && hashPage !== 'monitor') {
+        isVisibleRef.current = false
+        clearFastPollTimers()
+        if (qrModalRef.current) {
+          void closeAndBurnQrModal({ closeRemoteTab: true, restoreFocus: false })
+        }
+      }
+    }
+    window.addEventListener('hashchange', onRouteLeaveMonitor)
+    window.addEventListener('popstate', onRouteLeaveMonitor)
     return () => {
+      window.removeEventListener('hashchange', onRouteLeaveMonitor)
+      window.removeEventListener('popstate', onRouteLeaveMonitor)
       readVersion.current++
       clearFastPollTimers()
+      abortActiveQrRequests()
       if (qrAutoCloseTimerRef.current) clearTimeout(qrAutoCloseTimerRef.current)
+      if (qrExpiryTimerRef.current) clearTimeout(qrExpiryTimerRef.current)
       if (qrModalRef.current) {
         void burnServerQrWithRetry(qrModalRef.current, true)
       }
       stop()
     }
   }, [])
+
+  // 独立到期硬定时器：无需等轮询返回，二维码满有效期瞬间立即清图并禁用核验 (P0-01)
+  useEffect(() => {
+    if (qrExpiryTimerRef.current) {
+      clearTimeout(qrExpiryTimerRef.current)
+      qrExpiryTimerRef.current = null
+    }
+    if (!qrSnapshot?.available || !qrSnapshot?.expiresAt) return undefined
+    const expMs = Date.parse(qrSnapshot.expiresAt)
+    if (!Number.isFinite(expMs)) return undefined
+    const delayMs = Math.max(0, expMs - Date.now())
+    qrExpiryTimerRef.current = setTimeout(() => {
+      setQrSnapshot(null)
+      qrSnapshotRef.current = null
+      setQrImageDecoded(false)
+      setQrCaptureError('该二维码临时截图已到期自动销毁，请点击「刷新二维码截图」获取新码')
+    }, delayMs)
+    return () => {
+      if (qrExpiryTimerRef.current) {
+        clearTimeout(qrExpiryTimerRef.current)
+        qrExpiryTimerRef.current = null
+      }
+    }
+  }, [qrSnapshot?.commandId, qrSnapshot?.expiresAt, qrSnapshot?.available])
 
   // 离开运维监控页或切走「负载与账号控制」标签时，统一停止快速轮询并立即销毁内存扫码截图
   useEffect(() => {
@@ -371,12 +442,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   function buildDispatchNoticeText(cmdTitle, deduplicated) {
     const wStatus = data.worker?.status || 'never_connected'
     const isBusy = wStatus === 'online_busy' || (data.queue?.runningCount || 0) > 0
-    if (deduplicated) return `指令已在队列等待响应：${cmdTitle}`
+    if (deduplicated) return `指令已在队列等待响应：${cmdTitle}（有效期 10 分钟）`
     if (wStatus === 'offline' || wStatus === 'never_connected') {
-      return `指令已入队（${cmdTitle}）：当前 Mac mini 离线或未接入，恢复在线后将自动处理`
+      return `指令已入队（${cmdTitle}）：当前 Mac mini 离线或未接入，指令保留 10 分钟（超时失效后可重新下发）`
     }
     if (isBusy) {
-      return `指令已入队（${cmdTitle}）：Mac mini 正在执行抓取任务，当前任务间隙或完成后处理`
+      return `指令已入队（${cmdTitle}）：Mac mini 正在执行抓取任务（只读刷新将实时响应，浏览器类操作在任务完成后且 10 分钟有效期内执行）`
     }
     return `已发送给 Mac mini：${cmdTitle}（节点空闲，约 1~3 秒内响应）`
   }
@@ -433,13 +504,16 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         })
-        if (res.ok || res.status === 401) return
+        if (res.ok) return
+        if (res.status === 401) {
+          setError('登录会话已失效，服务端将在 3 分钟到期后自动销毁临时扫码截图')
+          void refreshAuth?.()
+          return
+        }
       } catch {}
       if (attempt === 0) await new Promise(r => setTimeout(r, 600))
     }
-    if (isVisibleRef.current) {
-      setError('清理远端临时扫码截图时网络波动，服务端将在到期后自动销毁')
-    }
+    setError('清理远端临时扫码截图时网络波动，服务端将在到期后自动销毁')
   }
 
   async function requestQrCapture(acc, triggerEl = null) {
@@ -455,14 +529,18 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       clearTimeout(qrAutoCloseTimerRef.current)
       qrAutoCloseTimerRef.current = null
     }
+    abortActiveQrRequests()
+    const sessionAbort = new AbortController()
+    qrAbortRef.current = sessionAbort
 
     const prevModal = qrModalRef.current
     const mySeq = ++qrSessionSeqRef.current
     const qrSessionId = `qrs-${Date.now().toString(36)}-${mySeq}`
 
-    // 每次打开或刷新先立即清空旧图片，杜绝在等待新截图期间展示或误扫旧二维码
+    // 每次打开或刷新先立即清空旧图片与解码标记，杜绝在等待新截图期间展示或误扫旧二维码
     setQrSnapshot(null)
     qrSnapshotRef.current = null
+    setQrImageDecoded(false)
     setQrFeedback('')
     setQrCaptureError('')
     setQrVerifying(false)
@@ -512,14 +590,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   async function closeAndBurnQrModal({ closeRemoteTab = true, restoreFocus = true } = {}) {
     const current = qrModalRef.current
     qrSessionSeqRef.current++
+    abortActiveQrRequests()
     if (qrAutoCloseTimerRef.current) {
       clearTimeout(qrAutoCloseTimerRef.current)
       qrAutoCloseTimerRef.current = null
+    }
+    if (qrExpiryTimerRef.current) {
+      clearTimeout(qrExpiryTimerRef.current)
+      qrExpiryTimerRef.current = null
     }
     setQrModal(null)
     qrModalRef.current = null
     setQrSnapshot(null)
     qrSnapshotRef.current = null
+    setQrImageDecoded(false)
     setQrCaptureError('')
     setQrFeedback('')
     setQrVerifying(false)
@@ -539,12 +623,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     const currentModal = qrModalRef.current
     const currentSnap = qrSnapshotRef.current
     if (!currentModal || !currentModal.commandId || qrVerifying) return
-    if (!currentSnap?.available || currentSnap.commandId !== currentModal.commandId) {
-      setQrFeedback('请等待当前最新二维码画面加载完成后再核验')
+    if (!currentSnap?.available || currentSnap.commandId !== currentModal.commandId || !qrImageDecoded) {
+      setQrFeedback('请等待当前最新二维码画面加载并解码完成后再核验')
+      return
+    }
+    const expMs = Date.parse(currentSnap.expiresAt || '')
+    if (Number.isFinite(expMs) && Date.now() >= expMs) {
+      setQrSnapshot(null)
+      qrSnapshotRef.current = null
+      setQrImageDecoded(false)
+      setQrCaptureError('该二维码临时截图已到期自动销毁，请点击「刷新二维码截图」获取新码')
       return
     }
 
     const mySeq = currentModal.sessionSeq
+    const sessionSignal = qrAbortRef.current?.signal
     setQrVerifying(true)
     setQrFeedback('已通知 Mac mini 实时核验该槽位登录会话…')
     try {
@@ -554,11 +647,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           platform: currentModal.platform,
           slot: currentModal.slot,
           captureCommandId: currentModal.commandId,
+          ...(currentModal.qrSessionId ? { qrSessionId: currentModal.qrSessionId } : {}),
         },
         `verify:${currentModal.platform}:${currentModal.slot}`,
         { silentNotice: true }
       )
-      if (qrSessionSeqRef.current !== mySeq) return
+      if (qrSessionSeqRef.current !== mySeq || sessionSignal?.aborted) return
       const verifyCmdId = sent?.command?.id || ''
       if (!verifyCmdId) {
         setQrFeedback('核验指令发送失败，请检查网络或稍后重试')
@@ -568,13 +662,25 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const deadline = Date.now() + 22_000
       let finished = false
       let hadNetworkError = false
-      while (Date.now() < deadline && qrSessionSeqRef.current === mySeq) {
-        await new Promise(r => setTimeout(r, 1100))
-        if (qrSessionSeqRef.current !== mySeq) return
+      while (Date.now() < deadline && qrSessionSeqRef.current === mySeq && !sessionSignal?.aborted) {
+        const waitSlice = Math.min(1100, Math.max(0, deadline - Date.now()))
+        if (waitSlice <= 0) break
+        await new Promise(r => setTimeout(r, waitSlice))
+        if (qrSessionSeqRef.current !== mySeq || sessionSignal?.aborted || Date.now() >= deadline) break
         try {
-          const res = await fetch('/api/workbench?opsCommand=' + encodeURIComponent(verifyCmdId))
+          const res = await fetchWithDeadline(
+            '/api/workbench?opsCommand=' + encodeURIComponent(verifyCmdId),
+            {},
+            deadline,
+            sessionSignal
+          )
           const json = await res.json().catch(() => null)
-          if (qrSessionSeqRef.current !== mySeq) return
+          if (qrSessionSeqRef.current !== mySeq || sessionSignal?.aborted) return
+          if (res.status === 401) {
+            setQrFeedback('登录会话已过期，请重新登录工作台后再试')
+            await refreshAuth?.()
+            return
+          }
           if (!res.ok || !json?.command) {
             hadNetworkError = true
             continue
@@ -587,10 +693,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           finished = true
           if (vCmd.status === 'succeeded' && vCmd.verified === true) {
             await load()
-            if (qrSessionSeqRef.current !== mySeq) return
+            if (qrSessionSeqRef.current !== mySeq || sessionSignal?.aborted) return
             setQrFeedback('扫码核验通过！登录态已恢复正常，内存截图已自动销毁。')
             qrAutoCloseTimerRef.current = setTimeout(() => {
-              if (qrSessionSeqRef.current === mySeq) {
+              if (qrSessionSeqRef.current === mySeq && isVisibleRef.current) {
                 void closeAndBurnQrModal({ closeRemoteTab: false })
               }
             }, 900)
@@ -598,14 +704,16 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             setQrFeedback(vCmd.error || vCmd.resultSummary || '暂未检测到目标槽位有效登录会话，请确认手机端已点确认登录')
           }
           break
-        } catch {
+        } catch (err) {
+          if (sessionSignal?.aborted) return
+          if (err?.message === 'DEADLINE_EXCEEDED' || Date.now() >= deadline) break
           hadNetworkError = true
         }
       }
 
-      if (!finished && qrSessionSeqRef.current === mySeq) {
+      if (!finished && qrSessionSeqRef.current === mySeq && !sessionSignal?.aborted) {
         setQrFeedback(hadNetworkError
-          ? '核验过程中网络连接异常，请检查网络后重试'
+          ? '核验过程中网络连接异常或超时，请检查网络后重试'
           : '等待 Mac mini 核验响应超时（22 秒），请确认节点在线后重试')
       }
     } finally {
@@ -649,46 +757,67 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [Boolean(qrModal)])
 
-  // 严格串行且不重复下载整图的二维码轮询与到期自动清图循环
+  // 严格串行、带剩余截止中止且不重复下载整图/完整监控数据的二维码轮询循环 (P0-01 / P1-08)
   useEffect(() => {
-    if (!qrModal || !qrModal.commandId) return undefined
+    if (!qrModal || !qrModal.commandId || !active) return undefined
     const { sessionSeq, commandId, qrSessionId, platform, slot } = qrModal
+    const sessionSignal = qrAbortRef.current?.signal
     let cancelled = false
 
     async function runLoop() {
       const waitDeadline = Date.now() + 32_000
-      while (!cancelled && qrSessionSeqRef.current === sessionSeq) {
+      while (!cancelled && qrSessionSeqRef.current === sessionSeq && isVisibleRef.current && !sessionSignal?.aborted) {
         const currentSnap = qrSnapshotRef.current
-        // 1. 已有本次有效图片后：不再重复下载 base64 大图，只做本地到期检查与轻量存活校验
+        // 1. 已有本次有效图片后：仅做极轻量 checkOnly=1 存活校验（不重复拉取 base64 大图，也不每 3 秒拉完整监控快照）
         if (currentSnap && currentSnap.commandId === commandId && currentSnap.available) {
           const expMs = Date.parse(currentSnap.expiresAt || '')
           if (Number.isFinite(expMs) && Date.now() >= expMs) {
             setQrSnapshot(null)
             qrSnapshotRef.current = null
+            setQrImageDecoded(false)
             setQrCaptureError('该二维码临时截图已满 3 分钟自动销毁，请点击「刷新二维码截图」获取新码')
             return
           }
           await new Promise(r => setTimeout(r, 3000))
-          if (cancelled || qrSessionSeqRef.current !== sessionSeq) return
+          if (cancelled || qrSessionSeqRef.current !== sessionSeq || !isVisibleRef.current || sessionSignal?.aborted) return
           try {
-            const monRes = await fetch('/api/workbench?opsMonitor=1')
-            const monJson = await monRes.json().catch(() => null)
-            if (cancelled || qrSessionSeqRef.current !== sessionSeq) return
-            if (monRes.ok && monJson) {
-              applySnapshot(monJson)
-              const stillAlive = (monJson.activeQrSnapshots || []).some(item => item.commandId === commandId)
-              if (!stillAlive) {
-                setQrSnapshot(null)
-                qrSnapshotRef.current = null
-                setQrCaptureError('临时二维码截图已被销毁或失效，如需继续扫码请点击「刷新二维码截图」')
-                return
-              }
+            const checkQ = new URLSearchParams({
+              opsQrSnapshot: '1',
+              checkOnly: '1',
+              platform,
+              slot,
+              commandId,
+              qrSessionId,
+            })
+            const chkRes = await fetchWithDeadline('/api/workbench?' + checkQ.toString(), {}, Date.now() + 5000, sessionSignal)
+            if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted) return
+            if (chkRes.status === 401) {
+              setQrSnapshot(null)
+              qrSnapshotRef.current = null
+              setQrImageDecoded(false)
+              setQrCaptureError('登录会话已失效，请重新登录工作台')
+              await refreshAuth?.()
+              return
+            }
+            const chkJson = await chkRes.json().catch(() => null)
+            if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted) return
+            if (chkRes.ok && chkJson && !chkJson.available) {
+              setQrSnapshot(null)
+              qrSnapshotRef.current = null
+              setQrImageDecoded(false)
+              setQrCaptureError('临时二维码截图已被销毁或失效，如需继续扫码请点击「刷新二维码截图」')
+              return
             }
           } catch {}
           continue
         }
 
-        // 2. 尚未拿到本次图片时：串行查询本次指令状态与精确绑定的截图
+        if (Date.now() >= waitDeadline) {
+          setQrCaptureError('等待 Mac mini 回传二维码截图超时（32 秒），请检查节点是否在线后点击「刷新二维码截图」重试')
+          return
+        }
+
+        // 2. 尚未拿到本次图片时：按剩余截止时间中止保护，查询本次指令状态与精确绑定的截图
         try {
           const q = new URLSearchParams({
             opsQrSnapshot: '1',
@@ -698,15 +827,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             qrSessionId,
           })
           const [snapRes, cmdRes] = await Promise.all([
-            fetch('/api/workbench?' + q.toString()),
-            fetch('/api/workbench?opsCommand=' + encodeURIComponent(commandId)),
+            fetchWithDeadline('/api/workbench?' + q.toString(), {}, waitDeadline, sessionSignal),
+            fetchWithDeadline('/api/workbench?opsCommand=' + encodeURIComponent(commandId), {}, waitDeadline, sessionSignal),
           ])
-          if (cancelled || qrSessionSeqRef.current !== sessionSeq) return
+          if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted) return
+          if (snapRes.status === 401 || cmdRes.status === 401) {
+            setQrCaptureError('登录会话已过期，请重新登录后重试')
+            await refreshAuth?.()
+            return
+          }
           const snapJson = await snapRes.json().catch(() => null)
           const cmdJson = await cmdRes.json().catch(() => null)
-          if (cancelled || qrSessionSeqRef.current !== sessionSeq) return
+          if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted) return
 
           if (snapRes.ok && snapJson?.available && snapJson.commandId === commandId && snapJson.imageDataUrl) {
+            setQrImageDecoded(false)
             setQrSnapshot(snapJson)
             qrSnapshotRef.current = snapJson
             setQrCaptureError('')
@@ -716,10 +851,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           const cmdState = cmdJson?.command
           if (cmdState?.alreadyLoggedIn) {
             await load()
-            if (cancelled || qrSessionSeqRef.current !== sessionSeq) return
+            if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted) return
             setQrFeedback(cmdState.resultSummary || '检测到该槽位已处于有效登录态，已自动恢复正常！')
             qrAutoCloseTimerRef.current = setTimeout(() => {
-              if (qrSessionSeqRef.current === sessionSeq) {
+              if (qrSessionSeqRef.current === sessionSeq && isVisibleRef.current) {
                 void closeAndBurnQrModal({ closeRemoteTab: false })
               }
             }, 900)
@@ -728,22 +863,30 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           if (cmdState && ['failed', 'expired', 'canceled'].includes(cmdState.status)) {
             setQrSnapshot(null)
             qrSnapshotRef.current = null
+            setQrImageDecoded(false)
             setQrCaptureError(cmdState.error || 'Mac mini 截取二维码画面失败，请点击「刷新二维码截图」重试')
             return
           }
-        } catch {}
+        } catch (err) {
+          if (sessionSignal?.aborted) return
+          if (err?.message === 'DEADLINE_EXCEEDED' || Date.now() >= waitDeadline) {
+            setQrCaptureError('等待 Mac mini 回传二维码截图超时（32 秒），请检查节点是否在线后点击「刷新二维码截图」重试')
+            return
+          }
+        }
 
         if (Date.now() >= waitDeadline) {
-          setQrCaptureError('等待 Mac mini 回传二维码截图超时，请检查节点是否在线后点击「刷新二维码截图」重试')
+          setQrCaptureError('等待 Mac mini 回传二维码截图超时（32 秒），请检查节点是否在线后点击「刷新二维码截图」重试')
           return
         }
-        await new Promise(r => setTimeout(r, 1200))
+        const sleepSlice = Math.min(1200, Math.max(50, waitDeadline - Date.now()))
+        await new Promise(r => setTimeout(r, sleepSlice))
       }
     }
 
     void runLoop()
     return () => { cancelled = true }
-  }, [qrModal?.sessionSeq, qrModal?.commandId])
+  }, [qrModal?.sessionSeq, qrModal?.commandId, active])
 
   const platforms = data.platforms?.length ? data.platforms : DEFAULT_PLATFORMS
   const runs = Array.isArray(data.runs) ? data.runs : []
@@ -776,11 +919,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const hbJitter = worker.heartbeatJitterMinutes ?? data.config?.heartbeatJitterMinutes ?? 10
 
   const xhsSlot1 = xhsSlots.find(s => s.slot === 'default') || xhsSlots[0] || {
-    slot: 'default', shortLabel: '1号', status: 'idle', statusText: '待命', lamp: 'idle',
+    slot: 'default', shortLabel: '1号', status: 'idle', statusText: '待检测', lamp: 'idle',
   }
   const xhsSlot2 = xhsSlots.find(s => s.slot === 'xhs-backup') || xhsSlots[1] || {
-    slot: 'xhs-backup', shortLabel: '2号', status: 'idle', statusText: '待命', lamp: 'idle',
+    slot: 'xhs-backup', shortLabel: '2号', status: 'idle', statusText: '待检测', lamp: 'idle',
   }
+
+  const singleIdleText = alertObj => (alertObj?.pendingVerification ? '待核验' : '待检测')
 
   const accountMatrix = [
     {
@@ -790,10 +935,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: '小红书 · 小号 1',
       slotBadge: '默认槽 · ego lite',
       lamp: xhsSlot1.status === 'blocked' ? 'red' : xhsSlot1.status === 'ok' ? 'green' : 'idle',
-      statusText: xhsSlot1.status === 'blocked' ? '需扫码验证' : xhsSlot1.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: xhsSlot1.status === 'blocked' ? '需扫码验证' : xhsSlot1.status === 'ok' ? '已登录正常' : (xhsSlot1.pendingVerification ? '待核验' : '待检测'),
       detail: xhsSlot1.status === 'blocked'
         ? (xhsSlot1.keyword ? `在关键词「${xhsSlot1.keyword}」触发验证，请点下方打开窗口扫码` : '触发登录或安全验证，请打开窗口扫码恢复')
-        : (xhsSlot1.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot1.lastSuccessAt)}` : '独立默认槽浏览器会话'),
+        : xhsSlot1.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验该槽位会话'
+          : (xhsSlot1.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot1.lastSuccessAt)}` : '独立默认槽浏览器会话'),
       isBlocked: xhsSlot1.status === 'blocked',
       onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'default' }),
     },
@@ -804,10 +951,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: '小红书 · 小号 2',
       slotBadge: '备用槽 · ego-lite-backup',
       lamp: xhsSlot2.status === 'blocked' ? 'red' : xhsSlot2.status === 'ok' ? 'green' : 'idle',
-      statusText: xhsSlot2.status === 'blocked' ? '需扫码验证' : xhsSlot2.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: xhsSlot2.status === 'blocked' ? '需扫码验证' : xhsSlot2.status === 'ok' ? '已登录正常' : (xhsSlot2.pendingVerification ? '待核验' : '待检测'),
       detail: xhsSlot2.status === 'blocked'
         ? (xhsSlot2.keyword ? `在关键词「${xhsSlot2.keyword}」触发验证，请点下方打开备用槽扫码` : '触发登录或安全验证，请打开备用槽扫码恢复')
-        : (xhsSlot2.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot2.lastSuccessAt)}` : '独立备用槽浏览器会话（防串号隔离）'),
+        : xhsSlot2.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验备用槽会话'
+          : (xhsSlot2.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot2.lastSuccessAt)}` : '独立备用槽浏览器会话（防串号隔离）'),
       isBlocked: xhsSlot2.status === 'blocked',
       onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'xhs-backup' }),
     },
@@ -818,10 +967,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: '抖音（飞翔的海燕）',
       slotBadge: formatSlotBadge(douyinAlert?.slot || 'default'),
       lamp: douyinAlert?.lamp || 'idle',
-      statusText: douyinAlert?.status === 'blocked' ? '未登录 / 需验证' : douyinAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: douyinAlert?.status === 'blocked' ? '未登录 / 需验证' : douyinAlert?.status === 'ok' ? '已登录正常' : singleIdleText(douyinAlert),
       detail: douyinAlert?.status === 'blocked'
         ? (douyinAlert.reason || '未检测到有效抖音会话或触发验证码')
-        : (douyinAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
+        : douyinAlert?.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
+          : (douyinAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
       isBlocked: douyinAlert?.status === 'blocked',
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'douyin', slot: douyinAlert?.slot || 'default' }),
     },
@@ -832,10 +983,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: 'B站（哔哩哔哩）',
       slotBadge: formatSlotBadge(bilibiliAlert?.slot || 'default'),
       lamp: bilibiliAlert?.lamp || 'idle',
-      statusText: bilibiliAlert?.status === 'blocked' ? '未登录 / 需验证' : bilibiliAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: bilibiliAlert?.status === 'blocked' ? '未登录 / 需验证' : bilibiliAlert?.status === 'ok' ? '已登录正常' : singleIdleText(bilibiliAlert),
       detail: bilibiliAlert?.status === 'blocked'
         ? (bilibiliAlert.reason || '未检测到有效 B站会话，请扫码恢复')
-        : (bilibiliAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
+        : bilibiliAlert?.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
+          : (bilibiliAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
       isBlocked: bilibiliAlert?.status === 'blocked',
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'bilibili', slot: bilibiliAlert?.slot || 'default' }),
     },
@@ -846,10 +999,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: 'X (Twitter)',
       slotBadge: formatSlotBadge(xAlert?.slot || 'default'),
       lamp: xAlert?.lamp || 'idle',
-      statusText: xAlert?.status === 'blocked' ? '未登录 / 需验证' : xAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: xAlert?.status === 'blocked' ? '未登录 / 需验证' : xAlert?.status === 'ok' ? '已登录正常' : singleIdleText(xAlert),
       detail: xAlert?.status === 'blocked'
         ? (xAlert.reason || '未检测到有效 X 会话，请打开窗口登录')
-        : (xAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(xAlert.lastCheckedAt)}` : '海外周高赞搜索与自动书签账号'),
+        : xAlert?.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
+          : (xAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(xAlert.lastCheckedAt)}` : '海外周高赞搜索与自动书签账号'),
       isBlocked: xAlert?.status === 'blocked',
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'x', slot: xAlert?.slot || 'default' }),
     },
@@ -860,10 +1015,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: 'TikTok',
       slotBadge: formatSlotBadge(tiktokAlert?.slot || 'default'),
       lamp: tiktokAlert?.lamp || 'idle',
-      statusText: tiktokAlert?.status === 'blocked' ? '未登录 / 需验证' : tiktokAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: tiktokAlert?.status === 'blocked' ? '未登录 / 需验证' : tiktokAlert?.status === 'ok' ? '已登录正常' : singleIdleText(tiktokAlert),
       detail: tiktokAlert?.status === 'blocked'
         ? (tiktokAlert.reason || '触发滑块或登录失效，请打开窗口处理')
-        : (tiktokAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(tiktokAlert.lastCheckedAt)}` : '海外 For You 慢速刷流与收藏账号'),
+        : tiktokAlert?.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
+          : (tiktokAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(tiktokAlert.lastCheckedAt)}` : '海外 For You 慢速刷流与收藏账号'),
       isBlocked: tiktokAlert?.status === 'blocked',
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'tiktok', slot: tiktokAlert?.slot || 'default' }),
     },
@@ -874,10 +1031,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title: 'Instagram',
       slotBadge: formatSlotBadge(instagramAlert?.slot || 'default'),
       lamp: instagramAlert?.lamp || 'idle',
-      statusText: instagramAlert?.status === 'blocked' ? '未登录 / 需验证' : instagramAlert?.status === 'ok' ? '已登录正常' : '待检测',
+      statusText: instagramAlert?.status === 'blocked' ? '未登录 / 需验证' : instagramAlert?.status === 'ok' ? '已登录正常' : singleIdleText(instagramAlert),
       detail: instagramAlert?.status === 'blocked'
         ? (instagramAlert.reason || '未检测到有效 Instagram 会话，请打开窗口登录')
-        : (instagramAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(instagramAlert.lastCheckedAt)}` : '海外 Reels 慢速刷流与收藏账号'),
+        : instagramAlert?.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
+          : (instagramAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(instagramAlert.lastCheckedAt)}` : '海外 Reels 慢速刷流与收藏账号'),
       isBlocked: instagramAlert?.status === 'blocked',
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'instagram', slot: instagramAlert?.slot || 'default' }),
     },
@@ -916,7 +1075,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         {metrics && (
           <span className="ops-quick-load-chip numeric">
             CPU {metrics.cpuPercent !== null ? `${Math.round(metrics.cpuPercent)}%` : '--'} · 内存 {metrics.memPercent !== null ? `${Math.round(metrics.memPercent)}%` : '--'}
-            {metrics.nasMounted === false ? ' · 素材盘未挂载' : ''}
+            {metrics.nasStatus === 'timeout'
+              ? ' · 素材盘访问超时'
+              : metrics.nasStatus === 'access_error'
+                ? ' · 素材盘读取受限'
+                : metrics.nasMounted === false
+                  ? ' · 素材盘未挂载'
+                  : ''}
           </span>
         )}
         <button type="button" className="ops-monitor-refresh-btn" disabled={refreshing}
@@ -1037,21 +1202,23 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               </small>
             </div>
 
-            <div className={'ops-metric-card' + (metrics?.nasMounted === false ? ' is-warn' : '')}>
+            <div className={'ops-metric-card' + ((metrics?.nasMounted === false || metrics?.nasStatus === 'timeout' || metrics?.nasStatus === 'access_error') ? ' is-warn' : '')}>
               <div className="ops-metric-top">
                 <span><Monitor size={14}/> 外接素材盘 ({metrics?.nasName || 'SANDISK ELE'})</span>
-                <strong className={'ops-nas-badge ' + (metrics?.nasMounted === true ? 'is-ok' : metrics?.nasMounted === false ? 'is-warn' : 'is-idle')}>
+                <strong className={'ops-nas-badge ' + (metrics?.nasMounted === true ? 'is-ok' : (metrics?.nasMounted === false || metrics?.nasStatus === 'timeout' || metrics?.nasStatus === 'access_error') ? 'is-warn' : 'is-idle')}>
                   {metrics?.nasStatus === 'timeout'
                     ? '访问超时'
-                    : metrics?.nasMounted === true
-                      ? '已挂载'
-                      : metrics?.nasMounted === false
-                        ? '未挂载'
-                        : '待采集'}
+                    : metrics?.nasStatus === 'access_error'
+                      ? '读取受限'
+                      : metrics?.nasMounted === true
+                        ? '已挂载'
+                        : metrics?.nasMounted === false
+                          ? '未挂载'
+                          : '待采集'}
                 </strong>
               </div>
               <div className="ops-metric-bar-track">
-                <div className={'ops-metric-bar-fill ' + (metrics?.nasMounted === true ? 'is-green' : metrics?.nasMounted === false ? 'is-yellow' : 'is-idle')}
+                <div className={'ops-metric-bar-fill ' + (metrics?.nasMounted === true ? 'is-green' : (metrics?.nasMounted === false || metrics?.nasStatus === 'timeout' || metrics?.nasStatus === 'access_error') ? 'is-yellow' : 'is-idle')}
                   style={{
                     width: metrics?.nasMounted === true && metrics?.nasTotalGb && typeof metrics?.nasFreeGb === 'number'
                       ? `${Math.max(4, Math.min(100, Math.round(((metrics.nasTotalGb - metrics.nasFreeGb) / metrics.nasTotalGb) * 100)))}%`
@@ -1061,11 +1228,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               <small className="numeric">
                 {metrics?.nasStatus === 'timeout'
                   ? '外接盘响应超时，已隔离保护主循环，请检查硬盘连接'
-                  : metrics?.nasMounted === true
-                    ? `可用 ${metrics.nasFreeGb ?? '--'} GB / 总计 ${metrics.nasTotalGb ?? '--'} GB`
-                    : metrics?.nasMounted === false
-                      ? '未检测到共享存储盘挂载，请检查外接硬盘连接'
-                      : '随心跳检测 /Volumes/SANDISK ELE 挂载状态'}
+                  : metrics?.nasStatus === 'access_error'
+                    ? '外接盘权限或容量读取受限，请检查磁盘挂载权限'
+                    : metrics?.nasMounted === true
+                      ? `可用 ${metrics.nasFreeGb ?? '--'} GB / 总计 ${metrics.nasTotalGb ?? '--'} GB`
+                      : metrics?.nasMounted === false
+                        ? '未检测到共享存储盘挂载，请检查外接硬盘连接'
+                        : '随心跳检测 /Volumes/SANDISK ELE 挂载状态'}
               </small>
             </div>
           </div>
@@ -1417,7 +1586,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               <div className="ops-xhs-accounts-head">
                 <span>国内外六平台账号心跳池</span>
                 <strong className={'ops-xhs-summary-tag is-' + (xhsAlert?.lamp || 'idle')}>
-                  小红书 {xhsAlert?.summary || '1号待命 / 2号待命'}
+                  小红书 {xhsAlert?.summary || '1号待检测 / 2号待检测'}
                 </strong>
               </div>
               <div className="ops-xhs-slots-grid">
@@ -1710,7 +1879,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             <div className="ops-run-metrics numeric">
               <span>抓取发现 <b>{stats.found ?? 0}</b></span>
               <span>高赞达标 <b>{stats.aboveThreshold ?? 0}</b></span>
-              <span>新增入库 <b>{stats.added ?? 0}</b></span>
+              <span>{stats.cumulativeAdded > (stats.added ?? 0)
+                ? <>本次新增 <b>{stats.added ?? 0}</b>（累计入库 <b>{stats.cumulativeAdded}</b>）</>
+                : <>新增入库 <b>{stats.added ?? 0}</b></>}
+              </span>
               <span>跨源去重 <b>{stats.duplicates ?? 0}</b></span>
               {(stats.skipped > 0) && <span>本人/低赞过滤 <b>{stats.skipped}</b></span>}
               <span>筛选校验重试 <b>{stats.maxFilterVerifyAttempts ?? 0}/10</b></span>
@@ -1746,7 +1918,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     </Card>
     </>}
 
-    {qrModal && (
+    {active && qrModal && (
       <div className="ops-qr-backdrop" role="dialog" aria-modal="true" aria-label={`远程隔空扫码 · ${qrModal.title}`}
         onClick={e => { if (e.target === e.currentTarget) void closeAndBurnQrModal() }}>
         <div className="ops-qr-dialog" ref={qrDialogRef}>
@@ -1769,7 +1941,26 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           <div className="ops-qr-body">
             {qrSnapshot?.available && qrSnapshot.commandId === qrModal.commandId && qrSnapshot.imageDataUrl ? (
               <div className="ops-qr-preview-wrap">
-                <img src={qrSnapshot.imageDataUrl} alt={`${qrModal.title} 远程登录截图`} className="ops-qr-image"/>
+                <img
+                  src={qrSnapshot.imageDataUrl}
+                  alt={`${qrModal.title} 远程登录截图`}
+                  className="ops-qr-image"
+                  onLoad={e => {
+                    const valid = e.currentTarget.naturalWidth > 0 && e.currentTarget.naturalHeight > 0
+                    setQrImageDecoded(valid)
+                    if (!valid) {
+                      setQrSnapshot(null)
+                      qrSnapshotRef.current = null
+                      setQrCaptureError('远程二维码截图尺寸异常，请点击「刷新二维码截图」重试')
+                    }
+                  }}
+                  onError={() => {
+                    setQrImageDecoded(false)
+                    setQrSnapshot(null)
+                    qrSnapshotRef.current = null
+                    setQrCaptureError('远程二维码图片解码失败，请点击「刷新二维码截图」重试')
+                  }}
+                />
                 <small className="ops-qr-time numeric">
                   实时画面截取于：{formatMonitorTime(qrSnapshot.capturedAt)} · 手机扫码确认登录后点击下方「我已扫码，立即核验」
                 </small>
@@ -1810,9 +2001,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 <Trash2 size={13}/>关闭并销毁截图
               </Button>
               <Button type="button" size="sm"
-                disabled={qrVerifying || !qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId}
-                title={(!qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId)
-                  ? '请等待本次实时二维码画面加载完成后再执行核验'
+                disabled={qrVerifying || !qrImageDecoded || !qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId}
+                title={(!qrImageDecoded || !qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId)
+                  ? '请等待本次实时二维码画面加载并解码完成后再执行核验'
                   : '实时校验 Mac mini 目标槽位会话是否已登录成功'}
                 onClick={() => void verifyScannedQrLogin()}>
                 <Check size={13}/>

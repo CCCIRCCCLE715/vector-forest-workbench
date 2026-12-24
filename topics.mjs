@@ -1,5 +1,5 @@
 import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,7 +21,7 @@ import {
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
-import { assertTaskAttemptActive, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
+import { assertTaskAttemptActive, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -463,6 +463,33 @@ export async function importWeeklyHot(input = {}) {
   const rows = Array.isArray(input.items) ? input.items : []
   if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
 
+  const cleanAttemptId = cleanText(input?.attemptId, 120)
+  const rawBatchTag = cleanText(input?.batchId, 100) || (input?.accumulateBatch ? 'acc' : 'b0')
+  const effectiveBatchId = cleanAttemptId
+    ? (rawBatchTag.startsWith(`${cleanAttemptId}:`) ? rawBatchTag : `${cleanAttemptId}:${rawBatchTag}`)
+    : (rawBatchTag.startsWith(`${runId}:`) ? rawBatchTag : `${runId}:${rawBatchTag}`)
+  const batchDigest = createHash('sha256')
+    .update(JSON.stringify({
+      items: rows.map(r => [r?.url || '', r?.sourcePostId || '', r?.postId || r?.post_id || '', r?.likes ?? null]),
+      logs: Array.isArray(input?.platformLogs) ? input.platformLogs : (Array.isArray(input?.platformResults) ? input.platformResults : []),
+    }))
+    .digest('hex')
+    .slice(0, 24)
+
+  // 写库前先校验批次幂等与同批号异内容冲突，防止重复批次误增重复数或同编号换内容先写卡后丢统计
+  const preBatchCheck = await inspectBatchBeforeWrite(runId, cleanAttemptId, effectiveBatchId, batchDigest)
+  if (preBatchCheck.duplicate) {
+    return {
+      ok: true,
+      runId,
+      duplicateBatch: true,
+      added: 0,
+      duplicates: 0,
+      skipped: 0,
+      hasError: Boolean(preBatchCheck.prevRun?.hasError),
+    }
+  }
+
   const hotConfig = await readWeeklyHotConfig()
   const enforceMinLikes = Boolean(hotConfig?.thresholds?.enforceMinLikes)
   const minLikesByPlatform = hotConfig?.thresholds?.minLikes || {}
@@ -476,6 +503,16 @@ export async function importWeeklyHot(input = {}) {
   const acceptedRowsForAutoStats = []
 
   const counts = await runWrite(async () => {
+    const linkedProjectTopicIds = await projectSourceIds()
+    const isProtectedOrManualCard = item => Boolean(
+      isTopicProjectProtected(item) ||
+      linkedProjectTopicIds.has(item?.id) ||
+      item?.category === '选题' ||
+      (item?.topicSource !== 'weekly_hot' && item?.owner?.id && item.owner.id !== 'weekly-hot') ||
+      (Array.isArray(item?.comments) && item.comments.length > 0) ||
+      (Array.isArray(item?.favorites) && item.favorites.length > 0) ||
+      item?.mediaKey
+    )
     const { data, etag } = await readJson(path, empty, true)
     const knownByKey = new Map()
     const knownByUrl = new Map()
@@ -608,32 +645,83 @@ export async function importWeeklyHot(input = {}) {
       const byUrl = knownByUrl.get(url) || null
       let existing = byKey || byUrl
       if (byKey && byUrl && byKey !== byUrl && !byKey.deletedAt && !byUrl.deletedAt) {
-        const mergedAliases = [...new Set([
-          ...(byKey.aliasUrls || []),
-          ...(byUrl.aliasUrls || []),
-          byUrl.url,
-          byUrl.resolvedUrl,
-          url,
-        ].filter(u => u && u !== byKey.url))].slice(0, 12)
-        if (mergedAliases.length > 0) byKey.aliasUrls = mergedAliases
-        if (byUrl.sourceBookmarked && !byKey.sourceBookmarked) byKey.sourceBookmarked = true
-        if (byUrl.sourceBookmarkType && !byKey.sourceBookmarkType) byKey.sourceBookmarkType = byUrl.sourceBookmarkType
-        const mergedKws = [...new Set([
-          ...(byKey.weeklyHotKeywords || []),
-          byKey.weeklyHotKeyword,
-          ...(byUrl.weeklyHotKeywords || []),
-          byUrl.weeklyHotKeyword,
-        ].filter(Boolean))].slice(0, 12)
-        if (mergedKws.length > 0) byKey.weeklyHotKeywords = mergedKws
-        const idxInData = data.items.indexOf(byUrl)
-        if (idxInData >= 0) data.items.splice(idxInData, 1)
-        const idxInAdded = addedItems.indexOf(byUrl)
-        if (idxInAdded >= 0) addedItems.splice(idxInAdded, 1)
-        for (const [uKey, target] of knownByUrl.entries()) {
-          if (target === byUrl) knownByUrl.set(uKey, byKey)
+        const keyProtected = isProtectedOrManualCard(byKey)
+        const urlProtected = isProtectedOrManualCard(byUrl)
+        if (keyProtected && urlProtected) {
+          // 两张卡均含立项关联或人工内容时绝不自动删除任一卡片，保留两条并各自补齐基础别名
+          existing = byUrl
+          if (key && !byUrl.sourcePostId) byUrl.sourcePostId = key
+          mutatedExisting = true
+        } else {
+          // 严格保留已立项/人工选题卡片及其原始 ID，仅将未受保护的自动参考卡无损并入受保护卡
+          const winner = urlProtected && !keyProtected ? byUrl : byKey
+          const donor = winner === byUrl ? byKey : byUrl
+          const prevWinnerUrl = winner.url
+          if (!winner.sourcePostId && (donor.sourcePostId || key)) winner.sourcePostId = donor.sourcePostId || key
+          if (!winner.postId && donor.postId) winner.postId = donor.postId
+          if (!winner.sourcePlatform && donor.sourcePlatform) winner.sourcePlatform = donor.sourcePlatform
+          if (!winner.appDeeplink && donor.appDeeplink) winner.appDeeplink = donor.appDeeplink
+          if (!winner.permanentSearchUrl && donor.permanentSearchUrl) winner.permanentSearchUrl = donor.permanentSearchUrl
+          if (
+            platform === 'tiktok' &&
+            winner.url &&
+            donor.url &&
+            (!/\/@[\w.-]+\/video\//.test(winner.url)) &&
+            /\/@[\w.-]+\/video\//.test(donor.url)
+          ) {
+            winner.url = donor.url
+          }
+          const mergedAliases = [...new Set([
+            ...(winner.aliasUrls || []),
+            ...(donor.aliasUrls || []),
+            prevWinnerUrl,
+            donor.url,
+            donor.resolvedUrl,
+            url,
+          ].filter(u => u && u !== winner.url))].slice(0, 12)
+          if (mergedAliases.length > 0) winner.aliasUrls = mergedAliases
+          if (donor.sourceBookmarked && !winner.sourceBookmarked) winner.sourceBookmarked = true
+          if (donor.sourceBookmarkType && !winner.sourceBookmarkType) winner.sourceBookmarkType = donor.sourceBookmarkType
+          if ((winner.likes === null || winner.likes === undefined) && donor.likes != null) winner.likes = donor.likes
+          if (!winner.publishedAt && donor.publishedAt) winner.publishedAt = donor.publishedAt
+          if (!winner.sourceAuthor && donor.sourceAuthor) winner.sourceAuthor = donor.sourceAuthor
+          if (Array.isArray(donor.recommendations) && donor.recommendations.length > 0) {
+            const winRecs = Array.isArray(winner.recommendations) ? [...winner.recommendations] : []
+            for (const dRec of donor.recommendations) {
+              if (!dRec) continue
+              if (!winRecs.some(r => r && (r.id === dRec.id || (r.sourceType === dRec.sourceType && r.text === dRec.text)))) {
+                winRecs.push(dRec)
+              }
+            }
+            winner.recommendations = winRecs
+          }
+          if (Array.isArray(donor.comments) && donor.comments.length > 0) {
+            const winComments = Array.isArray(winner.comments) ? [...winner.comments] : []
+            for (const dc of donor.comments) {
+              if (dc && !winComments.some(c => c && c.id === dc.id)) winComments.push(dc)
+            }
+            winner.comments = winComments
+          }
+          const mergedKws = [...new Set([
+            ...(winner.weeklyHotKeywords || []),
+            winner.weeklyHotKeyword,
+            ...(donor.weeklyHotKeywords || []),
+            donor.weeklyHotKeyword,
+          ].filter(Boolean))].slice(0, 12)
+          if (mergedKws.length > 0) winner.weeklyHotKeywords = mergedKws
+          const idxInData = data.items.indexOf(donor)
+          if (idxInData >= 0) data.items.splice(idxInData, 1)
+          const idxInAdded = addedItems.indexOf(donor)
+          if (idxInAdded >= 0) addedItems.splice(idxInAdded, 1)
+          if (key) knownByKey.set(key, winner)
+          for (const [uKey, target] of knownByUrl.entries()) {
+            if (target === donor) knownByUrl.set(uKey, winner)
+          }
+          if (winner.url) knownByUrl.set(winner.url, winner)
+          for (const au of (winner.aliasUrls || [])) knownByUrl.set(au, winner)
+          mutatedExisting = true
+          existing = winner
         }
-        mutatedExisting = true
-        existing = byKey
       }
       if (existing) {
         duplicates++
@@ -918,7 +1006,13 @@ export async function importWeeklyHot(input = {}) {
       : input?.triggerSource === 'schedule'
         ? 'schedule'
         : (runId.startsWith('sched-') ? 'schedule' : (input?.source === 'macmini_worker' ? 'manual' : 'schedule'))
-    let platformResults = Array.isArray(input?.platformResults) ? input.platformResults : null
+    let platformResults = Array.isArray(input?.platformResults) && input.platformResults.length > 0
+      ? input.platformResults
+      : null
+    const hasCallerPlatformLogs = Boolean(
+      platformResults ||
+      (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0)
+    )
     if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
       platformResults = input.platformLogs.map(logRow => ({
         platform: logRow?.platform,
@@ -930,12 +1024,7 @@ export async function importWeeklyHot(input = {}) {
         ...(logRow?.error ? { error: logRow.error } : {}),
       }))
     }
-    const isFollowUpAccumulateWithoutLogs = Boolean(
-      input?.accumulateBatch &&
-      !Array.isArray(input?.platformResults) &&
-      (!Array.isArray(input?.platformLogs) || input.platformLogs.length === 0)
-    )
-    if (!platformResults && !isFollowUpAccumulateWithoutLogs && rows.length > 0) {
+    if (!platformResults && rows.length > 0) {
       const grouped = new Map()
       for (const stRow of acceptedRowsForAutoStats) {
         const p = stRow.platform || 'unknown'
@@ -951,6 +1040,10 @@ export async function importWeeklyHot(input = {}) {
     return {
       ...input,
       runId,
+      attemptId: cleanAttemptId,
+      batchId: effectiveBatchId,
+      batchDigest,
+      hasCallerPlatformLogs,
       triggerSource: derivedTrigger,
       ...(platformResults ? { platformResults } : {}),
     }
@@ -1348,7 +1441,11 @@ export function addTopic(input, actor) {
     const weekEnd = topicWeekEnd(weekStart)
     if (isOwnAuthor(shareAuthor) || excludedPost(data, url.href, sourceAuthor)) fail(ownMessage)
     const key = canonicalPostKey({ url: url.href })
-    const matchesTarget = item => item.url === url.href || item.resolvedUrl === url.href || (key && canonicalPostKey(item) === key)
+    const matchesTarget = item =>
+      item.url === url.href ||
+      item.resolvedUrl === url.href ||
+      (Array.isArray(item.aliasUrls) && item.aliasUrls.includes(url.href)) ||
+      (key && canonicalPostKey(item) === key)
     const existing = data.items.find(item => !item.deletedAt && matchesTarget(item))
       || data.items.find(item => Boolean(item.deletedAt) && matchesTarget(item))
     const wasDeleted = Boolean(existing?.deletedAt)
@@ -1363,6 +1460,9 @@ export function addTopic(input, actor) {
     let targetId = existing?.id
     if (existing) {
       if (wasDeleted) delete existing.deletedAt
+      if (url.href && url.href !== existing.url) {
+        existing.aliasUrls = [...new Set([...(existing.aliasUrls || []), url.href].filter(u => u && u !== existing.url))].slice(0, 12)
+      }
       if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && url.searchParams.has('xsec_token')) {
         existing.resolvedUrl = redNoteUrl(key.split(':')[1], url.searchParams.get('xsec_token'), url.searchParams.get('xsec_source') || '')
       }

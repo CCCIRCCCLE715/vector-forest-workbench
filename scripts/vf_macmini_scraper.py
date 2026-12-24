@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import random
@@ -31,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -167,6 +169,39 @@ def ensure_egolite_slot_running(slot: str) -> str:
     return server_name
 
 
+def _locked_update_json_file(target_path: Path, updater) -> dict[str, Any]:
+    """与守护进程共用同一 .lock 独占文件锁与唯一临时文件原子替换（锁内重新读最新值，杜绝跨进程互相覆盖其他槽位状态 P1-15）。"""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = target_path.with_suffix(target_path.suffix + ".lock")
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current: dict[str, Any] = {}
+        if target_path.is_file():
+            try:
+                parsed = json.loads(target_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    current = parsed
+            except Exception:
+                current = {}
+        updated = updater(current)
+        if not isinstance(updated, dict):
+            return current
+        unique_tmp = target_path.parent / f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            unique_tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(unique_tmp), str(target_path))
+        finally:
+            unique_tmp.unlink(missing_ok=True)
+        return updated
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+
 def load_xhs_slot_state() -> dict[str, Any]:
     if XHS_SLOT_STATE_FILE.is_file():
         try:
@@ -176,10 +211,63 @@ def load_xhs_slot_state() -> dict[str, Any]:
     return {"nextIndex": 0, "slots": {}}
 
 
+def claim_next_xhs_slot() -> tuple[str, dict[str, Any]]:
+    """在文件锁内重新读取最新双小号状态并轮换选槽，绝不用进程启动时的旧快照覆盖守护进程刚写入的 pending_verify/blocked。"""
+    picked = {"slot": ""}
+
+    def _pick(cur: dict[str, Any]) -> dict[str, Any]:
+        slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+        avail = [sl for sl in XHS_ACCOUNT_SLOTS if (slots.get(sl) or {}).get("status") not in ("blocked", "pending_verify")]
+        if not avail:
+            cur["slots"] = slots
+            return cur
+        idx = int(cur.get("nextIndex", 0)) % len(avail)
+        picked["slot"] = avail[idx]
+        cur["nextIndex"] = int(cur.get("nextIndex", 0)) + 1
+        cur["slots"] = slots
+        return cur
+
+    latest = _locked_update_json_file(XHS_SLOT_STATE_FILE, _pick)
+    return picked["slot"], latest
+
+
+def update_single_xhs_slot_state(slot_key: str, slot_info: dict[str, Any]) -> dict[str, Any]:
+    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新。"""
+    def _merge_slot(cur: dict[str, Any]) -> dict[str, Any]:
+        slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+        prev = slots.get(slot_key) if isinstance(slots.get(slot_key), dict) else {}
+        merged = dict(slot_info)
+        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+            merged["blockedAt"] = prev["blockedAt"]
+        # 若守护进程在抓取途中刚将该槽置为 pending_verify，且本次是旧轮次的 ok，不覆盖 pending_verify
+        if merged.get("status") == "ok" and prev.get("status") == "pending_verify":
+            return cur
+        slots[slot_key] = merged
+        cur["slots"] = slots
+        return cur
+
+    return _locked_update_json_file(XHS_SLOT_STATE_FILE, _merge_slot)
+
+
 def save_xhs_slot_state(state: dict[str, Any]) -> None:
-    tmp = XHS_SLOT_STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(XHS_SLOT_STATE_FILE)
+    """兼容旧调用：锁内只合并传入的单个变更或 nextIndex，不盲目抹除其他槽的 pending_verify。"""
+    incoming_slots = state.get("slots") if isinstance(state.get("slots"), dict) else {}
+
+    def _safe_merge(cur: dict[str, Any]) -> dict[str, Any]:
+        if "nextIndex" in state:
+            cur["nextIndex"] = max(int(cur.get("nextIndex", 0)), int(state.get("nextIndex", 0)))
+        slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+        for k, v in incoming_slots.items():
+            if not isinstance(v, dict):
+                continue
+            prev = slots.get(k) if isinstance(slots.get(k), dict) else {}
+            if prev.get("status") == "pending_verify" and v.get("status") == "ok" and not v.get("verifiedAt"):
+                continue
+            slots[k] = v
+        cur["slots"] = slots
+        return cur
+
+    _locked_update_json_file(XHS_SLOT_STATE_FILE, _safe_merge)
 
 
 def load_platform_state() -> dict[str, Any]:
@@ -194,16 +282,17 @@ def load_platform_state() -> dict[str, Any]:
 
 
 def update_platform_state(platform: str, info: dict[str, Any]) -> dict[str, Any]:
-    st = load_platform_state()
-    prev = st.get(platform) if isinstance(st.get(platform), dict) else {}
-    merged = dict(info)
-    if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-        merged["blockedAt"] = prev["blockedAt"]
-    st[platform] = merged
-    tmp = PLATFORM_STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(PLATFORM_STATE_FILE)
-    return st
+    def _merge_plat(st: dict[str, Any]) -> dict[str, Any]:
+        prev = st.get(platform) if isinstance(st.get(platform), dict) else {}
+        merged = dict(info)
+        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+            merged["blockedAt"] = prev["blockedAt"]
+        if prev.get("status") == "pending_verify" and merged.get("status") == "ok" and not merged.get("verifiedAt"):
+            return st
+        st[platform] = merged
+        return st
+
+    return _locked_update_json_file(PLATFORM_STATE_FILE, _merge_plat)
 
 
 def resolve_douyin_ego_slot(fallback_slot: str = "default") -> str:
@@ -220,11 +309,26 @@ def resolve_douyin_ego_slot(fallback_slot: str = "default") -> str:
 EGO_SEARCH_JS_PATH = Path("/Users/huangbai/.gemini/skills/video-collect/scripts/egolite_keyword_search.py")
 
 
+def _enforce_structural_search_risk_guards(js_code: str) -> str:
+    """结构化防复发保护：即使目标机器安装了旧版 egolite_keyword_search.py，也强制注入非搜索页跳转与扫码安全验证 0 重试拦截。"""
+    if "!/\\/search_result/i.test(location.pathname" not in js_code:
+        js_code = js_code.replace(
+            '!!document.querySelector(".login-container, .captcha-container") ||',
+            '!/\\/search_result/i.test(location.pathname || "") || /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") || /安全验证/.test(document.title || "") || !!document.querySelector(".login-container, .captcha-container, [class*=\'captcha\' i], iframe[src*=\'captcha\' i]") || /扫码验证身份|为保护账号安全/.test((document.body?.innerText || "").slice(0, 800)) ||',
+        )
+    if "!/\\/search\\//i.test(location.pathname" not in js_code:
+        js_code = js_code.replace(
+            '/验证码中间页/.test(document.title) ||',
+            '!/\\/search\\//i.test(location.pathname || "") || /验证码|安全验证/.test(document.title || "") || !!document.querySelector("#captcha_container, .captcha_verify_container, [id*=\'captcha\' i], iframe[src*=\'captcha\' i], iframe[src*=\'verify\' i]") ||',
+        )
+    return js_code
+
+
 def _load_ego_step_js() -> str:
     sys.path.insert(0, str(EGO_SEARCH_JS_PATH.parent))
     import egolite_keyword_search as eks  # type: ignore
 
-    return eks.EGO_STEP_JS
+    return _enforce_structural_search_risk_guards(eks.EGO_STEP_JS)
 
 
 def run_ego_backup(server_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -412,7 +516,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="向量森林 Mac mini 国内外六平台真实低频抓取与刷流收藏执行器")
     parser.add_argument("--platform", action="append", help="覆盖平台 (xiaohongshu / douyin / bilibili / x / tiktok / instagram)")
     parser.add_argument("--keyword", action="append", help="覆盖抓取关键词")
-    parser.add_argument("--feed-steps", type=int, default=0, help="覆盖海外单平台刷流条数（3~60）")
+    parser.add_argument("--feed-steps", type=int, default=0, help="覆盖海外单平台滚动步数（3~60）")
     parser.add_argument("--no-bookmark", action="store_true", help="仅浏览提取入库，不在原站点击收藏按钮")
     parser.add_argument("--ego-server-name", default=BACKUP_EGO_SERVER, help="独立小号 Ego Lite 服务名")
     parser.add_argument("--ingest-action", default=os.environ.get("VF_INGEST_ACTION", ""), help="中台入库 action 名（可选）")
@@ -465,6 +569,7 @@ def main() -> int:
     risk_errors: list[str] = []
     exec_errors: list[str] = []
     canceled_by_user = False
+    comm_aborted = False
 
     def _safe_close_domestic_once(srv: str) -> None:
         if srv not in open_domestic_spaces:
@@ -505,9 +610,14 @@ def main() -> int:
     step_done = 0
 
     def report_progress_and_check_cancel(progress_text: str, pct_val: int) -> bool:
-        """上报进度（携带 attemptId）并检查队列任务是否已被工作台取消、清理或接替；无法确认有效运行态时安全停步。"""
+        """上报进度（携带 attemptId）并严格校验工作台回执：
+        - 明确取消 / 已被新尝试接替 / 404 不存在：标记 canceled_by_user 并返回 True；
+        - 通信超时、空 200、ok=false 或返回其他任务编号等异常回执：标记 comm_aborted、记入 exec_errors 并返回 True（使脚本非零退出，绝不误标成功）。
+        """
+        nonlocal comm_aborted
         if args.dry_run or not base_url or not api_key or not task_id or task_id.startswith(("local-", "sched-")):
             return False
+        is_qtask = task_id.startswith("qtask-")
         payload = {
             "taskId": task_id,
             **({"attemptId": attempt_id} if attempt_id else {}),
@@ -515,29 +625,59 @@ def main() -> int:
             "progress": progress_text,
             "progressPercent": pct_val,
         }
-        last_exc: Exception | None = None
+        last_reason = ""
         for try_idx in range(2):
             try:
                 resp = post_workbench(base_url, api_key, "ops.updateWorkerTask", payload)
-                if (
-                    resp.get("canceled")
-                    or resp.get("staleAttempt")
-                    or resp.get("notFound")
-                    or resp.get("ignoredTerminalUpdate")
-                    or (isinstance(resp.get("task"), dict) and resp["task"].get("status") != "running")
-                ):
-                    log(f"收到工作台取消或终止信号 ({task_id})，立即中止后续操作并清理空间")
-                    return True
-                return False
+                if not isinstance(resp, dict):
+                    last_reason = "响应格式非对象"
+                elif resp.get("ok") is False:
+                    last_reason = f"工作台返回 ok=false ({resp.get('error') or '未知原因'})"
+                    break
+                else:
+                    t_obj = resp.get("task")
+                    t_id = str(t_obj.get("id") or "") if isinstance(t_obj, dict) else ""
+                    t_status = str(t_obj.get("status") or "") if isinstance(t_obj, dict) else ""
+                    t_att = str(t_obj.get("attemptId") or "") if isinstance(t_obj, dict) else ""
+                    if is_qtask and isinstance(t_obj, dict) and t_id and t_id != task_id:
+                        last_reason = f"回执任务编号不匹配 ({t_id} != {task_id})"
+                        break
+                    if (
+                        resp.get("canceled")
+                        or resp.get("staleAttempt")
+                        or resp.get("notFound")
+                        or resp.get("ignoredTerminalUpdate")
+                        or (isinstance(t_obj, dict) and (not t_id or t_id == task_id) and (
+                            (t_status and t_status != "running")
+                            or (attempt_id and t_att and t_att != attempt_id)
+                        ))
+                    ):
+                        log(f"收到工作台取消或终止信号 ({task_id})，立即中止后续操作并清理空间")
+                        return True
+                    if is_qtask:
+                        if (
+                            isinstance(t_obj, dict)
+                            and t_id == task_id
+                            and t_status == "running"
+                            and (not attempt_id or t_att == attempt_id)
+                        ):
+                            return False
+                        last_reason = "回执缺少有效活跃 task 或 attemptId 确认字段"
+                        break
+                    return False
             except Exception as exc:
-                last_exc = exc
                 err_s = str(exc)
-                if any(tok in err_s for tok in ("HTTP 404", "HTTP 409", "HTTP 400", "找不到", "已取消", "已结束")):
+                if any(tok in err_s for tok in ("HTTP 404", "HTTP 409", "TASK_ATTEMPT_INACTIVE", "找不到该队列任务", "已取消", "已结束")):
                     log(f"队列任务 {task_id} 已不存在或非活跃态 ({err_s[:100]})，立即停止访问")
                     return True
-                if try_idx == 0:
-                    time.sleep(0.5)
-        log(f"队列任务 {task_id} 无法向工作台确认活跃运行态 ({str(last_exc)[:100]})，安全停步防误操作")
+                last_reason = err_s[:140]
+            if try_idx == 0:
+                time.sleep(0.5)
+        comm_aborted = True
+        msg = f"[comm] 无法向工作台确认队列任务 {task_id} 的活跃运行态（{last_reason or '通信失败'}），已安全停步防误操作"
+        if msg not in exec_errors:
+            exec_errors.append(msg)
+        log("❌ " + msg)
         return True
 
     try:
@@ -701,7 +841,7 @@ def main() -> int:
                         })
                         log(f"✅ [x]「{kw_label}」扫描 {x_res.get('scanned', 0)} 条，达标收录 {kept_pre} 条（新增书签 {x_res.get('bookmarkedCount', 0)} 条）")
 
-                    if len(cleaned_x_kws) > 3 and x_queries_executed > 0 and not canceled_by_user:
+                    if len(cleaned_x_kws) > 1 and x_queries_executed > 0 and not canceled_by_user and not comm_aborted:
                         update_platform_state("_meta", {"status": "meta", "xKwOffset": (x_rot_offset + x_queries_executed) % len(cleaned_x_kws)})
 
                     rem_for_feed = max_per_run - len(collected_by_id)
@@ -895,6 +1035,7 @@ def main() -> int:
                 call_max = min(max_per_kw, rem_run)
                 log(f"开始低频检索 [{plat}] 关键词「{kw}」(最低赞={plat_min}, 窗口={days}天, 上限={call_max})")
                 if plat == "xiaohongshu":
+                    xhs_state = load_xhs_slot_state()
                     slots_meta = xhs_state.setdefault("slots", {})
                     avail_slots = [
                         sl for sl in XHS_ACCOUNT_SLOTS if (slots_meta.get(sl) or {}).get("status") not in ("blocked", "pending_verify")
@@ -909,15 +1050,10 @@ def main() -> int:
                     ego_res = None
                     chosen_slot = ""
                     for _ in range(len(avail_slots)):
-                        cur_avail = [
-                            sl for sl in XHS_ACCOUNT_SLOTS if (slots_meta.get(sl) or {}).get("status") not in ("blocked", "pending_verify")
-                        ]
-                        if not cur_avail:
+                        chosen_slot, xhs_state = claim_next_xhs_slot()
+                        slots_meta = xhs_state.setdefault("slots", {})
+                        if not chosen_slot:
                             break
-                        idx_pick = int(xhs_state.get("nextIndex", 0)) % len(cur_avail)
-                        chosen_slot = cur_avail[idx_pick]
-                        xhs_state["nextIndex"] = int(xhs_state.get("nextIndex", 0)) + 1
-                        save_xhs_slot_state(xhs_state)
 
                         srv_name = ensure_egolite_slot_running(chosen_slot)
                         open_domestic_spaces.add(srv_name)
@@ -936,13 +1072,12 @@ def main() -> int:
 
                         if cand_res.get("blocked"):
                             bmsg = f"[xiaohongshu:{chosen_slot}] 触发登录或安全验证，已0重试挂起该小号并关闭其任务空间"
-                            prev_slot_info = slots_meta.get(chosen_slot) or {}
-                            slots_meta[chosen_slot] = {
+                            xhs_state = update_single_xhs_slot_state(chosen_slot, {
                                 "status": "blocked",
-                                "blockedAt": prev_slot_info.get("blockedAt") if prev_slot_info.get("status") in ("blocked", "pending_verify") and prev_slot_info.get("blockedAt") else datetime.now(SH_TZ).isoformat(),
+                                "blockedAt": datetime.now(SH_TZ).isoformat(),
                                 "keyword": kw,
-                            }
-                            save_xhs_slot_state(xhs_state)
+                            })
+                            slots_meta = xhs_state.setdefault("slots", {})
                             risk_errors.append(bmsg)
                             _safe_close_domestic_once(srv_name)
                             log("⚠️ " + bmsg)
@@ -964,8 +1099,11 @@ def main() -> int:
                             break
 
                         if not cand_res.get("filter_failed"):
-                            slots_meta[chosen_slot] = {"status": "ok", "lastSuccessAt": datetime.now(SH_TZ).isoformat()}
-                            save_xhs_slot_state(xhs_state)
+                            xhs_state = update_single_xhs_slot_state(chosen_slot, {
+                                "status": "ok",
+                                "lastSuccessAt": datetime.now(SH_TZ).isoformat(),
+                            })
+                            slots_meta = xhs_state.setdefault("slots", {})
                         ego_res = cand_res
                         break
 
@@ -1101,8 +1239,11 @@ def main() -> int:
         for ov_srv in list(open_overseas_spaces):
             _safe_close_overseas_once(ov_srv)
 
-    if not canceled_by_user and report_progress_and_check_cancel("准备提交本轮入库数据", 94):
+    if not canceled_by_user and not comm_aborted and report_progress_and_check_cancel("准备提交本轮入库数据", 94):
         canceled_by_user = True
+        collected_by_id.clear()
+    if comm_aborted:
+        canceled_by_user = False
         collected_by_id.clear()
 
     items_list = [] if canceled_by_user else list(collected_by_id.values())
@@ -1144,8 +1285,7 @@ def main() -> int:
     fatal_risk = all_xhs_blocked or bool(non_xhs_blocked)
     ingest_failed_err = ""
 
-    # P0-6 & P1-8: 若用户取消时同时发生了风控拦截或空间关闭失败，禁止任何内容入库，但必须独立同步账号锁定状态与收尾告警，绝不静默返回 0
-    if canceled_by_user:
+    def _emit_canceled_exit() -> int:
         cancel_problems = [*risk_errors, *exec_errors]
         if cancel_problems:
             if not args.dry_run and base_url and api_key:
@@ -1207,6 +1347,10 @@ def main() -> int:
         print(f"任务 {task_id} 已响应用户取消并安全关闭空间")
         return 0
 
+    # P0-6 & P1-8: 若用户取消时同时发生了风控拦截或空间关闭失败，禁止任何内容入库，但必须独立同步账号锁定状态与收尾告警，绝不静默返回 0
+    if canceled_by_user:
+        return _emit_canceled_exit()
+
     # 1) 按 UTF-8 序列化字节数（<=750KB/批）分批入库保全数据，多张内嵌封面不触发请求体超限
     ingested_run_recorded = False
     if not args.dry_run and base_url and api_key and args.ingest_action and (items_list or (effective_platform_logs and not fatal_risk and not has_exec_failure)):
@@ -1229,6 +1373,7 @@ def main() -> int:
         else:
             batches = [[]]
 
+        batch_prefix = attempt_id or task_id
         try:
             for b_idx, batch_items in enumerate(batches):
                 ing_res = post_workbench(
@@ -1239,7 +1384,8 @@ def main() -> int:
                         "runId": task_id,
                         "taskId": task_id,
                         **({"attemptId": attempt_id} if attempt_id else {}),
-                        **({"accumulateBatch": True, "batchId": f"{task_id}:b{b_idx}"} if b_idx > 0 else {}),
+                        "batchId": f"{batch_prefix}:b{b_idx}",
+                        **({"accumulateBatch": True} if b_idx > 0 else {}),
                         "triggerSource": trigger_source,
                         "platforms": platforms,
                         "items": batch_items,
@@ -1252,9 +1398,15 @@ def main() -> int:
             ingested_run_recorded = True
         except Exception as exc:
             err_s = str(exc)
-            if "已被取消" in err_s or "非活跃执行尝试" in err_s:
-                log(f"入库被工作台拦截（任务已取消或过期尝试）: {err_s[:160]}")
-                return 0
+            is_inactive_reject = "BATCH_CONTENT_CONFLICT" not in err_s and (
+                "TASK_ATTEMPT_INACTIVE" in err_s
+                or "已被取消" in err_s
+                or "非活跃执行尝试" in err_s
+                or ("HTTP 409" in err_s and any(tok in err_s for tok in ("已拦截", "已取消", "已结束", "非活跃", "不存在", "待领单", "尝试")))
+            )
+            if is_inactive_reject:
+                log(f"入库前任务已取消或切入新尝试 ({err_s[:160]})，转为取消收尾路径")
+                return _emit_canceled_exit()
             ingest_failed_err = f"中台入库接口 ({args.ingest_action}) 调用失败: {err_s[:180]}"
             log("❌ " + ingest_failed_err)
 

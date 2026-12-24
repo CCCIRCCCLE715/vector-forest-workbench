@@ -151,9 +151,9 @@ function isRunningStandalone() {
 }
 
 function WorkspacePage({ active, children }) {
-  const [content, setContent] = useState(null)
-  if (active && content !== children) setContent(children)
-  return content && <Activity mode={active ? 'visible' : 'hidden'}>{content}</Activity>
+  const [mounted, setMounted] = useState(active)
+  if (active && !mounted) setMounted(true)
+  return mounted ? <Activity mode={active ? 'visible' : 'hidden'}>{children}</Activity> : null
 }
 
 function App() {

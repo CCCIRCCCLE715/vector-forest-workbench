@@ -416,7 +416,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
 
     const rawSteps = draft.overseas?.feedStepsPerPlatform
     if (rawSteps !== undefined && rawSteps !== '' && (Number(rawSteps) < 3 || Number(rawSteps) > 60)) {
-      setError('海外单平台刷流条数须在 3 ~ 60 条之间')
+      setError('海外单平台滚动步数须在 3 ~ 60 步之间')
       return
     }
     const rawMaxRun = draft.thresholds.maxItemsPerRun
@@ -770,7 +770,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                     <div className="weekly-hot-adv-row">
                       <span>海外单平台滚动步数</span>
                       <label className="weekly-hot-plat-threshold">
-                        <input type="number" min={3} max={60} aria-label="海外单平台刷流条数"
+                        <input type="number" min={3} max={60} aria-label="海外单平台滚动步数"
                           value={draft.overseas?.feedStepsPerPlatform ?? 16}
                           onChange={e => {
                             setSavedNotice('')

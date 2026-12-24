@@ -79,20 +79,37 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
             db_files.append(app_dir / "Network" / "Cookies")
 
     for db_path in db_files:
-        with tempfile.TemporaryDirectory(prefix="vf_ck_") as tmp_dir:
-            tmp_db = Path(tmp_dir) / "Cookies"
+        rows: list[tuple[str, str, int]] = []
+        read_succeeded = False
+        try:
+            uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
+            src_con = sqlite3.connect(uri, uri=True, timeout=1.8)
+            mem_con = sqlite3.connect(":memory:")
             try:
-                shutil.copy2(db_path, tmp_db)
-                for suffix in ("-wal", "-shm"):
-                    side = Path(str(db_path) + suffix)
-                    if side.is_file():
-                        shutil.copy2(side, Path(str(tmp_db) + suffix))
-                con = sqlite3.connect(str(tmp_db), timeout=2.0)
-                rows = con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
-                con.close()
-                res["ok"] = True
-            except Exception:
-                continue
+                src_con.backup(mem_con)
+                rows = mem_con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
+                read_succeeded = True
+            finally:
+                mem_con.close()
+                src_con.close()
+        except Exception:
+            with tempfile.TemporaryDirectory(prefix="vf_ck_") as tmp_dir:
+                tmp_db = Path(tmp_dir) / "Cookies"
+                try:
+                    shutil.copy2(db_path, tmp_db)
+                    for suffix in ("-wal", "-shm"):
+                        side = Path(str(db_path) + suffix)
+                        if side.is_file():
+                            shutil.copy2(side, Path(str(tmp_db) + suffix))
+                    con = sqlite3.connect(str(tmp_db), timeout=2.0)
+                    rows = con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
+                    con.close()
+                    read_succeeded = True
+                except Exception:
+                    continue
+        if not read_succeeded:
+            continue
+        res["ok"] = True
 
         active = [(h or "", n or "") for h, n, exp in rows if not exp or exp > now_chrome]
         dy_names = {n for h, n in active if _host_matches_domain(h, "douyin.com")}
@@ -688,7 +705,7 @@ if (cfg.platform === "x") {
       const canUseGlobal = Boolean(
         globalHost &&
         !globalInfo.conflict &&
-        (globalOwner === best || (!globalOwner && videoId && globalInfo.id === videoId))
+        ((best && globalOwner === best) || (!globalOwner && Boolean(videoId) && globalInfo.id === videoId))
       );
       const bestHasOwnFields = Boolean(
         best && (best.querySelector('[data-e2e="video-desc"]') || best.querySelector('[data-e2e="like-count"]') || best.querySelector('a[href^="/@"]'))
@@ -794,7 +811,7 @@ if (cfg.platform === "x") {
               const canUseGlobal = Boolean(
                 globalHost &&
                 !globalInfo.conflict &&
-                (globalOwner === best || (!globalOwner && globalInfo.id === expectedVid))
+                ((best && globalOwner === best) || (!globalOwner && Boolean(expectedVid) && globalInfo.id === expectedVid))
               );
               const fieldRoot = (best && best.querySelector('[data-e2e="favorite-icon"]'))
                 ? best
@@ -859,7 +876,7 @@ if (cfg.platform === "x") {
                 const canUseGlobal = Boolean(
                   globalHost &&
                   !globalInfo.conflict &&
-                  (globalOwner === targetCard || (!globalOwner && globalInfo.id === expectedVid))
+                  ((targetCard && globalOwner === targetCard) || (!globalOwner && Boolean(expectedVid) && globalInfo.id === expectedVid))
                 );
                 const fieldRoot = (targetCard && targetCard.querySelector('[data-e2e="favorite-icon"]'))
                   ? targetCard
@@ -1015,12 +1032,35 @@ if (cfg.platform === "x") {
     }
 
     const cur = await page.evaluate(() => {
+      const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
+      const resolveBoundedCard = saveEl => {
+        if (!saveEl) return null;
+        const article = saveEl.closest("article");
+        if (article) {
+          const innerSaves = [...article.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
+          if (innerSaves.length !== 1) return null;
+          return article;
+        }
+        let curEl = saveEl.parentElement;
+        let bestCard = null;
+        for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
+          const innerSaves = [...curEl.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
+          if (innerSaves.length > 1) break;
+          if (curEl.querySelector("video, img")) {
+            bestCard = curEl;
+            if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+              break;
+            }
+          }
+          curEl = curEl.parentElement;
+        }
+        return bestCard;
+      };
+
       const urlMatch = String(location.href || "").match(/\/reels?\/([\w-]{5,24})/);
       const urlCode = urlMatch ? urlMatch[1] : "";
       const vh = window.innerHeight || 900;
-      const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(s =>
-        /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "")
-      );
+      const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
       let bestSave = null, bestDist = 1e9;
       for (const s of saveSvgs) {
         const r = s.getBoundingClientRect();
@@ -1032,11 +1072,7 @@ if (cfg.platform === "x") {
           bestSave = s;
         }
       }
-      let card = bestSave?.parentElement;
-      for (let k = 0; k < 11 && card?.parentElement; k++) {
-        if ((card.innerText || "").length > 25 && card.querySelector("video, img")) break;
-        card = card.parentElement;
-      }
+      const card = resolveBoundedCard(bestSave);
       if (!bestSave || !card || !card.querySelector("video, img")) {
         return { code: "", noCard: true };
       }
@@ -1052,7 +1088,7 @@ if (cfg.platform === "x") {
       if (cardCode && urlCode && cardCode !== urlCode) {
         return { code: "", misaligned: true };
       }
-      // 多候选卡片时严禁使用全页 URL 短码兜底；且原站收藏点击必须具备同卡可验证短码
+      // 多候选卡片时严禁使用全页 URL 短码兜底；且原站收藏点击必须具备同卡边界内可验证短码
       const code = cardCode || (saveSvgs.length === 1 ? urlCode : "");
       if (!code) return { code: "", noCard: true };
 
@@ -1131,14 +1167,35 @@ if (cfg.platform === "x") {
             }
 
             const clickRes = await page.evaluate(expectedCode => {
+              const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
+              const resolveBoundedCard = saveEl => {
+                if (!saveEl) return null;
+                const article = saveEl.closest("article");
+                if (article) {
+                  const innerSaves = [...article.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
+                  return innerSaves.length === 1 ? article : null;
+                }
+                let curEl = saveEl.parentElement;
+                let bestCard = null;
+                for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
+                  const innerSaves = [...curEl.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
+                  if (innerSaves.length > 1) break;
+                  if (curEl.querySelector("video, img")) {
+                    bestCard = curEl;
+                    if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                      break;
+                    }
+                  }
+                  curEl = curEl.parentElement;
+                }
+                return bestCard;
+              };
               const urlM = String(location.href || "").match(/\/reels?\/([\w-]{5,24})/);
               const urlCode = urlM ? urlM[1] : "";
               if (urlCode && urlCode !== expectedCode) return { ok: false, reason: "url_drifted" };
 
               const vh = window.innerHeight || 900;
-              const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(s =>
-                /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "")
-              );
+              const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
               let bestSave = null, bestDist = 1e9;
               for (const s of saveSvgs) {
                 const r = s.getBoundingClientRect();
@@ -1147,11 +1204,7 @@ if (cfg.platform === "x") {
                 const d = Math.abs((r.top + h / 2) - vh / 2);
                 if (w > 0 && d < bestDist) { bestDist = d; bestSave = s; }
               }
-              let card = bestSave?.parentElement;
-              for (let k = 0; k < 11 && card?.parentElement; k++) {
-                if ((card.innerText || "").length > 25 && card.querySelector("video, img")) break;
-                card = card.parentElement;
-              }
+              const card = resolveBoundedCard(bestSave);
               if (!bestSave || !card || !card.querySelector("video, img")) return { ok: false, reason: "card_missing" };
 
               const cardCodes = new Set();
@@ -1191,13 +1244,34 @@ if (cfg.platform === "x") {
                 return;
               }
               const verified = await page.evaluate(expectedCode => {
+                const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
+                const resolveBoundedCard = saveEl => {
+                  if (!saveEl) return null;
+                  const article = saveEl.closest("article");
+                  if (article) {
+                    const innerSaves = [...article.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
+                    return innerSaves.length === 1 ? article : null;
+                  }
+                  let curEl = saveEl.parentElement;
+                  let bestCard = null;
+                  for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
+                    const innerSaves = [...curEl.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
+                    if (innerSaves.length > 1) break;
+                    if (curEl.querySelector("video, img")) {
+                      bestCard = curEl;
+                      if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                        break;
+                      }
+                    }
+                    curEl = curEl.parentElement;
+                  }
+                  return bestCard;
+                };
                 const urlM = String(location.href || "").match(/\/reels?\/([\w-]{5,24})/);
                 const urlCode = urlM ? urlM[1] : "";
                 if (urlCode && urlCode !== expectedCode) return false;
                 const vh = window.innerHeight || 900;
-                const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(s =>
-                  /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "")
-                );
+                const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
                 let bestSave = null, bestDist = 1e9;
                 for (const s of saveSvgs) {
                   const r = s.getBoundingClientRect();
@@ -1206,11 +1280,7 @@ if (cfg.platform === "x") {
                   const d = Math.abs((r.top + h / 2) - vh / 2);
                   if (w > 0 && d < bestDist) { bestDist = d; bestSave = s; }
                 }
-                let card = bestSave?.parentElement;
-                for (let k = 0; k < 11 && card?.parentElement; k++) {
-                  if ((card.innerText || "").length > 25 && card.querySelector("video, img")) break;
-                  card = card.parentElement;
-                }
+                const card = resolveBoundedCard(bestSave);
                 if (!bestSave || !card) return false;
                 const cardCodes = new Set();
                 for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
@@ -1341,11 +1411,12 @@ def build_x_weekly_queries(
     cleaned = [str(kw or "").strip() for kw in source_kws if str(kw or "").strip()]
     if not cleaned:
         return []
-    if len(cleaned) > 3:
+    if len(cleaned) > 1:
         start = max(0, int(rotation_offset or 0)) % len(cleaned)
-        picked = [cleaned[(start + i) % len(cleaned)] for i in range(3)]
+        pick_count = min(3, len(cleaned))
+        picked = [cleaned[(start + i) % len(cleaned)] for i in range(pick_count)]
     else:
-        picked = cleaned[:3]
+        picked = cleaned[:1]
     out: list[tuple[str, str]] = []
     for clean in picked:
         parts = [clean]

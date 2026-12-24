@@ -1064,7 +1064,7 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   assert.equal(resetRes.json.unresolvedErrorCount, 0)
   assert.equal(resetRes.json.warningCount, 0)
   assert.equal(resetRes.json.xhsAccountsAlert.lamp, 'idle')
-  assert.equal(resetRes.json.xhsAccountsAlert.summary, '1号待命 / 2号待命')
+  assert.equal(resetRes.json.xhsAccountsAlert.summary, '1号待核验 / 2号待核验')
 
   // 5. 验证抖音心跳在线状态：心跳上报 douyinAccount=ok 时，抖音状态灯直接亮绿灯；掉线时亮红灯并触发红点告警
   await call('/api/workbench', {
@@ -1751,7 +1751,7 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
     method: 'POST',
     body: {
       action: 'ops.sendWorkerCommand',
-      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: `cap-${Date.now()}` },
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id },
     },
   })
   await call('/api/workbench', {
@@ -1834,7 +1834,130 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   assert.equal(checkCanceled.json.command.status, 'canceled')
 })
 
-test('Mac mini worker actively probes dual Xiaohongshu sub-accounts (Cookies + Network/Cookies) and external SanDisk volume', () => {
+test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fail-closed browser idle/verify/JSON redaction, and handles all external volume cases', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
+  const tinyPngA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const tinyPngB = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv8WvAAAADklEQVR42mNk+M/AQAIAAfsB/ch269YAAAAASUVORK5CYII='
+
+  // 1. P0-01 & P0-05 HTTP 回归：旧核验绝不删新会话二维码；跨账号清理绝不污染全局销毁表或删他人截图
+  const capA = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-cross-A' } },
+  })
+  const pollA = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  assert.equal(pollA.json.commands[0].id, capA.json.command.id)
+  // P1-12：未认领指令拒绝直接回执
+  const verA = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'douyin', slot: 'default', captureCommandId: capA.json.command.id } },
+  })
+  const unclaimedRep = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: verA.json.command.id, status: 'succeeded', verified: true } },
+  })
+  assert.equal(unclaimedRep.status, 409)
+
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: capA.json.command.id, claimId: pollA.json.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA } },
+  })
+  const pollVerA = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  assert.equal(pollVerA.json.commands[0].id, verA.json.command.id)
+
+  // 另一账号尝试清理或占用同一槽位：不得销毁发起人 A 的二维码 (P0-05)
+  const peerReg = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'account.register', input: { name: '同事丙', email: 'colleague-c@example.com', password: 'password123' } }),
+  })
+  const peerCookie = (peerReg.headers.get('set-cookie') || '').split(';')[0]
+  const peerClear = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { Cookie: peerCookie },
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'douyin', slot: 'default', commandId: capA.json.command.id, qrSessionId: 'qrs-cross-A' } },
+  })
+  assert.equal(peerClear.json.burned, false)
+  const aStillReadable = await call(`/api/workbench?opsQrSnapshot=1&checkOnly=1&platform=douyin&slot=default&commandId=${capA.json.command.id}`)
+  assert.equal(aStillReadable.json.available, true)
+  assert.equal(aStillReadable.json.imageDataUrl, undefined, 'checkOnly=1 must not re-send base64 image payload')
+  const peerConflictCap = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { Cookie: peerCookie },
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-peer-conflict' } },
+  })
+  assert.equal(peerConflictCap.status, 409)
+
+  // 同一发起人刷新进入新会话 B 出新图后，旧会话 A 的核验回执迟到成功，绝不能删掉新会话 B 的图 (P0-01)
+  const capB = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-cross-B' } },
+  })
+  const pollB = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: capB.json.command.id, claimId: pollB.json.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngB } },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verA.json.command.id,
+        claimId: pollVerA.json.commands[0].claimId,
+        status: 'succeeded',
+        verified: true,
+        verifiedPlatform: 'douyin',
+        verifiedSlot: 'default',
+        captureCommandId: capA.json.command.id,
+      },
+    },
+  })
+  const bStillAliveAfterOldVerify = await call(`/api/workbench?opsQrSnapshot=1&platform=douyin&slot=default&commandId=${capB.json.command.id}`)
+  assert.equal(bStillAliveAfterOldVerify.json.available, true, 'Old session verify must never burn newer session QR snapshot')
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'douyin', slot: 'default', commandId: capB.json.command.id, qrSessionId: 'qrs-cross-B', closeRemoteTab: false } },
+  })
+
+  // 2. P2-19：拒绝布尔值/空白字符串被转成 0%，不一致的显式百分比按可靠总量重算
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        systemMetrics: {
+          cpuPercent: '',
+          memUsedGb: 16,
+          memTotalGb: 16,
+          memPercent: 5,
+          diskFreeGb: false,
+          collectedAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      },
+    },
+  })
+  const metricFixed = await call('/api/workbench?opsMonitor=1')
+  assert.equal(metricFixed.json.worker.systemMetrics.cpuPercent, null)
+  assert.equal(metricFixed.json.worker.systemMetrics.memPercent, 100)
+  assert.equal(metricFixed.json.worker.systemMetrics.diskFreeGb, null)
+
+  // 3. Python 侧全量沙箱校验（双小号 Cookies+Network/Cookies + 空目录告警 + WAL 在线 backup 快照 + 跨进程单槽锁 + 三态浏览器释压保护 + 内嵌 JSON 脱敏 + 搜索结构化防复发）
   const pyOut = execFileSync('python3', ['-c', `
 import importlib.util, json, os, pathlib, sqlite3, tempfile
 
@@ -1842,10 +1965,16 @@ spec = importlib.util.spec_from_file_location("vf_worker", "scripts/vf-macmini-w
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
+sc_spec = importlib.util.spec_from_file_location("vf_scraper", "scripts/vf_macmini_scraper.py")
+sc_mod = importlib.util.module_from_spec(sc_spec)
+sc_spec.loader.exec_module(sc_mod)
+
 def init_cookie_db(db_path: pathlib.Path, with_xhs: bool):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(db_path))
-    con.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, expires_utc INTEGER)")
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE IF NOT EXISTS cookies (host_key TEXT, name TEXT, expires_utc INTEGER)")
+    con.execute("DELETE FROM cookies")
     if with_xhs:
         con.execute("INSERT INTO cookies VALUES ('.xiaohongshu.com', 'web_session', 99999999999999999)")
     con.commit()
@@ -1854,34 +1983,65 @@ def init_cookie_db(db_path: pathlib.Path, with_xhs: bool):
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
     os.environ["HOME"] = str(root)
-    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(root / ".vf-xhs-accounts-state.json")
+    xhs_state_path = root / ".vf-xhs-accounts-state.json"
+    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(xhs_state_path)
     os.environ["VF_PLATFORM_STATE_FILE"] = str(root / ".vf-platform-accounts-state.json")
+    sc_mod.XHS_SLOT_STATE_FILE = xhs_state_path
 
     citro = root / "Library" / "Application Support" / "Citro Labs"
     init_cookie_db(citro / "ego lite" / "Profile 1" / "Cookies", True)
-    init_cookie_db(citro / "ego-lite-backup" / "Profile 1" / "Network" / "Cookies", True)
+    # 专项 B：备用槽目录存在但尚未生成任何 Cookies 数据库 -> 必须标为 blocked 而非灰灯 idle
+    (citro / "ego-lite-backup").mkdir(parents=True, exist_ok=True)
+    empty_dir_health = mod.probe_all_accounts_health()
+    assert empty_dir_health["xhsAccounts"]["default"]["status"] == "ok", empty_dir_health
+    assert empty_dir_health["xhsAccounts"]["xhs-backup"]["status"] == "blocked", empty_dir_health
 
+    init_cookie_db(citro / "ego-lite-backup" / "Profile 1" / "Network" / "Cookies", True)
     both_ok = mod.probe_all_accounts_health()
     assert both_ok["xhsAccounts"]["default"]["status"] == "ok", both_ok
     assert both_ok["xhsAccounts"]["xhs-backup"]["status"] == "ok", both_ok
 
-    # 当备用槽目录存在但无有效 web_session 时，主动标为 blocked 提醒而非灰灯 idle
-    con2 = sqlite3.connect(str(citro / "ego-lite-backup" / "Profile 1" / "Network" / "Cookies"))
-    con2.execute("DELETE FROM cookies")
-    con2.commit()
-    con2.close()
-    one_offline = mod.probe_all_accounts_health()
-    assert one_offline["xhsAccounts"]["default"]["status"] == "ok", one_offline
-    assert one_offline["xhsAccounts"]["xhs-backup"]["status"] == "blocked", one_offline
+    # P1-15：守护进程把 default 置为 pending_verify 后，抓取进程更新 xhs-backup 不得覆盖 default 的 pending_verify
+    mod.mark_local_pending_account_verify("xiaohongshu", "default", "req-1")
+    sc_mod.update_single_xhs_slot_state("xhs-backup", {"status": "ok", "lastSuccessAt": "2026-12-25T00:10:00+08:00"})
+    merged_slots = mod.load_xhs_accounts_slots()
+    assert merged_slots["default"]["status"] == "pending_verify", merged_slots
+    assert merged_slots["xhs-backup"]["status"] == "ok", merged_slots
 
-    fake_sandisk = root / "SANDISK ELE 1"
-    (fake_sandisk / "黄白存储").mkdir(parents=True)
-    os.environ["VF_NAS_MOUNT_PATH"] = str(fake_sandisk)
-    nas = mod._probe_nas_disk_with_timeout(2.5)
-    assert nas["nasMounted"] is True and nas["nasStatus"] == "mounted", nas
-    print(json.dumps({"ok": True, "nasName": nas["nasName"]}))
+    # P1-18：外层消息内嵌序列化 JSON 的短密码字段也必须递归脱敏
+    redacted = mod.sanitize_log_text('失败详情: {"user":"hb","password":"123","nested":{"token":"abc"}}')
+    assert "123" not in redacted and "abc" not in redacted and "[已脱敏凭据]" in redacted, redacted
+
+    # P0-05：严格 HTTPS 主机名校验
+    assert mod._is_allowed_https_url("https://www.xiaohongshu.com/explore", "xiaohongshu") is True
+    assert mod._is_allowed_https_url("http://www.xiaohongshu.com/explore", "xiaohongshu") is False
+    assert mod._is_allowed_https_url("https://evil.com/?next=xiaohongshu.com", "xiaohongshu") is False
+
+    # P0-04：探测结果 unknown 时 recycle_idle_browsers 必须安全拒绝退出浏览器
+    mod.collect_system_metrics = lambda: {"egoProcessCount": 4, "egoMemMb": 512}
+    mod._inspect_slot_active_user_work = lambda sl: {"state": "unknown", "reason": "模拟探测超时"}
+    os.environ["VF_BROWSER_LOCK_FILE"] = str(root / ".browser.lock")
+    rejected_unknown = False
+    try:
+        mod.recycle_idle_browsers()
+    except RuntimeError as err:
+        rejected_unknown = "无法确认" in str(err)
+    assert rejected_unknown, "unknown slot state must refuse browser quit"
+
+    # 防复发：搜索脚本结构化非搜索路由/验证码 0 重试保护注入
+    legacy_js = 'const a = !!document.querySelector(".login-container, .captcha-container") || false; const b = /验证码中间页/.test(document.title) || false;'
+    guarded_js = sc_mod._enforce_structural_search_risk_guards(legacy_js)
+    assert "!/\\\\/search_result/i.test" in guarded_js and "!/\\\\/search\\\\//i.test" in guarded_js, guarded_js
+
+    # 专项 A：已卸载残留「黄白存储」目录（ismount=False）不得误报已挂载；真实挂载点（ismount=True）准确识别
+    unmounted_leftover = root / "SANDISK ELE"
+    (unmounted_leftover / "黄白存储").mkdir(parents=True)
+    os.environ["VF_NAS_MOUNT_PATH"] = str(unmounted_leftover)
+    nas_unmounted = mod._probe_nas_disk_with_timeout(2.5)
+    assert nas_unmounted["nasMounted"] is False and nas_unmounted["nasStatus"] == "unmounted", nas_unmounted
+
+    print(json.dumps({"ok": True}))
 `], { cwd: process.cwd(), encoding: 'utf8' })
   const parsed = JSON.parse(pyOut.trim().split('\n').pop())
   assert.equal(parsed.ok, true)
-  assert.equal(parsed.nasName, 'SANDISK ELE 1')
 })

@@ -60,16 +60,75 @@ PLATFORM_EXPECTED_HOSTS = {
 MAX_QR_DATA_URL_CHARS = 740_000
 SOFT_QR_DATA_URL_CHARS = 660_000
 
+_SENSITIVE_KEY_EXACT_RE = re.compile(
+    r"^(?:set-cookie|cookie|cookies|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|"
+    r"refresh[-_]?token|id[-_]?token|csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|"
+    r"sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|mstoken|"
+    r"auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token|qrImageDataUrl)$",
+    re.IGNORECASE,
+)
+
 _SENSITIVE_LOG_RE = re.compile(
-    r"(?i)((?:set-cookie|cookie|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|"
+    r"(?i)((?:set-cookie|cookie|cookies|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|"
     r"refresh[-_]?token|xsec[-_]?token|web[-_]?session|sessionid(?:_ss)?|sid_tt|uid_tt|sessdata|"
-    r"bili_jct|auth_token|ct0|ds_user_id|csrftoken|password|secret|token|qrImageDataUrl)"
+    r"bili_jct|auth_token|ct0|ds_user_id|csrftoken|password|passwd|secret|token|qrImageDataUrl)"
     r"[\"'']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"')}\]]+)"
 )
 
+_EMBEDDED_JSON_RE = re.compile(r"(\{[^{}\r\n]{2,4000}\}|\[[^\[\]\r\n]{2,4000}\])")
+
+
+def _redact_structured_obj(val: object, depth: int = 0) -> object:
+    if depth > 6 or val is None:
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+            try:
+                return json.dumps(_redact_structured_obj(json.loads(s), depth + 1), ensure_ascii=False)
+            except Exception:
+                pass
+        return val
+    if isinstance(val, list):
+        return [_redact_structured_obj(item, depth + 1) for item in val]
+    if isinstance(val, dict):
+        cand_name = str(val.get("name") or val.get("key") or "").strip()
+        is_nv_cookie = bool(cand_name and _SENSITIVE_KEY_EXACT_RE.match(cand_name) and ("value" in val or "val" in val))
+        out: dict = {}
+        for k, v in val.items():
+            ks = str(k).strip()
+            if _SENSITIVE_KEY_EXACT_RE.match(ks) or (is_nv_cookie and ks in ("value", "val")):
+                out[k] = "[已脱敏凭据]"
+            else:
+                out[k] = _redact_structured_obj(v, depth + 1)
+        return out
+    return val
+
 
 def sanitize_log_text(raw: object, limit: int = 260) -> str:
-    text = str(raw or "")
+    if isinstance(raw, (dict, list)):
+        text = json.dumps(_redact_structured_obj(raw), ensure_ascii=False)
+    else:
+        text = str(raw or "")
+    stripped = text.strip()
+    if (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]")):
+        try:
+            text = json.dumps(_redact_structured_obj(json.loads(stripped)), ensure_ascii=False)
+        except Exception:
+            pass
+    else:
+        def _sub_embedded_json(m: re.Match) -> str:
+            chunk = m.group(1)
+            try:
+                return json.dumps(_redact_structured_obj(json.loads(chunk)), ensure_ascii=False)
+            except Exception:
+                return chunk
+        for _ in range(2):
+            next_text = _EMBEDDED_JSON_RE.sub(_sub_embedded_json, text)
+            if next_text == text:
+                break
+            text = next_text
+
     text = re.sub(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+", "[已省略图像数据]", text)
     text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*", "[已脱敏凭据]", text)
     text = _SENSITIVE_LOG_RE.sub(r"\1[已脱敏凭据]", text)
@@ -176,7 +235,7 @@ def load_platform_accounts_state() -> dict:
         return {}
 
 
-def mark_local_pending_account_verify(platform: str, slot: str) -> None:
+def mark_local_pending_account_verify(platform: str, slot: str, request_id: str = "") -> None:
     """后台点击『已恢复』后先标记为 pending_verify（继续禁止领单与定时抓取），待实时核验通过后再真正解锁。"""
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
     if platform == "xiaohongshu":
@@ -188,6 +247,7 @@ def mark_local_pending_account_verify(platform: str, slot: str) -> None:
             slots[clean_slot] = {
                 **prev,
                 "status": "pending_verify",
+                **({"resetRequestId": request_id} if request_id else {}),
             }
             cur["slots"] = slots
             return cur
@@ -203,13 +263,14 @@ def mark_local_pending_account_verify(platform: str, slot: str) -> None:
             **prev,
             "status": "pending_verify",
             "slot": clean_slot,
+            **({"resetRequestId": request_id} if request_id else {}),
         }
         return cur
 
     _locked_update_json_file(p_file, _mark_plat)
 
 
-def restore_local_blocked_account_state(platform: str, slot: str, reason: str = "") -> None:
+def restore_local_blocked_account_state(platform: str, slot: str, reason: str = "", request_id: str = "") -> None:
     """当恢复核验未通过时，将本地状态立即还原为 blocked（保留原 blockedAt 指纹并记录 verifyFailedAt 以通知服务端恢复红灯）。"""
     now_iso = datetime.now(SH_TZ).isoformat()
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
@@ -224,6 +285,7 @@ def restore_local_blocked_account_state(platform: str, slot: str, reason: str = 
                 "status": "blocked",
                 "blockedAt": prev.get("blockedAt") or now_iso,
                 "verifyFailedAt": now_iso,
+                **({"resetRequestId": request_id} if request_id else {}),
             }
             cur["slots"] = slots
             return cur
@@ -241,6 +303,7 @@ def restore_local_blocked_account_state(platform: str, slot: str, reason: str = 
             "slot": clean_slot,
             "blockedAt": prev.get("blockedAt") or now_iso,
             "verifyFailedAt": now_iso,
+            **({"resetRequestId": request_id} if request_id else {}),
             **({"reason": reason[:100]} if reason else {}),
         }
         return cur
@@ -248,7 +311,7 @@ def restore_local_blocked_account_state(platform: str, slot: str, reason: str = 
     _locked_update_json_file(p_file, _restore_plat)
 
 
-def clear_local_blocked_account_state(platform: str, slot: str) -> None:
+def clear_local_blocked_account_state(platform: str, slot: str, request_id: str = "") -> None:
     """当扫码核验确认目标槽浏览器会话已恢复在线时，加锁原子更新对应单槽状态，不覆盖其他槽并发记录。"""
     now_iso = datetime.now(SH_TZ).isoformat()
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
@@ -257,7 +320,14 @@ def clear_local_blocked_account_state(platform: str, slot: str) -> None:
 
         def _update_xhs(cur: dict) -> dict:
             slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
-            slots[clean_slot] = {"status": "ok", "lastSuccessAt": now_iso, "verifiedAt": now_iso}
+            prev = slots.get(clean_slot) if isinstance(slots.get(clean_slot), dict) else {}
+            eff_req_id = request_id or str(prev.get("resetRequestId") or "")
+            slots[clean_slot] = {
+                "status": "ok",
+                "lastSuccessAt": now_iso,
+                "verifiedAt": now_iso,
+                **({"resetRequestId": eff_req_id} if eff_req_id else {}),
+            }
             cur["slots"] = slots
             return cur
 
@@ -267,7 +337,15 @@ def clear_local_blocked_account_state(platform: str, slot: str) -> None:
     p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
 
     def _update_plat(cur: dict) -> dict:
-        cur[platform] = {"status": "ok", "slot": clean_slot, "checkedAt": now_iso, "verifiedAt": now_iso}
+        prev = cur.get(platform) if isinstance(cur.get(platform), dict) else {}
+        eff_req_id = request_id or str(prev.get("resetRequestId") or "")
+        cur[platform] = {
+            "status": "ok",
+            "slot": clean_slot,
+            "checkedAt": now_iso,
+            "verifiedAt": now_iso,
+            **({"resetRequestId": eff_req_id} if eff_req_id else {}),
+        }
         return cur
 
     _locked_update_json_file(p_file, _update_plat)
@@ -317,7 +395,20 @@ def _query_cookie_db_rows(db_path: Path) -> tuple[bool, list[tuple[str, str, int
         "OR host_key LIKE '%bilibili.com' OR host_key LIKE '%x.com' OR host_key LIKE '%twitter.com' "
         "OR host_key LIKE '%tiktok.com' OR host_key LIKE '%instagram.com'"
     )
-    # 始终将 Cookies 与 -wal/-shm 一起复制到私有临时目录做一致性快照读取，避免 immutable=1 脏读或并发锁冲突
+    # P1-15：优先通过 SQLite 官方在线 backup API 在共享读锁下建立内存一致性快照，彻底杜绝并发 WAL checkpoint 截断导致的脏读
+    try:
+        uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
+        src_con = sqlite3.connect(uri, uri=True, timeout=1.8)
+        mem_con = sqlite3.connect(":memory:")
+        try:
+            src_con.backup(mem_con)
+            return True, mem_con.execute(sql).fetchall()
+        finally:
+            mem_con.close()
+            src_con.close()
+    except Exception:
+        pass
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="vf-ck-ro-"))
     try:
         tmp_db = tmp_dir / "Cookies"
@@ -337,11 +428,13 @@ def _query_cookie_db_rows(db_path: Path) -> tuple[bool, list[tuple[str, str, int
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _check_slot_cookie_presence(slot: str) -> dict[str, bool]:
-    """只读检查目标槽位 Ego Lite 本地 Cookies（同时兼容 'ego lite' 与 'Ego Lite' 目录大小写）是否存在未过期会话名。"""
-    merged = {
+def _check_slot_cookie_presence(slot: str) -> dict:
+    """只读检查目标槽位 Ego Lite 本地 Cookies（同时区分目录存在但尚无数据库 vs 数据库读取失败）。"""
+    merged: dict = {
         "has_dir": False,
+        "db_count": 0,
         "read_ok": False,
+        "read_error": False,
         "douyin": False,
         "xiaohongshu": False,
         "bilibili": False,
@@ -364,10 +457,13 @@ def _check_slot_cookie_presence(slot: str) -> dict[str, bool]:
             db_paths.append(app_dir / "Cookies")
         if (app_dir / "Network" / "Cookies").is_file():
             db_paths.append(app_dir / "Network" / "Cookies")
+    merged["db_count"] = len(db_paths)
     for db_path in db_paths:
         ok_read, rows = _query_cookie_db_rows(db_path)
         if ok_read:
             merged["read_ok"] = True
+        else:
+            merged["read_error"] = True
         if not rows:
             continue
         found = _evaluate_cookie_names_by_host(rows, now_chrome)
@@ -394,20 +490,29 @@ def probe_all_accounts_health() -> dict:
         elif prev.get("status") == "pending_verify":
             xhs_out[slot] = {"status": "idle", "pendingVerification": True}
         elif pres.get("xiaohongshu"):
+            prev_ver = prev.get("verifiedAt") if prev.get("status") == "ok" else None
+            prev_req = prev.get("resetRequestId") if prev.get("status") == "ok" else None
             xhs_out[slot] = {
                 "status": "ok",
                 "lastSuccessAt": prev.get("lastSuccessAt") or now_iso,
+                **({"verifiedAt": prev_ver} if prev_ver else {"passiveProbe": True}),
+                **({"resetRequestId": prev_req} if prev_req else {}),
             }
-        elif pres.get("read_ok"):
+        elif pres.get("has_dir"):
             prev_blocked_at = (
                 prev.get("blockedAt")
                 if prev.get("status") == "blocked" and prev.get("blockedAt")
                 else now_iso
             )
+            reason_kw = (
+                "尚未生成浏览器登录库"
+                if int(pres.get("db_count") or 0) == 0
+                else ("读取浏览器会话库失败" if not pres.get("read_ok") else "未检测到登录态")
+            )
             xhs_out[slot] = {
                 "status": "blocked",
                 "blockedAt": prev_blocked_at,
-                "keyword": "未检测到登录态",
+                "keyword": reason_kw,
             }
         elif has_ego_dir:
             xhs_out[slot] = {"status": "idle"}
@@ -421,17 +526,27 @@ def probe_all_accounts_health() -> dict:
             return prev
         if prev.get("status") == "pending_verify":
             return {"status": "idle", "slot": preferred_slot, "pendingVerification": True}
+        prev_ver = prev.get("verifiedAt") if prev.get("status") == "ok" else None
+        prev_req = prev.get("resetRequestId") if prev.get("status") == "ok" else None
+        ver_extra = (
+            {
+                "verifiedAt": prev_ver,
+                **({"resetRequestId": prev_req} if prev_req else {}),
+            }
+            if (prev_ver and prev.get("slot") == preferred_slot)
+            else {"passiveProbe": True}
+        )
         # 优先按该平台绑定的槽位判断，避免默认槽掉线却被备用槽残留 cookie 掩盖
         if preferred_slot == "xhs-backup":
             if backup_presence.get(plat_key):
-                return {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
+                return {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso, **ver_extra}
             if default_presence.get(plat_key):
-                return {"status": "ok", "slot": "default", "checkedAt": now_iso}
+                return {"status": "ok", "slot": "default", "checkedAt": now_iso, "passiveProbe": True}
         else:
             if default_presence.get(plat_key):
-                return {"status": "ok", "slot": "default", "checkedAt": now_iso}
+                return {"status": "ok", "slot": "default", "checkedAt": now_iso, **ver_extra}
             if backup_presence.get(plat_key):
-                return {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
+                return {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso, "passiveProbe": True}
         if any_read_ok:
             prev_blocked_at = (
                 prev.get("blockedAt")
@@ -453,14 +568,26 @@ def probe_all_accounts_health() -> dict:
     instagram_account = _eval_single("instagram", "Instagram")
 
     bili_prev = plat_state.get("bilibili") if isinstance(plat_state.get("bilibili"), dict) else {}
+    bili_ver = bili_prev.get("verifiedAt") if bili_prev.get("status") == "ok" else None
+    bili_req = bili_prev.get("resetRequestId") if bili_prev.get("status") == "ok" else None
     if bili_prev.get("status") == "blocked":
         bilibili_account = bili_prev
     elif bili_prev.get("status") == "pending_verify":
         bilibili_account = {"status": "idle", "slot": bili_prev.get("slot") or "default", "pendingVerification": True}
     elif default_presence.get("bilibili"):
-        bilibili_account = {"status": "ok", "slot": "default", "checkedAt": now_iso}
+        bilibili_account = {
+            "status": "ok",
+            "slot": "default",
+            "checkedAt": now_iso,
+            **({"verifiedAt": bili_ver, **({"resetRequestId": bili_req} if bili_req else {})} if (bili_ver and bili_prev.get("slot", "default") == "default") else {"passiveProbe": True}),
+        }
     elif backup_presence.get("bilibili"):
-        bilibili_account = {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
+        bilibili_account = {
+            "status": "ok",
+            "slot": "xhs-backup",
+            "checkedAt": now_iso,
+            **({"verifiedAt": bili_ver, **({"resetRequestId": bili_req} if bili_req else {})} if (bili_ver and bili_prev.get("slot") == "xhs-backup") else {"passiveProbe": True}),
+        }
     else:
         bilibili_account = {}
 
@@ -479,41 +606,75 @@ def probe_all_accounts_health() -> dict:
 
 
 def _probe_nas_disk_with_timeout(timeout_s: float = 2.5) -> dict:
-    """在带硬超时的独立子进程中探测外接素材盘挂载与剩余容量，防止 SMB/USB 假死拖住主循环。"""
-    candidates = [
-        os.environ.get("VF_NAS_MOUNT_PATH", "/Volumes/SANDISK ELE"),
-        "/Volumes/SANDISK_ELE",
-    ]
+    """在带硬超时的独立子进程中探测外接素材盘挂载与剩余容量：严格校验真实挂载点，兼容重挂载后缀与异名盘「黄白存储」特征目录。"""
+    explicit_env_path = os.environ.get("VF_NAS_MOUNT_PATH", "").strip()
     probe_code = (
-        "import json, os, shutil, sys\n"
-        "cands = list(json.loads(sys.argv[1]))\n"
+        "import json, os, re, shutil, sys\n"
+        "explicit_path = sys.argv[1]\n"
+        "def find_mount_root(p):\n"
+        "    if not p or not os.path.exists(p):\n"
+        "        return ''\n"
+        "    cur = os.path.abspath(p)\n"
+        "    while True:\n"
+        "        if os.path.ismount(cur):\n"
+        "            return cur if cur != '/' else ''\n"
+        "        parent = os.path.dirname(cur)\n"
+        "        if parent == cur:\n"
+        "            return ''\n"
+        "        cur = parent\n"
+        "cands = []\n"
+        "seen = set()\n"
+        "def add_cand(path, need_marker):\n"
+        "    if path and path not in seen:\n"
+        "        seen.add(path)\n"
+        "        cands.append((path, need_marker))\n"
+        "if explicit_path:\n"
+        "    add_cand(explicit_path, False)\n"
+        "add_cand('/Volumes/SANDISK ELE', False)\n"
+        "add_cand('/Volumes/SANDISK_ELE', False)\n"
+        "vol_entries = []\n"
         "try:\n"
-        "    for entry in sorted(os.listdir('/Volumes')):\n"
-        "        if 'sandisk' in entry.lower():\n"
-        "            full = os.path.join('/Volumes', entry)\n"
-        "            if full not in cands:\n"
-        "                cands.append(full)\n"
+        "    vol_entries = sorted(os.listdir('/Volumes'))\n"
         "except Exception:\n"
-        "    pass\n"
+        "    vol_entries = []\n"
+        "for entry in vol_entries:\n"
+        "    if re.match(r'^sandisk[ _]ele(?: \\d+)?$', entry.strip(), re.IGNORECASE):\n"
+        "        add_cand(os.path.join('/Volumes', entry), False)\n"
+        "for entry in vol_entries:\n"
+        "    add_cand(os.path.join('/Volumes', entry), True)\n"
         "out = {'nasMounted': False, 'nasStatus': 'unmounted', 'nasName': 'SANDISK ELE', 'nasFreeGb': None, 'nasTotalGb': None}\n"
-        "for raw in cands:\n"
-        "    if os.path.exists(raw) and (os.path.ismount(raw) or os.path.isdir(os.path.join(raw, '黄白存储'))):\n"
-        "        out['nasName'] = os.path.basename(raw) or 'SANDISK ELE'\n"
-        "        try:\n"
-        "            du = shutil.disk_usage(raw)\n"
-        "            out['nasMounted'] = True\n"
-        "            out['nasTotalGb'] = round(du.total / (1024 ** 3), 1)\n"
-        "            out['nasFreeGb'] = round(du.free / (1024 ** 3), 1)\n"
-        "            out['nasStatus'] = 'mounted'\n"
-        "        except Exception:\n"
-        "            out['nasMounted'] = False\n"
-        "            out['nasStatus'] = 'timeout'\n"
+        "saw_access_error = False\n"
+        "err_vol_name = ''\n"
+        "for raw, need_marker in cands:\n"
+        "    mroot = find_mount_root(raw) if raw == explicit_path else (raw if (os.path.exists(raw) and os.path.ismount(raw)) else '')\n"
+        "    if not mroot:\n"
+        "        continue\n"
+        "    if need_marker and not (os.path.isdir(os.path.join(raw, '黄白存储')) or os.path.isdir(os.path.join(raw, 'topic-reference-kb'))):\n"
+        "        continue\n"
+        "    vol_name = os.path.basename(raw.rstrip('/')) or os.path.basename(mroot.rstrip('/')) or 'SANDISK ELE'\n"
+        "    try:\n"
+        "        du = shutil.disk_usage(raw)\n"
+        "        out['nasName'] = vol_name\n"
+        "        out['nasMounted'] = True\n"
+        "        out['nasTotalGb'] = round(du.total / (1024 ** 3), 1)\n"
+        "        out['nasFreeGb'] = round(du.free / (1024 ** 3), 1)\n"
+        "        out['nasStatus'] = 'mounted'\n"
+        "        saw_access_error = False\n"
         "        break\n"
+        "    except Exception:\n"
+        "        saw_access_error = True\n"
+        "        if not err_vol_name:\n"
+        "            err_vol_name = vol_name\n"
+        "        continue\n"
+        "if not out['nasMounted'] and saw_access_error:\n"
+        "    out['nasStatus'] = 'access_error'\n"
+        "    if err_vol_name:\n"
+        "        out['nasName'] = err_vol_name\n"
         "print(json.dumps(out))\n"
     )
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", probe_code, json.dumps(candidates)],
+            [sys.executable, "-c", probe_code, explicit_env_path],
             capture_output=True,
             text=True,
             env=C_LOCALE_ENV,
@@ -729,8 +890,13 @@ def save_state(path: Path, state: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"安全策略拒绝携密钥请求跟随重定向 ({code})", headers, fp)
+
+
 def _build_worker_opener(scheme: str) -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
     if scheme == "https":
         ca_file = os.environ.get("VF_CA_CERT_FILE", "").strip()
         if ca_file and Path(ca_file).is_file():
@@ -833,17 +999,44 @@ def _resolve_platform_login_url(platform: str, clean_slot: str) -> str:
     return url
 
 
+_ACTIVE_LOGIN_SESSION_BY_SLOT: dict[str, str] = {}
+
+
+def _is_allowed_https_url(final_url: str, platform: str) -> bool:
+    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
+    if not expected_hosts:
+        return False
+    try:
+        parsed = urllib.parse.urlparse((final_url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").strip().lower().lstrip(".")
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in expected_hosts)
+
+
+def _assert_allowed_https_url(final_url: str, platform: str, scene: str = "页面") -> None:
+    if not _is_allowed_https_url(final_url, platform):
+        raise RuntimeError(f"{scene}落地站点校验未通过（要求受信任 HTTPS 域名）：{sanitize_log_text(final_url, 100)}")
+
+
 def open_platform_on_macmini(platform: str, slot: str) -> str:
-    """使用本地固定白名单网址在对应隔离槽位打开目标平台并校验落地站点，绝不覆盖用户自开标签页。"""
+    """使用本地固定白名单网址在对应隔离槽位打开目标平台并严格按解析后的 HTTPS 主机名校验落地站点。"""
     if platform not in PLATFORM_LOGIN_URLS:
         raise RuntimeError(f"不支持的目标平台: {platform}")
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
     url = _resolve_platform_login_url(platform, clean_slot)
-    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
-    cmd = _prepare_ego_slot_cmd(clean_slot)
-    space_name = f"vf-login-{platform}-{clean_slot}"
 
-    js_script = f"""
+    with browser_operation_lock(blocking=False) as locked:
+        if not locked:
+            raise RuntimeError("当前 Mac mini 正在执行抓取或浏览器维护操作，请稍后再试")
+        cmd = _prepare_ego_slot_cmd(clean_slot)
+        space_name = f"vf-login-{platform}-{clean_slot}"
+
+        js_script = f"""
 const NAME = {json.dumps(space_name)};
 const URL_TARGET = {json.dumps(url)};
 const spaces = await listTaskSpaces();
@@ -864,31 +1057,36 @@ const finalUrl = await page.url();
 await task.finish({{ keep: [keepLabel] }});
 console.log("VF_OPEN_RESULT:" + JSON.stringify({{ label: keepLabel, finalUrl }}));
 """
-    proc = subprocess.run(cmd, input=js_script, capture_output=True, text=True, encoding="utf-8", timeout=45)
-    if proc.returncode != 0:
-        err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
-        raise RuntimeError(f"拉起浏览器失败：{sanitize_log_text(err_tail, 160)}")
+        proc = subprocess.run(cmd, input=js_script, capture_output=True, text=True, encoding="utf-8", timeout=45)
+        if proc.returncode != 0:
+            err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
+            raise RuntimeError(f"拉起浏览器失败：{sanitize_log_text(err_tail, 160)}")
 
-    receipt = _extract_marker_json(proc.stdout, "VF_OPEN_RESULT:")
-    final_url = str(receipt.get("finalUrl") or "")
-    if expected_hosts and not any(h in final_url for h in expected_hosts):
-        raise RuntimeError(f"浏览器落地网址校验异常：{sanitize_log_text(final_url, 100)}")
+        receipt = _extract_marker_json(proc.stdout, "VF_OPEN_RESULT:")
+        final_url = str(receipt.get("finalUrl") or "")
+        _assert_allowed_https_url(final_url, platform, "浏览器")
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
     return f"已在 Mac mini 拉起 {slot_label} 并打开 {platform} 页面，可直接扫码或确认登录态"
 
 
-def capture_platform_login_qr(platform: str, slot: str) -> dict:
-    """全程纯内存 CDP 截图（0 临时文件落盘），自动识别已登录/登录按钮/二维码区域，并在超限时自动二次降质压缩。"""
+def capture_platform_login_qr(platform: str, slot: str, qr_session_id: str = "") -> dict:
+    """全程纯内存 CDP 截图（0 临时文件落盘），严格区分有效二维码候选、人工滑块/短信验证与无二维码页，绝不拿整页截图冒充二维码。"""
     if platform not in PLATFORM_LOGIN_URLS:
         raise RuntimeError(f"不支持的目标平台: {platform}")
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
     url = _resolve_platform_login_url(platform, clean_slot)
-    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
-    cmd = _prepare_ego_slot_cmd(clean_slot)
-    space_name = f"vf-login-{platform}-{clean_slot}"
+    slot_key = f"{platform}:{clean_slot}"
 
-    js_script = f"""
+    with browser_operation_lock(blocking=False) as locked:
+        if not locked:
+            raise RuntimeError("当前 Mac mini 正在执行抓取或浏览器维护操作，请稍后再试")
+        if qr_session_id:
+            _ACTIVE_LOGIN_SESSION_BY_SLOT[slot_key] = qr_session_id
+        cmd = _prepare_ego_slot_cmd(clean_slot)
+        space_name = f"vf-login-{platform}-{clean_slot}"
+
+        js_script = f"""
 const NAME = {json.dumps(space_name)};
 const PLAT = {json.dumps(platform)};
 const URL_TARGET = {json.dumps(url)};
@@ -910,19 +1108,22 @@ const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
 
 await page.goto(URL_TARGET);
 await new Promise((r) => setTimeout(r, 1200));
-const finalUrl = await page.url();
 
-const gateCheck = await page.evaluate(() => {{
-  const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
-  const onGate =
-    /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
-    /安全验证/.test(document.title || "") ||
-    !!document.querySelector(".login-container, .captcha-container") ||
-    /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
-  return {{ onGate }};
-}});
+let gateCheck = {{ onGate: true, evalError: false }};
+try {{
+  gateCheck = await page.evaluate(() => {{
+    const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
+    const onGate =
+      /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
+      /安全验证/.test(document.title || "") ||
+      !!document.querySelector(".login-container, .captcha-container") ||
+      /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
+    return {{ onGate, evalError: false }};
+  }});
+}} catch (e) {{
+  gateCheck = {{ onGate: true, evalError: true }};
+}}
 
-// 1. 通过 CDP 直接检查浏览器实时内存 Cookie 是否已经处于登录态（若当前落在安全验证/扫码验证页，严禁仅凭旧 Cookie 误判已恢复）
 const ckRes = await page.cdp("Network.getCookies");
 const nowSec = Date.now() / 1000;
 const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
@@ -951,11 +1152,11 @@ else if (PLAT === "douyin") {{
   cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
 }}
 
-if (cookieLoggedIn && !(gateCheck && gateCheck.onGate)) {{
+if (cookieLoggedIn && !gateCheck.evalError && !gateCheck.onGate) {{
+  const finalUrl = await page.url();
   await task.finish({{ keep: [] }});
   console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl, alreadyLoggedIn: true }}));
 }} else {{
-  // 2. 若页面未自动弹出登录框，尝试点击常见顶部「登录」入口并等待二维码或登录弹窗渲染
   await page.evaluate(() => {{
     const triggers = [...document.querySelectorAll("button, a, div[role='button'], span")];
     const loginBtn = triggers.find((el) => {{
@@ -964,83 +1165,93 @@ if (cookieLoggedIn && !(gateCheck && gateCheck.onGate)) {{
       return r.width > 20 && r.height > 16 && /^(登录|立即登录|扫码登录|Log in|Sign in)$/i.test(t);
     }});
     if (loginBtn) loginBtn.click();
-  }});
+  }}).catch(() => {{}});
   await new Promise((r) => setTimeout(r, 1800));
+  const finalUrl = await page.url();
 
-  // 3. 检测登录弹窗或二维码元素区域（若有明确弹窗则优先裁剪包含二维码的居中区域，减少无关页面内容和体积）
   const probe = await page.evaluate(() => {{
     const bodyText = (document.body && document.body.innerText) || "";
-    const hasCaptcha = /安全验证|滑块|拖动|验证码|Verify you are human|captcha/i.test(bodyText);
+    const pathStr = location.pathname || "";
+    const titleStr = document.title || "";
+    const hasManualChallenge = /滑块|拖动完成|拼图|接收短信验证码|Verify you are human|arkose/i.test(bodyText);
+    const hasQrHint = /扫码|二维码|QR/i.test(bodyText) || /\\/website-login\\/captcha/i.test(pathStr) || /安全验证/.test(titleStr);
     const candidates = [
       ...document.querySelectorAll(
-        "[class*='qrcode' i], [class*='qr-code' i], [id*='qrcode' i], [class*='login-modal' i], [class*='login-container' i], [role='dialog'] canvas, [role='dialog'] img, canvas"
+        "[class*='qrcode' i], [class*='qr-code' i], [id*='qrcode' i], img[src*='qr' i], [class*='login-modal' i], [class*='login-container' i], [class*='captcha' i] canvas, [class*='captcha' i] img, [role='dialog'] canvas, [role='dialog'] img, canvas"
       ),
     ];
     let bestRect = null;
     for (const el of candidates) {{
       const r = el.getBoundingClientRect();
-      if (r.width >= 90 && r.height >= 90 && r.width <= 860 && r.height <= 860 && r.bottom > 0 && r.right > 0) {{
+      if (r.width >= 80 && r.height >= 80 && r.width <= 860 && r.height <= 860 && r.bottom > 0 && r.right > 0) {{
         bestRect = {{ x: r.left, y: r.top, width: r.width, height: r.height }};
         break;
       }}
     }}
     return {{
       hasQrCandidate: Boolean(bestRect),
-      hasCaptcha,
+      hasManualChallenge: Boolean(hasManualChallenge && !bestRect),
+      hasQrHint: Boolean(hasQrHint),
       rect: bestRect,
       vw: window.innerWidth || 1280,
       vh: window.innerHeight || 800,
     }};
   }});
 
-  let clip = undefined;
-  if (probe && probe.rect) {{
+  if (!probe || !probe.hasQrCandidate) {{
+    await task.finish({{ keep: [keepLabel] }});
+    console.log("VF_QR_RESULT:" + JSON.stringify({{
+      finalUrl,
+      alreadyLoggedIn: false,
+      hasQrCandidate: false,
+      hasManualChallenge: Boolean(probe && probe.hasManualChallenge),
+      dataUrl: "",
+    }}));
+  }} else {{
     const pad = 140;
     const x = Math.max(0, Math.floor(probe.rect.x - pad));
     const y = Math.max(0, Math.floor(probe.rect.y - pad));
     const w = Math.min(probe.vw - x, Math.ceil(probe.rect.width + pad * 2));
     const h = Math.min(probe.vh - y, Math.ceil(probe.rect.height + pad * 2));
-    if (w >= 180 && h >= 180) {{
-      clip = {{ x, y, width: w, height: h, scale: 1 }};
-    }}
-  }}
+    const clip = (w >= 160 && h >= 160) ? {{ x, y, width: w, height: h, scale: 1 }} : undefined;
 
-  let shot = await page.cdp("Page.captureScreenshot", {{
-    format: "jpeg",
-    quality: 68,
-    ...(clip ? {{ clip }} : {{}}),
-  }});
-  let b64 = (shot && shot.data) || "";
-  if (b64.length > SOFT_LIMIT) {{
-    shot = await page.cdp("Page.captureScreenshot", {{
+    let shot = await page.cdp("Page.captureScreenshot", {{
       format: "jpeg",
-      quality: 40,
+      quality: 68,
       ...(clip ? {{ clip }} : {{}}),
     }});
-    b64 = (shot && shot.data) || "";
+    let b64 = (shot && shot.data) || "";
+    if (b64.length > SOFT_LIMIT) {{
+      shot = await page.cdp("Page.captureScreenshot", {{
+        format: "jpeg",
+        quality: 40,
+        ...(clip ? {{ clip }} : {{}}),
+      }});
+      b64 = (shot && shot.data) || "";
+    }}
+    await task.finish({{ keep: [keepLabel] }});
+    console.log("VF_QR_RESULT:" + JSON.stringify({{
+      finalUrl,
+      alreadyLoggedIn: false,
+      hasQrCandidate: true,
+      hasManualChallenge: false,
+      dataUrl: b64 ? ("data:image/jpeg;base64," + b64) : "",
+    }}));
   }}
-  await task.finish({{ keep: [keepLabel] }});
-  console.log("VF_QR_RESULT:" + JSON.stringify({{
-    finalUrl,
-    alreadyLoggedIn: false,
-    hasQrCandidate: Boolean(probe && probe.hasQrCandidate),
-    hasCaptcha: Boolean(probe && probe.hasCaptcha),
-    dataUrl: b64 ? ("data:image/jpeg;base64," + b64) : "",
-  }}));
 }}
 """
-    proc = subprocess.run(cmd, input=js_script, capture_output=True, text=True, encoding="utf-8", timeout=50)
-    if proc.returncode != 0:
-        err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
-        raise RuntimeError(f"截取登录页失败：{sanitize_log_text(err_tail, 160)}")
+        proc = subprocess.run(cmd, input=js_script, capture_output=True, text=True, encoding="utf-8", timeout=50)
+        if proc.returncode != 0:
+            err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
+            raise RuntimeError(f"截取登录页失败：{sanitize_log_text(err_tail, 160)}")
 
-    receipt = _extract_marker_json(proc.stdout, "VF_QR_RESULT:")
-    final_url = str(receipt.get("finalUrl") or "")
-    if expected_hosts and not any(h in final_url for h in expected_hosts):
-        raise RuntimeError(f"登录页网址异常：{sanitize_log_text(final_url, 100)}")
+        receipt = _extract_marker_json(proc.stdout, "VF_QR_RESULT:")
+        final_url = str(receipt.get("finalUrl") or "")
+        _assert_allowed_https_url(final_url, platform, "登录截图页")
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
     if receipt.get("alreadyLoggedIn") is True:
+        _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
         clear_local_blocked_account_state(platform, clean_slot)
         return {
             "alreadyLoggedIn": True,
@@ -1048,24 +1259,32 @@ if (cookieLoggedIn && !(gateCheck && gateCheck.onGate)) {{
             "qrImageDataUrl": "",
         }
 
+    if not receipt.get("hasQrCandidate"):
+        if receipt.get("hasManualChallenge"):
+            raise RuntimeError(f"检测到 {platform} 当前需要人工滑块或短信验证（无二维码），请点击「在 Mac mini 打开登录」在桌面完成验证")
+        raise RuntimeError(f"当前 {platform} 页面未出现可扫描的二维码，请点击「在 Mac mini 打开登录」查看或点刷新重试")
+
     data_url = str(receipt.get("dataUrl") or "")
     if not data_url:
-        raise RuntimeError("浏览器未能生成有效的截图数据")
+        raise RuntimeError("浏览器未能生成有效的二维码截图数据")
     if len(data_url) > MAX_QR_DATA_URL_CHARS:
         raise RuntimeError(f"截图压缩后仍超过安全传输上限 ({len(data_url) // 1024} KB)")
 
-    hint = "（检测到人机验证提示，若无法直接扫码请点「在 Mac mini 打开登录」人工滑块）" if receipt.get("hasCaptcha") else (
-        "" if receipt.get("hasQrCandidate") else "（当前为页面登录入口画面，如未直接出现二维码可切换至 Mac mini 窗口点开扫码）"
-    )
     return {
         "alreadyLoggedIn": False,
-        "summary": f"已纯内存截取 {slot_label} {platform} 实时登录画面{hint}",
+        "summary": f"已纯内存截取 {slot_label} {platform} 实时二维码画面",
         "qrImageDataUrl": data_url,
     }
 
 
-def close_platform_login_tab(platform: str, slot: str) -> str:
+def close_platform_login_tab(platform: str, slot: str, qr_session_id: str = "") -> str:
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    slot_key = f"{platform}:{clean_slot}"
+    active_sess = _ACTIVE_LOGIN_SESSION_BY_SLOT.get(slot_key, "")
+    if qr_session_id and active_sess and active_sess != qr_session_id:
+        return f"跳过关闭旧扫码会话标签页：{platform}（{clean_slot}）已有新扫码会话接管"
+    _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
+
     space_name = f"vf-login-{platform}-{clean_slot}"
     ego_bin = resolve_ego_browser_bin()
     cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
@@ -1080,60 +1299,95 @@ if (!entry) {{
     : entry.ownership === "agentDelegatedToUser"
       ? await takeOverTaskSpace(NAME)
       : await useTaskSpace(NAME);
-  await task.finish({{ keep: [] }});
-  console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: true, existed: true }}));
+  const fin = await task.finish({{ keep: [] }});
+  console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: Boolean(fin && fin.closedSpace !== false), existed: true }}));
 }}
 """
-    try:
-        proc = subprocess.run(cmd, input=close_js, capture_output=True, text=True, timeout=20)
-        if proc.returncode == 0:
-            _extract_marker_json(proc.stdout, "VF_CLOSE_RESULT:")
-            return f"已清理 {platform}（{clean_slot}）临时扫码标签页"
-    except Exception:
-        pass
-    return f"尝试关闭 {platform}（{clean_slot}）临时扫码页时浏览器未运行或已关闭"
+    with browser_operation_lock(blocking=False) as locked:
+        if not locked:
+            return f"当前浏览器正在执行其他任务，稍后将自动回收 {platform}（{clean_slot}）临时扫码页"
+        try:
+            proc = subprocess.run(cmd, input=close_js, capture_output=True, text=True, timeout=20)
+            if proc.returncode == 0:
+                res = _extract_marker_json(proc.stdout, "VF_CLOSE_RESULT:")
+                if res.get("closed"):
+                    return f"已清理 {platform}（{clean_slot}）临时扫码标签页"
+                return f"请求清理 {platform}（{clean_slot}）临时扫码页时仍有保留标签未完全关闭"
+        except Exception:
+            pass
+    return f"尝试关闭 {platform}（{clean_slot}）临时扫码页时浏览器未运行或响应超时"
 
 
-def verify_platform_login(platform: str, slot: str) -> tuple[str, bool]:
-    """严格核验目标槽位（不混用其他槽位与历史缓存）：同时检查实时浏览器 CDP Cookies 与目标隔离目录 SQLite WAL。"""
+def verify_platform_login(platform: str, slot: str, request_id: str = "", allow_probe_open: bool = False) -> tuple[str, bool]:
+    """
+    严格实时核验目标槽位（P0-02 & P0-05）：
+    - 以目标槽实时浏览器 CDP 会话 + 页面非验证页 + HTTPS 受信主机名为唯一权威依据；
+    - 页面读取异常、找不到扫码空间、超时或实时无会话一律失败（Fail-Closed），绝不用本地历史 SQLite 旧记录覆盖实时否定结果。
+    """
+    if platform not in PLATFORM_LOGIN_URLS:
+        return f"不支持核验该平台: {platform}", False
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
-    citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
-    target_dir = citro_base / ("ego-lite-backup" if clean_slot == "xhs-backup" else "ego lite")
-    space_name = f"vf-login-{platform}-{clean_slot}"
+    slot_key = f"{platform}:{clean_slot}"
+    space_name = f"vf-verify-{platform}-{clean_slot}" if allow_probe_open else f"vf-login-{platform}-{clean_slot}"
+    probe_url = _resolve_platform_login_url(platform, clean_slot) if allow_probe_open else ""
 
-    cdp_verified = False
-    cdp_on_gate = False
-    closed_temp_tab = False
-    ego_bin = resolve_ego_browser_bin()
-    cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
-    verify_js = f"""
+    with browser_operation_lock(blocking=False) as locked:
+        if not locked:
+            return f"当前 Mac mini 正在执行浏览器任务，请稍后再点击核验", False
+        cmd = _prepare_ego_slot_cmd(clean_slot) if allow_probe_open else (
+            [resolve_ego_browser_bin(), "--ego-server-name=xhs-backup", "nodejs"]
+            if clean_slot == "xhs-backup"
+            else [resolve_ego_browser_bin(), "nodejs"]
+        )
+        verify_js = f"""
 const NAME = {json.dumps(space_name)};
 const PLAT = {json.dumps(platform)};
+const ALLOW_OPEN = {json.dumps(bool(allow_probe_open))};
+const PROBE_URL = {json.dumps(probe_url)};
+
 const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
-if (!entry) {{
+if (!entry && !ALLOW_OPEN) {{
   console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: false, cookieOk: false }}));
 }} else {{
-  const task = entry.ownership === "user"
-    ? await claimTaskSpace(NAME)
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(NAME)
-      : await useTaskSpace(NAME);
+  const task = !entry
+    ? await createTaskSpace(NAME)
+    : entry.ownership === "user"
+      ? await claimTaskSpace(NAME)
+      : entry.ownership === "agentDelegatedToUser"
+        ? await takeOverTaskSpace(NAME)
+        : await useTaskSpace(NAME);
   const tabs = await task.tabs();
-  const ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown");
-  if (!ownedTab) {{
+  let ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown");
+  let page = null;
+  if (!ownedTab && ALLOW_OPEN) {{
+    page = tabs.length === 0 ? task.page("p1") : await task.newPage();
+    await page.goto(PROBE_URL);
+    await new Promise((r) => setTimeout(r, 1500));
+  }} else if (ownedTab) {{
+    page = task.page(ownedTab.label);
+  }}
+  if (!page) {{
     await task.finish({{ keep: [] }});
-    console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk: false }}));
+    console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk: false, noTab: true }}));
   }} else {{
-    const page = task.page(ownedTab.label);
-    const pageGate = await page.evaluate(() => {{
-      const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
-      return (
-        /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
-        /安全验证/.test(document.title || "") ||
-        !!document.querySelector(".login-container, .captcha-container") ||
-        /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead)
-      );
-    }}).catch(() => false);
+    const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
+    const finalUrl = await page.url();
+    let evalError = false;
+    let pageGate = true;
+    try {{
+      pageGate = await page.evaluate(() => {{
+        const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
+        return (
+          /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
+          /安全验证/.test(document.title || "") ||
+          !!document.querySelector(".login-container, .captcha-container") ||
+          /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead)
+        );
+      }});
+    }} catch (err) {{
+      evalError = true;
+      pageGate = true;
+    }}
     const ckRes = await page.cdp("Network.getCookies");
     const nowSec = Date.now() / 1000;
     const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
@@ -1144,7 +1398,7 @@ if (!entry) {{
     }};
     const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
     let cookieOk = false;
-    if (!pageGate) {{
+    if (!evalError && !pageGate) {{
       if (PLAT === "xiaohongshu") cookieOk = namesFor("xiaohongshu.com").has("web_session");
       else if (PLAT === "douyin") {{
         const s = namesFor("douyin.com");
@@ -1163,86 +1417,129 @@ if (!entry) {{
         cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
       }}
     }}
-    if (cookieOk) {{
+    if (cookieOk || ALLOW_OPEN) {{
       await task.finish({{ keep: [] }});
     }} else {{
-      await task.finish({{ keep: [ownedTab.label] }});
+      await task.finish({{ keep: [keepLabel] }});
     }}
-    console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk, onGate: Boolean(pageGate), closedTab: cookieOk }}));
+    console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
+      spaceFound: true,
+      finalUrl,
+      evalError,
+      onGate: Boolean(pageGate),
+      cookieOk: Boolean(cookieOk),
+      closedTab: Boolean(cookieOk || ALLOW_OPEN),
+    }}));
   }}
 }}
 """
-    try:
-        proc = subprocess.run(cmd, input=verify_js, capture_output=True, text=True, timeout=20)
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(cmd, input=verify_js, capture_output=True, text=True, timeout=25)
+            if proc.returncode != 0:
+                return f"浏览器实时核验进程响应异常，请确认节点浏览器在线后重试", False
             v_res = _extract_marker_json(proc.stdout, "VF_VERIFY_RESULT:")
-            cdp_verified = bool(v_res.get("cookieOk"))
-            cdp_on_gate = bool(v_res.get("onGate"))
-            closed_temp_tab = bool(v_res.get("closedTab"))
-    except Exception:
-        pass
+        except subprocess.TimeoutExpired:
+            return f"浏览器实时核验超时，请稍后重新点击核验", False
+        except Exception as exc:
+            return f"浏览器实时核验异常（{sanitize_log_text(exc, 80)}），请刷新二维码后重试", False
 
-    if cdp_on_gate:
+    if not v_res.get("spaceFound"):
+        return f"未找到 {platform}（{clean_slot}）当前活跃扫码页面，请点击「刷新二维码截图」后重新扫码", False
+    if v_res.get("evalError"):
+        return f"读取 {platform}（{clean_slot}）页面状态异常，请刷新二维码或稍后重试核验", False
+    final_url = str(v_res.get("finalUrl") or "")
+    if not _is_allowed_https_url(final_url, platform):
+        return f"当前扫码页面未停留在受信任的 {platform} HTTPS 域名，已拒绝通过核验", False
+    if v_res.get("onGate"):
         return f"当前 {platform}（{clean_slot}）页面仍处于扫码或安全验证状态，请先在手机端完成验证确认后再点击核验", False
+    if not v_res.get("cookieOk"):
+        return f"暂未检测到 {platform}（{clean_slot}）有效登录会话，请确认手机端已点确认登录，或点刷新二维码重试", False
 
-    sqlite_verified = _check_slot_cookie_presence(clean_slot).get(platform, False)
-    if not cdp_verified and not sqlite_verified:
-        time.sleep(1.0)
-        sqlite_verified = _check_slot_cookie_presence(clean_slot).get(platform, False)
-
-    if cdp_verified or sqlite_verified:
-        clear_local_blocked_account_state(platform, clean_slot)
-        if not closed_temp_tab:
-            close_platform_login_tab(platform, clean_slot)
-        return f"扫码核验通过：{platform}（{clean_slot}）目标槽位有效登录会话已确认，临时扫码页已清理", True
-
-    return f"暂未检测到 {platform}（{clean_slot}）有效登录会话，请确认手机端已点确认登录，或点刷新二维码重试", False
+    _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
+    clear_local_blocked_account_state(platform, clean_slot, request_id)
+    return f"扫码核验通过：{platform}（{clean_slot}）目标槽位有效登录会话已实时确认，临时扫码页已清理", True
 
 
-def _inspect_slot_active_user_work(clean_slot: str) -> tuple[bool, int]:
-    """检查目标槽位是否有人工正在操作或未结束的扫码空间；同时顺手清理已结束无保留页的僵尸空间。"""
+def _is_ego_slot_process_running(clean_slot: str) -> bool:
+    try:
+        if clean_slot == "xhs-backup":
+            chk = subprocess.run(["/usr/bin/pgrep", "-f", "--ego-server-name=xhs-backup"], capture_output=True, timeout=3)
+            return chk.returncode == 0
+        chk = subprocess.run(["/usr/bin/pgrep", "-ix", "ego lite"], capture_output=True, timeout=3)
+        return chk.returncode == 0
+    except Exception:
+        return True
+
+
+def _inspect_slot_active_user_work(clean_slot: str) -> dict:
+    """
+    三态安全探测目标槽位状态（P0-04）：
+    - 返回 {'state': 'idle' | 'busy' | 'unknown', 'reason': str}；
+    - 任何命令超时、进程报错或缺失输出标记一律返回 'unknown'（绝不当作空闲关闭浏览器）。
+    """
+    if not _is_ego_slot_process_running(clean_slot):
+        return {"state": "idle", "reason": "process_not_running"}
+
     ego_bin = resolve_ego_browser_bin()
     cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
     inspect_js = """
 const spaces = await listTaskSpaces();
-let hasActiveOrUserPages = false;
-let loginSpaces = 0;
+let busyReasons = [];
 for (const sp of spaces) {
-  if (String(sp.name || "").startsWith("vf-login-")) {
-    loginSpaces++;
-    hasActiveOrUserPages = true;
-  } else if (sp.ownership === "user" || sp.ownership === "agentDelegatedToUser" || sp.state === "ready" || sp.state === "user_control") {
-    hasActiveOrUserPages = true;
+  const name = String(sp.name || "");
+  const unmanagedCnt = Number(sp.unmanagedTabCount || sp.preservedUnmanagedCount || 0);
+  const tabCnt = Number(sp.tabCount ?? (Array.isArray(sp.tabs) ? sp.tabs.length : 0));
+  if (name.startsWith("vf-login-")) {
+    busyReasons.push("login_space:" + name);
+  } else if (sp.ownership === "user" || sp.ownership === "agentDelegatedToUser" || sp.state === "user_control") {
+    busyReasons.push("user_space:" + (name || sp.id));
+  } else if (sp.state === "ready" || sp.state === "running" || unmanagedCnt > 0 || tabCnt > 0) {
+    busyReasons.push("active_space:" + (name || sp.id));
   }
 }
-console.log("VF_INSPECT_SPACES:" + JSON.stringify({ total: spaces.length, hasActiveOrUserPages, loginSpaces }));
+console.log("VF_INSPECT_SPACES:" + JSON.stringify({
+  total: spaces.length,
+  busy: busyReasons.length > 0,
+  reasons: busyReasons.slice(0, 5),
+}));
 """
     try:
         proc = subprocess.run(cmd, input=inspect_js, capture_output=True, text=True, timeout=8)
-        if proc.returncode == 0:
-            info = _extract_marker_json(proc.stdout, "VF_INSPECT_SPACES:")
-            return bool(info.get("hasActiveOrUserPages")), int(info.get("loginSpaces") or 0)
-    except Exception:
-        pass
-    return False, 0
+        if proc.returncode != 0:
+            return {"state": "unknown", "reason": f"探测命令退出码 {proc.returncode}"}
+        info = _extract_marker_json(proc.stdout, "VF_INSPECT_SPACES:")
+        if info.get("busy"):
+            return {"state": "busy", "reason": ", ".join(str(x) for x in (info.get("reasons") or ["存在在用标签页"]))}
+        return {"state": "idle", "reason": "verified_idle"}
+    except subprocess.TimeoutExpired:
+        return {"state": "unknown", "reason": "浏览器空间探测超时"}
+    except Exception as exc:
+        return {"state": "unknown", "reason": sanitize_log_text(exc, 80)}
 
 
 def recycle_idle_browsers() -> str:
-    """带跨进程互斥锁与人工/扫码窗口保护的温和浏览器释压，如实报告释放前后进程数与内存变化。"""
+    """带跨进程互斥锁与三态在用检测的温和浏览器释压：无法确认双槽均空闲时一律拒绝退出，指标采样失败绝不谎报为 0。"""
     with browser_operation_lock(blocking=False) as locked:
         if not locked:
             raise RuntimeError("检测到当前有抓取或浏览器任务正在运行，已安全跳过释放内存")
 
         before = collect_system_metrics()
-        before_procs = int(before.get("egoProcessCount") or 0)
-        before_mb = int(before.get("egoMemMb") or 0)
+        raw_before_procs = before.get("egoProcessCount")
+        raw_before_mb = before.get("egoMemMb")
+        if raw_before_procs is None:
+            raise RuntimeError("无法采样当前 Ego Lite 进程状态，为保护在用窗口已安全跳过释放内存")
+        before_procs = int(raw_before_procs)
+        before_mb = int(raw_before_mb) if raw_before_mb is not None else None
         if before_procs == 0:
             return "当前没有驻留的 Ego Lite 浏览器进程，内存已处于干净状态"
 
         for sl in ("default", "xhs-backup"):
-            has_user_work, login_cnt = _inspect_slot_active_user_work(sl)
-            if has_user_work or login_cnt > 0:
-                raise RuntimeError(f"检测到 {sl} 槽位存在正在扫码或人工使用的标签页，已保护跳过关闭浏览器")
+            probe = _inspect_slot_active_user_work(sl)
+            st = probe.get("state")
+            if st == "busy":
+                raise RuntimeError(f"检测到 {sl} 槽位存在正在扫码或人工使用的窗口（{probe.get('reason')}），已保护跳过关闭浏览器")
+            if st != "idle":
+                raise RuntimeError(f"无法确认 {sl} 槽位是否空闲（{probe.get('reason')}），为保护在用窗口已跳过释放内存")
 
         try:
             subprocess.run(
@@ -1255,73 +1552,100 @@ def recycle_idle_browsers() -> str:
 
         time.sleep(1.5)
 
-        # 仅针对 Ego Lite 主应用进程发送温和 SIGTERM（绝不误杀无关程序，绝不使用 SIGKILL 或手删配置锁）
         try:
-            ps_out = subprocess.run(
+            ps_proc = subprocess.run(
                 ["/bin/ps", "-axo", "pid=,comm="],
                 capture_output=True,
                 text=True,
                 env=C_LOCALE_ENV,
                 timeout=3,
-            ).stdout
-            for raw_line in ps_out.splitlines():
-                parts = raw_line.strip().split(None, 1)
-                if len(parts) != 2 or not parts[0].isdigit():
-                    continue
-                comm = parts[1].strip()
-                if comm.endswith("/Ego Lite") or comm == "Ego Lite":
-                    try:
-                        os.kill(int(parts[0]), signal.SIGTERM)
-                    except Exception:
-                        pass
+            )
+            if ps_proc.returncode == 0:
+                for raw_line in ps_proc.stdout.splitlines():
+                    parts = raw_line.strip().split(None, 1)
+                    if len(parts) != 2 or not parts[0].isdigit():
+                        continue
+                    comm = parts[1].strip()
+                    if comm.endswith("/Ego Lite") or comm == "Ego Lite":
+                        try:
+                            os.kill(int(parts[0]), signal.SIGTERM)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
         time.sleep(1.8)
         after = collect_system_metrics()
-        after_procs = int(after.get("egoProcessCount") or 0)
-        after_mb = int(after.get("egoMemMb") or 0)
-        freed_mb = max(0, before_mb - after_mb)
+        raw_after_procs = after.get("egoProcessCount")
+        raw_after_mb = after.get("egoMemMb")
+        if raw_after_procs is None:
+            return f"已发送温和退出请求（原 {before_procs} 个进程），但退出后进程复测采样暂不可用，请稍后刷新面板确认"
+
+        after_procs = int(raw_after_procs)
+        freed_note = ""
+        if before_mb is not None and raw_after_mb is not None:
+            freed_mb = max(0, before_mb - int(raw_after_mb))
+            freed_note = f"，释放约 {freed_mb} MB 内存"
 
         if after_procs > 0:
             return (
-                f"已发送温和退出请求：浏览器进程由 {before_procs} 个降至 {after_procs} 个，"
-                f"释放约 {freed_mb} MB 内存（剩余进程可能仍在保存状态或由桌面保持）"
+                f"已发送温和退出请求：浏览器进程由 {before_procs} 个降至 {after_procs} 个{freed_note}"
+                f"（剩余进程可能仍在保存状态或由桌面保持）"
             )
-        return f"已温和退出全部空闲 Ego Lite 进程（释放约 {freed_mb} MB 内存，各槽位登录态完整保留）"
+        return f"已温和退出全部空闲 Ego Lite 进程（共关闭 {before_procs} 个进程{freed_note}，各槽位登录态完整保留）"
 
 
-_EXECUTED_CMD_CACHE: OrderedDict[str, dict] = OrderedDict()
-MAX_EXECUTED_CMD_CACHE = 96
+# P0-01：短期指令幂等缓存仅保存脱图后的执行摘要（绝不驻留 base64 二进制大图），并设 180 秒硬过期及关窗联动清理
+_EXECUTED_CMD_CACHE: OrderedDict[str, tuple[float, str, dict]] = OrderedDict()
+MAX_EXECUTED_CMD_CACHE = 64
+EXECUTED_CMD_CACHE_TTL_SEC = 180.0
 
 
-def _report_command_with_retry(base_url: str, api_key: str, report_payload: dict) -> None:
+def _prune_executed_cmd_cache(purge_slot_key: str = "") -> None:
+    now_mono = time.monotonic()
+    for cid in list(_EXECUTED_CMD_CACHE.keys()):
+        exp_mono, slot_tag, _ = _EXECUTED_CMD_CACHE[cid]
+        if now_mono >= exp_mono or (purge_slot_key and slot_tag == purge_slot_key):
+            _EXECUTED_CMD_CACHE.pop(cid, None)
+
+
+def _report_command_with_retry(base_url: str, api_key: str, report_payload: dict) -> bool:
     last_err: Exception | None = None
     for attempt in range(2):
         try:
             post_workbench(base_url, api_key, "ops.reportWorkerCommand", report_payload)
-            return
+            return True
         except Exception as exc:
             last_err = exc
             if attempt == 0:
                 time.sleep(1.2)
     if last_err:
         log(f"回执上报重试仍失败 ({report_payload.get('commandId')}): {last_err}")
+    return False
 
 
 def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict) -> None:
     cmd_id = str(cmd_obj.get("id") or "").strip()
     if not cmd_id:
         return
-    # 幂等去重：防止网络断线重投导致同一条指令（特别是释放浏览器内存）重复执行
-    if cmd_id in _EXECUTED_CMD_CACHE:
-        log(f"检测到重投指令 {cmd_id}，直接重发缓存回执（跳过重复执行）")
-        _report_command_with_retry(base_url, api_key, _EXECUTED_CMD_CACHE[cmd_id])
-        return
-
+    claim_id = str(cmd_obj.get("claimId") or "").strip()
     cmd_type = str(cmd_obj.get("command") or "").strip()
     platform = str(cmd_obj.get("platform") or "").strip()
     slot = str(cmd_obj.get("slot") or "default").strip()
+    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    qr_session_id = str(cmd_obj.get("qrSessionId") or "").strip()
+    capture_cmd_id = str(cmd_obj.get("captureCommandId") or "").strip()
+    slot_tag = f"{platform}:{clean_slot}" if platform else ""
+
+    _prune_executed_cmd_cache()
+    if cmd_id in _EXECUTED_CMD_CACHE:
+        log(f"检测到重投指令 {cmd_id}，直接重发脱图缓存回执（跳过重复执行）")
+        cached_payload = dict(_EXECUTED_CMD_CACHE[cmd_id][2])
+        if claim_id:
+            cached_payload["claimId"] = claim_id
+        _report_command_with_retry(base_url, api_key, cached_payload)
+        return
+
     log(f"收到工作台远程控制指令 {cmd_id}: {cmd_type} | platform={platform} | slot={slot}")
 
     report_payload: dict
@@ -1331,16 +1655,25 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
         if cmd_type == "open_platform":
             summary = open_platform_on_macmini(platform, slot)
         elif cmd_type == "capture_login_qr":
-            qr_res = capture_platform_login_qr(platform, slot)
+            _prune_executed_cmd_cache(purge_slot_key=slot_tag)
+            qr_res = capture_platform_login_qr(platform, slot, qr_session_id=qr_session_id)
             summary = qr_res["summary"]
             qr_data_url = qr_res.get("qrImageDataUrl") or ""
             if qr_res.get("alreadyLoggedIn"):
                 extra_fields["alreadyLoggedIn"] = True
         elif cmd_type == "verify_login":
-            summary, verified_ok = verify_platform_login(platform, slot)
+            summary, verified_ok = verify_platform_login(platform, slot, allow_probe_open=False)
             extra_fields["verified"] = verified_ok
+            extra_fields["verifiedPlatform"] = platform
+            extra_fields["verifiedSlot"] = clean_slot
+            extra_fields["verifiedAt"] = datetime.now(SH_TZ).isoformat()
+            if capture_cmd_id:
+                extra_fields["captureCommandId"] = capture_cmd_id
+            if verified_ok:
+                _prune_executed_cmd_cache(purge_slot_key=slot_tag)
         elif cmd_type == "close_login_tab":
-            summary = close_platform_login_tab(platform, slot)
+            _prune_executed_cmd_cache(purge_slot_key=slot_tag)
+            summary = close_platform_login_tab(platform, slot, qr_session_id=qr_session_id)
         elif cmd_type == "recycle_browsers":
             summary = recycle_idle_browsers()
         elif cmd_type == "refresh_metrics":
@@ -1350,6 +1683,7 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
 
         report_payload = {
             "commandId": cmd_id,
+            **({"claimId": claim_id} if claim_id else {}),
             "status": "succeeded",
             "host": host,
             "resultSummary": sanitize_log_text(summary, 220),
@@ -1364,27 +1698,42 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
         log(f"远程指令 {cmd_id} 执行失败: {safe_err}")
         report_payload = {
             "commandId": cmd_id,
+            **({"claimId": claim_id} if claim_id else {}),
             "status": "failed",
             "host": host,
             "error": safe_err,
-            **({"verified": False} if cmd_type == "verify_login" else {}),
+            **(
+                {
+                    "verified": False,
+                    "verifiedPlatform": platform,
+                    "verifiedSlot": clean_slot,
+                    **({"captureCommandId": capture_cmd_id} if capture_cmd_id else {}),
+                }
+                if cmd_type == "verify_login"
+                else {}
+            ),
             **safe_collect_metrics_and_health(),
         }
 
-    _EXECUTED_CMD_CACHE[cmd_id] = report_payload
-    while len(_EXECUTED_CMD_CACHE) > MAX_EXECUTED_CMD_CACHE:
-        _EXECUTED_CMD_CACHE.popitem(last=False)
-
     _report_command_with_retry(base_url, api_key, report_payload)
+
+    # 发送完毕后立即剥离内存中的二维码图像数据，只缓存无图的轻量回执以防重投，杜绝节点驻留历史二维码图片 (P0-01)
+    cache_copy = {k: v for k, v in report_payload.items() if k != "qrImageDataUrl"}
+    if cmd_type != "capture_login_qr":
+        _EXECUTED_CMD_CACHE[cmd_id] = (time.monotonic() + EXECUTED_CMD_CACHE_TTL_SEC, slot_tag, cache_copy)
+        while len(_EXECUTED_CMD_CACHE) > MAX_EXECUTED_CMD_CACHE:
+            _EXECUTED_CMD_CACHE.popitem(last=False)
 
 
 _PROCESSED_RESET_KEYS: OrderedDict[str, bool] = OrderedDict()
+_CACHED_RESET_RESULTS: OrderedDict[str, tuple[str, bool]] = OrderedDict()
 MAX_PROCESSED_RESET_KEYS = 96
 
 
 def process_account_resets(base_url: str, api_key: str, host: str, resets: list) -> None:
     if not isinstance(resets, list) or not resets:
         return
+    pending_sync_keys: list[str] = []
     handled_any = False
     for item in resets:
         if not isinstance(item, dict):
@@ -1392,21 +1741,28 @@ def process_account_resets(base_url: str, api_key: str, host: str, resets: list)
         plat = str(item.get("platform") or "").strip()
         sl = str(item.get("slot") or "default").strip()
         req_at = str(item.get("requestedAt") or "").strip()
+        req_id = str(item.get("requestId") or "").strip()
         if not plat:
             continue
-        dedup_key = f"{plat}:{sl}:{req_at}" if req_at else ""
+        dedup_key = f"{plat}:{sl}:{req_id or req_at}" if (req_id or req_at) else ""
         if dedup_key and dedup_key in _PROCESSED_RESET_KEYS:
             continue
-        mark_local_pending_account_verify(plat, sl)
-        msg, ok_verified = verify_platform_login(plat, sl)
-        if not ok_verified:
-            restore_local_blocked_account_state(plat, sl, msg)
+        if dedup_key and dedup_key in _CACHED_RESET_RESULTS:
+            msg, ok_verified = _CACHED_RESET_RESULTS[dedup_key]
+        else:
+            mark_local_pending_account_verify(plat, sl, req_id)
+            msg, ok_verified = verify_platform_login(plat, sl, request_id=req_id, allow_probe_open=True)
+            if not ok_verified:
+                restore_local_blocked_account_state(plat, sl, msg, req_id)
+            if dedup_key:
+                _CACHED_RESET_RESULTS[dedup_key] = (msg, ok_verified)
+                while len(_CACHED_RESET_RESULTS) > MAX_PROCESSED_RESET_KEYS:
+                    _CACHED_RESET_RESULTS.popitem(last=False)
+            log(f"响应后台状态重置核验 ({plat}:{sl}) -> verified={ok_verified} | {msg}")
         if dedup_key:
-            _PROCESSED_RESET_KEYS[dedup_key] = True
-            while len(_PROCESSED_RESET_KEYS) > MAX_PROCESSED_RESET_KEYS:
-                _PROCESSED_RESET_KEYS.popitem(last=False)
+            pending_sync_keys.append(dedup_key)
         handled_any = True
-        log(f"响应后台状态重置核验 ({plat}:{sl}) -> verified={ok_verified} | {msg}")
+
     if not handled_any:
         return
     try:
@@ -1417,8 +1773,37 @@ def process_account_resets(base_url: str, api_key: str, host: str, resets: list)
             **safe_collect_metrics_and_health(),
             "claimNext": False,
         })
+        for dk in pending_sync_keys:
+            _PROCESSED_RESET_KEYS[dk] = True
+            _CACHED_RESET_RESULTS.pop(dk, None)
+            while len(_PROCESSED_RESET_KEYS) > MAX_PROCESSED_RESET_KEYS:
+                _PROCESSED_RESET_KEYS.popitem(last=False)
     except Exception as exc:
-        log(f"状态重置核验后同步心跳失败: {exc}")
+        log(f"状态重置核验后同步心跳失败（下次轮询将自动重发核验结果）: {exc}")
+
+
+def drain_control_commands_nonblocking(base_url: str, api_key: str, host: str, max_items: int = 4) -> None:
+    """在连续队列任务间隙或长抓取子进程等待期间非阻塞处理待响应的控制指令，防止控制队列饥饿过期 (P1-14)。"""
+    for _ in range(max_items):
+        try:
+            resp = post_workbench(
+                base_url,
+                api_key,
+                "ops.pollWorkerCommands",
+                {"workerId": "macmini", "waitMs": 0},
+                timeout_s=10,
+            )
+            resets = resp.get("accountResets") if isinstance(resp, dict) else []
+            if isinstance(resets, list) and resets:
+                process_account_resets(base_url, api_key, host, resets)
+            commands = resp.get("commands") if isinstance(resp, dict) else []
+            if not isinstance(commands, list) or not commands:
+                break
+            for cmd_obj in commands:
+                if isinstance(cmd_obj, dict) and cmd_obj.get("id"):
+                    handle_control_command(base_url, api_key, host, cmd_obj)
+        except Exception:
+            break
 
 
 def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sleep_sec: int) -> bool:
@@ -1553,16 +1938,32 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
     keywords = task.get("keywords") or []
     log(f"开始串行执行队列任务 {task_id} (attempt={attempt_id or '1'}): {title} | 平台={platforms} | 关键词数={len(keywords)}")
 
-    start_res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
-        "taskId": task_id,
-        **attempt_payload,
-        "status": "running",
-        "progress": f"已启动任务：{', '.join(platforms)}（共 {len(keywords)} 个关键词）",
-        "progressPercent": 15,
-    })
-    if start_res.get("canceled") or start_res.get("staleAttempt") or (isinstance(start_res.get("task"), dict) and start_res["task"].get("status") != "running"):
-        log(f"队列任务 {task_id} 在启动前已被工作台取消或接替，跳过执行")
-        return start_res.get("nextTask")
+    try:
+        start_res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
+            "taskId": task_id,
+            **attempt_payload,
+            "status": "running",
+            "progress": f"已启动任务：{', '.join(platforms)}（共 {len(keywords)} 个关键词）",
+            "progressPercent": 15,
+        })
+    except Exception as exc:
+        log(f"⚠️ 队列任务 {task_id} 启动前向工作台确认失败 ({sanitize_log_text(exc, 120)})，安全跳过执行")
+        return None
+    start_t = start_res.get("task") if isinstance(start_res, dict) else None
+    if (
+        not isinstance(start_res, dict)
+        or start_res.get("ok") is False
+        or start_res.get("canceled")
+        or start_res.get("staleAttempt")
+        or start_res.get("notFound")
+        or start_res.get("ignoredTerminalUpdate")
+        or not isinstance(start_t, dict)
+        or start_t.get("id") != task_id
+        or start_t.get("status") != "running"
+        or (attempt_id and start_t.get("attemptId") != attempt_id)
+    ):
+        log(f"队列任务 {task_id} 启动确认未通过或已被工作台取消/接替，安全跳过执行")
+        return start_res.get("nextTask") if isinstance(start_res, dict) else None
 
     if not scraper_cmd:
         time.sleep(1.0)
@@ -1587,15 +1988,31 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
 
     with browser_operation_lock(blocking=True):
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 shlex.split(scraper_cmd),
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=7200,
             )
+            started_mono = time.monotonic()
+            stdout_data = ""
+            stderr_data = ""
+            while True:
+                remaining_sec = 7200.0 - (time.monotonic() - started_mono)
+                if remaining_sec <= 0:
+                    proc.kill()
+                    proc.communicate()
+                    raise subprocess.TimeoutExpired(scraper_cmd, 7200)
+                try:
+                    stdout_data, stderr_data = proc.communicate(timeout=min(10.0, max(0.5, remaining_sec)))
+                    break
+                except subprocess.TimeoutExpired:
+                    # P1-14：长抓取执行期间定期非阻塞响应控制队列（只读刷新实时返回，浏览器操作因持有 browser_operation_lock 安全提示忙碌）
+                    drain_control_commands_nonblocking(base_url, api_key, socket.gethostname(), max_items=2)
+
             if proc.returncode == 0:
-                summary_line = (proc.stdout or "").strip().splitlines()[-1:] or ["抓取脚本执行完毕"]
+                summary_line = (stdout_data or "").strip().splitlines()[-1:] or ["抓取脚本执行完毕"]
                 safe_summary = sanitize_log_text(summary_line[0], 200)
                 res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
                     "taskId": task_id,
@@ -1622,7 +2039,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                 log(f"队列任务 {task_id} 执行成功: {safe_summary}")
                 return res.get("nextTask")
 
-            err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"退出码 {proc.returncode}"])[0]
+            err_tail = ((stderr_data or stdout_data or "").strip().splitlines()[-1:] or [f"退出码 {proc.returncode}"])[0]
             safe_err = sanitize_log_text(err_tail, 220)
             res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
                 "taskId": task_id,
@@ -1661,6 +2078,14 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             return res.get("nextTask")
 
 
+def _is_platform_missing_from_server_worker(platform: str, server_worker: dict | None) -> bool:
+    if not isinstance(server_worker, dict):
+        return True
+    if platform == "xiaohongshu":
+        return not isinstance(server_worker.get("xhsAccounts"), dict)
+    return not isinstance(server_worker.get(f"{platform}Account"), dict)
+
+
 def run_scheduled_scrape_job(
     base_url: str,
     api_key: str,
@@ -1670,38 +2095,20 @@ def run_scheduled_scrape_job(
     scraper_cmd: str,
     server_worker: dict | None = None,
 ) -> bool:
-    """执行到点的浮动定时抓取任务，返回是否成功（同时参考本机与服务端拦截状态前置熔断跳过，未上报记录时关联同一 run_id 补报）。"""
+    """执行到点的浮动定时抓取任务，返回是否成功（强制以当轮实时完整预检结果为准，绝不沿用历史在线缓存；未上报记录时关联同一 run_id 补报）。"""
     run_id = f"sched-{int(time.time())}"
     if not scraper_cmd:
         log(f"定时点 {slot_key} 已触发（当前未配置 --scraper-cmd，跳过实际执行）")
         return True
 
-    latest_srv_worker = server_worker
-    try:
-        probe_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-            "workerId": "macmini",
-            "host": host,
-            "state": "idle",
-            "claimNext": False,
-        })
-        if isinstance(probe_resp, dict) and isinstance(probe_resp.get("worker"), dict):
-            latest_srv_worker = probe_resp["worker"]
-    except Exception as exc:
-        if latest_srv_worker is None:
-            log(f"⚠️ 定时抓取 ({slot_key}) 预检连接工作台失败（{sanitize_log_text(exc, 120)}），状态不确定，已安全跳过本轮执行")
-            return False
-
     cfg_platforms = cached_config.get("platforms") or []
     xhs_slots_now = load_xhs_accounts_slots()
     plat_state_now = load_platform_accounts_state()
-    runnable_platforms = [
-        p for p in cfg_platforms if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
-    ]
-    blocked_platforms = [
-        p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
-    ]
-    if cfg_platforms and not runnable_platforms:
-        hold_msg = f"定时抓取 ({slot_key}) 已暂停保护：目标平台 ({', '.join(blocked_platforms)}) 当前处于风控需验证状态"
+
+    # 1) 本机已明确处于风控挂起状态时，无需启动子进程，直接熔断并上报拦截提醒
+    locally_blocked = [p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, None)]
+    if cfg_platforms and len(locally_blocked) >= len(cfg_platforms):
+        hold_msg = f"定时抓取 ({slot_key}) 已暂停保护：目标平台 ({', '.join(locally_blocked)}) 本机当前处于风控需验证状态"
         log("⚠️ " + hold_msg)
         try:
             post_workbench(base_url, api_key, "ops.reportJobRun", {
@@ -1715,6 +2122,85 @@ def run_scheduled_scrape_job(
             pass
         return False
 
+    # 2) 实时向工作台执行预检心跳（严禁在超时、报错、空响应或缺失平台字段时沿用旧 server_worker 在线缓存）
+    try:
+        probe_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+            "workerId": "macmini",
+            "host": host,
+            "state": "idle",
+            "claimNext": False,
+        })
+    except Exception as exc:
+        log(f"⚠️ 定时抓取 ({slot_key}) 预检连接工作台失败（{sanitize_log_text(exc, 120)}），状态不确定，已安全跳过本轮执行")
+        return False
+
+    if not isinstance(probe_resp, dict) or not probe_resp or probe_resp.get("ok") is False:
+        log(f"⚠️ 定时抓取 ({slot_key}) 预检响应为空或无效，状态不确定，已安全跳过本轮执行")
+        return False
+
+    has_worker_snapshot = "worker" in probe_resp
+    latest_srv_worker = probe_resp.get("worker") if has_worker_snapshot else None
+    if has_worker_snapshot and not isinstance(latest_srv_worker, dict):
+        log(f"⚠️ 定时抓取 ({slot_key}) 预检缺少有效 worker 快照，已安全跳过本轮执行")
+        return False
+
+    if has_worker_snapshot:
+        unverified_fields = [p for p in cfg_platforms if _is_platform_missing_from_server_worker(p, latest_srv_worker)]
+        if unverified_fields and len(unverified_fields) >= len(cfg_platforms):
+            log(f"⚠️ 定时抓取 ({slot_key}) 预检缺少目标平台状态字段 ({', '.join(unverified_fields)})，已安全跳过本轮执行")
+            return False
+
+    runnable_platforms = [
+        p for p in cfg_platforms
+        if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
+        and not (has_worker_snapshot and _is_platform_missing_from_server_worker(p, latest_srv_worker))
+    ]
+    blocked_platforms = [
+        p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
+    ]
+    if cfg_platforms and not runnable_platforms:
+        hold_msg = f"定时抓取 ({slot_key}) 已暂停保护：目标平台 ({', '.join(blocked_platforms or cfg_platforms)}) 当前处于风控需验证或未确认状态"
+        log("⚠️ " + hold_msg)
+        if blocked_platforms:
+            try:
+                post_workbench(base_url, api_key, "ops.reportJobRun", {
+                    "runId": run_id,
+                    "triggerSource": "schedule",
+                    "platforms": cfg_platforms,
+                    "status": "blocked",
+                    "error": hold_msg,
+                })
+            except Exception:
+                pass
+        return False
+
+    try:
+        busy_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+            "workerId": "macmini",
+            "host": host,
+            "state": "busy",
+            "currentTaskId": run_id,
+            "progress": f"正在执行定时高赞抓取 ({slot_key})",
+            "claimNext": False,
+        })
+    except Exception as exc:
+        log(f"⚠️ 定时抓取 ({slot_key}) 启动前上报忙碌状态失败（{sanitize_log_text(exc, 120)}），已安全取消启动")
+        return False
+
+    if isinstance(busy_resp, dict) and "worker" in busy_resp:
+        busy_worker = busy_resp.get("worker")
+        if not isinstance(busy_worker, dict):
+            log(f"⚠️ 定时抓取 ({slot_key}) 启动前快照无效，已安全取消启动")
+            return False
+        runnable_platforms = [
+            p for p in runnable_platforms
+            if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, busy_worker)
+            and not _is_platform_missing_from_server_worker(p, busy_worker)
+        ]
+        if cfg_platforms and not runnable_platforms:
+            log(f"⚠️ 定时抓取 ({slot_key}) 启动前复核检测到目标平台已进入风控或待核验状态，已拦截启动")
+            return False
+
     synthetic_task = {
         "id": run_id,
         "kind": "weekly_hot",
@@ -1725,17 +2211,6 @@ def run_scheduled_scrape_job(
         "thresholds": cached_config.get("thresholds") or {},
         "overseas": cached_config.get("overseas") or {},
     }
-    try:
-        post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-            "workerId": "macmini",
-            "host": host,
-            "state": "busy",
-            "currentTaskId": run_id,
-            "progress": f"正在执行定时高赞抓取 ({slot_key})",
-            "claimNext": False,
-        })
-    except Exception:
-        pass
 
     with browser_operation_lock(blocking=True):
         try:
@@ -1833,13 +2308,14 @@ def main() -> int:
                 cached_config = new_cfg
                 state["config"] = cached_config
                 save_state(state_path, state)
+                planned_hb_delay = compute_heartbeat_delay_seconds(cached_config)
                 now_cfg_dt = datetime.now(SH_TZ)
                 next_sched_dt, slot_key = compute_next_scheduled_run(cached_config, now_cfg_dt, state.get("lastExecutedSlot", ""))
                 actual_sleep_sec = planned_hb_delay
                 if next_sched_dt:
                     sec_to_sched = (next_sched_dt - now_cfg_dt).total_seconds()
                     if sec_to_sched > 0:
-                        actual_sleep_sec = max(15, min(planned_hb_delay, int(sec_to_sched) + 2))
+                        actual_sleep_sec = max(5, min(planned_hb_delay, int(sec_to_sched) + 2))
 
             sched_str = next_sched_dt.strftime("%Y-%m-%d %H:%M") if next_sched_dt else "已暂停"
             log(f"心跳上报成功 | 下次唤醒约 {round(actual_sleep_sec / 60, 1)} 分钟后 | 下次定时抓取: {sched_str}")
@@ -1851,6 +2327,8 @@ def main() -> int:
             task = hb_resp.get("claimedTask")
             while task:
                 task = execute_claimed_task(args.url, args.api_key, task, args.scraper_cmd)
+                # P1-14：连续任务切换间隙优先检查控制队列与到点定时任务
+                drain_control_commands_nonblocking(args.url, args.api_key, host, max_items=4)
 
         except Exception as exc:
             log(f"心跳请求失败（稍后重试）: {exc}")
@@ -1875,11 +2353,11 @@ def main() -> int:
                     server_worker=latest_server_worker,
                 )
                 continue
-            actual_sleep_sec = max(15, min(planned_hb_delay, int(sec_until_sched) + 2))
+            actual_sleep_sec = max(5, min(planned_hb_delay, int(sec_until_sched) + 2))
 
-        final_sleep_sec = max(15, actual_sleep_sec)
+        final_sleep_sec = max(5, actual_sleep_sec)
         final_sched_iso = next_sched_dt.isoformat() if next_sched_dt else ""
-        if abs(final_sleep_sec - reported_sleep_sec) > 20 or final_sched_iso != reported_sched_iso:
+        if abs(final_sleep_sec - reported_sleep_sec) > 5 or final_sched_iso != reported_sched_iso:
             try:
                 post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
                     "workerId": "macmini",

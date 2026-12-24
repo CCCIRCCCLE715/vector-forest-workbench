@@ -1,5 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
@@ -200,18 +202,65 @@ function storeEphemeralQrSnapshot(entry, nowMs = Date.now()) {
   }
 }
 
-function burnSlotQrSnapshots(platform, slot, nowMs = Date.now()) {
+function burnSlotQrSnapshots(platform, slot, nowMs = Date.now(), {
+  ownerAccountId = '',
+  onlyCommandId = '',
+  onlySessionId = '',
+  maxCapturedAtMs = Infinity,
+} = {}) {
   let removed = false
   for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
-    if (entry.platform === platform && entry.slot === slot) {
-      recordBurnedQrId(cmdId, nowMs)
-      if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
-      ephemeralQrSnapshots.delete(cmdId)
-      removed = true
+    if (entry.platform !== platform || entry.slot !== slot) continue
+    if (ownerAccountId && entry.ownerAccountId && entry.ownerAccountId !== ownerAccountId) continue
+    if (onlyCommandId && cmdId !== onlyCommandId) continue
+    if (onlySessionId && entry.qrSessionId !== onlySessionId) continue
+    const capMs = Date.parse(entry.capturedAt || '')
+    if (Number.isFinite(maxCapturedAtMs) && Number.isFinite(capMs) && capMs > maxCapturedAtMs) continue
+    recordBurnedQrId(cmdId, nowMs)
+    if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+    ephemeralQrSnapshots.delete(cmdId)
+    if (latestQrCommandBySlot.get(`${platform}:${slot}`) === cmdId) {
+      latestQrCommandBySlot.delete(`${platform}:${slot}`)
     }
+    removed = true
   }
-  latestQrCommandBySlot.delete(`${platform}:${slot}`)
+  if (!onlyCommandId && !onlySessionId && !ownerAccountId && !Number.isFinite(maxCapturedAtMs)) {
+    latestQrCommandBySlot.delete(`${platform}:${slot}`)
+  }
   return removed
+}
+
+export function assertSingleOpsInstance(customDir = getDataDirectory()) {
+  if (cloud || process.env.VF_ALLOW_MULTI_INSTANCE === '1') return { ok: true, mode: 'multi-allowed' }
+  mkdirSync(customDir, { recursive: true })
+  const pidPath = join(customDir, '.ops-monitor-instance.pid')
+  try {
+    const raw = readFileSync(pidPath, 'utf8').trim()
+    const existingPid = Number(raw)
+    if (Number.isInteger(existingPid) && existingPid > 0 && existingPid !== process.pid) {
+      let alive = false
+      try {
+        process.kill(existingPid, 0)
+        alive = true
+      } catch (err) {
+        if (err?.code === 'EPERM') alive = true
+      }
+      if (alive) {
+        throw new Error(`运维远控与内存扫码模块仅支持单实例运行（检测到同数据目录已有存活进程 PID ${existingPid}）`)
+      }
+    }
+  } catch (err) {
+    if (err?.message?.includes('仅支持单实例运行')) throw err
+  }
+  writeFileSync(pidPath, String(process.pid), { mode: 0o600 })
+  const cleanup = () => {
+    try {
+      const cur = Number(readFileSync(pidPath, 'utf8').trim())
+      if (cur === process.pid) rmSync(pidPath, { force: true })
+    } catch {}
+  }
+  process.once('exit', cleanup)
+  return { ok: true, mode: 'single-instance', pid: process.pid }
 }
 
 export function assertOpsControlAccess(actor) {
@@ -283,7 +332,7 @@ export function readQrSnapshot(input = {}, actor, nowMs = Date.now()) {
     slot: entry.slot,
     commandId: entry.commandId,
     qrSessionId: entry.qrSessionId || '',
-    imageDataUrl: entry.imageDataUrl,
+    ...(input.checkOnly ? {} : { imageDataUrl: entry.imageDataUrl }),
     capturedAt: entry.capturedAt,
     expiresAt: new Date(entry.expiresAt).toISOString(),
   }
@@ -300,11 +349,14 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         recordBurnedQrId(cmdId, nowMs)
         if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
         ephemeralQrSnapshots.delete(cmdId)
+        if (latestQrCommandBySlot.get(`${entry.platform}:${entry.slot}`) === cmdId) {
+          latestQrCommandBySlot.delete(`${entry.platform}:${entry.slot}`)
+        }
         cleared++
       }
     }
     pruneExpiredQrSnapshots(nowMs)
-    return { ok: true, burned: true, cleared }
+    return { ok: true, burned: cleared > 0, cleared }
   }
 
   const platform = normalizePlatformKey(input?.platform)
@@ -313,59 +365,94 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
   const targetSessionId = cleanIdentifier(input?.qrSessionId, 80, '')
   const closeRemoteTab = Boolean(input?.closeRemoteTab)
 
-  if (targetCmdId) recordBurnedQrId(targetCmdId, nowMs)
-  if (targetSessionId) recordBurnedQrId(targetSessionId, nowMs)
-
+  // P0-05：严格先核对所有权，禁止非发起人通过写入全局 burnedQrIds 销毁他人的扫码会话或截图
+  let foreignOwned = false
   let existed = false
   if (targetCmdId || targetSessionId) {
     for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
       const cmdMatch = targetCmdId && cmdId === targetCmdId
       const sessMatch = targetSessionId && entry.qrSessionId === targetSessionId
-      if ((cmdMatch || sessMatch) && (!entry.ownerAccountId || entry.ownerAccountId === actor.id)) {
-        recordBurnedQrId(cmdId, nowMs)
-        ephemeralQrSnapshots.delete(cmdId)
-        if (latestQrCommandBySlot.get(`${entry.platform}:${entry.slot}`) === cmdId) {
-          latestQrCommandBySlot.delete(`${entry.platform}:${entry.slot}`)
-        }
-        existed = true
+      if (!cmdMatch && !sessMatch) continue
+      if (entry.ownerAccountId && entry.ownerAccountId !== actor.id) {
+        foreignOwned = true
+        continue
       }
+      recordBurnedQrId(cmdId, nowMs)
+      if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+      ephemeralQrSnapshots.delete(cmdId)
+      if (latestQrCommandBySlot.get(`${entry.platform}:${entry.slot}`) === cmdId) {
+        latestQrCommandBySlot.delete(`${entry.platform}:${entry.slot}`)
+      }
+      existed = true
     }
   } else if (platform) {
     for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
-      if (entry.platform === platform && entry.slot === slot && (!entry.ownerAccountId || entry.ownerAccountId === actor.id)) {
-        recordBurnedQrId(cmdId, nowMs)
-        if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
-        ephemeralQrSnapshots.delete(cmdId)
-        latestQrCommandBySlot.delete(`${platform}:${slot}`)
-        existed = true
+      if (entry.platform !== platform || entry.slot !== slot) continue
+      if (entry.ownerAccountId && entry.ownerAccountId !== actor.id) {
+        foreignOwned = true
+        continue
       }
+      recordBurnedQrId(cmdId, nowMs)
+      if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+      ephemeralQrSnapshots.delete(cmdId)
+      if (latestQrCommandBySlot.get(`${platform}:${slot}`) === cmdId) {
+        latestQrCommandBySlot.delete(`${platform}:${slot}`)
+      }
+      existed = true
     }
   }
 
-  // 同步取消尚在等待/执行中的同会话截图请求，并按需下发关闭远端临时扫码页指令
+  // 同步取消尚在等待/执行中的同所有者同会话截图请求，并在确无新会话接管且未超队列上限时下发关页指令
   let shouldWake = false
-  if (targetCmdId || targetSessionId || (closeRemoteTab && platform)) {
+  let burnedByCommandOwner = false
+  if (!foreignOwned && (targetCmdId || targetSessionId || (closeRemoteTab && platform))) {
     const nowIso = new Date(nowMs).toISOString()
     await queueMonitorWrite(async () => {
       const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
       const { list, expiredChanged } = ensureControlCommands(data, nowMs)
       let mutated = expiredChanged
+      let sawForeignCommand = false
+
       for (const cmd of list) {
-        if (!cmd || !['pending', 'executing'].includes(cmd.status)) continue
-        if (cmd.command !== 'capture_login_qr') continue
-        if (cmd.createdBy?.id && cmd.createdBy.id !== actor.id) continue
+        if (!cmd || cmd.command !== 'capture_login_qr') continue
         const matched = (targetCmdId && cmd.id === targetCmdId) ||
           (targetSessionId && cmd.qrSessionId === targetSessionId) ||
-          (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot)
-        if (matched) {
-          recordBurnedQrId(cmd.id, nowMs)
+          (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status))
+        if (!matched) continue
+        if (cmd.createdBy?.id && cmd.createdBy.id !== actor.id) {
+          sawForeignCommand = true
+          continue
+        }
+        recordBurnedQrId(cmd.id, nowMs)
+        if (cmd.qrSessionId) recordBurnedQrId(cmd.qrSessionId, nowMs)
+        burnedByCommandOwner = true
+        if (['pending', 'executing'].includes(cmd.status)) {
           cmd.status = 'canceled'
           cmd.finishedAt = nowIso
           cmd.error = '扫码弹窗已关闭，本次截图请求已取消并销毁'
           mutated = true
         }
       }
-      if (closeRemoteTab && ALL_ALLOWED_PLATFORMS.includes(platform) && VALID_EGO_SLOTS.has(slot)) {
+
+      // 若本次是发起人自己尚未入表的新增取消（无他人所有权冲突），记录其会话作废以拦截在途截图回执
+      if (!sawForeignCommand && !existed && !burnedByCommandOwner) {
+        const anySlotForeignSnap = [...ephemeralQrSnapshots.values()].some(
+          e => e.platform === platform && e.slot === slot && e.ownerAccountId && e.ownerAccountId !== actor.id
+        )
+        if (!anySlotForeignSnap) {
+          if (targetCmdId) recordBurnedQrId(targetCmdId, nowMs)
+          if (targetSessionId) recordBurnedQrId(targetSessionId, nowMs)
+          burnedByCommandOwner = Boolean(targetCmdId || targetSessionId)
+        }
+      }
+
+      if (!sawForeignCommand && closeRemoteTab && ALL_ALLOWED_PLATFORMS.includes(platform) && VALID_EGO_SLOTS.has(slot)) {
+        const newerLiveSnapId = latestQrCommandBySlot.get(`${platform}:${slot}`)
+        const hasNewerSessionSnap = Boolean(
+          newerLiveSnapId &&
+          ephemeralQrSnapshots.has(newerLiveSnapId) &&
+          (!targetCmdId || newerLiveSnapId !== targetCmdId)
+        )
         const otherActiveOnSlot = list.some(c =>
           c &&
           ['pending', 'executing'].includes(c.status) &&
@@ -376,26 +463,42 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         const alreadyClosing = list.some(c =>
           c && ['pending', 'executing'].includes(c.status) && c.command === 'close_login_tab' && c.platform === platform && c.slot === slot
         )
-        if (!otherActiveOnSlot && !alreadyClosing) {
-          list.unshift({
-            id: 'cmd-' + randomUUID().slice(0, 8),
-            command: 'close_login_tab',
-            platform,
-            slot,
-            targetUrl: '',
-            title: `关闭 ${platformDisplayName(platform)}（${slot}）临时扫码标签页`,
-            status: 'pending',
-            attempts: 0,
-            resultSummary: '',
-            error: '',
-            createdAt: nowIso,
-            claimedAt: null,
-            finishedAt: null,
-            createdBy: { id: actor.id, name: actor.name },
-          })
-          trimControlCommands(data)
-          mutated = true
-          shouldWake = true
+        if (!hasNewerSessionSnap && !otherActiveOnSlot && !alreadyClosing) {
+          // P1-13：关页指令与普通指令共用 MAX_ACTIVE_CONTROL_COMMANDS 容量约束（满额时先合并旧 pending 关页指令）
+          let activeNow = list.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
+          if (activeNow >= MAX_ACTIVE_CONTROL_COMMANDS) {
+            const oldPendingClose = [...list].reverse().find(c => c && c.status === 'pending' && c.command === 'close_login_tab')
+            if (oldPendingClose) {
+              oldPendingClose.status = 'canceled'
+              oldPendingClose.finishedAt = nowIso
+              oldPendingClose.error = '已合并为最新临时页清理请求'
+              activeNow--
+              mutated = true
+            }
+          }
+          if (activeNow < MAX_ACTIVE_CONTROL_COMMANDS) {
+            list.unshift({
+              id: 'cmd-' + randomUUID().slice(0, 8),
+              command: 'close_login_tab',
+              platform,
+              slot,
+              targetUrl: '',
+              ...(targetSessionId ? { qrSessionId: targetSessionId } : {}),
+              ...(targetCmdId ? { captureCommandId: targetCmdId } : {}),
+              title: `关闭 ${platformDisplayName(platform)}（${slot}）临时扫码标签页`,
+              status: 'pending',
+              attempts: 0,
+              resultSummary: '',
+              error: '',
+              createdAt: nowIso,
+              claimedAt: null,
+              finishedAt: null,
+              createdBy: { id: actor.id, name: actor.name },
+            })
+            trimControlCommands(data)
+            mutated = true
+            shouldWake = true
+          }
         }
       }
       if (mutated) {
@@ -406,7 +509,10 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
   }
   if (shouldWake) wakeCommandWaiters()
 
-  return { ok: true, burned: true, existed }
+  if (foreignOwned) {
+    return { ok: true, burned: false, existed: false }
+  }
+  return { ok: true, burned: existed || burnedByCommandOwner, existed }
 }
 
 function wakeCommandWaiters() {
@@ -587,7 +693,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark, strict, '海外原站自动收藏开关')
   const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : baseOverseas.feedStepsPerPlatform
   const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
-    ? parseBoundedInt(rawSteps, 3, 60, '海外单次刷流条数')
+    ? parseBoundedInt(rawSteps, 3, 60, '海外单平台滚动步数')
     : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : (baseOverseas.feedStepsPerPlatform || 16))
   const xSearchKeywords = inOverseas.xSearchKeywords !== undefined
     ? parseKeywordsList(inOverseas.xSearchKeywords)
@@ -959,16 +1065,70 @@ function buildRunRecord(input = {}, extraStats = {}) {
   }
 }
 
+export async function inspectBatchBeforeWrite(runId, attemptId = '', batchId = '', batchDigest = '') {
+  const cleanRunId = cleanIdentifier(runId, 120, '')
+  const cleanBatchId = cleanIdentifier(batchId, 140, '')
+  if (!cleanRunId || !cleanBatchId) return { duplicate: false, prevRun: null }
+  const { data } = await readJson(monitorPath, emptyMonitor)
+  const prevRun = (Array.isArray(data?.runs) ? data.runs : []).find(r => r && r.runId === cleanRunId) || null
+  if (!prevRun) return { duplicate: false, prevRun: null }
+  const receipts = prevRun.batchReceipts && typeof prevRun.batchReceipts === 'object' ? prevRun.batchReceipts : {}
+  const prevReceipt = receipts[cleanBatchId]
+  if (prevReceipt) {
+    if (batchDigest && prevReceipt.digest && prevReceipt.digest !== batchDigest) {
+      fail('同一批次编号（batchId）重复提交但内容不一致，已拒绝写入以保护统计与数据一致性', 409, 'BATCH_CONTENT_CONFLICT')
+    }
+    return { duplicate: true, receipt: prevReceipt, prevRun }
+  }
+  const prevBatchIds = Array.isArray(prevRun.appliedBatchIds) ? prevRun.appliedBatchIds : []
+  if (prevBatchIds.includes(cleanBatchId)) {
+    return { duplicate: true, receipt: { added: 0, duplicates: 0, skipped: 0 }, prevRun }
+  }
+  return { duplicate: false, prevRun }
+}
+
 export async function recordJobRun(input = {}, extraStats = {}) {
-  const hasExplicitPlatformLogs = Boolean(
-    (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) ||
-    (Array.isArray(input?.platformResults) && input.platformResults.length > 0)
-  )
-  const batchId = cleanIdentifier(input?.batchId, 120, '')
+  const hasExplicitPlatformLogs = typeof input?.hasCallerPlatformLogs === 'boolean'
+    ? input.hasCallerPlatformLogs
+    : Boolean(
+      (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) ||
+      (Array.isArray(input?.platformResults) && input.platformResults.length > 0)
+    )
+  const attemptId = cleanIdentifier(input?.attemptId, 120, '')
+  const batchId = cleanIdentifier(input?.batchId, 140, '')
+  const batchDigest = cleanIdentifier(input?.batchDigest, 64, '')
+  const hasExplicitCounts =
+    extraStats.added !== undefined ||
+    extraStats.duplicates !== undefined ||
+    extraStats.skipped !== undefined ||
+    input.added !== undefined ||
+    input.duplicates !== undefined ||
+    input.skipped !== undefined ||
+    input.stats !== undefined
+  const baseBuilt = buildRunRecord(input, extraStats)
+  const initialReceipt = batchId
+    ? {
+      [batchId]: {
+        digest: batchDigest,
+        attemptId,
+        added: baseBuilt.stats.added,
+        duplicates: baseBuilt.stats.duplicates,
+        skipped: baseBuilt.stats.skipped,
+      },
+    }
+    : {}
   const record = {
-    ...buildRunRecord(input, extraStats),
+    ...baseBuilt,
+    ...(attemptId ? { attemptId } : {}),
     hasExplicitPlatformLogs,
-    ...(batchId ? { appliedBatchIds: [batchId] } : {}),
+    stats: {
+      ...baseBuilt.stats,
+      cumulativeAdded: baseBuilt.stats.added,
+      cumulativeDuplicates: baseBuilt.stats.duplicates,
+      cumulativeSkipped: baseBuilt.stats.skipped,
+      attemptCount: 1,
+    },
+    ...(batchId ? { appliedBatchIds: [batchId], batchReceipts: initialReceipt } : {}),
   }
   await queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
@@ -976,45 +1136,118 @@ export async function recordJobRun(input = {}, extraStats = {}) {
     const existingIdx = data.runs.findIndex(r => r.runId === record.runId)
     if (existingIdx >= 0) {
       const prev = data.runs[existingIdx]
-      const isAccumulate = Boolean(input?.accumulateBatch)
       const prevBatchIds = Array.isArray(prev.appliedBatchIds) ? prev.appliedBatchIds : []
-      if (isAccumulate && batchId && prevBatchIds.includes(batchId)) {
+      const prevReceipts = (prev.batchReceipts && typeof prev.batchReceipts === 'object') ? { ...prev.batchReceipts } : {}
+      if (batchId && prevReceipts[batchId]) {
+        if (batchDigest && prevReceipts[batchId].digest && prevReceipts[batchId].digest !== batchDigest) {
+          fail('同一批次编号（batchId）重复提交但内容不一致，已拒绝写入', 409, 'BATCH_CONTENT_CONFLICT')
+        }
         return
       }
-      const prevHadExplicitLogs = Boolean(prev.hasExplicitPlatformLogs)
-      const mergedFound = isAccumulate
-        ? (prevHadExplicitLogs && !hasExplicitPlatformLogs
-          ? (prev.stats?.found || 0)
-          : ((prev.stats?.found || 0) + (record.stats.found || 0)))
-        : (record.stats.found || prev.stats?.found || 0)
-      const mergedAbove = isAccumulate
-        ? (prevHadExplicitLogs && !hasExplicitPlatformLogs
-          ? (prev.stats?.aboveThreshold || 0)
-          : ((prev.stats?.aboveThreshold || 0) + (record.stats.aboveThreshold || 0)))
-        : (record.stats.aboveThreshold || prev.stats?.aboveThreshold || 0)
-      const mergedStats = {
-        found: mergedFound,
-        aboveThreshold: mergedAbove,
-        added: isAccumulate ? ((prev.stats?.added || 0) + record.stats.added) : Math.max(record.stats.added, prev.stats?.added || 0),
-        duplicates: isAccumulate ? ((prev.stats?.duplicates || 0) + record.stats.duplicates) : Math.max(record.stats.duplicates, prev.stats?.duplicates || 0),
-        skipped: isAccumulate ? ((prev.stats?.skipped || 0) + record.stats.skipped) : Math.max(record.stats.skipped, prev.stats?.skipped || 0),
-        maxFilterVerifyAttempts: Math.max(record.stats.maxFilterVerifyAttempts, prev.stats?.maxFilterVerifyAttempts || 0),
+      if (batchId && prevBatchIds.includes(batchId)) {
+        return
       }
-      const keepPrevLogs = isAccumulate && prevHadExplicitLogs && !hasExplicitPlatformLogs
-      const mergedHasError = keepPrevLogs ? Boolean(prev.hasError || record.hasError) : record.hasError
-      data.runs[existingIdx] = {
-        ...prev,
-        ...record,
-        hasExplicitPlatformLogs: prevHadExplicitLogs || hasExplicitPlatformLogs,
-        appliedBatchIds: batchId ? [...new Set([...prevBatchIds, batchId])].slice(-64) : prevBatchIds,
-        status: keepPrevLogs && prev.hasError && !record.hasError ? prev.status : record.status,
-        hasError: mergedHasError,
-        platformResults: keepPrevLogs ? prev.platformResults : record.platformResults,
-        errorReasons: keepPrevLogs && !record.errorReasons.length ? (prev.errorReasons || []) : record.errorReasons,
-        errorSummary: keepPrevLogs && !record.errorSummary ? (prev.errorSummary || '') : record.errorSummary,
-        stats: mergedStats,
-        acknowledgedAt: mergedHasError ? null : prev.acknowledgedAt,
-        acknowledgedBy: mergedHasError ? null : prev.acknowledgedBy,
+
+      const isNewAttempt = Boolean(attemptId && prev.attemptId && attemptId !== prev.attemptId)
+      const prevCumAdded = safeNonNegInt(prev.stats?.cumulativeAdded ?? prev.stats?.added, 0)
+      const prevCumDuplicates = safeNonNegInt(prev.stats?.cumulativeDuplicates ?? prev.stats?.duplicates, 0)
+      const prevCumSkipped = safeNonNegInt(prev.stats?.cumulativeSkipped ?? prev.stats?.skipped, 0)
+      const prevAttemptCount = Math.max(1, safeNonNegInt(prev.stats?.attemptCount, 1))
+
+      if (batchId) {
+        prevReceipts[batchId] = {
+          digest: batchDigest,
+          attemptId,
+          added: record.stats.added,
+          duplicates: record.stats.duplicates,
+          skipped: record.stats.skipped,
+        }
+      }
+      const nextBatchIds = batchId ? [...new Set([...prevBatchIds, batchId])].slice(-64) : prevBatchIds
+      const trimmedReceipts = Object.fromEntries(Object.entries(prevReceipts).slice(-64))
+
+      if (isNewAttempt) {
+        const nextStats = {
+          found: record.stats.found,
+          aboveThreshold: record.stats.aboveThreshold,
+          added: record.stats.added,
+          duplicates: record.stats.duplicates,
+          skipped: record.stats.skipped,
+          maxFilterVerifyAttempts: record.stats.maxFilterVerifyAttempts,
+          cumulativeAdded: prevCumAdded + record.stats.added,
+          cumulativeDuplicates: prevCumDuplicates + record.stats.duplicates,
+          cumulativeSkipped: prevCumSkipped + record.stats.skipped,
+          attemptCount: prevAttemptCount + 1,
+        }
+        data.runs[existingIdx] = {
+          ...prev,
+          ...record,
+          attemptId,
+          hasExplicitPlatformLogs,
+          appliedBatchIds: nextBatchIds,
+          batchReceipts: trimmedReceipts,
+          stats: nextStats,
+          acknowledgedAt: record.hasError ? null : prev.acknowledgedAt,
+          acknowledgedBy: record.hasError ? null : prev.acknowledgedBy,
+        }
+      } else {
+        const isAccumulate = Boolean(input?.accumulateBatch)
+        const prevHadExplicitLogs = Boolean(prev.hasExplicitPlatformLogs)
+        const mergedFound = isAccumulate
+          ? (prevHadExplicitLogs && !hasExplicitPlatformLogs
+            ? (prev.stats?.found || 0)
+            : ((prev.stats?.found || 0) + (record.stats.found || 0)))
+          : (record.stats.found || prev.stats?.found || 0)
+        const mergedAbove = isAccumulate
+          ? (prevHadExplicitLogs && !hasExplicitPlatformLogs
+            ? (prev.stats?.aboveThreshold || 0)
+            : ((prev.stats?.aboveThreshold || 0) + (record.stats.aboveThreshold || 0)))
+          : (record.stats.aboveThreshold || prev.stats?.aboveThreshold || 0)
+        const prevAdded = safeNonNegInt(prev.stats?.added, 0)
+        const prevDuplicates = safeNonNegInt(prev.stats?.duplicates, 0)
+        const prevSkipped = safeNonNegInt(prev.stats?.skipped, 0)
+        const mergedAdded = isAccumulate
+          ? (prevAdded + record.stats.added)
+          : (hasExplicitCounts ? record.stats.added : prevAdded)
+        const mergedDuplicates = isAccumulate
+          ? (prevDuplicates + record.stats.duplicates)
+          : (hasExplicitCounts ? record.stats.duplicates : prevDuplicates)
+        const mergedSkipped = isAccumulate
+          ? (prevSkipped + record.stats.skipped)
+          : (hasExplicitCounts ? record.stats.skipped : prevSkipped)
+        const deltaAdded = mergedAdded - prevAdded
+        const deltaDuplicates = mergedDuplicates - prevDuplicates
+        const deltaSkipped = mergedSkipped - prevSkipped
+        const mergedStats = {
+          found: mergedFound,
+          aboveThreshold: mergedAbove,
+          added: mergedAdded,
+          duplicates: mergedDuplicates,
+          skipped: mergedSkipped,
+          maxFilterVerifyAttempts: Math.max(record.stats.maxFilterVerifyAttempts, prev.stats?.maxFilterVerifyAttempts || 0),
+          cumulativeAdded: Math.max(mergedAdded, prevCumAdded + deltaAdded),
+          cumulativeDuplicates: Math.max(mergedDuplicates, prevCumDuplicates + deltaDuplicates),
+          cumulativeSkipped: Math.max(mergedSkipped, prevCumSkipped + deltaSkipped),
+          attemptCount: prevAttemptCount,
+        }
+        const keepPrevLogs = (isAccumulate || !hasExplicitCounts) && prevHadExplicitLogs && !hasExplicitPlatformLogs
+        const mergedHasError = keepPrevLogs ? Boolean(prev.hasError || record.hasError) : record.hasError
+        data.runs[existingIdx] = {
+          ...prev,
+          ...record,
+          attemptId: attemptId || prev.attemptId || undefined,
+          hasExplicitPlatformLogs: prevHadExplicitLogs || hasExplicitPlatformLogs,
+          appliedBatchIds: nextBatchIds,
+          batchReceipts: trimmedReceipts,
+          status: keepPrevLogs && prev.hasError && !record.hasError ? prev.status : record.status,
+          hasError: mergedHasError,
+          platformResults: keepPrevLogs ? prev.platformResults : record.platformResults,
+          errorReasons: keepPrevLogs && !record.errorReasons.length ? (prev.errorReasons || []) : record.errorReasons,
+          errorSummary: keepPrevLogs && !record.errorSummary ? (prev.errorSummary || '') : record.errorSummary,
+          stats: mergedStats,
+          acknowledgedAt: mergedHasError ? null : prev.acknowledgedAt,
+          acknowledgedBy: mergedHasError ? null : prev.acknowledgedBy,
+        }
       }
     } else {
       data.runs.unshift(record)
@@ -1406,9 +1639,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
         ? 'ok'
         : 'idle'
     const incomingBlockedAt = status === 'blocked'
-      ? ((prevSlot?.status === 'blocked' && prevSlot?.blockedAt)
-        ? prevSlot.blockedAt
-        : safeIsoTime(src.blockedAt || src.checkedAt, ''))
+      ? safeIsoTime(src.blockedAt || src.checkedAt, '')
       : ''
     // 若管理员刚点击过恢复（status=idle 且带 pendingVerification + resetRequestedAt），仅认可晚于 resetRequestedAt 的本轮核验结果，拦截旧 blocked/ok 覆盖
     const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
@@ -1422,43 +1653,69 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       !isFreshVerifyFailure &&
       prevSlot?.status === 'idle' &&
       prevSlot?.resetRequestedAt &&
-      incomingBlockedAt &&
-      Date.parse(incomingBlockedAt) < Date.parse(prevSlot.resetRequestedAt)
+      (!incomingBlockedAt || Date.parse(incomingBlockedAt) <= Date.parse(prevSlot.resetRequestedAt))
     ) {
       status = 'idle'
     }
+    // P0 #5：待核验槽位仅认可本槽明确的 verifiedAt（严禁接受 checkedAt / lastSuccessAt / passiveProbe 或相等/更早的旧时间戳或错配 requestId）
+    const explicitVerifiedIso = safeIsoTime(src.verifiedAt, '')
+    const incomingReqId = cleanIdentifier(src.resetRequestId, 80, '')
+    const reqIdMatched = Boolean(incomingReqId && prevSlot?.resetRequestId && incomingReqId === prevSlot.resetRequestId)
+    const reqIdConflict = Boolean(incomingReqId && prevSlot?.resetRequestId && incomingReqId !== prevSlot.resetRequestId)
     const okIso = safeIsoTime(src.verifiedAt || src.lastSuccessAt || src.checkedAt, '')
     if (
       status === 'ok' &&
       prevSlot?.pendingVerification &&
-      prevSlot?.resetRequestedAt &&
-      (!okIso || Date.parse(okIso) < Date.parse(prevSlot.resetRequestedAt))
+      (
+        src.passiveProbe === true ||
+        reqIdConflict ||
+        !explicitVerifiedIso ||
+        (prevSlot?.resetRequestedAt && (
+          reqIdMatched
+            ? Date.parse(explicitVerifiedIso) < Date.parse(prevSlot.resetRequestedAt)
+            : Date.parse(explicitVerifiedIso) <= Date.parse(prevSlot.resetRequestedAt)
+        ))
+      )
     ) {
       status = 'idle'
     }
+    const latestSlotBlockWallIso = prevSlot?.statusUpdatedAt || prevSlot?.verifyFailedAt || prevSlot?.blockedAt || ''
     if (
       status === 'ok' &&
       prevSlot?.status === 'blocked' &&
-      prevSlot?.blockedAt &&
+      latestSlotBlockWallIso &&
       okIso &&
-      Date.parse(okIso) < Date.parse(prevSlot.blockedAt)
+      Date.parse(okIso) <= Date.parse(latestSlotBlockWallIso)
     ) {
       status = 'blocked'
     }
-    let pendingVerification = Boolean(src.pendingVerification ?? prevSlot?.pendingVerification)
+    // 服务端权威持有 pendingVerification，绝不采信客户端传入 pendingVerification=false 绕过核验
+    let pendingVerification = Boolean(prevSlot?.pendingVerification || src.pendingVerification === true)
     if (status === 'ok' || status === 'blocked') {
       pendingVerification = false
     }
+    const preservedSlotBlockedAt = (prevSlot?.status === 'blocked' && prevSlot?.blockedAt)
+      ? prevSlot.blockedAt
+      : ((isFreshVerifyFailure && prevSlot?.originalBlockedAt) || incomingBlockedAt || new Date().toISOString())
+    const nextSlotUpdatedAt = status === 'blocked'
+      ? (verifyFailedIso || (prevSlot?.status === 'blocked' && prevSlot?.statusUpdatedAt ? prevSlot.statusUpdatedAt : preservedSlotBlockedAt))
+      : ''
     merged[cleanSlot] = {
       status,
       ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
-      ...(status === 'idle' && (src.resetRequestedAt || prevSlot?.resetRequestedAt)
-        ? { resetRequestedAt: src.resetRequestedAt || prevSlot.resetRequestedAt }
+      ...(status === 'idle' && prevSlot?.originalBlockedAt ? { originalBlockedAt: prevSlot.originalBlockedAt } : {}),
+      ...(status === 'idle' && (prevSlot?.resetRequestId || incomingReqId)
+        ? { resetRequestId: prevSlot?.resetRequestId || incomingReqId }
+        : {}),
+      ...(status === 'idle' && (prevSlot?.resetRequestedAt || src.resetRequestedAt)
+        ? { resetRequestedAt: prevSlot?.resetRequestedAt || src.resetRequestedAt }
         : {}),
       ...(src.lastSuccessAt ? { lastSuccessAt: safeIsoTime(src.lastSuccessAt, '') || undefined } : {}),
       ...(status === 'blocked'
         ? {
-          blockedAt: (prevSlot?.status === 'blocked' && prevSlot?.blockedAt) ? prevSlot.blockedAt : (incomingBlockedAt || new Date().toISOString()),
+          blockedAt: preservedSlotBlockedAt,
+          statusUpdatedAt: nextSlotUpdatedAt,
+          ...(verifyFailedIso ? { verifyFailedAt: verifyFailedIso } : (prevSlot?.verifyFailedAt ? { verifyFailedAt: prevSlot.verifyFailedAt } : {})),
         }
         : {}),
       ...(status === 'blocked' && (src.keyword || prevSlot?.keyword)
@@ -1500,7 +1757,13 @@ function evaluateXhsAccounts(rawSlotsMap, data = null) {
       : slotKey === 'xhs-backup'
         ? '小号2（备用槽）'
         : `小号${num}（${slotKey}）`
-    const statusText = status === 'blocked' ? '需验证' : status === 'ok' ? '正常' : '待命'
+    const statusText = status === 'blocked'
+      ? '需验证'
+      : status === 'ok'
+        ? '正常'
+        : entry.pendingVerification
+          ? '待核验'
+          : '待命'
     return {
       slot: slotKey,
       index: num,
@@ -1604,7 +1867,9 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
     : ['ok', 'online', 'healthy', 'normal'].includes(rawStatus)
       ? 'ok'
       : 'idle'
-  const slot = cleanIdentifier(src.slot || prevObj?.slot || 'default', 40, 'default')
+  const incomingSlot = src.slot ? cleanIdentifier(src.slot, 40, 'default') : ''
+  const expectedSlot = cleanIdentifier(prevObj?.slot || 'default', 40, 'default')
+  let slot = incomingSlot || expectedSlot
   const explicitBlockedIso = safeIsoTime(src.blockedAt || src.checkedAt, '')
   const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
   const isFreshVerifyFailure = Boolean(
@@ -1617,34 +1882,57 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
     !isFreshVerifyFailure &&
     prevObj?.status === 'idle' &&
     prevObj?.resetRequestedAt &&
-    explicitBlockedIso &&
-    Date.parse(explicitBlockedIso) < Date.parse(prevObj.resetRequestedAt)
+    (!explicitBlockedIso || Date.parse(explicitBlockedIso) <= Date.parse(prevObj.resetRequestedAt))
   ) {
     status = 'idle'
+    slot = expectedSlot
   }
+  const explicitVerifiedIso = safeIsoTime(src.verifiedAt, '')
+  const incomingReqId = cleanIdentifier(src.resetRequestId, 80, '')
+  const reqIdMatched = Boolean(incomingReqId && prevObj?.resetRequestId && incomingReqId === prevObj.resetRequestId)
+  const reqIdConflict = Boolean(incomingReqId && prevObj?.resetRequestId && incomingReqId !== prevObj.resetRequestId)
+  const slotMismatchForVerify = Boolean(incomingSlot && prevObj?.slot && incomingSlot !== expectedSlot)
   const okIso = safeIsoTime(src.verifiedAt || src.checkedAt || src.lastSuccessAt, '')
   if (
     status === 'ok' &&
     prevObj?.pendingVerification &&
-    prevObj?.resetRequestedAt &&
-    (!okIso || Date.parse(okIso) < Date.parse(prevObj.resetRequestedAt))
+    (
+      src.passiveProbe === true ||
+      slotMismatchForVerify ||
+      reqIdConflict ||
+      !explicitVerifiedIso ||
+      (prevObj?.resetRequestedAt && (
+        reqIdMatched
+          ? Date.parse(explicitVerifiedIso) < Date.parse(prevObj.resetRequestedAt)
+          : Date.parse(explicitVerifiedIso) <= Date.parse(prevObj.resetRequestedAt)
+      ))
+    )
   ) {
     status = 'idle'
+    slot = expectedSlot
   }
+  const latestBlockWallIso = prevObj?.statusUpdatedAt || prevObj?.verifyFailedAt || prevObj?.blockedAt || ''
   if (
     status === 'ok' &&
     prevObj?.status === 'blocked' &&
-    prevObj?.blockedAt &&
+    latestBlockWallIso &&
     okIso &&
-    Date.parse(okIso) < Date.parse(prevObj.blockedAt)
+    Date.parse(okIso) <= Date.parse(latestBlockWallIso)
   ) {
     status = 'blocked'
+    slot = expectedSlot
   }
-  // 同一连续掉线事件保持首次 blockedAt 不变，避免每次心跳 checkedAt 更新改变确认指纹导致已消红告警反复重亮
-  const preservedBlockedAt = (status === 'blocked' && prevObj?.status === 'blocked' && prevObj?.blockedAt)
-    ? prevObj.blockedAt
-    : (explicitBlockedIso || new Date().toISOString())
-  let pendingVerification = Boolean(src.pendingVerification ?? prevObj?.pendingVerification)
+  // 同一连续掉线事件（含核验失败回到红灯）保持首次 blockedAt 不变以稳定消红指纹，同时用 statusUpdatedAt 记录最近一次拦截/核验失败时刻拦截中间段旧 ok
+  const preservedBlockedAt = (status === 'blocked' && (
+    (prevObj?.status === 'blocked' && prevObj?.blockedAt)
+      ? prevObj.blockedAt
+      : (isFreshVerifyFailure ? prevObj?.originalBlockedAt : '')
+  )) || explicitBlockedIso || new Date().toISOString()
+  const nextStatusUpdatedAt = status === 'blocked'
+    ? (verifyFailedIso || (prevObj?.status === 'blocked' && prevObj?.statusUpdatedAt ? prevObj.statusUpdatedAt : preservedBlockedAt))
+    : ''
+  // 服务端权威持有 pendingVerification，绝不采信客户端传入 pendingVerification=false 绕过核验
+  let pendingVerification = Boolean(prevObj?.pendingVerification || src.pendingVerification === true)
   if (status === 'ok' || status === 'blocked') {
     pendingVerification = false
   }
@@ -1652,15 +1940,21 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
     status,
     slot,
     ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
-    ...(status === 'idle' && (src.resetRequestedAt || prevObj?.resetRequestedAt)
-      ? { resetRequestedAt: src.resetRequestedAt || prevObj.resetRequestedAt }
+    ...(status === 'idle' && prevObj?.originalBlockedAt ? { originalBlockedAt: prevObj.originalBlockedAt } : {}),
+    ...(status === 'idle' && (prevObj?.resetRequestId || incomingReqId)
+      ? { resetRequestId: prevObj?.resetRequestId || incomingReqId }
       : {}),
-    ...(src.checkedAt || src.lastSuccessAt
-      ? { lastCheckedAt: safeIsoTime(src.checkedAt || src.lastSuccessAt, '') || prevObj?.lastCheckedAt || undefined }
+    ...(status === 'idle' && (prevObj?.resetRequestedAt || src.resetRequestedAt)
+      ? { resetRequestedAt: prevObj?.resetRequestedAt || src.resetRequestedAt }
+      : {}),
+    ...(src.checkedAt || src.lastSuccessAt || src.verifyFailedAt || src.verifiedAt
+      ? { lastCheckedAt: safeIsoTime(src.verifiedAt || src.verifyFailedAt || src.checkedAt || src.lastSuccessAt, '') || prevObj?.lastCheckedAt || undefined }
       : (prevObj?.lastCheckedAt ? { lastCheckedAt: prevObj.lastCheckedAt } : {})),
     ...(status === 'blocked'
       ? {
         blockedAt: preservedBlockedAt,
+        statusUpdatedAt: nextStatusUpdatedAt,
+        ...(verifyFailedIso ? { verifyFailedAt: verifyFailedIso } : (prevObj?.verifyFailedAt ? { verifyFailedAt: prevObj.verifyFailedAt } : {})),
         ...(src.reason || src.keyword
           ? { reason: sanitizeOpsText(String(src.reason || src.keyword), 100) }
           : (prevObj?.reason ? { reason: prevObj.reason } : {})),
@@ -1692,7 +1986,7 @@ function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
       slot,
       slotLabel: slot === 'xhs-backup' ? '备用槽' : '默认槽',
       ...(isPending ? { pendingVerification: true, resetRequestedAt: rawAcc?.resetRequestedAt || null } : {}),
-      summary: isPending ? '待核验恢复' : '待心跳检测',
+      summary: isPending ? '待核验' : '待检测',
       unresolved: false,
       lastCheckedAt: rawAcc?.lastCheckedAt || null,
     }
@@ -1745,12 +2039,21 @@ function evaluateBilibiliAccount(rawBili, data = null) {
 }
 
 function safeMetricFloat(raw, min, max, digits = 1) {
-  if (raw === undefined || raw === null || raw === '') return null
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null
+  if (typeof raw === 'string' && !raw.trim()) return null
   const num = Number(raw)
   if (!Number.isFinite(num)) return null
   const clamped = Math.max(min, Math.min(max, num))
   const factor = 10 ** digits
   return Math.round(clamped * factor) / factor
+}
+
+function safeMetricNonNegInt(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null
+  if (typeof raw === 'string' && !raw.trim()) return null
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num < 0) return null
+  return Math.floor(num)
 }
 
 export function normalizeSystemMetrics(rawInput, prevObj = null) {
@@ -1772,16 +2075,22 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
   const memTotalGb = safeMetricFloat(rawInput.memTotalGb, 0.1, 4096, 2)
   const memUsedGb = (rawMemUsed !== null && memTotalGb !== null) ? Math.min(rawMemUsed, memTotalGb) : rawMemUsed
   const explicitMemPct = safeMetricFloat(rawInput.memPercent, 0, 100, 1)
-  const memPercent = explicitMemPct !== null
-    ? explicitMemPct
-    : (memUsedGb !== null && memTotalGb ? Math.max(0, Math.min(100, Math.round((memUsedGb / memTotalGb) * 1000) / 10)) : null)
+  const derivedMemPct = (memUsedGb !== null && memTotalGb)
+    ? Math.max(0, Math.min(100, Math.round((memUsedGb / memTotalGb) * 1000) / 10))
+    : null
+  const memPercent = (derivedMemPct !== null && (explicitMemPct === null || Math.abs(explicitMemPct - derivedMemPct) > 2.5))
+    ? derivedMemPct
+    : explicitMemPct
   const rawDiskFree = safeMetricFloat(rawInput.diskFreeGb, 0, 1000000, 1)
   const diskTotalGb = safeMetricFloat(rawInput.diskTotalGb, 0.1, 1000000, 1)
   const diskFreeGb = (rawDiskFree !== null && diskTotalGb !== null) ? Math.min(rawDiskFree, diskTotalGb) : rawDiskFree
   const explicitDiskPct = safeMetricFloat(rawInput.diskUsedPercent ?? rawInput.diskPercent, 0, 100, 1)
-  const diskUsedPercent = explicitDiskPct !== null
-    ? explicitDiskPct
-    : (diskFreeGb !== null && diskTotalGb ? Math.max(0, Math.min(100, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 1000) / 10)) : null)
+  const derivedDiskPct = (diskFreeGb !== null && diskTotalGb)
+    ? Math.max(0, Math.min(100, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 1000) / 10))
+    : null
+  const diskUsedPercent = (derivedDiskPct !== null && (explicitDiskPct === null || Math.abs(explicitDiskPct - derivedDiskPct) > 2.5))
+    ? derivedDiskPct
+    : explicitDiskPct
   const nasMounted = typeof rawInput.nasMounted === 'boolean'
     ? rawInput.nasMounted
     : rawInput.nasMounted === 1
@@ -1790,22 +2099,19 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
         ? false
         : (prevObj?.nasMounted ?? null)
   const rawNasStatus = typeof rawInput.nasStatus === 'string' ? rawInput.nasStatus.trim().toLowerCase() : ''
-  const nasStatus = ['mounted', 'unmounted', 'timeout'].includes(rawNasStatus)
+  const nasStatus = ['mounted', 'unmounted', 'timeout', 'access_error'].includes(rawNasStatus)
     ? rawNasStatus
     : (nasMounted === true ? 'mounted' : nasMounted === false ? 'unmounted' : (prevObj?.nasStatus || 'unknown'))
   const nasName = sanitizeOpsText(String(rawInput.nasName || prevObj?.nasName || 'SANDISK ELE'), 60) || 'SANDISK ELE'
   const rawNasFree = nasMounted === false ? null : safeMetricFloat(rawInput.nasFreeGb, 0, 1000000, 1)
   const nasTotalGb = nasMounted === false ? null : safeMetricFloat(rawInput.nasTotalGb, 0.1, 1000000, 1)
   const nasFreeGb = (rawNasFree !== null && nasTotalGb !== null) ? Math.min(rawNasFree, nasTotalGb) : rawNasFree
-  const uptimeSeconds = (rawInput.uptimeSeconds !== undefined && rawInput.uptimeSeconds !== null)
-    ? safeNonNegInt(rawInput.uptimeSeconds, 0)
-    : (prevObj?.uptimeSeconds ?? null)
-  const egoProcessCount = (rawInput.egoProcessCount !== undefined && rawInput.egoProcessCount !== null)
-    ? safeNonNegInt(rawInput.egoProcessCount, 0)
-    : (prevObj?.egoProcessCount ?? null)
-  const egoMemMb = (rawInput.egoMemMb !== undefined && rawInput.egoMemMb !== null)
-    ? safeNonNegInt(rawInput.egoMemMb, 0)
-    : (prevObj?.egoMemMb ?? null)
+  const parsedUptime = safeMetricNonNegInt(rawInput.uptimeSeconds)
+  const uptimeSeconds = parsedUptime !== null ? parsedUptime : (rawInput.uptimeSeconds === undefined ? (prevObj?.uptimeSeconds ?? null) : null)
+  const parsedEgoProcs = safeMetricNonNegInt(rawInput.egoProcessCount)
+  const egoProcessCount = parsedEgoProcs !== null ? parsedEgoProcs : (rawInput.egoProcessCount === undefined ? (prevObj?.egoProcessCount ?? null) : null)
+  const parsedEgoMem = safeMetricNonNegInt(rawInput.egoMemMb)
+  const egoMemMb = parsedEgoMem !== null ? parsedEgoMem : (rawInput.egoMemMb === undefined ? (prevObj?.egoMemMb ?? null) : null)
 
   const hasAnyValidMetric = [
     cpuPercent, loadAvg1m, memUsedGb, memTotalGb, memPercent, diskFreeGb, diskTotalGb, nasMounted, uptimeSeconds, egoProcessCount,
@@ -1840,22 +2146,23 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
 
 export function evaluateSystemMetrics(rawMetrics) {
   if (!rawMetrics || typeof rawMetrics !== 'object') return null
-  const hasCoreData = [
-    rawMetrics.cpuPercent, rawMetrics.loadAvg1m, rawMetrics.memPercent, rawMetrics.diskFreeGb, rawMetrics.nasMounted,
-  ].some(v => v !== null && v !== undefined)
-  if (!hasCoreData) {
+  const hasHostLoad = [
+    rawMetrics.cpuPercent, rawMetrics.loadAvg1m, rawMetrics.memPercent, rawMetrics.diskFreeGb,
+  ].some(v => typeof v === 'number' && Number.isFinite(v))
+  const hasNasAlert = rawMetrics.nasStatus === 'timeout' || rawMetrics.nasStatus === 'access_error' || rawMetrics.nasMounted === false
+  if (!hasHostLoad && !hasNasAlert) {
     return { ...rawMetrics, level: 'unknown', lamp: 'idle', warnings: [] }
   }
 
   const warnings = []
-  let level = 'normal'
+  let level = hasHostLoad ? 'normal' : 'unknown'
 
   if (typeof rawMetrics.cpuPercent === 'number') {
     if (rawMetrics.cpuPercent >= 85) {
       level = 'high'
       warnings.push(`CPU 占用偏高（${Math.round(rawMetrics.cpuPercent)}%）`)
     } else if (rawMetrics.cpuPercent >= 70) {
-      if (level === 'normal') level = 'warning'
+      if (level === 'normal' || level === 'unknown') level = 'warning'
       warnings.push(`CPU 占用较高（${Math.round(rawMetrics.cpuPercent)}%）`)
     }
   }
@@ -1864,7 +2171,7 @@ export function evaluateSystemMetrics(rawMetrics) {
       level = 'high'
       warnings.push(`内存占用偏高（${Math.round(rawMetrics.memPercent)}%）`)
     } else if (rawMetrics.memPercent >= 78) {
-      if (level === 'normal') level = 'warning'
+      if (level === 'normal' || level === 'unknown') level = 'warning'
       warnings.push(`内存占用较高（${Math.round(rawMetrics.memPercent)}%）`)
     }
   }
@@ -1873,17 +2180,20 @@ export function evaluateSystemMetrics(rawMetrics) {
     warnings.push(`本机磁盘空间不足（仅剩 ${rawMetrics.diskFreeGb} GB）`)
   }
   if (rawMetrics.nasStatus === 'timeout') {
-    if (level === 'normal') level = 'warning'
+    if (level === 'normal' || level === 'unknown') level = 'warning'
     warnings.push(`外接素材盘 ${rawMetrics.nasName || 'SANDISK ELE'} 访问超时`)
+  } else if (rawMetrics.nasStatus === 'access_error') {
+    if (level === 'normal' || level === 'unknown') level = 'warning'
+    warnings.push(`外接素材盘 ${rawMetrics.nasName || 'SANDISK ELE'} 读取受限`)
   } else if (rawMetrics.nasMounted === false) {
-    if (level === 'normal') level = 'warning'
+    if (level === 'normal' || level === 'unknown') level = 'warning'
     warnings.push(`外接素材盘 ${rawMetrics.nasName || 'SANDISK ELE'} 未挂载`)
   }
 
   return {
     ...rawMetrics,
     level,
-    lamp: level === 'high' ? 'red' : level === 'warning' ? 'yellow' : 'green',
+    lamp: level === 'high' ? 'red' : level === 'warning' ? 'yellow' : level === 'normal' ? 'green' : 'idle',
     warnings,
   }
 }
@@ -2109,19 +2419,19 @@ export async function assertTaskAttemptActive(runId, attemptId = '') {
   const { data } = await readJson(monitorPath, emptyMonitor)
   const task = (data?.queue?.tasks || []).find(t => t && t.id === runId)
   if (!task) {
-    fail('该队列任务不存在或已结束清理，已拦截迟到写入', 409)
+    fail('该队列任务不存在或已结束清理，已拦截迟到写入', 409, 'TASK_ATTEMPT_INACTIVE')
   }
   if (task.status === 'canceled') {
-    fail('该队列任务已取消，已拦截迟到写入', 409)
+    fail('该队列任务已取消，已拦截迟到写入', 409, 'TASK_ATTEMPT_INACTIVE')
   }
   if (task.status === 'queued') {
-    fail('该任务处于重试待领单状态，已拦截上一轮迟到写入', 409)
+    fail('该任务处于重试待领单状态，已拦截上一轮迟到写入', 409, 'TASK_ATTEMPT_INACTIVE')
   }
   if (task.status !== 'running') {
-    fail('该队列任务已结束，已拦截重复或迟到写入', 409)
+    fail('该队列任务已结束，已拦截重复或迟到写入', 409, 'TASK_ATTEMPT_INACTIVE')
   }
   if (!cleanAttempt || !task.attemptId || cleanAttempt !== task.attemptId) {
-    fail('缺少有效执行尝试编号或该任务已进入新一轮重试尝试，已拦截写入', 409)
+    fail('缺少有效执行尝试编号或该任务已进入新一轮重试尝试，已拦截写入', 409, 'TASK_ATTEMPT_INACTIVE')
   }
 }
 
@@ -2199,12 +2509,14 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const instagramAccount = normalizeSinglePlatformAccount(input.instagramAccount, data.worker?.instagramAccount)
     const systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker?.systemMetrics)
 
-    const defaultNextSec = (config.heartbeatIntervalMinutes || 60) * 60
+    const defaultNextSec = Math.max(5, (config.heartbeatIntervalMinutes || 60) * 60)
     const nextSecRaw = Number(input.nextHeartbeatInSeconds)
-    const nextSec = Number.isFinite(nextSecRaw) && nextSecRaw >= 30 && nextSecRaw <= 86400 ? Math.floor(nextSecRaw) : defaultNextSec
-    const nextExpectedHeartbeatAt = input.nextHeartbeatInSeconds !== undefined || !data.worker?.nextExpectedHeartbeatAt
-      ? new Date(nowMs + nextSec * 1000).toISOString()
-      : data.worker.nextExpectedHeartbeatAt
+    const nextSec = Number.isFinite(nextSecRaw) && nextSecRaw >= 5 && nextSecRaw <= 86400 ? Math.floor(nextSecRaw) : defaultNextSec
+    const explicitNextHbIso = safeIsoTime(input.nextExpectedHeartbeatAt, '')
+    const nextExpectedHeartbeatAt = explicitNextHbIso
+      || (input.nextHeartbeatInSeconds !== undefined || !data.worker?.nextExpectedHeartbeatAt
+        ? new Date(nowMs + nextSec * 1000).toISOString()
+        : data.worker.nextExpectedHeartbeatAt)
     const nextScheduledRunAt = input.nextScheduledRunAt === undefined
       ? (data.worker?.nextScheduledRunAt || null)
       : (input.nextScheduledRunAt ? (safeIsoTime(input.nextScheduledRunAt, '') || null) : null)
@@ -2259,6 +2571,9 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
         runningTask.progress = runningTask.error
       }
     }
+
+    // P0-04：领抓取任务前在同一写锁内先结算过期的控制指令（防止已过期的 recycle_browsers 阻断心跳领单）
+    ensureControlCommands(data, nowMs)
 
     let claimedTask = null
     if (!isErrorReport && input.claimNext !== false && rawState === 'idle') {
@@ -2567,6 +2882,9 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
   if (!['pause', 'resume', 'prioritize', 'cancel', 'retry', 'clearFinished', 'resetXhsSlot', 'resetDouyinAccount', 'resetPlatformAccount'].includes(op)) {
     fail('不支持的队列管理操作')
   }
+  if (['resetXhsSlot', 'resetDouyinAccount', 'resetPlatformAccount'].includes(op)) {
+    assertOpsControlAccess(actor)
+  }
   const taskId = cleanIdentifier(input.taskId || input.id, 80, '')
   const nowIso = new Date(nowMs).toISOString()
   const config = await readWeeklyHotConfig()
@@ -2590,38 +2908,56 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       const meta = SINGLE_ACCOUNT_META[targetPlat]
       if (!meta) fail('不支持重置该平台账号状态')
       const targetSlot = cleanIdentifier(input.slot || data.worker?.[meta.workerField]?.slot || 'default', 40, 'default')
+      const resetReqId = 'rst-' + randomUUID().slice(0, 8)
       if (data.worker) {
-        // 先置为 idle + pendingVerification（待节点核验前按禁用保护处理，核验成功后自动解锁）
+        const prevAcc = data.worker[meta.workerField] || { slot: targetSlot }
+        const preservedOrigBlockedAt = prevAcc.originalBlockedAt || prevAcc.blockedAt || null
+        // 先置为 idle + pendingVerification（待节点核验前按禁用保护处理，仅本轮匹配核验成功后自动解锁）
         data.worker[meta.workerField] = {
-          ...(data.worker[meta.workerField] || { slot: targetSlot }),
+          ...prevAcc,
           status: 'idle',
           pendingVerification: true,
           slot: targetSlot,
           resetRequestedAt: nowIso,
+          resetRequestId: resetReqId,
+          ...(preservedOrigBlockedAt ? { originalBlockedAt: preservedOrigBlockedAt } : {}),
           lastCheckedAt: nowIso,
         }
         delete data.worker[meta.workerField].blockedAt
+        delete data.worker[meta.workerField].statusUpdatedAt
+        delete data.worker[meta.workerField].verifyFailedAt
         delete data.worker[meta.workerField].reason
         data[meta.ackField] = null
       }
       if (!Array.isArray(data.pendingAccountResets)) data.pendingAccountResets = []
       data.pendingAccountResets = [
         ...data.pendingAccountResets.filter(r => !(r.platform === targetPlat && r.slot === targetSlot)),
-        { platform: targetPlat, slot: targetSlot, requestedAt: nowIso },
+        { platform: targetPlat, slot: targetSlot, requestedAt: nowIso, requestId: resetReqId },
       ].slice(-16)
       shouldWakeWaiters = true
     } else if (op === 'resetXhsSlot') {
       const targetSlot = cleanIdentifier(input.slot, 40, 'all')
+      const resetIdsBySlot = {}
+      const slotsToReset = targetSlot === 'all' ? ['default', 'xhs-backup'] : [targetSlot]
+      for (const sl of slotsToReset) {
+        resetIdsBySlot[sl] = 'rst-' + randomUUID().slice(0, 8)
+      }
       if (data.worker && data.worker.xhsAccounts && typeof data.worker.xhsAccounts === 'object') {
         for (const [slotKey, val] of Object.entries(data.worker.xhsAccounts)) {
           if (targetSlot === 'all' || slotKey === targetSlot) {
+            const prevObj = val && typeof val === 'object' ? val : {}
+            const preservedOrig = prevObj.originalBlockedAt || prevObj.blockedAt || null
             data.worker.xhsAccounts[slotKey] = {
-              ...(val && typeof val === 'object' ? val : {}),
+              ...prevObj,
               status: 'idle',
               pendingVerification: true,
               resetRequestedAt: nowIso,
+              resetRequestId: resetIdsBySlot[slotKey] || ('rst-' + randomUUID().slice(0, 8)),
+              ...(preservedOrig ? { originalBlockedAt: preservedOrig } : {}),
             }
             delete data.worker.xhsAccounts[slotKey].blockedAt
+            delete data.worker.xhsAccounts[slotKey].statusUpdatedAt
+            delete data.worker.xhsAccounts[slotKey].verifyFailedAt
             delete data.worker.xhsAccounts[slotKey].keyword
             delete data.worker.xhsAccounts[slotKey].lastSuccessAt
           }
@@ -2629,11 +2965,10 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
         data.xhsDualBlockedAck = null
       }
       if (!Array.isArray(data.pendingAccountResets)) data.pendingAccountResets = []
-      const slotsToReset = targetSlot === 'all' ? ['default', 'xhs-backup'] : [targetSlot]
       for (const sl of slotsToReset) {
         data.pendingAccountResets = [
           ...data.pendingAccountResets.filter(r => !(r.platform === 'xiaohongshu' && r.slot === sl)),
-          { platform: 'xiaohongshu', slot: sl, requestedAt: nowIso },
+          { platform: 'xiaohongshu', slot: sl, requestedAt: nowIso, requestId: resetIdsBySlot[sl] },
         ].slice(-16)
       }
       shouldWakeWaiters = true
@@ -2745,6 +3080,8 @@ function ensureControlCommands(data, nowMs = Date.now()) {
           cmd.status = 'pending'
           cmd.claimedAt = null
           cmd.leaseExpiresAt = null
+          cmd.claimId = null
+          cmd.claimedByWorkerId = null
         } else {
           cmd.status = 'expired'
           cmd.finishedAt = nowIso
@@ -2802,9 +3139,11 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       title = `在 Mac mini 打开${platformDisplayName(platform)}（${slotLabel}）`
       dedupWindowMs = 30_000
     } else if (rawCmd === 'capture_login_qr') {
+      if (!qrSessionId) fail('缺少扫码会话编号 qrSessionId')
       title = `获取${platformDisplayName(platform)}（${slotLabel}）远程扫码截图`
       dedupWindowMs = 4_000
     } else if (rawCmd === 'verify_login') {
+      if (!captureCommandId) fail('缺少对应的扫码截图指令编号 captureCommandId')
       title = `核验${platformDisplayName(platform)}（${slotLabel}）扫码登录状态`
       dedupWindowMs = 4_000
     } else {
@@ -2837,9 +3176,29 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       }
     }
 
-    // 刷新二维码时：立即销毁该槽位旧截图并作废同槽位更早的在途截图请求，防止旧图复现或乱序覆盖
+    // P0-05：同槽位跨账号并发扫码隔离——若另一成员正在该槽位扫码或等待出图，拒绝覆盖或销毁其截图
+    if (['capture_login_qr', 'verify_login', 'close_login_tab'].includes(rawCmd)) {
+      pruneExpiredQrSnapshots(nowMs)
+      const foreignSnap = [...ephemeralQrSnapshots.values()].find(
+        e => e.platform === platform && e.slot === slot && e.ownerAccountId && e.ownerAccountId !== actor.id
+      )
+      const foreignCmd = list.find(c =>
+        c &&
+        ['pending', 'executing'].includes(c.status) &&
+        ['capture_login_qr', 'verify_login'].includes(c.command) &&
+        c.platform === platform &&
+        c.slot === slot &&
+        c.createdBy?.id &&
+        c.createdBy.id !== actor.id
+      )
+      if (foreignSnap || foreignCmd) {
+        fail('该账号槽位正由另一名成员进行扫码登录操作，请稍后再试', 409)
+      }
+    }
+
+    // 刷新二维码时：仅销毁当前发起人在该槽位的旧截图，防止旧图复现或乱序覆盖
     if (rawCmd === 'capture_login_qr') {
-      burnSlotQrSnapshots(platform, slot, nowMs)
+      burnSlotQrSnapshots(platform, slot, nowMs, { ownerAccountId: actor.id })
     }
 
     const duplicate = list.find(c => {
@@ -2848,9 +3207,9 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       if (c.createdBy?.id && c.createdBy.id !== actor.id) return false
       if (rawCmd === 'capture_login_qr') {
         if (isQrIdBurned(c.id) || (c.qrSessionId && isQrIdBurned(c.qrSessionId))) return false
-        if (qrSessionId && c.qrSessionId !== qrSessionId) return false
+        if ((c.qrSessionId || '') !== qrSessionId) return false
       }
-      if (rawCmd === 'verify_login' && captureCommandId && c.captureCommandId && c.captureCommandId !== captureCommandId) {
+      if (rawCmd === 'verify_login' && (c.captureCommandId || '') !== captureCommandId) {
         return false
       }
       return Number.isFinite(Date.parse(c.createdAt)) && (nowMs - Date.parse(c.createdAt)) < dedupWindowMs
@@ -2939,8 +3298,9 @@ function hasClaimableQueuedScrapingTask(data) {
   })
 }
 
-async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
+async function claimPendingControlCommands(nowMs = Date.now(), signal = null, workerId = '') {
   if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
+  const cleanWorkerId = cleanIdentifier(workerId, 60, '')
   return queueMonitorWrite(async () => {
     if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
@@ -2958,6 +3318,15 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
         hasUnnotifiedReset = true
         mutated = true
       }
+    }
+
+    // P1-13：同一真实串行节点（带 workerId）在已有 executing 指令未回执前不再并发领取下一条
+    if (cleanWorkerId && list.some(c => c && c.status === 'executing' && c.claimedByWorkerId === cleanWorkerId)) {
+      if (mutated) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+      return { commands: [], hasQueuedTask, accountResets, hasUnnotifiedReset }
     }
 
     // 按创建先后顺序逐条检查，单次最多认领 1 条，确保串行节点确认一条再领下一条且断线不会卷走整批指令
@@ -2993,6 +3362,8 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
     chosen.claimedAt = nowIso
     chosen.leaseExpiresAt = new Date(nowMs + CONTROL_CLAIM_LEASE_MS).toISOString()
     chosen.attempts = (chosen.attempts || 0) + 1
+    chosen.claimId = 'clm-' + randomUUID().slice(0, 8)
+    if (cleanWorkerId) chosen.claimedByWorkerId = cleanWorkerId
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
     return { commands: [{ ...chosen }], hasQueuedTask, accountResets, hasUnnotifiedReset }
@@ -3011,6 +3382,8 @@ export async function releaseClaimedControlCommands(commandIds = [], nowMs = Dat
         cmd.status = 'pending'
         cmd.claimedAt = null
         cmd.leaseExpiresAt = null
+        cmd.claimId = null
+        cmd.claimedByWorkerId = null
         cmd.attempts = Math.max(0, (cmd.attempts || 1) - 1)
         released++
       }
@@ -3028,7 +3401,8 @@ export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Da
   if (signal?.aborted) {
     return { ok: true, commands: [], hasQueuedTask: false, accountResets: [] }
   }
-  const firstClaim = await claimPendingControlCommands(nowMs, signal)
+  const pollWorkerId = cleanIdentifier(input?.workerId, 60, '')
+  const firstClaim = await claimPendingControlCommands(nowMs, signal, pollWorkerId)
   if (firstClaim.commands.length > 0 || firstClaim.hasQueuedTask || firstClaim.hasUnnotifiedReset) {
     return {
       ok: true,
@@ -3060,7 +3434,7 @@ export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Da
   if (signal?.aborted) {
     return { ok: true, commands: [], hasQueuedTask: false, accountResets: [] }
   }
-  const secondClaim = await claimPendingControlCommands(Date.now(), signal)
+  const secondClaim = await claimPendingControlCommands(Date.now(), signal, pollWorkerId)
   return {
     ok: true,
     commands: secondClaim.commands,
@@ -3094,6 +3468,23 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       return {
         ok: true,
         ...(cmd.status === rawStatus ? { idempotent: true } : { ignoredTerminalUpdate: true }),
+        command: projectControlCommand(cmd, nowMs),
+      }
+    }
+
+    // P1-12：拒绝尚未被认领（pending）的直接回执，以及租约换轮后旧轮次（claimId 不匹配）的迟到回执
+    if (cmd.status !== 'executing') {
+      fail('该控制指令尚未处于执行认领状态，拒绝直接写入回执', 409)
+    }
+    const incomingClaimId = cleanIdentifier(input.claimId, 80, '')
+    if (cmd.claimId && ((cmd.attempts || 1) >= 2 || incomingClaimId) && incomingClaimId !== cmd.claimId) {
+      if (expiredChanged) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+      return {
+        ok: true,
+        ignoredStaleClaim: true,
         command: projectControlCommand(cmd, nowMs),
       }
     }
@@ -3146,24 +3537,32 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       }
     }
 
+    // P0-02：核验必须显式 verified === true 且平台、槽位及当前截图编号全部匹配，绝不凭附带的账户摘要猜测通过
+    const reportedVerifyPlat = input.verifiedPlatform ? normalizePlatformKey(input.verifiedPlatform) : qrPlat
+    const reportedVerifySlot = input.verifiedSlot ? cleanIdentifier(input.verifiedSlot, 40, '') : qrSlot
+    const reportedCapId = input.captureCommandId ? cleanIdentifier(input.captureCommandId, 80, '') : (cmd.captureCommandId || '')
+    const targetSummaryMatchesOk = (() => {
+      if (!qrPlat) return false
+      if (qrPlat === 'xiaohongshu') {
+        const slotObj = input.xhsAccounts?.[qrSlot]
+        if (slotObj && typeof slotObj === 'object') return slotObj.status === 'ok'
+        return !input.xhsAccounts
+      }
+      const field = SINGLE_ACCOUNT_META[qrPlat]?.workerField
+      const accObj = field ? input[field] : null
+      if (accObj && typeof accObj === 'object') {
+        return accObj.status === 'ok' && (!accObj.slot || accObj.slot === qrSlot)
+      }
+      return true
+    })()
     const isVerifiedLogin = cmd.command === 'verify_login'
-      ? (
+      ? Boolean(
         effectiveStatus === 'succeeded' &&
-        (
-          input.verified === true ||
-          (
-            input.verified === undefined &&
-            qrPlat &&
-            (
-              qrPlat === 'xiaohongshu'
-                ? input.xhsAccounts?.[qrSlot]?.status === 'ok'
-                : qrPlat === 'bilibili'
-                  ? input.bilibiliAccount?.status === 'ok' && (!input.bilibiliAccount?.slot || input.bilibiliAccount.slot === qrSlot)
-                  : input[SINGLE_ACCOUNT_META[qrPlat]?.workerField]?.status === 'ok' &&
-                    (!input[SINGLE_ACCOUNT_META[qrPlat]?.workerField]?.slot || input[SINGLE_ACCOUNT_META[qrPlat]?.workerField].slot === qrSlot)
-            )
-          )
-        )
+        input.verified === true &&
+        reportedVerifyPlat === qrPlat &&
+        reportedVerifySlot === qrSlot &&
+        (!cmd.captureCommandId || reportedCapId === cmd.captureCommandId) &&
+        targetSummaryMatchesOk
       )
       : undefined
 
@@ -3199,10 +3598,17 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
       }
       if (input.xhsAccounts) {
+        const prevSlotObj = data.worker.xhsAccounts?.[qrSlot]
         const nextXhs = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
-        // 若本次是针对特定槽位的 verify_login 且明确 verified === false，禁止因历史缓存或其他状态把目标槽误刷成 ok
-        if (cmd.command === 'verify_login' && qrPlat === 'xiaohongshu' && input.verified === false && data.worker.xhsAccounts?.[qrSlot]?.status === 'blocked') {
-          nextXhs[qrSlot] = data.worker.xhsAccounts[qrSlot]
+        // P0-02：任何失败的控制回执、或未明确通过的 verify_login，均严禁把原本处于 blocked / pendingVerification 的目标槽刷成 ok
+        const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') || (cmd.command === 'verify_login' && isVerifiedLogin !== true)
+        if (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && prevSlotObj && (prevSlotObj.status === 'blocked' || prevSlotObj.pendingVerification)) {
+          nextXhs[qrSlot] = prevSlotObj
+        } else if (cmd.command === 'verify_login' && isVerifiedLogin === true && qrPlat === 'xiaohongshu') {
+          nextXhs[qrSlot] = {
+            status: 'ok',
+            lastSuccessAt: nowIso,
+          }
         }
         data.worker.xhsAccounts = nextXhs
         if (evaluateXhsAccounts(data.worker.xhsAccounts, data).level !== 'error') {
@@ -3213,8 +3619,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         if (input[meta.workerField]) {
           const prevAcc = data.worker[meta.workerField]
           const nextAcc = normalizeSinglePlatformAccount(input[meta.workerField], prevAcc)
-          if (cmd.command === 'verify_login' && qrPlat === pKey && input.verified === false && prevAcc?.status === 'blocked') {
+          const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') || (cmd.command === 'verify_login' && isVerifiedLogin !== true)
+          if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
             data.worker[meta.workerField] = prevAcc
+          } else if (cmd.command === 'verify_login' && isVerifiedLogin === true && qrPlat === pKey) {
+            data.worker[meta.workerField] = {
+              status: 'ok',
+              slot: qrSlot,
+              lastCheckedAt: nowIso,
+            }
           } else {
             data.worker[meta.workerField] = nextAcc
           }
@@ -3229,12 +3642,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
-    // 待持久化成功后再发布或销毁内存截图
+    // 待持久化成功后再发布或仅销毁与本次核验绑定的对应截图（严禁旧核验误删同槽后续刷出的新图）
     if (pendingQrSnapshotToPublish) {
       storeEphemeralQrSnapshot(pendingQrSnapshotToPublish, nowMs)
     }
     if (cmd.command === 'verify_login' && isVerifiedLogin === true && qrPlat) {
-      burnSlotQrSnapshots(qrPlat, qrSlot, nowMs)
+      burnSlotQrSnapshots(qrPlat, qrSlot, nowMs, {
+        ...(cmd.createdBy?.id ? { ownerAccountId: cmd.createdBy.id } : {}),
+        ...(cmd.captureCommandId ? { onlyCommandId: cmd.captureCommandId } : { maxCapturedAtMs: Date.parse(cmd.createdAt || nowIso) }),
+      })
     }
 
     return { ok: true, command: projectControlCommand(cmd, nowMs) }
@@ -3320,6 +3736,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
       .slice(0, 16)
       .map(cmd => projectControlCommand(cmd, nowMs)),
     activeQrSnapshots: listActiveQrSnapshotMeta(nowMs, actorId),
+    deploymentMode: 'single-instance',
     ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
     jobs: buildJobsSummary(runs, overdueAlert),

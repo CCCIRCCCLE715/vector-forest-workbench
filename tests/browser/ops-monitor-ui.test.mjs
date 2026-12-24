@@ -249,8 +249,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }
       // 核验渐进式展开后逐键输入 1 -> 2 不会因即时下限钳制变成 32 (QA #4)
       find('.weekly-hot-advanced-toggle')?.click()
-      await until(() => find('input[aria-label="海外单平台刷流条数"]'), 'advanced options expanded')
-      const stepsInput = find('input[aria-label="海外单平台刷流条数"]')
+      await until(() => find('input[aria-label="海外单平台滚动步数"]'), 'advanced options expanded')
+      const stepsInput = find('input[aria-label="海外单平台滚动步数"]')
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(stepsInput, '1')
       stepsInput.dispatchEvent(new Event('input', { bubbles: true }))
       await frame()

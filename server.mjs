@@ -41,7 +41,7 @@ import {
   readTopics, readTopicsRevision, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
+  acknowledgeOpsErrors, assertSingleOpsInstance, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
   pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig,
   releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand,
   updateWorkerTask, verifyAutomationKey, workerHeartbeat,
@@ -526,6 +526,7 @@ export async function api(request, response) {
           slot: query.get('slot') || 'default',
           commandId: query.get('commandId') || '',
           qrSessionId: query.get('qrSessionId') || '',
+          checkOnly: query.get('checkOnly') === '1',
         }, user))
       }
       if (query.has('opsCommand')) {
@@ -738,6 +739,10 @@ export async function api(request, response) {
       return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
     }
     if (body?.action === 'ops.pollWorkerCommands' || body?.action === 'ops.reportWorkerCommand') {
+      const rawContentLen = Number(request.headers['content-length'] || 0)
+      if (rawContentLen > 1.5 * 1024 * 1024 || JSON.stringify(body).length > 1.5 * 1024 * 1024) {
+        fail('远程控制指令回执数据超过安全上限', 413)
+      }
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
       if (body.action === 'ops.pollWorkerCommands') {
@@ -1688,6 +1693,7 @@ async function scheduleBackup() {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  assertSingleOpsInstance()
   const dist = join(root, 'dist')
   createServer(async (request, response) => {
     if (request.url?.startsWith('/api/')) return api(request, response)
