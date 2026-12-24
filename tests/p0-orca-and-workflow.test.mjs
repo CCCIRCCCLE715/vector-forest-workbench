@@ -277,19 +277,14 @@ test('P0 全链路验收：邀请制与撤权断连、三表串联与改期冲�
     }, { cookie: editorCookie })
     assert.equal(okRoughSubmit.status, 200)
 
-    // 项目指定了 reviewerId = adminUser.id，普通成员（invitedUser）尝试终审返回 403
-    const unauthorizedDecide = await post('review.decide', {
+    // G1：团队全员平级不设 403 角色锁死，任何已登录团队成员完成核对清单后均可协助终审并记录实际审核人
+    const peerApprove = await post('review.decide', {
       stageId: roughStage.id, videoId: roughVid.id, decision: 'approved',
       requireChecks: true, reviewerChecks: reviewChecks.roughDecision.map(([k]) => k),
     }, { cookie: guestMemberCookie })
-    assert.equal(unauthorizedDecide.status, 403)
-
-    // 指定审核人 adminUser 完整勾选审核清单后通过粗剪
-    const okRoughApprove = await post('review.decide', {
-      stageId: roughStage.id, videoId: roughVid.id, decision: 'approved',
-      requireChecks: true, reviewerChecks: reviewChecks.roughDecision.map(([k]) => k),
-    }, { cookie: adminCookie })
-    assert.equal(okRoughApprove.status, 200)
+    assert.equal(peerApprove.status, 200)
+    const approvedRoughVid = peerApprove.data.stages.find(s => s.id === roughStage.id).videos[0]
+    assert.equal(approvedRoughVid.review.decidedBy.id, invitedUser.id)
 
     // 粗剪通过后，精剪提审 + 退回修改 + 新版提审 + 两遍审核通过
     const okFineSubmit = await post('review.submit', {

@@ -117,6 +117,11 @@
       transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
     }
     .btn:active { transform: scale(0.97); }
+    .btn.disabled {
+      opacity: 0.55;
+      pointer-events: none;
+      cursor: not-allowed;
+    }
     .card.recommended .btn, .btn.primary {
       background: #171717;
       border-color: #171717;
@@ -197,6 +202,23 @@
           el.parentNode.insertBefore(el, el.parentNode.children[1]);
         }
       }
+      [
+        ['card-android', '/downloads/workbench-android.apk'],
+        ['card-ios', '/downloads/workbench-ios.mobileconfig'],
+        ['card-mac', '/downloads/workbench-macos.dmg']
+      ].forEach(function (pair) {
+      var card = document.getElementById(pair[0]);
+      var link = card && card.querySelector('a.btn');
+      if (!link) return;
+      fetch(pair[1], { method: 'HEAD' }).then(function (res) {
+        var ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || ct.indexOf('text/html') >= 0 || ct.indexOf('text/plain') >= 0) {
+          link.classList.add('disabled');
+          link.removeAttribute('href');
+          link.textContent = '当前服务器暂未发布该安装包';
+        }
+      }).catch(function () {});
+    });
     })();
   </script>
 </body>

@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../..', import.meta.url))
-const appUrl = process.env.WORKBENCH_MOBILE_URL || 'http://118.196.95.140:4173/'
+const appUrl = process.env.WORKBENCH_MOBILE_URL || 'https://work.huangbai.online/'
 const iconBytes = await readFile(join(root, 'public', 'apple-touch-icon.png'))
 const iconBase64 = iconBytes.toString('base64').match(/.{1,76}/g).join('\n\t\t\t\t')
 

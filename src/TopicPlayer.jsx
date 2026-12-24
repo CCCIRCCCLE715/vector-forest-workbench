@@ -1,7 +1,41 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { ArrowUpRight, Film, Image as ImageIcon, RefreshCw, Volume2 } from 'lucide-react'
+import { ArrowUpRight, Film, Image as ImageIcon, RefreshCw, Upload, Volume2 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { playbackPost } from './topic-playback.js'
+
+const MAX_MANUAL_TOPIC_VIDEO_BYTES = 150 * 1024 * 1024
+
+export function uploadTopicSupplementVideo(topicId, file, onProgress) {
+  if (!file || !file.size) return Promise.reject(new Error('请选择有效的本地视频文件'))
+  if (file.size > MAX_MANUAL_TOPIC_VIDEO_BYTES) {
+    return Promise.reject(new Error('参考视频补档单条上限为 150 MB'))
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    const query = new URLSearchParams({
+      topicVideo: '1',
+      id: topicId,
+      name: file.name || 'supplement.mp4',
+    })
+    xhr.open('PUT', `/api/workbench?${query}`)
+    xhr.setRequestHeader('Content-Type', file.type || 'video/mp4')
+    xhr.responseType = 'json'
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.min(99, Math.round(e.loaded * 100 / e.total)))
+      }
+    }
+    xhr.onerror = () => reject(new Error('网络中断，视频补档未完成'))
+    xhr.onload = () => {
+      if (xhr.status >= 400) {
+        reject(new Error(xhr.response?.error || `上传失败（HTTP ${xhr.status}）`))
+        return
+      }
+      resolve(xhr.response)
+    }
+    xhr.send(file)
+  })
+}
 
 const reader = () => window.webkit?.messageHandlers?.topicPlayback
 // 搜索得到的分享参数仅在当前卡片上复用，不传回团队聊天。
@@ -87,18 +121,25 @@ function PlatformPlayer({ embed, title, onFail }) {
     allowFullScreen/>
 }
 
-export default function TopicPlayer({ item, cache, onRefreshMedia }) {
+export default function TopicPlayer({ item, cache, onRefreshMedia, onMediaUploaded }) {
   const [attempt, retry] = useState(0)
   const [result, setResult] = useState(null)
   const [index, setIndex] = useState(0)
   const [refreshingServer, setRefreshingServer] = useState(false)
+  const [uploadingVideo, setUploadingVideo] = useState(false)
+  const [uploadPct, setUploadPct] = useState(0)
+  const [uploadError, setUploadError] = useState('')
+  const [draggingFile, setDraggingFile] = useState(false)
+  const filePickerRef = useRef(null)
   const autoFetchedRef = useRef('')
+
   const post = playbackPost(item.resolvedUrl || item.url)
   const native = Boolean(post && reader())
   const embed = item.embedUrl || post?.embed
   const [embedFailed, setEmbedFailed] = useState(false)
-  const serverMediaUrl = item.videoUrl
-    ? '/api/workbench?topicMedia=1&id=' + encodeURIComponent(item.id) + '&v=' + attempt + '&t=' + encodeURIComponent(item.videoUrlFetchedAt || '')
+  const hasCachedBucketVideo = item.mediaStatus === 'ready' || Boolean(item.mediaKey) || Boolean(item.hasCachedVideo)
+  const serverMediaUrl = (hasCachedBucketVideo || item.videoUrl)
+    ? '/api/workbench?topicMedia=1&id=' + encodeURIComponent(item.id) + '&v=' + attempt + '&t=' + encodeURIComponent(item.mediaCachedAt || item.videoUrlFetchedAt || '')
     : ''
 
   useEffect(() => {
@@ -109,6 +150,10 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
     let closed = false
     const cached = cache.current.get(item.id)
     async function load() {
+      // 已转存入上海存储桶的视频一律优先走桶内签名直链站内秒播，免去本机网页抓取与平台风控等待
+      if (hasCachedBucketVideo && serverMediaUrl) {
+        return { sources: [serverMediaUrl], bucketCached: true }
+      }
       if (native) {
         if (!attempt && cached) {
           const backups = serverMediaUrl && serverMediaUrl !== cached ? [serverMediaUrl] : []
@@ -123,7 +168,6 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
               sources: serverMediaUrl ? [...nativeSources, serverMediaUrl] : nativeSources,
             }
           }
-          // Mac 本机读取失败时，若服务端已有有效播放地址则自动回退播放，不白白浪费现成视频流
           if (serverMediaUrl) return { sources: [serverMediaUrl], nativeFallback: true, error: nativeRes?.error }
           return nativeRes || { sources: [] }
         } catch (err) {
@@ -138,9 +182,9 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
         setRefreshingServer(true)
         try {
           const refreshed = await onRefreshMedia(item)
-          if (refreshed?.videoUrl) {
+          if (refreshed?.mediaStatus === 'ready' || refreshed?.mediaKey || refreshed?.videoUrl) {
             return {
-              sources: ['/api/workbench?topicMedia=1&id=' + encodeURIComponent(item.id) + '&v=' + (attempt + 1) + '&t=' + encodeURIComponent(refreshed.videoUrlFetchedAt || 'fresh')],
+              sources: ['/api/workbench?topicMedia=1&id=' + encodeURIComponent(item.id) + '&v=' + (attempt + 1) + '&t=' + encodeURIComponent(refreshed.mediaCachedAt || refreshed.videoUrlFetchedAt || 'fresh')],
             }
           }
         } catch (err) {
@@ -156,7 +200,7 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
       error => { if (!closed) setResult({ error: error.message, sources: [] }) }
     )
     return () => { closed = true }
-  }, [item.id, item.resolvedUrl, item.url, item.videoUrl, item.videoUrlFetchedAt, item.mediaType, native, attempt, cache, serverMediaUrl, embed])
+  }, [item.id, item.resolvedUrl, item.url, item.videoUrl, item.videoUrlFetchedAt, item.mediaStatus, item.mediaKey, item.mediaCachedAt, item.mediaType, hasCachedBucketVideo, native, attempt, cache, serverMediaUrl, embed])
 
   async function reload(forceServer = true) {
     cache.current.delete(item.id)
@@ -169,6 +213,24 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
       finally { setRefreshingServer(false) }
     }
     retry(n => n + 1)
+  }
+
+  async function handleSupplementFile(file) {
+    if (!file || uploadingVideo) return
+    setUploadingVideo(true)
+    setUploadPct(0)
+    setUploadError('')
+    try {
+      const uploaded = await uploadTopicSupplementVideo(item.id, file, setUploadPct)
+      onMediaUploaded?.(uploaded)
+      cache.current.delete(item.id)
+      setIndex(0)
+      retry(n => n + 1)
+    } catch (err) {
+      setUploadError(err.message || '视频补档失败')
+    } finally {
+      setUploadingVideo(false)
+    }
   }
 
   if (item.mediaType === 'image') {
@@ -184,7 +246,7 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
   if (refreshingServer || !result || (!native && !result.sources?.length && !embed && item.parseStatus === 'parsing')) {
     return <div className="topic-player-fallback">
       <RefreshCw size={22} className="spin"/>
-      <p>{refreshingServer ? '正在重新抓取最新视频地址…' : native ? '正在通过本机 ego lite 读取视频…' : '正在获取视频…'}</p>
+      <p>{refreshingServer ? '正在抓取并转存视频…' : native ? '正在通过本机 ego lite 读取视频…' : '正在获取视频…'}</p>
     </div>
   }
 
@@ -200,15 +262,45 @@ export default function TopicPlayer({ item, cache, onRefreshMedia }) {
 
   if (embed && !embedFailed) return <PlatformPlayer embed={embed} title={item.title} onFail={() => setEmbedFailed(true)}/>
 
-  return <div className="topic-player-fallback">
+  return <div
+    className={'topic-player-fallback' + (draggingFile ? ' is-dragging' : '')}
+    onDragOver={e => { e.preventDefault(); if (!uploadingVideo) setDraggingFile(true) }}
+    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setDraggingFile(false) }}
+    onDrop={e => {
+      e.preventDefault()
+      setDraggingFile(false)
+      const f = e.dataTransfer?.files?.[0]
+      if (f) void handleSupplementFile(f)
+    }}
+  >
     <Film size={26}/>
-    <p>{result.error || (native || embedFailed
-      ? '视频播放链接可能已过期或需要原平台登录验证，请点击「重新读取」获取新地址。'
-      : post
-        ? '当前未获取到直链，可点击「重新读取」尝试解析，或在 Mac 工作台配合 ego lite 登录播放。'
-        : '这条链接暂时没有可内嵌播放的视频。')}</p>
+    <p>{uploadingVideo
+      ? `正在上传并封装视频入桶（${uploadPct}%）…`
+      : draggingFile
+        ? '松开鼠标即可上传本地视频完成补档'
+        : (result.error || (native || embedFailed
+          ? '该帖需要原平台登录态或播放直链已过期，可点击「重新读取」或直接拖入本地视频补档。'
+          : post
+            ? '当前未自动抓到视频流，可直接把本地下载的视频拖入此处补档，永久站内秒播。'
+            : '这条卡片暂无在线视频流，可拖入本地参考视频补档。'))}</p>
+    {uploadError && <p className="form-error" role="alert">{uploadError}</p>}
+    <input
+      ref={filePickerRef}
+      type="file"
+      accept="video/*,.mp4,.mov,.m4v,.webm"
+      className="sr-only"
+      tabIndex={-1}
+      onChange={e => {
+        const f = e.target.files?.[0]
+        e.target.value = ''
+        if (f) void handleSupplementFile(f)
+      }}
+    />
     <div className="topic-player-fallback-actions">
-      {Boolean(item.url) && <Button size="sm" variant="outline" disabled={refreshingServer} onClick={() => void reload(true)}>
+      <Button size="sm" variant="outline" disabled={uploadingVideo || refreshingServer} onClick={() => filePickerRef.current?.click()}>
+        <Upload size={13}/>{uploadingVideo ? `补档中 ${uploadPct}%` : '拖入或选本地视频补档'}
+      </Button>
+      {Boolean(item.url) && <Button size="sm" variant="outline" disabled={refreshingServer || uploadingVideo} onClick={() => void reload(true)}>
         <RefreshCw size={13}/>重新读取新地址
       </Button>}
       <OriginalTopicLink item={item} className="topic-source-btn">打开原帖<ArrowUpRight size={14}/></OriginalTopicLink>

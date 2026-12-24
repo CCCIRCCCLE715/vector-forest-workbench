@@ -6,7 +6,8 @@ const empty = () => ({ items: [] })
 let writes = Promise.resolve()
 const labels = {
   'account.register': '创建账号', 'account.signIn': '登录账号', 'account.signOut': '退出账号',
-  'account.createInvite': '生成团队邀请码', 'account.setAccess': '变更成员访问权限',
+  'account.createInvite': '生成团队邀请码', 'account.revokeInvite': '作废团队邀请码',
+  'account.setAccess': '变更成员访问权限', 'account.updateProfile': '更新个人账号资料',
   'project.save': '保存项目', 'project.delete': '删除项目', 'stage.save': '保存阶段与排期',
   'deals.save': '保存商务合作', 'deals.delete': '删除商务合作', 'deals.promote': '商单立项关联',
   'topic.promote': '选题定题立项',
@@ -26,9 +27,9 @@ const labels = {
   'cover.generate': '生成封面与文案', 'cover.finalize': '选定最终封面', 'cover.adaptHorizontal': '延展横版封面',
   'comments.add': '提交修改意见', 'comments.edit': '编辑修改意见', 'comments.delete': '删除修改意见',
   'comments.open': '标为待修改', 'comments.resolved': '标为已修改',
-  'agent.chat': 'Agent 对话', 'agent.recordRun': '本机 CLI 对话', 'agent.save': '保存外接 Agent',
-  'agent.delete': '删除外接 Agent', 'agent.setDefault': '切换默认 Agent', 'agent.clear': '清空 Agent 对话',
-  'agent.test': '测试 Agent 连接', 'agent.tool': 'Agent 调用中台工具',
+  'agent.chat': 'AI 助手对话', 'agent.recordRun': '本机 CLI 对话', 'agent.save': '保存 AI 助手配置',
+  'agent.delete': '删除 AI 助手配置', 'agent.setDefault': '切换默认 AI 助手', 'agent.clear': '清空 AI 助手对话',
+  'agent.test': '测试 AI 助手连接', 'agent.tool': 'AI 助手调用中台工具', 'agent.decideAction': '确认或取消 AI 排期修改',
   'ops.expense.add': '提交报销', 'ops.expense.status': '更新报销状态', 'ops.expense.delete': '删除报销',
   'ops.attendance.add': '提交加班休假', 'ops.attendance.status': '更新加班休假状态', 'ops.attendance.delete': '删除加班休假',
   'ops.reportJobRun': '上报抓取任务状态', 'ops.acknowledgeErrors': '处理运维报错',

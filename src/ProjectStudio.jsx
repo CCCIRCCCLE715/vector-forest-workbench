@@ -1,21 +1,34 @@
 import { FileDrop, fileDrop, singleFile } from './FileDrop.jsx'
-import React, { useLayoutEffect, useRef, useState } from 'react'
-import { ArrowUpRight, CalendarDays, Check, ChevronRight, Clapperboard, FileText, FolderKanban, Link2, Sparkles, UserRound } from 'lucide-react'
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, ArrowUpRight, CalendarDays, Check, ChevronRight, Clapperboard, FileText, FolderKanban, Link2, RotateCcw, Search, SkipForward, Sparkles, UserRound } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
-import { dateRange, monthLabel, periodName, projectOwnerIds, videoReviewLink } from './model.js'
-import { extras, mergedSteps, latestStageVideo, linkedStage, nextHandoverActions, releaseDeliverables, syncedOwner, stageTypesFor, workflowBlockers, workflowGroups, workflowStatus, workflowSteps } from './studio-model.js'
+import { assignableMembers, dateRange, isProjectOverdue, monthLabel, periodName, projectOwnerIds, videoReviewLink } from './model.js'
+import { canSkipStep, extras, mergedSteps, latestStageVideo, linkedStage, nextHandoverActions, releaseDeliverables, syncedOwner, stageTypesFor, upstreamUpdates, workflowBlockers, workflowGroups, workflowStatus, workflowSteps } from './studio-model.js'
 import { ReviewBadge } from './ReviewWorkflow.jsx'
+import { VideoUpload } from './VideoReview.jsx'
 import { acceptMaterials, readMaterial } from './project-material.js'
 import { ProjectLinks } from './ProjectPlans.jsx'
-import { StudioInputs, WritingTools, WritingTable } from './StudioTools.jsx'
+import { StudioInputs, WritingTools, WritingTable, reply as resolveAssistReply } from './StudioTools.jsx'
 import { StudioSources, useStudioProgress } from './StudioProgress.jsx'
+import { hasNativeCliBridge } from './local-cli-bridge.js'
 import './studio.css'
 
 const editingSopUrl = import.meta.env.VITE_WORKBENCH_EDITING_SOP_URL?.trim()
-const labels = { todo: '未开始', draft: '进行中', done: '已完成', review: '待审核', changes: '待修改', paused: '已停滞' }
+const labels = {
+  todo: '未开始',
+  draft: '进行中',
+  done: '已完成',
+  review: '待审核',
+  changes: '待修改',
+  paused: '已停滞',
+  skipped: '已跳过',
+}
 
 function Status({ value, step }) {
-  return <span className="studio-state" data-state={value}>{value === 'done' ? <Check size={13}/> : <i/>}{step === 'retrospective' && value === 'done' ? '已同步' : labels[value]}</span>
+  return <span className="studio-state" data-state={value}>
+    {value === 'done' ? <Check size={13}/> : <i/>}
+    {step === 'retrospective' && value === 'done' ? '已复盘' : labels[value] || value}
+  </span>
 }
 
 function RelatedLinks({ project, stages, step }) {
@@ -25,27 +38,47 @@ function RelatedLinks({ project, stages, step }) {
   </div>
 }
 
-function VideoLane({ stages, step, progress }) {
+function VideoLane({ stages, step, progress, stepState, onToggleSkip, busySkip }) {
   const active = latestStageVideo(stages, step.key)
+  const targetStage = active?.stage || stages.find(stage => stageTypesFor(step.key).includes(stage.kind))
   const review = active?.video.review
   const comments = progress?.reviews?.[step.key]
   const rounds = stages.filter(stage => stageTypesFor(step.key).includes(stage.kind))
     .flatMap(stage => stage.videos || []).filter(video => video.review?.status === 'changes_requested').length
+
+  if (stepState === 'skipped' && !active) {
+    return <div className="studio-video-lane">
+      <div className="studio-notice studio-skip-banner">
+        <span>本期已跳过「{step.label}」，不阻塞下游制作环节。</span>
+        {onToggleSkip && <Button type="button" size="xs" variant="outline" disabled={busySkip} onClick={() => onToggleSkip(false)}><RotateCcw size={13}/>恢复此步骤</Button>}
+      </div>
+    </div>
+  }
+
   return <div className="studio-video-lane">
-    {!active && <p className="studio-step-help">在审片中台为本项目上传{step.key === 'aroll' ? '口播粗剪' : '视频初稿或修改版'}后，进度会自动更新。</p>}
+    {!active && <p className="studio-step-help">可直接在此上传{step.key === 'aroll' ? '口播粗剪' : '精剪视频（初稿与修改版均在此多版本流转）'}，或前往审片中台查看。</p>}
     {active?.video.archivedAt ? <div className="studio-video-card">
       <Clapperboard size={20}/><span><strong>{active.video.name}</strong><small>{active.stage.kind} · 视频已自动清理，审核结果已保留</small></span><ReviewBadge review={active.video.review}/>
     </div> : active && <a className="studio-video-card" href={videoReviewLink(active.stage.id, active.video.id)}>
-      <Clapperboard size={20}/><span><strong>{active.video.name}</strong><small>{active.stage.kind} · 当前版本{active.video.uploadedBy?.name && ' · ' + active.video.uploadedBy.name}</small></span><ReviewBadge review={active.video.review}/><ArrowUpRight size={15}/>
+      <Clapperboard size={20}/><span><strong>{active.video.name}</strong><small>{active.stage.kind} · 当前最新版本{active.video.uploadedBy?.name && ' · ' + active.video.uploadedBy.name}</small></span><ReviewBadge review={active.video.review}/><ArrowUpRight size={15}/>
     </a>}
     {rounds >= 3 && <p className="studio-notice">已退回 {rounds} 轮。请先汇总剩余意见，再确定返修与最终验收安排。</p>}
     {comments && comments.id === active?.video.id && <small>共 {comments.total} 条批注 · {comments.open} 条待处理 · {comments.total - comments.open} 条已解决</small>}
     {review?.status === 'changes_requested' && <p className="studio-notice">退回原因　{review.reason}
       {review.rework?.dueDate && <small>　请于 {review.rework.dueDate} {periodName(review.rework.duePeriod)} 前修改</small>}</p>}
+    {targetStage && <VideoUpload stage={targetStage} dropzone onUploaded={() => window.dispatchEvent(new Event('focus'))}/>}
+    <div className="studio-AI-tools">
+      <Button asChild size="sm" variant="outline"><a href="#review"><Clapperboard size={14}/>打开审片中台<ArrowUpRight size={13}/></a></Button>
+      {canSkipStep(step.key) && !active && onToggleSkip && (
+        <Button type="button" size="sm" variant="ghost" disabled={busySkip} onClick={() => onToggleSkip(true)}>
+          <SkipForward size={14}/>本期跳过（无口播）
+        </Button>
+      )}
+    </div>
   </div>
 }
 
-function StepEditor({ step, project, members, current, draft, onDraft, blockers, request, save, expanded, linkedTopics }) {
+function StepEditor({ step, project, members, current, draft, hasLocalDraft, onDraft, onDiscardDraft, blockers, request, save, expanded, linkedTopics, stepState }) {
   const [work, setWork] = useState('')
   const [derived, setDerived] = useState('')
   const [problem, setProblem] = useState('')
@@ -53,12 +86,15 @@ function StepEditor({ step, project, members, current, draft, onDraft, blockers,
   const [showAssist, setShowAssist] = useState(false)
   const [instruction, setInstruction] = useState('')
   const writing = ['outline', 'script'].includes(step.key)
+  const topic = step.key === 'topic'
   const assets = step.key === 'demo'
   const extra = extras[step.key]
   const projectLink = current.link || project.link
   const documentLink = draft.link || projectLink
   const canRead = /\/\b(?:docx|wiki)\//.test(documentLink || '')
-  const isMobileNoAi = typeof window !== 'undefined' && !window.webkit?.messageHandlers?.localCli && window.matchMedia?.('(max-width: 860px)').matches
+  const isMobileNoAi = typeof window !== 'undefined' && !hasNativeCliBridge() && window.matchMedia?.('(max-width: 860px)').matches
+  const visibleMembers = assignableMembers(members, draft.ownerId ? [draft.ownerId] : [])
+  const remoteChanged = Boolean(hasLocalDraft && draft.baseUpdatedAt !== undefined && (current.updatedAt || '') !== (draft.baseUpdatedAt || ''))
 
   async function act(kind, task) {
     setWork(kind)
@@ -67,26 +103,53 @@ function StepEditor({ step, project, members, current, draft, onDraft, blockers,
     finally { setWork('') }
   }
 
-  function update(value) { onDraft({ ...draft, ...value }) }
+  function update(value) {
+    const baseUpdatedAt = hasLocalDraft && draft.baseUpdatedAt !== undefined ? draft.baseUpdatedAt : (current.updatedAt || '')
+    onDraft({ ...draft, baseUpdatedAt, ...value })
+  }
+
+  function payloadForSave(extraFields = {}) {
+    return {
+      ...draft,
+      key: step.key,
+      baseUpdatedAt: hasLocalDraft && draft.baseUpdatedAt !== undefined ? draft.baseUpdatedAt : (current.updatedAt || ''),
+      ...extraFields,
+    }
+  }
 
   const tools = { step, project, current, draft, update, act, work, save, request, blockers }
-  if (step.key === 'topic') return <fieldset className="studio-form studio-topic-inputs" disabled={Boolean(work)} aria-busy={Boolean(work)}>
-    <StudioInputs {...tools} compact={linkedTopics && !current.link && !current.files?.length}/>
-    {problem && <p role="alert" className="form-error">{problem}</p>}
-  </fieldset>
   const pickBrief = singleFile(file => act('import', async () => {
     const text = await readMaterial(file)
     if (draft.text && draft.text !== text && !confirm('用文件正文替换现有品牌资料？')) return
-    await save('workflow.step', project.id, { ...draft, key: step.key, text })
+    await save('workflow.step', project.id, payloadForSave({ text }))
   }), setProblem)
+
+  if (!extra && stepState === 'skipped') {
+    return <div className="studio-notice studio-skip-banner">
+      <span>本期已跳过「{step.label}」，不阻塞后续节点。</span>
+      <Button type="button" size="xs" variant="outline" disabled={Boolean(work)} onClick={() => act('skip', () => save('workflow.skip', project.id, { key: step.key, skip: false }))}>
+        <RotateCcw size={13}/>恢复此步骤
+      </Button>
+    </div>
+  }
+
+  const confirmLabel = topic ? '确认定题' : step.key === 'publish' ? '确认已发布' : step.key === 'retrospective' ? '确认完成复盘' : '确认交付'
+
   const form = <fieldset className="studio-form" disabled={Boolean(work)} aria-busy={Boolean(work)}>
+    {remoteChanged && <div role="alert" className="studio-notice studio-conflict-banner">
+      <span><AlertTriangle size={14}/> 同事刚才更新了此节点内容，保存前请先核对避免覆盖。</span>
+      <Button type="button" size="xs" variant="outline" onClick={onDiscardDraft}>放弃本地草稿并载入最新内容</Button>
+    </div>}
     <div className={extra ? '' : 'studio-fields'}>
       {!extra && <label>执行人<select value={draft.ownerId || ''} onChange={event => update({ ownerId: event.target.value })}>
-        <option value="">沿用项目负责人</option>{members.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
+        <option value="">沿用项目负责人</option>
+        {visibleMembers.map(member => <option key={member.id} value={member.id}>{member.name}{member.disabled ? '（已停用）' : ''}</option>)}
       </select></label>}
-      {!assets && (!writing || draft.link || !project.link) && <label>{extra ? extra.label + '链接' : '节点资料链接'}<input type="url" placeholder="粘贴文档或素材链接" value={draft.link || ''} onChange={event => update({ link: event.target.value })}/></label>}
+      {!assets && !topic && (!writing || draft.link || !project.link) && <label>{extra ? extra.label + '链接' : step.key === 'publish' ? '已发布作品链接' : '节点资料链接'}
+        <input type="url" placeholder={step.key === 'publish' ? '粘贴已发布的小红书/抖音/B站作品链接' : '粘贴文档或素材链接'} value={draft.link || ''} onChange={event => update({ link: event.target.value })}/>
+      </label>}
     </div>
-    {assets && <StudioInputs {...tools}/>}
+    {(topic || assets) && <StudioInputs {...tools} compact={topic && linkedTopics && !current.link && !current.files?.length && !current.topicRefs?.length}/>}
     {writing && <WritingTools {...tools}/>}
     {step.key === 'brief' && <FileDrop label="上传 brief 文件" hint={work === 'import' ? '正在读取…' : '点击或拖入 DOCX、TXT、MD、SRT，自动推荐选题'}
       accept={acceptMaterials} disabled={Boolean(work)} onFiles={pickBrief}/>}
@@ -100,23 +163,38 @@ function StepEditor({ step, project, members, current, draft, onDraft, blockers,
     {showAssist && <div className="studio-assist">
       <label>给 AI 的重点<input value={instruction} placeholder="可选，例如保留原脚本中的产品名和已实测结论" maxLength={800} onChange={event => setInstruction(event.target.value)}/></label>
       <Button size="sm" type="button" disabled={Boolean(work)} onClick={() => act('ai', async () => {
-        const result = await request('content.assist', { projectId: project.id, key: step.key, instruction, text: source?.text || draft.text || '' })
-        setDerived(result.text)
+        const result = await request('content.assist', {
+          projectId: project.id,
+          key: step.key,
+          instruction,
+          text: source?.text || draft.text || '',
+          local: hasNativeCliBridge(),
+        })
+        setDerived(await resolveAssistReply(result))
       })}><Sparkles size={14}/>{work === 'ai' ? '正在起草…' : '生成草稿'}</Button>
       {source?.truncated && <small>文档较长。本次使用读取到的前段正文。</small>}
-      {derived && <div className="studio-ai-result"><label>AI 草稿<textarea value={derived} onChange={event => setDerived(event.target.value)} rows={8}/></label>
+      {derived && <div className="studio-ai-result"><label>AI 草稿预览<textarea value={derived} onChange={event => setDerived(event.target.value)} rows={8}/></label>
         <Button size="sm" variant="outline" type="button" onClick={() => { update({ text: [draft.text, derived].filter(Boolean).join('\n\n').slice(0, 36000) }); setDerived(''); setShowAssist(false) }}>{extra ? '追加到分享资料' : '追加到工作稿'}</Button>
       </div>}
     </div>}
-    <label>{extra ? extra.label + '正文' : '工作稿'}<textarea value={draft.text || ''} onChange={event => update({ text: event.target.value })} maxLength={36000} rows={assets || extra ? 4 : 8} placeholder={step.hint || step.help}/></label>
+    <label>{extra ? extra.label + '正文' : topic ? '选题方向与定题结论' : step.key === 'retrospective' ? '复盘结论与下期改进方向' : '工作稿'}
+      <textarea value={draft.text || ''} onChange={event => update({ text: event.target.value })} maxLength={36000} rows={assets || extra || topic ? 4 : 8} placeholder={step.hint || step.help}/>
+    </label>
     {writing && <WritingTable text={draft.text}/>}
-    {blockers.length > 0 && <p className="studio-notice">确认交付前，请先确认 {blockers.map(key => workflowSteps[key].label).join('、')}。</p>}
+    {blockers.length > 0 && <p className="studio-notice">确认前，请先完成或跳过上游节点：{blockers.map(key => workflowSteps[key].label).join('、')}。</p>}
     {problem && <p role="alert" className="form-error">{problem}</p>}
     <div className="studio-save">
-      {extra ? <Button size="sm" type="button" onClick={() => act('save', () => save('workflow.step',project.id,{...draft,key:step.key}))}>更新资料</Button> : <>
-      {current.confirmedAt && <small>已确认版本 · 修改后请重新确认</small>}
-      <Button size="sm" type="button" variant="outline" disabled={Boolean(work)} onClick={() => act('save', () => save('workflow.step', project.id, { ...draft, key: step.key }))}>{work === 'save' ? '保存中…' : '保存草稿'}</Button>
-      <Button size="sm" type="button" disabled={Boolean(work) || blockers.length > 0} onClick={() => act('confirm', () => save('workflow.step', project.id, { ...draft, key: step.key, confirm: true }))}>{work === 'confirm' ? '确认中…' : '确认交付'}</Button>
+      {extra ? <Button size="sm" type="button" onClick={() => act('save', () => save('workflow.step', project.id, payloadForSave()))}>更新资料</Button> : <>
+        {current.confirmedAt && <small>已确认版本 · 修改后请重新确认</small>}
+        {canSkipStep(step.key) && <Button size="sm" type="button" variant="ghost" disabled={Boolean(work)} onClick={() => act('skip', () => save('workflow.skip', project.id, { key: step.key, skip: true }))}>
+          <SkipForward size={14}/>本期跳过
+        </Button>}
+        <Button size="sm" type="button" variant="outline" disabled={Boolean(work)} onClick={() => act('save', () => save('workflow.step', project.id, payloadForSave()))}>
+          {work === 'save' ? '保存中…' : '保存草稿'}
+        </Button>
+        <Button size="sm" type="button" disabled={Boolean(work) || blockers.length > 0} onClick={() => act('confirm', () => save('workflow.step', project.id, payloadForSave({ confirm: true })))}>
+          {work === 'confirm' ? '确认中…' : confirmLabel}
+        </Button>
       </>}
     </div>
   </fieldset>
@@ -132,14 +210,31 @@ export default function ProjectStudio({ project, projects, stages, members, step
   const detail = useRef(null)
   const previousTop = useRef(null)
   useLayoutEffect(() => {
-    if (previousTop.current === null) return
+    if (previousTop.current === null || !detail.current) return
     // WebKit can shift the pane during layout. Restore its position before paint.
     const offset = detail.current.getBoundingClientRect().top - previousTop.current
     if (offset) window.scrollBy(0, offset)
     previousTop.current = null
   }, [stepKey])
   const [drafts, setDrafts] = useState({})
+  const [projectQuery, setProjectQuery] = useState('')
+  const [busyAction, setBusyAction] = useState('')
   const progress = useStudioProgress(project)
+
+  const groupedProjects = useMemo(() => {
+    const q = projectQuery.trim().toLowerCase()
+    const list = [...(projects || [])].reverse().filter(row => {
+      if (row.id === project?.id) return true
+      if (!q) return true
+      return [row.name, row.month, row.status, row.note].filter(Boolean).join(' ').toLowerCase().includes(q)
+    })
+    const active = list.filter(row => !['已完成', '已取消'].includes(row.status))
+      .sort((a, b) => (b.month || '').localeCompare(a.month || ''))
+    const archived = list.filter(row => ['已完成', '已取消'].includes(row.status))
+      .sort((a, b) => (b.month || '').localeCompare(a.month || ''))
+    return { active, archived }
+  }, [projects, project?.id, projectQuery])
+
   if (!project) return <div className="panel studio-blank"><FolderKanban size={28}/><h2>开始一个内容项目</h2><Button onClick={newProject}>新建项目</Button></div>
 
   const projectStages = stages.filter(stage => stage.projectId === project.id)
@@ -147,34 +242,39 @@ export default function ProjectStudio({ project, projects, stages, members, step
   const group = workflowGroups.find(entry => entry.items.some(item => item.key === selected)) || workflowGroups[0]
   const step = group.items.find(item => item.key === selected) || group.items[0]
   const status = key => workflowStatus(project, projectStages, key, progress)
-  const count = items => items.filter(item => status(item.key) === 'done').length
+  const count = items => items.filter(item => ['done', 'skipped'].includes(status(item.key))).length
   const scheduleNode = linkedStage(projectStages, step.key)
   const current = project.workflow?.steps?.[step.key] || { ownerId: scheduleNode?.ownerId || '', link: scheduleNode?.link || '' }
   const draftKey = project.id + '/' + step.key
-  const draft = drafts[draftKey] || current
+  const hasLocalDraft = Object.hasOwn(drafts, draftKey)
+  const draft = hasLocalDraft ? drafts[draftKey] : current
   const blockers = workflowBlockers(project, projectStages, step.key, progress)
+  const staleUpstreams = upstreamUpdates(project, step.key)
   const artifacts = project.workflow?.artifacts
   const extra = step.key === 'topic' ? extras.brief : step.key === 'publish' ? extras.share : null
   const projectOwners = projectOwnerIds(project).map(id => members.find(member => member.id === id)).filter(Boolean)
   const owner = projectOwners[0] || null
   const ownerNames = projectOwners.map(member => member.name).join('、')
-  const stepOwner = step.sync && syncedOwner(project, projectStages, members, step.key, progress)
+  const stepOwner = syncedOwner(project, projectStages, members, step.key, progress)
+  const overdue = isProjectOverdue(project)
 
   function onStep(key) {
     if (key === step.key) return
-    // Keep the visible space when a shorter pane would clamp the page scroll.
-    const top = detail.current.getBoundingClientRect().top
-    detail.current.style.minHeight = window.scrollY ? Math.ceil(window.innerHeight - top) + 'px' : ''
-    previousTop.current = top
+    if (detail.current) {
+      const top = detail.current.getBoundingClientRect().top
+      detail.current.style.minHeight = window.scrollY ? Math.ceil(window.innerHeight - top) + 'px' : ''
+      previousTop.current = top
+    }
     selectStep(key)
   }
 
   function discardDraft(key) {
     setDrafts(previous => { const { [project.id + '/' + key]: removed, ...remaining } = previous; return remaining })
   }
+
   const inputs = {}
-  for (const key of ['script','brief']) {
-    const input = drafts[project.id+'/'+key]
+  for (const key of ['script', 'brief']) {
+    const input = drafts[project.id + '/' + key]
     if (input?.text?.trim() || input?.link?.trim()) inputs[key] = input
   }
   async function syncSource(key) {
@@ -184,32 +284,106 @@ export default function ProjectStudio({ project, projects, stages, members, step
     discardDraft(key)
   }
 
-  function editor(item, entry, value, blocked) {
+  async function detachLinkedTopic(item) {
+    setBusyAction('detach-' + item.id)
+    try {
+      if (item.linkedByProjectId) {
+        await request('topics.update', { id: item.id, projectId: project.id, detach: true })
+      }
+      const existingRefs = project.workflow?.steps?.topic?.topicRefs || []
+      const existingLinks = project.workflow?.steps?.topic?.links || []
+      const existingLink = project.workflow?.steps?.topic?.link || ''
+      const nextRefs = existingRefs.filter(r => r.id !== item.id && (!item.url || r.url !== item.url))
+      const nextLinks = item.url ? existingLinks.filter(u => u !== item.url) : existingLinks
+      const nextLink = item.url && existingLink === item.url ? '' : existingLink
+      if (nextRefs.length !== existingRefs.length || nextLinks.length !== existingLinks.length || nextLink !== existingLink) {
+        await save('workflow.step', project.id, {
+          ...(project.workflow?.steps?.topic || {}),
+          key: 'topic',
+          link: nextLink,
+          links: nextLinks,
+          topicRefs: nextRefs,
+          adopted: false,
+          baseUpdatedAt: project.workflow?.steps?.topic?.updatedAt || '',
+        })
+        discardDraft('topic')
+      }
+      window.dispatchEvent(new Event('focus'))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  async function toggleVideoStepSkip(skip) {
+    setBusyAction('skip-' + step.key)
+    try {
+      await save('workflow.skip', project.id, { key: step.key, skip })
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  async function acknowledgeUpstream() {
+    setBusyAction('ack-' + step.key)
+    try {
+      await save('workflow.ackUpstream', project.id, { key: step.key })
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  function editor(item, entry, value, localFlag, blocked) {
     const id = project.id + '/' + item.key
-    return <StepEditor key={id} expanded={stepKey === item.key} linkedTopics={Boolean(progress?.topics?.length)} step={item} project={project} members={members} current={entry} draft={value}
-      onDraft={next => setDrafts(previous => ({ ...previous, [id]: next }))} blockers={blocked} request={request} save={async (...args) => {
+    const autoOpenExtra = item.key === 'brief' && (stepKey === 'brief' || Boolean(project.dealId) || Boolean(entry?.text?.trim() || entry?.link?.trim()))
+    return <StepEditor key={id} expanded={stepKey === item.key || autoOpenExtra} linkedTopics={Boolean(progress?.topics?.length)}
+      step={item} stepState={item === extra ? 'todo' : status(item.key)} project={project} members={members}
+      current={entry} draft={value} hasLocalDraft={localFlag}
+      onDraft={next => setDrafts(previous => ({ ...previous, [id]: next }))}
+      onDiscardDraft={() => discardDraft(item.key)}
+      blockers={blocked} request={request} save={async (...args) => {
         const saved = await save(...args)
         discardDraft(item.key)
         return saved
       }}/>
   }
 
+  const formatOptionLabel = row => `${row.name} · ${monthLabel(row.month)}${isProjectOverdue(row) ? ' · 已逾期' : row.status ? ' · ' + row.status : ''}`
+
   return <section className="studio">
     <header className="studio-project">
       <div className="studio-project-context">
-        <label className="studio-project-picker"><FolderKanban size={16}/><select aria-label="当前协作项目" value={project.id} onChange={event => onProject(event.target.value)}>
-          {projects.map(row => <option key={row.id} value={row.id}>{row.name} · {monthLabel(row.month)}</option>)}
-        </select></label>
+        <div className="studio-project-switcher">
+          <label className="studio-project-picker"><FolderKanban size={16}/><select aria-label="当前协作项目" value={project.id} onChange={event => onProject(event.target.value)}>
+            {groupedProjects.active.length > 0 && <optgroup label={`推进中项目 (${groupedProjects.active.length})`}>
+              {groupedProjects.active.map(row => <option key={row.id} value={row.id}>{formatOptionLabel(row)}</option>)}
+            </optgroup>}
+            {groupedProjects.archived.length > 0 && <optgroup label={`已完结 / 已取消 (${groupedProjects.archived.length})`}>
+              {groupedProjects.archived.map(row => <option key={row.id} value={row.id}>{formatOptionLabel(row)}</option>)}
+            </optgroup>}
+          </select></label>
+          {projects.length > 6 && (
+            <label className="studio-project-filter">
+              <Search size={13}/>
+              <input type="search" value={projectQuery} onChange={e => setProjectQuery(e.target.value)} placeholder="筛选项目…" aria-label="筛选切换项目"/>
+            </label>
+          )}
+        </div>
         <Button variant="outline" size="sm" onClick={() => editProject(project)}>编辑项目</Button>
       </div>
-      <h2>{project.name}</h2>
+      <h2>
+        {project.name}
+        {overdue && <span className="studio-overdue-pill">已逾期</span>}
+      </h2>
       <div className="studio-project-meta"><span><UserRound size={14}/>{ownerNames || '负责人待分配'}</span>
         {project.reviewerId && <span>审核：{members.find(m => m.id === project.reviewerId)?.name || '已指定'}</span>}
         <span><CalendarDays size={14}/>{dateRange(project.start, project.end, project.startPeriod, project.endPeriod)}</span>
+        {project.status && <span>状态：{project.status}</span>}
         {project.platforms?.length > 0 && <span>{project.platforms.join(' · ')}</span>}
-        {project.sourceTopicId && <a href={'#topics/' + project.id}><Link2 size={14}/>来源选题<ArrowUpRight size={12}/></a>}
-        {project.dealId && <a href="#deals"><Link2 size={14}/>关联商单<ArrowUpRight size={12}/></a>}
-        {project.link && <a href={project.link} target="_blank" rel="noreferrer"><Link2 size={14}/>飞书或项目文档<ArrowUpRight size={12}/></a>}
+        {project.sourceTopicId && <a href="#topics"><Link2 size={14}/>来源选题<ArrowUpRight size={12}/></a>}
+        {project.dealId && <a href="#deals" onClick={() => {
+          try { sessionStorage.setItem('workbench-focus-deal', project.dealId) } catch {}
+        }}><Link2 size={14}/>关联商单<ArrowUpRight size={12}/></a>}
+        {project.link && <a href={project.link} target="_blank" rel="noreferrer"><Link2 size={14}/>内部写稿飞书文档<ArrowUpRight size={12}/></a>}
       </div>
       {(() => {
         const handovers = nextHandoverActions(project, projectStages, members, progress)
@@ -224,7 +398,7 @@ export default function ProjectStudio({ project, projects, stages, members, step
       })()}
       <ProjectLinks key={project.id} project={project} drafts={inputs} syncSource={syncSource} progress={progress}/>
       <div className="studio-track" aria-label="项目进度">
-        {['aroll','fine','retrospective'].map(key => <button key={key} type="button" onClick={() => onStep(key)}>
+        {['aroll', 'fine', 'retrospective'].map(key => <button key={key} type="button" onClick={() => onStep(key)}>
           {workflowSteps[key].label}<Status value={status(key)} step={key}/>
           {key === 'retrospective' && progress?.metrics?.rows.length > 0 && <small>{progress.metrics.rows.length} 条作品</small>}
           {progress?.reviews?.[key]?.open > 0 && <small>{progress.reviews[key].open} 条待处理</small>}
@@ -232,36 +406,44 @@ export default function ProjectStudio({ project, projects, stages, members, step
       </div>
       {progress?.problem && <small role="alert">{progress.problem}</small>}
     </header>
-    <div className="studio-phases" aria-label="制作阶段">{workflowGroups.map(item => <button key={item.key} type="button" aria-pressed={item.key === group.key} onClick={() => onStep((item.items.find(candidate => status(candidate.key) !== 'done') || item.items[0]).key)}>
+    <div className="studio-phases" aria-label="制作阶段">{workflowGroups.map(item => <button key={item.key} type="button" aria-pressed={item.key === group.key} onClick={() => onStep((item.items.find(candidate => !['done', 'skipped'].includes(status(candidate.key))) || item.items[0]).key)}>
       <strong>{item.label}</strong><span>{count(item.items)}/{item.items.length}</span><progress value={count(item.items)} max={item.items.length} aria-label={item.label + '完成进度'}/>
     </button>)}</div>
     <div className="studio-detail" key={project.id} ref={detail}>
-      <div className="studio-steps" aria-label={group.label + '节点'}>{group.items.map(item => <button type="button" key={item.key} aria-pressed={item.key === step.key} onClick={() => onStep(item.key)}>
-        <span>{item.label}</span><Status value={status(item.key)} step={item.key}/><ChevronRight size={14}/>
-      </button>)}</div>
+      <div className="studio-steps" aria-label={group.label + '节点'}>{group.items.map(item => {
+        const hasStale = upstreamUpdates(project, item.key).length > 0
+        return <button type="button" key={item.key} aria-pressed={item.key === step.key} onClick={() => onStep(item.key)}>
+          <span>{item.label}{hasStale && <em className="studio-stale-dot" title="上游内容有更新，待核对">待核对</em>}</span>
+          <Status value={status(item.key)} step={item.key}/><ChevronRight size={14}/>
+        </button>
+      })}</div>
       <article className="studio-step-card">
         <div className="studio-step-title"><h3>{step.label}</h3><Status value={status(step.key)} step={step.key}/></div>
+        {staleUpstreams.length > 0 && (
+          <div role="status" className="studio-notice studio-upstream-banner">
+            <span><AlertTriangle size={14}/> 上游「{staleUpstreams.map(u => u.label).join('、')}」有更新，请核对当前内容是否需要同步调整。</span>
+            <Button type="button" size="xs" variant="outline" disabled={busyAction === 'ack-' + step.key} onClick={acknowledgeUpstream}>
+              <Check size={13}/>已核对无误
+            </Button>
+          </div>
+        )}
         {step.sync ? <div className="studio-sync-meta">
           <span><UserRound size={14}/>负责人　{stepOwner}</span>
-          <span>{step.sync} · 自动同步</span>
+          <span>{step.sync} · 支持联动与手动确认</span>
         </div> : <p className="studio-step-help">{step.help}</p>}
+        {step.sync && <p className="studio-step-help">{step.help}</p>}
         {(step.deps?.length || step.sources?.length) > 0 && <div className="studio-deps" aria-label="上游节点">{[...new Set([...(step.deps || []), ...(step.sources || [])])].map(key =>
-          <button key={key} type="button" onClick={() => onStep(key)}>{status(key) === 'done' && <Check size={13}/>} {workflowSteps[key].label}</button>)}</div>}
+          <button key={key} type="button" onClick={() => onStep(key)}>{['done', 'skipped'].includes(status(key)) && <Check size={13}/>} {workflowSteps[key].label}</button>)}</div>}
         <RelatedLinks project={project} stages={projectStages} step={step}/>
-        {step.video && editingSopUrl?.startsWith("https://") && <div className="studio-related"><a href={editingSopUrl} target="_blank" rel="noreferrer">剪辑与审核标准<ArrowUpRight size={12}/></a></div>}
-        {step.sync && <StudioSources step={step.key} progress={progress} artifacts={artifacts}/>}
-        {step.sync && !step.video && (current.text || (current.link && current.link !== scheduleNode?.link && step.key !== 'topic')) &&
-          <div className="studio-sources"><div>
-            {current.text && <p>{current.text}</p>}
-            {current.link && current.link !== scheduleNode?.link && step.key !== 'topic' && <a href={current.link} target="_blank" rel="noreferrer">{current.link}<ArrowUpRight size={13}/></a>}
-          </div></div>}
+        {step.video && editingSopUrl?.startsWith('https://') && <div className="studio-related"><a href={editingSopUrl} target="_blank" rel="noreferrer">剪辑与审核标准<ArrowUpRight size={12}/></a></div>}
+        {step.sync && <StudioSources step={step.key} progress={progress} artifacts={artifacts} onRemoveTopic={busyAction ? null : detachLinkedTopic}/>}
         {step.key === 'cover' && <div className="studio-related">
-          <a href={'#cover/' + project.id}>打开封面与文案<ArrowUpRight size={14}/></a>
-          {progress && !progress.cover && !artifacts && <small>生成后在这里查看封面、标题与文案。</small>}
+          <a href={'#cover/' + project.id}>打开封面与文案工具<ArrowUpRight size={14}/></a>
+          {progress && !progress.cover && !artifacts && <small>可在封面与文案工具中生成定稿，也可在下方登记外部封面链接后手动确认交付。</small>}
         </div>}
         {step.key === 'publish' && <div className="studio-sources" aria-label="发布前四项定稿清单">
           <div style={{ fontSize: '13px' }}>
-            <strong>发布前四项定稿检查：</strong>
+            <strong>发布前四项核对提醒（仅供发布前自检，不强制锁死发布）：</strong>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginTop: '6px' }}>
               {releaseDeliverables(project, projectStages, progress).map(d => <span key={d.key} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: d.ready ? 'var(--foreground)' : 'var(--muted-foreground)' }}>
                 {d.ready ? <Check size={14}/> : '○'} {d.label}
@@ -271,15 +453,30 @@ export default function ProjectStudio({ project, projects, stages, members, step
         </div>}
         {Object.keys(mergedSteps).filter(key => !extras[key] && mergedSteps[key] === step.key && project.workflow?.steps?.[key]).map(key => {
           const old = project.workflow.steps[key]
-          return <details key={key} className="studio-extra"><summary>原{{ collect:'收集选题', record:'录制素材', copy:'标题与文案', community:'社群维护' }[key]}记录 · {members.find(m => m.id === old.ownerId)?.name || owner?.name}</summary>
+          return <details key={key} className="studio-extra"><summary>原{{ collect: '收集选题', record: '录制素材', copy: '标题与文案', community: '社群维护' }[key]}记录 · {members.find(m => m.id === old.ownerId)?.name || owner?.name}</summary>
             <p>{old.text}</p>{old.link && <a href={old.link} target="_blank" rel="noreferrer">{old.link}</a>}
-            {!step.sync && <Button type="button" variant="outline" size="sm" onClick={() => setDrafts(previous => ({ ...previous, [draftKey]: { ...draft,
-              text: [draft.text, old.text].filter(Boolean).join('\n'), link: draft.link || old.link, ownerId: draft.ownerId || old.ownerId } }))}>并入工作稿</Button>}
+            {!step.video && <Button type="button" variant="outline" size="sm" onClick={() => setDrafts(previous => ({
+              ...previous,
+              [draftKey]: {
+                ...draft,
+                baseUpdatedAt: hasLocalDraft && draft.baseUpdatedAt !== undefined ? draft.baseUpdatedAt : (current.updatedAt || ''),
+                text: [draft.text, old.text].filter(Boolean).join('\n'),
+                link: draft.link || old.link,
+                ownerId: draft.ownerId || old.ownerId,
+              },
+            }))}>并入工作稿</Button>}
           </details>
         })}
-        {step.video && <VideoLane stages={projectStages} step={step} progress={progress}/>}
-        {(!step.sync || step.key === 'topic') && editor(step, current, draft, blockers)}
-        {extra && editor(extra, project.workflow?.steps?.[extra.key] || {}, drafts[project.id + '/' + extra.key] || project.workflow?.steps?.[extra.key] || {}, [])}
+        {step.video
+          ? <VideoLane stages={projectStages} step={step} progress={progress} stepState={status(step.key)} onToggleSkip={toggleVideoStepSkip} busySkip={busyAction === 'skip-' + step.key}/>
+          : editor(step, current, draft, hasLocalDraft, blockers)}
+        {extra && editor(
+          extra,
+          project.workflow?.steps?.[extra.key] || {},
+          Object.hasOwn(drafts, project.id + '/' + extra.key) ? drafts[project.id + '/' + extra.key] : (project.workflow?.steps?.[extra.key] || {}),
+          Object.hasOwn(drafts, project.id + '/' + extra.key),
+          []
+        )}
       </article>
     </div>
   </section>

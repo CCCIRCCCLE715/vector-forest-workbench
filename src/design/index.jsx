@@ -79,7 +79,7 @@ function ComponentPage({item}){
  {mode==='source'&&<Code text={snippet} title={pattern?'Patterns.jsx · 三个示例共用同一份数据':'Examples.jsx'}/> }
  <div hidden={mode!=='preview'}><div key={key} className={pattern?'ds-business':'ds-preview ds-large'}><Demo/></div></div>
  {item.api&&<><h2>组件参数</h2><code className="ds-api">{item.api}</code></>}
- {item.id==='buttons'&&<><h2>大小与状态</h2><div className="ds-row">{['xs','sm','default','lg'].map((s,i)=><Button key={s} size={s} variant="outline" onClick={()=>set('source')}>{[24,28,30,36][i]} px</Button>)}<Button disabled>不可用</Button></div></>}
+ {item.id==='buttons'&&<><h2>大小与状态</h2><div className="ds-row">{['xs','sm','default','lg'].map((s,i)=><Button key={s} size={s} variant="outline" onClick={()=>set('source')}>{[26,32,36,40][i]} px</Button>)}<Button disabled>不可用</Button></div></>}
  {item.id==='upload'&&<><h2>等待响应</h2><Progress value={null}/></>}
  </>
 }
@@ -89,7 +89,7 @@ function Foundations({id,dark}){
  const value=k=>getComputedStyle(document.documentElement).getPropertyValue('--'+k).trim()
  if(id==='color')return <><div className="ds-heading"><h1>色彩</h1><ExportStyles/></div><p>当前为{dark?'深':'浅'}色。使用语义变量，切换主题后颜色会自动更新。</p>
  {colorGroups.map(([label,...keys])=><section key={label}><h2>{label}</h2><div className="ds-colors">{keys.map(str=>{const [k,name]=str.split(':');return <div key={k}><i style={{background:'var(--'+k+')'}}/><b>{name}</b><code>--{k}</code><CopyButton text={'var(--'+k+')'} label={value(k)}/></div>})}</div></section>)}</>
- if(id==='type')return <><h1>字体排版</h1><p>西文使用 Geist，中文跟随系统字体。数字时间码用等宽字体，便于逐行对齐。</p>{[['页面标题',18,600],['区域标题',15,600],['正文与操作',13,400],['辅助说明',12,400],['导航分组',11,500]].map(([name,size,weight])=><div className="ds-spec" key={name}><code>{name} · {size} / {weight}</code><span style={{fontSize:size,fontWeight:weight}}>森林影像计划　Take 02</span></div>)}<div className="ds-spec"><code>时间码 · 12 / 400</code><code>00:01:24.08</code></div></>
+ if(id==='type')return <><h1>字体排版</h1><p>西文使用 Inter，中文跟随系统字体。数字时间码用等宽字体，便于逐行对齐。</p>{[['页面标题',18,650],['区域标题',16,650],['正文与操作',14,450],['辅助说明',12,400],['导航分组',12,500]].map(([name,size,weight])=><div className="ds-spec" key={name}><code>{name} · {size} / {weight}</code><span style={{fontSize:size,fontWeight:weight}}>森林影像计划　Take 02</span></div>)}<div className="ds-spec"><code>时间码 · 12 / 400</code><code>00:01:24.08</code></div></>
  if(id==='size')return <><h1>间距与圆角</h1><p>相邻控件从 4 px 起步，区块之间留出更大的空白。</p>{[4,8,12,16,24,32].map((n,i)=><div className="ds-spec" key={n}><code>--vf-{n/4} · {n}px</code><div className="ds-row"><i style={{width:n,height:14,background:'var(--foreground)'}}/>{['图标和文字','相邻控件','表单字段','内容边距','相邻区块','页面分组'][i]}</div></div>)}<h2>圆角</h2><div className="ds-row">{[4,6,8,12].map((n,i)=><span className="ds-radius" key={n} style={{borderRadius:n}}>{['标签','按钮','卡片','对话框'][i]} · {n}px</span>)}</div></>
  if(id==='icons')return <><h1>图标</h1><p>侧栏用 16 px 线性图标，按钮内用 15 px。只有图标的按钮须提供可读名称。</p><div className="ds-icons">{Object.entries(iconList).map(([name,Icon])=><div key={name}><Icon size={16}/><CopyButton text={'<'+name+' size={16} strokeWidth={1.75} />'} label={name}/></div>)}</div></>
  if(id==='access')return <><h1>键盘与动效</h1><p>在本页试用下列操作。系统开启减少动态效果后，关闭非必要动画。</p>{[['⌘ K / Ctrl K','搜索规范与组件'],['Tab / Shift Tab','顺序移动焦点，应用清晰的焦点轮廓'],['← / →','切换选项卡'],['空格','切换开关和复选框'],['Esc','关闭弹窗，返回触发位置'],['100 ms','悬停、文字和边框颜色变化'],['160 ms','进度条等连续变化']].map(([a,b])=><div className="ds-spec" key={a}><code>{a}</code>{b}</div>)}<h2>键盘演示</h2><demos.Choices/></>

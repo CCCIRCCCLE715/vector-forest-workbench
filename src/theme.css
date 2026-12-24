@@ -5,6 +5,8 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
@@ -26,35 +28,124 @@
   accent-color: var(--primary);
   --gutter: 24px;
   --radius: 0.55rem;
-  --background: #fff;
-  --canvas: var(--background);
+  --background: #ffffff;
+  --canvas: #f8f9fa;
+  --surface-elevated: var(--card);
+  --topbar-bg: color-mix(in srgb, var(--background) 92%, transparent);
   --foreground: #171717;
-  --card: var(--background);
-  --card-foreground: var(--foreground);
+  --card: #ffffff;
+  --card-foreground: #171717;
+  --popover: #ffffff;
+  --popover-foreground: #171717;
   --primary: #171717;
-  --primary-foreground: #fff;
-  --secondary: #f5f5f5;
+  --primary-foreground: #ffffff;
+  --secondary: #f3f4f6;
   --secondary-foreground: #262626;
-  --muted: #f7f7f7;
-  --muted-foreground: #686868;
-  --subtle-foreground: #525252;
-  --accent: #f4f4f4;
-  --accent-foreground: var(--foreground);
-  --selected: #ededed;
+  --muted: #f5f6f7;
+  --muted-foreground: #666a70;
+  --subtle-foreground: color-mix(in srgb, var(--foreground) 72%, var(--muted-foreground));
+  --accent: #f2f3f5;
+  --accent-foreground: #171717;
+  --selected: color-mix(in srgb, var(--foreground) 8%, var(--sidebar));
   --destructive: #b42318;
-  --border: #e6e6e6;
-  --input: #dadada;
-  --ring: #737373;
-  --chart-1: #262626;
-  --chart-2: #8a8a8a;
-  --chart-3: #545454;
-  --chart-4: #b3b3b3;
-  --chart-5: #d7d7d7;
+  --border: #e5e7eb;
+  --border-subtle: color-mix(in srgb, var(--border) 68%, var(--background));
+  --input: #d6d9df;
+  --ring: #6b7280;
+
+  /* 柔和克制的状态区分色：基于当前卡片与边框动态混色，深浅色及定制宿主注入下均清晰高对比 */
+  --vf-success: #157f4b;
+  --vf-success-soft: color-mix(in srgb, var(--vf-success) 13%, var(--card));
+  --vf-success-border: color-mix(in srgb, var(--vf-success) 32%, var(--border));
+  --vf-info: #245bdb;
+  --vf-info-soft: color-mix(in srgb, var(--vf-info) 13%, var(--card));
+  --vf-info-border: color-mix(in srgb, var(--vf-info) 32%, var(--border));
+  --vf-warning: #b45309;
+  --vf-warning-soft: color-mix(in srgb, var(--vf-warning) 14%, var(--card));
+  --vf-warning-border: color-mix(in srgb, var(--vf-warning) 35%, var(--border));
+  --vf-danger: #b42318;
+  --vf-danger-soft: color-mix(in srgb, var(--vf-danger) 13%, var(--card));
+  --vf-danger-border: color-mix(in srgb, var(--vf-danger) 32%, var(--border));
+
+  /* 清晰易辨的五类图表色 */
+  --chart-1: #1f6f54;
+  --chart-2: #3463c8;
+  --chart-3: #c8791e;
+  --chart-4: #7b54b3;
+  --chart-5: #467d8b;
+
   --sidebar: #fafafa;
-  --sidebar-foreground: #444;
+  --sidebar-foreground: #3f434a;
   --sidebar-primary: var(--primary);
   --sidebar-primary-foreground: var(--primary-foreground);
-  --sidebar-accent: #f2f2f2;
-  --sidebar-accent-foreground: var(--foreground);
-  --sidebar-border: var(--border);
+  --sidebar-accent: #f0f2f4;
+  --sidebar-accent-foreground: #171717;
+  --sidebar-border: #e5e7eb;
+
+  /* 浮层统一层级 */
+  --z-sticky: 20;
+  --z-agent-inline: 25;
+  --z-persistent-toast: 45;
+  --z-agent-drawer: 50;
+  --z-mobile-sheet: 55;
+  --z-notify-drawer: 65;
+  --z-dialog: 70;
+  --z-account-dialog: 75;
+  --z-review-alert: 85;
+  --z-toast: 95;
+}
+
+:root:where(.dark, [data-vf-theme="dark"]) {
+  color-scheme: dark;
+  --background: #111315;
+  --canvas: #0c0e10;
+  --surface-elevated: var(--card);
+  --topbar-bg: color-mix(in srgb, var(--background) 90%, transparent);
+  --foreground: #f1f3f5;
+  --card: #16191d;
+  --card-foreground: #f1f3f5;
+  --popover: #1b1f24;
+  --popover-foreground: #f1f3f5;
+  --primary: #eceff2;
+  --primary-foreground: #141618;
+  --secondary: #23272d;
+  --secondary-foreground: #e5e7eb;
+  --muted: #1f2328;
+  --muted-foreground: #9ca3af;
+  --subtle-foreground: color-mix(in srgb, var(--foreground) 76%, var(--muted-foreground));
+  --accent: #272c33;
+  --accent-foreground: #f1f3f5;
+  --selected: color-mix(in srgb, var(--foreground) 10%, var(--sidebar));
+  --destructive: #e5534b;
+  --border: #2a2f37;
+  --border-subtle: color-mix(in srgb, var(--border) 72%, var(--background));
+  --input: #363c46;
+  --ring: #8b949e;
+
+  --vf-success: #56d196;
+  --vf-success-soft: color-mix(in srgb, var(--vf-success) 15%, var(--card));
+  --vf-success-border: color-mix(in srgb, var(--vf-success) 34%, var(--border));
+  --vf-info: #78a9ff;
+  --vf-info-soft: color-mix(in srgb, var(--vf-info) 15%, var(--card));
+  --vf-info-border: color-mix(in srgb, var(--vf-info) 34%, var(--border));
+  --vf-warning: #f5b958;
+  --vf-warning-soft: color-mix(in srgb, var(--vf-warning) 16%, var(--card));
+  --vf-warning-border: color-mix(in srgb, var(--vf-warning) 36%, var(--border));
+  --vf-danger: #ff8c86;
+  --vf-danger-soft: color-mix(in srgb, var(--vf-danger) 15%, var(--card));
+  --vf-danger-border: color-mix(in srgb, var(--vf-danger) 34%, var(--border));
+
+  --chart-1: #44b68c;
+  --chart-2: #6b99ff;
+  --chart-3: #eca145;
+  --chart-4: #b088eb;
+  --chart-5: #6bb2c4;
+
+  --sidebar: #14171a;
+  --sidebar-foreground: #c7ccd4;
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: #21252b;
+  --sidebar-accent-foreground: #f1f3f5;
+  --sidebar-border: #262b32;
 }

@@ -92,7 +92,9 @@ export function isAutoSyncedTopic(item) {
 const playableHostPattern = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
 
 export function isPlayableTopicMedia(item) {
-  if (!item?.url || item.mediaType === 'image') return false
+  if (!item || item.mediaType === 'image') return false
+  if (item.mediaStatus === 'ready' || item.mediaKey) return true
+  if (!item.url) return false
   if (item.videoUrl || item.embedUrl) return true
   try {
     const host = new URL(item.resolvedUrl || item.url).hostname.toLowerCase()

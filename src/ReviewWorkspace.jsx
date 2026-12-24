@@ -1,40 +1,95 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Bell, Check, ChevronDown, Clapperboard, FileText, Trash2, Upload, X } from 'lucide-react'
+import { Archive, Bell, Check, ChevronDown, Clapperboard, FileText, HardDrive, Plus, Trash2, Upload, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import VideoReview, { VideoDropButton, useVideoUpload, VideoUpload } from './VideoReview.jsx'
+import { ReviewBadge } from './ReviewWorkflow.jsx'
+import { useAccount } from './Account.jsx'
 import { categories, maxVideosPerStage, projectOwnerIds, projectStates, reviewKinds, todayDate } from './model.js'
-import { reviewSelection, reviewVideoLabel, teamReviewVideos } from './review-list.js'
+import { fineKinds, roughKind, workflowStatus } from './studio-model.js'
+import {
+  formatCleanupCountdown, formatStorageBytes, reviewDate,
+  reviewSelection, reviewVideoLabel, stageDisplayLabel, teamReviewVideos, videoVersion,
+} from './review-list.js'
 
-export default function ReviewWorkspace({ projects, stages, members, refreshAuth, onUpdated, save, request, newProject, editStage, onContextChange, initialTarget, onTargetConsumed, refreshProblem }) {
+export default function ReviewWorkspace({
+  projects,
+  stages,
+  members,
+  refreshAuth,
+  onUpdated,
+  save,
+  request,
+  newProject,
+  editStage,
+  onContextChange,
+  initialTarget,
+  onTargetConsumed,
+  refreshProblem,
+}) {
+  const { user } = useAccount()
   const [selection, setSelection] = useState(null)
   const [uploadOpen, setUploadOpen] = useState(false)
-  const [recentUpload, setRecentUpload] = useState(null)
+  const localFilesRef = useRef(new Map())
+  const [, bumpLocalFiles] = useState(0)
   const [uploading, setUploading] = useState(false)
   const [deletingId, setDeletingId] = useState('')
+  const [creatingKind, setCreatingKind] = useState('')
   const [syncError, setSyncError] = useState('')
+  const [dismissedNotice, setDismissedNotice] = useState('')
+  const [teamScope, setTeamScope] = useState('all')
+  const [teamQuery, setTeamQuery] = useState('')
+  const [storageStats, setStorageStats] = useState(null)
 
-  const teamVideos = teamReviewVideos(projects, stages)
+  const teamVideos = useMemo(() => teamReviewVideos(projects, stages), [projects, stages])
   const latest = teamVideos[0]
-  const pendingReviews = teamVideos.filter(row => row.video.review?.status === 'submitted')
-    .sort((a, b) => (b.video.review.submittedAt || '').localeCompare(a.video.review.submittedAt || ''))
-  const { project, reviewStages, stage, versions, video } = reviewSelection(projects, stages, teamVideos, initialTarget || selection)
+  const pendingReviews = useMemo(() =>
+    teamVideos.filter(row => row.video.review?.status === 'submitted')
+      .sort((a, b) => (b.video.review.submittedAt || '').localeCompare(a.video.review.submittedAt || '')),
+    [teamVideos]
+  )
+
+  const activeTarget = initialTarget || selection
+  const {
+    project, reviewStages, stage, versions, video, archivedVideo, missingProject, missingNotice,
+  } = reviewSelection(projects, stages, teamVideos, activeTarget)
+  const archivedVersions = stage?.archivedVideos || []
+  const viewingVideo = archivedVideo || video
+  const isViewingArchived = Boolean(archivedVideo && !video)
+
   const owners = projectOwnerIds(project).map(id => members.find(item => item.id === id)).filter(Boolean)
+  const designatedReviewerId = stage?.reviewerId || project?.reviewerId || ''
+  const designatedReviewer = members.find(item => item.id === designatedReviewerId)?.name || ''
 
+  // C4：轻量读取服务器审片视频占用与磁盘剩余可用空间
   useEffect(() => {
-    if (recentUpload && recentUpload.id !== video?.id) setRecentUpload(null)
-  }, [video?.id, recentUpload])
+    const controller = new AbortController()
+    fetch('/api/workbench?reviewStorage=1', { signal: controller.signal })
+      .then(r => r.ok ? r.json() : null)
+      .then(info => { if (info) setStorageStats(info) })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [teamVideos.length, stage?.archivedVideos?.length])
 
-  function selectVideo(videoId, target = stage) {
-    setSelection({ projectId: target.projectId, stageId: target.id, videoId })
+  function selectVideo(videoId, targetStage = stage) {
+    if (!targetStage) return
+    setDismissedNotice('')
+    setSelection({ projectId: targetStage.projectId, stageId: targetStage.id, videoId })
   }
 
-  // 自动打开后固定版本，其他人上传新片不会打断当前播放或批注。
+  // 自动打开后固定版本，其他人上传新片不会打断当前播放或批注；若目标失效则保留提示信息
   useEffect(() => {
-    if (initialTarget) onTargetConsumed()
-    if (video && (initialTarget || video.id !== selection?.videoId)) selectVideo(video.id)
-    else if (initialTarget) setSelection(initialTarget)
-  }, [initialTarget, video?.id])
+    if (initialTarget) {
+      setDismissedNotice('')
+      onTargetConsumed()
+      if (video) selectVideo(video.id)
+      else setSelection(initialTarget)
+      return
+    }
+    if (video && !archivedVideo && video.id !== selection?.videoId) {
+      selectVideo(video.id)
+    }
+  }, [initialTarget, video?.id, archivedVideo?.id])
 
   useEffect(() => {
     onContextChange?.(project ? {
@@ -42,15 +97,41 @@ export default function ReviewWorkspace({ projects, stages, members, refreshAuth
       projectName: project.name,
       stageId: stage?.id || '',
       stageKind: stage?.kind || '',
-      videoId: video?.id || '',
-      videoName: video?.name || '',
+      videoId: viewingVideo?.id || '',
+      videoName: viewingVideo?.name || '',
     } : null)
-  }, [project?.id, stage?.id, video?.id])
+  }, [project?.id, stage?.id, viewingVideo?.id])
 
+  async function quickCreateReviewStage(kind = reviewKinds[0]) {
+    if (!project || !save || creatingKind) return null
+    setCreatingKind(kind)
+    setSyncError('')
+    try {
+      const next = await save('stage.save', undefined, {
+        projectId: project.id,
+        kind,
+        name: kind,
+        status: '进行中',
+        start: '',
+        end: '',
+        ownerId: project.ownerId || user?.id || '',
+        link: '',
+        reviewUrl: '',
+      })
+      const createdStage = next.stages.at(-1)
+      if (createdStage) selectVideo('', createdStage)
+      return createdStage
+    } catch (error) {
+      setSyncError(error.message)
+      return null
+    } finally {
+      setCreatingKind('')
+    }
+  }
 
-  function upload() {
+  function openUploadModal() {
     if (!project) newProject()
-    else if (!stage) editStage(project)
+    else if (!stage) void quickCreateReviewStage(reviewKinds[0])
     else setUploadOpen(true)
   }
 
@@ -59,44 +140,54 @@ export default function ReviewWorkspace({ projects, stages, members, refreshAuth
     if (!save) return null
     if (!project) {
       const name = (file?.name || '未命名视频').replace(/\.[^.]+$/, '').slice(0, 60) || '未命名视频'
+      const ownerId = user?.id || ''
       const next = await save('project.save', undefined, {
-        name, month: todayDate().slice(0, 7), category: categories[0], status: projectStates[0],
-        ownerId: '', start: '', end: '', platforms: [], link: '', note: '',
+        name,
+        month: todayDate().slice(0, 7),
+        category: categories[0],
+        categories: [categories[0]],
+        status: projectStates[0],
+        ownerId,
+        ownerIds: ownerId ? [ownerId] : [],
+        start: '',
+        end: '',
+        platforms: [],
+        link: '',
+        note: '',
       })
       const createdProject = next.projects.at(-1)
       const createdStage = next.stages.find(item => item.projectId === createdProject.id && reviewKinds.includes(item.kind))
       setSelection({ projectId: createdProject.id, stageId: createdStage?.id })
       return createdStage
     }
-    const next = await save('stage.save', undefined, {
-      projectId: project.id, kind: reviewKinds[0], name: reviewKinds[0], status: '进行中',
-      start: '', end: '', ownerId: project.ownerId || '', link: '', reviewUrl: '',
-    })
-    const createdStage = next.stages.at(-1)
-    selectVideo('', createdStage)
-    return createdStage
+    return quickCreateReviewStage(reviewKinds[0])
   }
 
   function uploaded(next, targetStage = stage, local) {
-    setRecentUpload(local)
+    if (local?.id && local?.file) {
+      localFilesRef.current.set(local.id, local.file)
+      bumpLocalFiles(v => v + 1)
+    }
     onUpdated(next)
     const updatedStage = next.stages.find(item => item.id === targetStage?.id)
-    const latest = updatedStage?.videos?.at(-1)
-    if (latest) selectVideo(latest.id, updatedStage)
+    const targetVideo = updatedStage?.videos?.find(v => v.id === local?.id) || updatedStage?.videos?.at(-1)
+    if (targetVideo) selectVideo(targetVideo.id, updatedStage)
     setUploadOpen(false)
   }
 
   async function removeVersion(item) {
     if (!stage || !request || deletingId) return
-    if (!confirm(`删除「${item.name}」及对应的修改意见？删除后会移入归档记录。`)) return
+    const ver = videoVersion(stage, item)
+    if (!confirm(`删除第 ${ver} 版「${item.name}」？\n删除后将一并清理服务器上的该版视频与批注，立即释放磁盘空间（后续新传版本号仍继续递增）。`)) return
     setDeletingId(item.id)
     setSyncError('')
     try {
       const next = await request('video.delete', { stageId: stage.id, videoId: item.id })
+      localFilesRef.current.delete(item.id)
       onUpdated(next)
       const updatedStage = next.stages.find(entry => entry.id === stage.id)
       const remaining = updatedStage?.videos || []
-      if (video?.id === item.id) selectVideo(remaining.at(-1)?.id || '')
+      if (viewingVideo?.id === item.id) selectVideo(remaining.at(-1)?.id || '', updatedStage)
     } catch (error) {
       setSyncError(error.message)
     } finally {
@@ -104,85 +195,333 @@ export default function ReviewWorkspace({ projects, stages, members, refreshAuth
     }
   }
 
-  const emptyUploader = useVideoUpload({ stage, ensureStage, onUploaded: uploaded, onBusy: setUploading })
+  // 全页面共享唯一上传器，消除多入口状态割裂与并发双传
+  const sharedUploader = useVideoUpload({ stage, ensureStage, onUploaded: uploaded, onBusy: setUploading })
+
+  // C1：计算当前版本之前的最近一条退回待改要求，在新版尚未提审前持续展示供剪辑核对
+  const previousReturn = useMemo(() => {
+    if (!project || !stage || !video || video.review) return null
+    const relatedStages = stages.filter(s =>
+      s.projectId === project.id &&
+      (s.id === stage.id || (stage.kind === '视频修改' && s.kind === '视频初稿'))
+    )
+    const myVer = videoVersion(stage, video)
+    const candidates = relatedStages.flatMap(st => {
+      const active = (st.videos || []).filter(v => v.id !== video.id && (st.id !== stage.id || videoVersion(st, v) < myVer))
+      const arch = (st.archivedVideos || []).filter(v => v.reason !== 'deleted')
+      return [...active, ...arch].map(v => ({ st, v, rev: v.review || v.reviewHistory }))
+    }).filter(entry => entry.rev?.status === 'changes_requested' && entry.rev?.reason)
+      .sort((a, b) => (b.rev.decidedAt || '').localeCompare(a.rev.decidedAt || ''))
+
+    const hit = candidates[0]
+    if (!hit) return null
+    const ownerName = members.find(m => m.id === hit.rev.rework?.ownerId)?.name || hit.rev.rework?.ownerName || ''
+    return {
+      version: videoVersion(hit.st, hit.v),
+      videoName: hit.v.name,
+      reason: hit.rev.reason,
+      dueDate: hit.rev.rework?.dueDate || '',
+      duePeriod: hit.rev.rework?.duePeriod || 'pm',
+      reworkOwnerName: ownerName,
+    }
+  }, [project, stage, video, stages, members])
+
+  // C3：精剪阶段检测是否已有口播粗剪视频但尚未通过，提前给出清晰提示与跳转入口
+  const { pendingRoughWarning, roughStageToJump } = useMemo(() => {
+    if (!project || !stage || !fineKinds.includes(stage.kind)) return { pendingRoughWarning: '', roughStageToJump: null }
+    const projectStages = stages.filter(s => s.projectId === project.id)
+    const roughWithVideos = projectStages.find(s => s.kind === roughKind && (s.videos?.length || 0) > 0)
+    if (!roughWithVideos) return { pendingRoughWarning: '', roughStageToJump: null }
+    const roughDone = workflowStatus(project, projectStages, 'aroll') === 'done'
+    if (roughDone) return { pendingRoughWarning: '', roughStageToJump: null }
+    return {
+      pendingRoughWarning: '本项目已上传「口播粗剪」但尚未通过审核，请先通过口播粗剪后再提审精剪（未上传粗剪的项目可直接提审精剪）。',
+      roughStageToJump: roughWithVideos,
+    }
+  }, [project, stage, stages])
+
+  // 团队视频快速筛选与搜索
+  const filteredTeamVideos = useMemo(() => {
+    const kw = teamQuery.trim().toLowerCase()
+    const filtered = teamVideos.filter(row => {
+      if (teamScope === 'project' && project && row.project.id !== project.id) return false
+      if (teamScope === 'submitted' && row.video.review?.status !== 'submitted') return false
+      if (teamScope === 'returned' && row.video.review?.status !== 'changes_requested') return false
+      if (kw) {
+        const hay = [row.project.name, row.stage.kind, row.stage.name, row.video.name, row.video.uploadedBy?.name].filter(Boolean).join(' ').toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+    // 确保当前选中的活跃视频保留在下拉选项内，避免受控 select 失配
+    if (video && !filtered.some(r => r.video.id === video.id)) {
+      const currentRow = teamVideos.find(r => r.video.id === video.id)
+      if (currentRow) return [currentRow, ...filtered]
+    }
+    return filtered
+  }, [teamVideos, teamScope, teamQuery, project?.id, video?.id])
+
+  const projectLatest = useMemo(() =>
+    project ? teamVideos.find(row => row.project.id === project.id) : null,
+    [teamVideos, project?.id]
+  )
+
+  const isTosMode = storageStats?.mode === 'volc-tos' || Boolean(storageStats?.tosEnabled)
+  const isDiskLow = Number.isFinite(storageStats?.freeBytes) && (
+    isTosMode
+      ? storageStats.freeBytes < 5 * (1024 ** 3)
+      : (storageStats?.mode === 'local' && storageStats.freeBytes < 20 * (1024 ** 3))
+  )
+  const visibleMissingNotice = missingNotice && missingNotice !== dismissedNotice ? missingNotice : ''
 
   return <section className="review-workspace">
     {(syncError || refreshProblem) && <p className="form-error" role="alert">{syncError || refreshProblem}</p>}
-    <div className="review-team-list">
-      <label className="review-team-select">
-        <Clapperboard size={16}/><strong>团队视频</strong><span>{teamVideos.length}</span>
-        <select aria-label="团队视频" disabled={uploading || !latest} value={video?.id || ''} onChange={event => {
-          const row = teamVideos.find(item => item.video.id === event.target.value)
-          selectVideo(row.video.id, row.stage)
+
+    {visibleMissingNotice && <div className="review-missing-banner" role="status">
+      <span>{visibleMissingNotice}</span>
+      <Button type="button" size="xs" variant="ghost" onClick={() => setDismissedNotice(missingNotice)}>知道了</Button>
+    </div>}
+
+    <div className="review-top-row">
+      <div className="review-team-list">
+        <div className="review-team-filter-group" role="group" aria-label="快速筛选视频">
+          {[
+            ['all', `全部 ${teamVideos.length}`],
+            ...(project ? [['project', '当前项目']] : []),
+            ['submitted', `待审 ${pendingReviews.length}`],
+            ['returned', '已退回'],
+          ].map(([key, label]) => (
+            <button key={key} type="button" aria-pressed={teamScope === key} onClick={() => setTeamScope(key)}>{label}</button>
+          ))}
+        </div>
+        {teamVideos.length > 3 && (
+          <input
+            className="review-team-search"
+            type="search"
+            value={teamQuery}
+            onChange={e => setTeamQuery(e.target.value)}
+            placeholder="搜项目 / 文件名 / 上传人…"
+            aria-label="搜索团队审片视频"
+          />
+        )}
+        <label className="review-team-select">
+          <Clapperboard size={16}/><strong>视频</strong><span>{filteredTeamVideos.length}</span>
+          <select aria-label="团队视频" disabled={uploading || !filteredTeamVideos.length} value={video?.id || ''} onChange={event => {
+            const row = teamVideos.find(item => item.video.id === event.target.value)
+            if (row) selectVideo(row.video.id, row.stage)
+          }}>
+            {!video && <option value="" disabled>{latest ? '选择已上传的视频' : '上传成功后全员可见'}</option>}
+            {filteredTeamVideos.map(row => <option key={row.video.id} value={row.video.id}>{reviewVideoLabel(row, project?.id)}</option>)}
+          </select><ChevronDown size={14}/>
+        </label>
+        {projectLatest && projectLatest.video.id !== video?.id && (
+          <div className="review-latest" role="status">
+            <button type="button" disabled={uploading} onClick={() => selectVideo(projectLatest.video.id, projectLatest.stage)}>
+              本项目最新 · V{projectLatest.version} {projectLatest.video.name}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {(isTosMode || storageStats?.mode === 'local') && (
+        <div
+          className={'review-storage-pill' + (isDiskLow ? ' is-low' : '')}
+          title={
+            isTosMode
+              ? `火山云上海存储桶（${storageStats.bucket || '已启用'}）审片占用 ${formatStorageBytes(storageStats.tosReviewBytes ?? storageStats.reviewBytes)}，全桶累计纳管 ${formatStorageBytes(storageStats.tosTotalBytes || 0)}`
+              : (isDiskLow ? '服务器剩余磁盘不足 20 GB，建议清理大文件或切换火山云 TOS 对象存储' : '当前服务器审片视频目录占用与所在磁盘剩余可用容量')
+          }
+          role="status"
+        >
+          <HardDrive size={13}/>
+          <span>{isTosMode ? `火山云桶审片 ${formatStorageBytes(storageStats.tosReviewBytes ?? storageStats.reviewBytes)}` : `审片占用 ${formatStorageBytes(storageStats.reviewBytes)}`}</span>
+          {Number.isFinite(storageStats.freeBytes) && <span>· {isTosMode ? '服务器盘剩余' : '磁盘剩余'} {formatStorageBytes(storageStats.freeBytes)}</span>}
+        </div>
+      )}
+    </div>
+
+    {(project || missingProject) && <div className="review-workspace-toolbar">
+      <label className="review-project-select">
+        <select disabled={uploading} aria-label="选择审片项目" value={project?.id || ''} onChange={event => {
+          setDismissedNotice('')
+          setSelection({ projectId: event.target.value })
         }}>
-          {!video && <option value="" disabled>{latest ? '选择已上传的视频' : '上传成功后全员可见'}</option>}
-          {teamVideos.map(row => <option key={row.video.id} value={row.video.id}>{reviewVideoLabel(row, project.id)}</option>)}
+          {!project && <option value="" disabled>选择在用项目…</option>}
+          {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select><ChevronDown size={14}/>
       </label>
-      {latest && <div className="review-latest" role="status">
-        {latest.video.id === video?.id
-          ? <><Check size={14}/>已同步到团队</>
-          : <button type="button" disabled={uploading} onClick={() => selectVideo(latest.video.id, latest.stage)}>
-              最新上传 · {latest.video.name}
-            </button>}
-      </div>}
-    </div>
-    {project && <div className="review-workspace-toolbar">
-      <label className="review-project-select"><select disabled={uploading} aria-label="选择审片项目" value={project.id} onChange={event => setSelection({ projectId: event.target.value })}>
-        {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select><ChevronDown size={14}/></label>
-      {reviewStages.length > 0 && <label className="review-stage-select"><select disabled={uploading} aria-label="选择审片阶段" value={stage.id} onChange={event => setSelection({ projectId: project.id, stageId: event.target.value })}>{reviewStages.map(item => <option key={item.id} value={item.id}>{item.kind}</option>)}</select><ChevronDown size={14}/></label>}
-      <span className="review-workspace-owner">{owners.map(person => <span key={person.id} className="owner" title={person.name}><span className="topic-avatar">{person.name.slice(-2)}</span>{person.name.length > 2 && person.name}</span>)}</span>
+      {project && reviewStages.length > 0 && (
+        <label className="review-stage-select">
+          <select disabled={uploading} aria-label="选择审片阶段" value={stage?.id || ''} onChange={event => {
+            setDismissedNotice('')
+            setSelection({ projectId: project.id, stageId: event.target.value })
+          }}>
+            {reviewStages.map(item => <option key={item.id} value={item.id}>{stageDisplayLabel(item)}</option>)}
+          </select><ChevronDown size={14}/>
+        </label>
+      )}
+      {project && <span className="review-workspace-owner">
+        {owners.map(person => <span key={person.id} className="owner" title={person.name}><span className="topic-avatar">{person.name.slice(-2)}</span>{person.name.length > 2 && person.name}</span>)}
+      </span>}
       {project?.link && <Button variant="outline" size="sm" asChild><a href={project.link} target="_blank" rel="noopener noreferrer"><FileText size={15}/>项目文档</a></Button>}
       {stage?.link && <Button variant="outline" size="sm" asChild><a href={stage.link} target="_blank" rel="noopener noreferrer">阶段资料</a></Button>}
       {stage?.reviewUrl && <Button variant="outline" size="sm" asChild><a href={stage.reviewUrl} target="_blank" rel="noopener noreferrer">外部审片</a></Button>}
-      {video && <VideoDropButton key={stage.id} version stage={stage} onClick={upload} disabled={uploading} onBusy={setUploading} onUploaded={uploaded}/>}
+      {project && stage && (video || archivedVideo) && (
+        <VideoDropButton key={stage.id} version stage={stage} uploader={sharedUploader} onClick={openUploadModal} disabled={uploading} onBusy={setUploading} onUploaded={uploaded}/>
+      )}
     </div>}
+
     {pendingReviews.length > 0 && <div className="review-pending-bar" aria-label="待审片列表">
       <div className="review-pending-title"><Bell size={14}/><strong>待审片</strong><span>{pendingReviews.length}</span></div>
       <div className="review-pending-list">
-        {pendingReviews.map(({ project: p, stage: s, video: v }) => {
-          const active = p.id === project?.id && s.id === stage?.id && v.id === video?.id
+        {pendingReviews.map(({ project: p, stage: s, video: v, version: ver }) => {
+          const active = p.id === project?.id && s.id === stage?.id && v.id === viewingVideo?.id
           return <button key={v.id} disabled={uploading} type="button" className={'review-pending-chip' + (active ? ' is-active' : '')}
             onClick={() => selectVideo(v.id, s)}>
             <strong>{p.name}</strong>
-            <span>{s.kind} · {v.review?.submitter || '待审'}</span>
+            <span>{stageDisplayLabel(s)} V{ver} · {v.name} · {v.review?.submitter || '待审'}</span>
           </button>
         })}
       </div>
     </div>}
-    {video ? <VideoReview key={video.id} localFile={recentUpload?.id === video.id ? recentUpload.file : null} embedded stage={stage} project={project} video={video}
-      reworkOwner={members.find(item => item.id === video.review?.rework?.ownerId)?.name} refreshAuth={refreshAuth} onReviewUpdated={onUpdated} onVersionChange={selectVideo} onUploaded={uploaded} onUploadBusy={setUploading} uploading={uploading}/>
-      : <section className={'review-drop-area'+(emptyUploader.dragging ? ' is-dragging' : '')} {...emptyUploader.dropProps}>
-          <span className="review-empty-film"><Clapperboard size={32} strokeWidth={1.2}/></span><h2>{emptyUploader.busy ? '正在上传视频…' : emptyUploader.dragging ? '松开立即上传视频' : stage ? '拖入视频，开始审片' : project ? '添加审片阶段' : '新建项目，开始审片'}</h2>
-          {stage ? <VideoUpload stage={stage} dropzone uploader={emptyUploader} onUploaded={uploaded} onBusy={setUploading}/>
-            : <>
-              <p className="review-drop-hint">{project ? '也可以直接拖入视频，自动添加审片阶段。' : '也可以直接拖入视频，用文件名创建项目并上传第一版。'}</p>
-              {emptyUploader.busy && <div className="video-progress review-drop-progress"><progress max="100" value={emptyUploader.progress ?? 0}/><span>{emptyUploader.progress === 100 ? '正在生成链接…' : (emptyUploader.progress ?? 0)+'%'}</span></div>}
-              {emptyUploader.problem && <p className="form-error" role="alert">{emptyUploader.problem}</p>}
-              <Button disabled={emptyUploader.busy} onClick={upload}><Upload size={16}/>{project ? '添加审片阶段' : '新建项目'}</Button>
-            </>}
-        </section>}
-    {versions.length > 0 && <details className="review-version-history">
-      <summary>历史版本 <span>{versions.length} / {maxVideosPerStage} 版 · 超出后删除最早视频及批注</span></summary>
-      <div>
-        {[...versions].reverse().map((item, index) => <div className={'review-version-row' + (item.id === video?.id ? ' is-active' : '')} key={item.id}>
-          <button type="button" className="review-version-select" disabled={uploading} aria-pressed={item.id === video?.id} onClick={() => selectVideo(item.id)}>
-            <span>V{versions.length - index}</span>
-            <strong>{item.name}</strong>
-            {item.id === video?.id && <Check size={15}/>}
-          </button>
-          <button type="button" className="review-version-delete" disabled={uploading || Boolean(deletingId)} aria-label={'删除版本 ' + item.name} onClick={() => removeVersion(item)}>
-            <Trash2 size={14}/>{deletingId === item.id ? '删除中…' : '删除'}
-          </button>
-        </div>)}
-        {(stage?.archivedVideos?.length || 0) > 0 && <p className="review-archive-note">已自动归档 / 清理旧版本：{stage.archivedVideos.length} 版</p>}
-      </div>
-    </details>}
-    <Dialog.Root open={uploadOpen} onOpenChange={open => { if (!uploading) setUploadOpen(open) }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay"/><Dialog.Content className="dialog-content">
-      <div className="dialog-head"><Dialog.Title>上传审片视频</Dialog.Title><Dialog.Description>{project?.name} · {stage?.kind}</Dialog.Description></div>
-      <Dialog.Close disabled={uploading} className="icon-button dialog-close" aria-label="关闭上传窗口"><X size={18}/></Dialog.Close>
-      {stage && <VideoUpload stage={stage} onUploaded={uploaded} onBusy={setUploading}/>}
-    </Dialog.Content></Dialog.Portal></Dialog.Root>
+
+    {missingProject ? (
+      <section className="review-drop-area">
+        <span className="review-empty-film"><Clapperboard size={32} strokeWidth={1.2}/></span>
+        <h2>找不到指定的项目</h2>
+        <p className="review-drop-hint">该项目可能已被删除或归档。为避免误改其他项目，系统未自动跳转，请在上方项目下拉框手动选择要审阅的项目。</p>
+      </section>
+    ) : viewingVideo && project && stage ? (
+      <VideoReview
+        key={`${viewingVideo.id}:${isViewingArchived ? 'archived' : 'active'}`}
+        localFile={!isViewingArchived ? (localFilesRef.current.get(viewingVideo.id) || null) : null}
+        embedded
+        stage={stage}
+        project={project}
+        video={viewingVideo}
+        members={members}
+        reworkOwner={members.find(item => item.id === (viewingVideo.review || viewingVideo.reviewHistory)?.rework?.ownerId)?.name}
+        designatedReviewer={designatedReviewer}
+        previousReturn={previousReturn}
+        pendingRoughWarning={pendingRoughWarning}
+        onJumpRough={roughStageToJump ? () => selectVideo(roughStageToJump.videos?.at(-1)?.id || '', roughStageToJump) : undefined}
+        archivedOnly={isViewingArchived}
+        onOpenLatestActive={isViewingArchived && versions.length > 0 ? () => selectVideo(versions.at(-1).id, stage) : undefined}
+        refreshAuth={refreshAuth}
+        onReviewUpdated={onUpdated}
+        onVersionChange={selectVideo}
+        onUploaded={uploaded}
+        onUploadBusy={setUploading}
+        uploading={uploading}
+        uploader={sharedUploader}
+      />
+    ) : (
+      <section className={'review-drop-area' + (sharedUploader.dragging ? ' is-dragging' : '')} {...sharedUploader.dropProps}>
+        <span className="review-empty-film"><Clapperboard size={32} strokeWidth={1.2}/></span>
+        <h2>
+          {sharedUploader.busy
+            ? '正在上传视频…'
+            : sharedUploader.dragging
+              ? '松开立即上传视频'
+              : stage
+                ? (archivedVersions.length ? '在用视频文件已清理，拖入可上传新版本' : '拖入视频，开始审片')
+                : project
+                  ? '添加审片阶段'
+                  : '新建项目，开始审片'}
+        </h2>
+        {stage ? (
+          <VideoUpload stage={stage} dropzone uploader={sharedUploader} onUploaded={uploaded} onBusy={setUploading}/>
+        ) : (
+          <>
+            <p className="review-drop-hint">
+              {project
+                ? '点击下方按钮直接创建审片阶段，或直接把视频拖入此处自动创建并上传。'
+                : '也可以直接拖入视频，用文件名自动创建项目并上传第 1 版。'}
+            </p>
+            {sharedUploader.busy && (
+              <div className="video-progress review-drop-progress">
+                <progress max="100" value={sharedUploader.progress ?? 0}/>
+                <span>{sharedUploader.progress === 100 ? '正在同步到团队…' : (sharedUploader.progress ?? 0) + '%'}</span>
+              </div>
+            )}
+            {sharedUploader.problem && <p className="form-error" role="alert">{sharedUploader.problem}</p>}
+            {project ? (
+              <div className="review-quick-stages">
+                {reviewKinds.map(kind => (
+                  <Button key={kind} variant={kind === reviewKinds[0] ? 'default' : 'outline'} disabled={sharedUploader.busy || Boolean(creatingKind)} onClick={() => quickCreateReviewStage(kind)}>
+                    <Plus size={15}/>{creatingKind === kind ? '创建中…' : `添加「${kind}」`}
+                  </Button>
+                ))}
+                {editStage && <Button variant="ghost" size="sm" disabled={sharedUploader.busy || Boolean(creatingKind)} onClick={() => editStage(project, { kind: reviewKinds[0] })}>自定义阶段排期…</Button>}
+              </div>
+            ) : (
+              <Button disabled={sharedUploader.busy} onClick={openUploadModal}><Upload size={16}/>新建项目</Button>
+            )}
+          </>
+        )}
+      </section>
+    )}
+
+    {(versions.length > 0 || archivedVersions.length > 0) && (
+      <details className="review-version-history" open={versions.length === 0 && archivedVersions.length > 0 ? true : undefined}>
+        <summary>
+          版本与审片记录
+          <span>
+            当前文件 {versions.length} / {maxVideosPerStage} 版
+            {archivedVersions.length > 0 ? ` · 已清理历史版本 ${archivedVersions.length} 版` : ' · 过审只存 3 天，到期自动清理视频与批注'}
+          </span>
+        </summary>
+        <div>
+          {[...versions].reverse().map((item, revIdx) => {
+            const ver = videoVersion(stage, item, versions.length - 1 - revIdx)
+            const cleanupText = formatCleanupCountdown(item.cleanupAt)
+            return <div className={'review-version-row' + (item.id === viewingVideo?.id ? ' is-active' : '')} key={item.id}>
+              <button type="button" className="review-version-select" disabled={uploading} aria-pressed={item.id === viewingVideo?.id} onClick={() => selectVideo(item.id)}>
+                <span>V{ver}</span>
+                <strong>{item.name}</strong>
+                <ReviewBadge review={item.review} openCommentCount={item.openCommentCount}/>
+                {cleanupText && <small className="review-version-meta">{cleanupText}</small>}
+                {item.id === viewingVideo?.id && <Check size={15}/>}
+              </button>
+              <button type="button" className="review-version-delete" disabled={uploading || Boolean(deletingId)} aria-label={'删除版本 ' + item.name} onClick={() => removeVersion(item)}>
+                <Trash2 size={14}/>{deletingId === item.id ? '清理中…' : '删视频文件'}
+              </button>
+            </div>
+          })}
+
+          {archivedVersions.length > 0 && <>
+            <div className="review-archive-group-title">已清理的历史版本记录（仅保留版号与审核结论）</div>
+            {[...archivedVersions].reverse().map(arch => {
+              const ver = videoVersion(stage, arch)
+              const archRev = arch.review || arch.reviewHistory
+              const reasonText = arch.reason === 'auto_cleanup_3d' ? '满3天自动清理视频与批注' : arch.reason === 'exceeded_limit' ? '超3版上限清理' : '手动删除清理'
+              return <div className={'review-version-row is-archived' + (arch.id === viewingVideo?.id ? ' is-active' : '')} key={arch.id}>
+                <button type="button" className="review-version-select" disabled={uploading} aria-pressed={arch.id === viewingVideo?.id} onClick={() => selectVideo(arch.id)}>
+                  <span>V{ver}</span>
+                  <strong><Archive size={12} style={{ display: 'inline', verticalAlign: '-1px', marginRight: '5px' }}/>{arch.name}</strong>
+                  {archRev && <ReviewBadge review={archRev}/>}
+                  <small className="review-version-meta">{reasonText} · {reviewDate(arch.archivedAt || arch.createdAt)}</small>
+                  {arch.id === viewingVideo?.id && <Check size={15}/>}
+                </button>
+              </div>
+            })}
+          </>}
+        </div>
+      </details>
+    )}
+
+    <Dialog.Root open={uploadOpen} onOpenChange={open => { if (!uploading) setUploadOpen(open) }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="dialog-overlay"/>
+        <Dialog.Content className="dialog-content">
+          <div className="dialog-head">
+            <Dialog.Title>上传审片视频</Dialog.Title>
+            <Dialog.Description>{project?.name} · {stageDisplayLabel(stage)}</Dialog.Description>
+          </div>
+          <Dialog.Close disabled={uploading} className="icon-button dialog-close" aria-label="关闭上传窗口"><X size={18}/></Dialog.Close>
+          {stage && <VideoUpload stage={stage} uploader={sharedUploader} onUploaded={uploaded} onBusy={setUploading}/>}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   </section>
 }

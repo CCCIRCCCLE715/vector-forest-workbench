@@ -123,6 +123,55 @@ test('真实后台作品按项目标识、账号和作品 ID 或唯一发布链�
   assert.deepEqual(rows(),[])
 })
 
+test('支持抖音、小红书、B站异构链接与短链匹配，手动换绑优先于链接匹配，老作品滑出新快照后保留历史复盘并可解绑', () => {
+  const { project, other, data } = fixture()
+  project.workflow = {
+    steps: {
+      publish: {
+        links: [
+          'https://www.xiaohongshu.com/discovery/item/6a87ed30000000002c0002e4?xsec_token=abc',
+          'https://b23.tv/BV1xx411c7mD?share_source=copy',
+          'https://v.douyin.com/iY8xYz/',
+        ],
+      },
+    },
+  }
+  const snapshot = {
+    kind: 'backend',
+    date: '2026-12-10',
+    accounts: [
+      { id: 'xhs-1', platform: 'xhs', name: '黄白小红书' },
+      { id: 'bili-1', platform: 'bilibili', name: '黄白B站' },
+      { id: 'dy-1', platform: 'douyin', name: '黄白抖音' },
+    ],
+    contents: [
+      { id: 'n1', accountId: 'xhs-1', title: '小红书笔记', views: 5200, url: 'https://www.xiaohongshu.com/explore/6a87ed30000000002c0002e4' },
+      { id: 'v1', accountId: 'bili-1', title: 'B站教程', views: 8900, url: 'https://m.bilibili.com/video/BV1xx411c7mD/' },
+      { id: 'd1', accountId: 'dy-1', title: '抖音视频', views: 14000, shareUrl: 'https://v.douyin.com/iY8xYz' },
+    ],
+  }
+  assert.equal(studioMetrics(data, project, snapshot).rows.length, 3)
+
+  // Rebinding a link-matched work directly to `other` gives manual binding higher priority
+  assert.throws(() => linkWork(data, other, snapshot, { accountId: 'xhs-1', contentId: 'n1' }), { status: 409 })
+  linkWork(data, other, snapshot, { accountId: 'xhs-1', contentId: 'n1', rebind: true })
+  assert.equal(studioMetrics(data, project, snapshot).rows.length, 2)
+  assert.equal(studioMetrics(data, other, snapshot).rows.length, 1)
+
+  // Detaching a link-matched work from `project` must not immediately re-attach via publish link
+  linkWork(data, project, snapshot, { accountId: 'bili-1', contentId: 'v1', detach: true })
+  assert.equal(studioMetrics(data, project, snapshot).rows.length, 1)
+
+  // Historical backup persists when a newer partial snapshot no longer includes `n1`, and can still be detached
+  const newerPartialSnapshot = { ...snapshot, date: '2026-12-20', contents: [] }
+  const historicalRows = studioMetrics(data, other, newerPartialSnapshot).rows
+  assert.equal(historicalRows.length, 1)
+  assert.equal(historicalRows[0].id, 'n1')
+  assert.equal(historicalRows[0].historical, true)
+  linkWork(data, other, newerPartialSnapshot, { accountId: 'xhs-1', contentId: 'n1', detach: true })
+  assert.equal(studioMetrics(data, other, newerPartialSnapshot).rows.length, 0)
+})
+
 test('联动节点显示源负责人，返修、明确分工优先，缺失时沿用项目负责人', () => {
   const project = { id:'one', ownerId:'p' }
   const members = [{id:'p',name:'项目负责人'}, {id:'e',name:'剪辑'}, {id:'r',name:'返修'}, {id:'o',name:'运营'}]

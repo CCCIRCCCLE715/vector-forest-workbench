@@ -1,14 +1,17 @@
 .file-drop { min-width: 0; }
 .file-drop > button {
-  width: 100%; min-height: 62px; padding: 12px; display: flex; align-items: center; justify-content: center;
-  gap: 5px 9px; flex-wrap: wrap; cursor: pointer; background: var(--sidebar); color: var(--foreground);
+  width: 100%; min-height: 64px; padding: 12px 14px; display: flex; align-items: center; justify-content: center;
+  gap: 6px 9px; flex-wrap: wrap; cursor: pointer; background: var(--sidebar); color: var(--foreground);
   font-size: 13px; border: 1px dashed var(--border); border-radius: 8px; overflow-wrap: anywhere;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
+.file-drop > button > svg { color: var(--muted-foreground); flex-shrink: 0; }
 .file-drop > button strong { font-weight: 550; }
 .file-drop > button span { color: var(--muted-foreground); font-size: 12px; }
-.file-drop > button:disabled { cursor: default; opacity: .6; }
+.file-drop > button:disabled { cursor: not-allowed; opacity: .6; }
+.file-drop.is-busy > button { cursor: progress; }
 [data-file-over], .video-drop-trigger.is-dragging { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 8px; }
-.file-drop[data-file-over] > button { border-style: solid; background: var(--muted); }
+.file-drop[data-file-over] > button { border-style: solid; border-color: var(--primary); background: var(--muted); }
 @media (hover: hover) and (pointer: fine) {
-  .file-drop > button:not(:disabled):hover { border-color: var(--primary); }
+  .file-drop > button:not(:disabled):hover { border-color: var(--primary); background: var(--muted); }
 }

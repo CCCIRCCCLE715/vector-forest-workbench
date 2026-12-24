@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { readProjectDocument, completeTeamText } from './content-sources.mjs'
 import { readTopics } from './topics.mjs'
 import { coverCreative } from './cover-creative.mjs'
@@ -11,18 +11,28 @@ import { materialKind } from './src/project-material.js'
 const file = id => storagePrefix + 'project-plans/' + id + '.json'
 const clean = (text, limit) => typeof text === 'string' ? text.trim().slice(0, limit) : ''
 const hash = text => createHash('sha256').update(text).digest('hex')
+const planPendingTimeoutMs = 330_000
+
+async function writePlanFile(id, payload) {
+  if (cloud) {
+    const current = await readJson(file(id), () => null, true).catch(() => ({ exists: false }))
+    return writeJson(file(id), payload, current?.exists ? current.etag : undefined)
+  }
+  return writeJson(file(id), payload)
+}
 
 function planSource(project, key, manual) {
   const steps = project.workflow.steps
   const doc = coverDocumentUrl(project.link)
   if (key === 'start') return { text: project.note, link: doc }
   const step = steps[key]
-  const link = coverDocumentUrl(step?.link) || doc
+  const stepDoc = coverDocumentUrl(step?.link)
+  const link = stepDoc || doc
   if (manual && key === 'brief') {
     const text = [step?.text, steps.topic?.text, project.note].filter(Boolean).join('\n')
     return { text, link }
   }
-  if (manual && doc) return { link: doc }
+  if (manual && link) return { link }
   return { text: step?.text || (manual && !link && materialKind('', project.note) === 'script' ? project.note : ''), link: step?.text ? '' : link }
 }
 
@@ -33,7 +43,7 @@ export function planForChange(project, key, actorId, manual = false) {
   const refs = workflow.plans ??= {}
   const { text, link } = planSource(project, key, manual)
   if (key !== 'start' && !text && !link && !(manual && key === 'brief')) {
-    if (manual) fail('请在编辑项目中填写飞书链接，或在写脚本中保存正文')
+    if (manual) fail('请在编辑项目或当前节点填写飞书链接，或在写脚本中保存正文')
     delete refs[key]
     return
   }
@@ -53,7 +63,7 @@ function currentRef(project, task, actorId) {
 export async function readPlans(project) {
   const entries = await Promise.all(Object.entries(project.workflow?.plans || {}).map(async ([key, ref]) => {
     const { data } = await readJson(file(ref.id), () => ({ pending: true }))
-    if (data.pending && Date.now() - ref.startedAt > 215000) {
+    if (data.pending && Date.now() - ref.startedAt > planPendingTimeoutMs) {
       data.pending = false
       data.problem = '分析未完成，请重新同步'
     }
@@ -96,10 +106,10 @@ export function matchTopics(items, query) {
   }
   return rows.map(({ hits, ...row }) => {
     const weight = word => (row.title.toLowerCase().includes(word) ? 2 : 1) * Math.min(word.length, 6) * Math.log(1 + items.length / counts.get(word))
-    hits.sort((a,b) => weight(b) - weight(a))
+    hits.sort((a, b) => weight(b) - weight(a))
     const terms = hits.filter((word, index) => !hits.slice(0, index).some(long => long.includes(word))).slice(0, 4)
     return { ...row, terms, score: terms.reduce((sum, word) => sum + weight(word), 0) }
-  }).sort((a,b) => b.score - a.score).slice(0, 18)
+  }).sort((a, b) => b.score - a.score).slice(0, 18)
 }
 
 function scriptOutline(text, name) {
@@ -165,14 +175,14 @@ async function finish(id, data, reply, problem) {
     }
   }
   delete data.candidates
-  await writeJson(file(id), { ...data, pending: false, problem })
+  await writePlanFile(id, { ...data, pending: false, problem })
 }
 
 export async function finishLocalPlan(project, input, actorId) {
   const { id } = currentRef(project, input, actorId)
   const { data } = await readJson(file(id), () => null)
   if (!data?.pending || !data.local) fail('本次分析已经结束', 409)
-  await finish(id, data, input.reply, input.failed ? '本机 AI 未完成分析，请检查 Codex 登录和网络后重新同步' : '')
+  await finish(id, data, input.reply, input.failed ? '本机 AI 未完成分析，请检查本机 CLI 登录和网络后重新同步' : '')
   return { ok: true }
 }
 
@@ -187,7 +197,7 @@ export async function runPlan(project, task, actorId, local) {
       doc = await readProjectDocument(link, 120000)
       material = [doc.text, material].filter(Boolean).join('\n')
     } catch (error) {
-      await writeJson(file(id), { problem: error.status ? error.message : '飞书正文读取失败', pending: false })
+      await writePlanFile(id, { problem: error.status ? error.message : '飞书正文读取失败', pending: false })
       return {}
     }
   }
@@ -219,11 +229,11 @@ export async function runPlan(project, task, actorId, local) {
   if (previous && data.pending) {
     const { data: prior } = await readJson(file(previous), () => null)
     if (prior?.ai && prior.inputHash === data.inputHash) {
-      await writeJson(file(id), prior)
+      await writePlanFile(id, prior)
       return {}
     }
   }
-  await writeJson(file(id), data)
+  await writePlanFile(id, data)
   if (!data.pending) return {}
   const prompt = composePrompt(project, data, material)
   if (local) return prompt
@@ -231,7 +241,7 @@ export async function runPlan(project, task, actorId, local) {
   try {
     reply = await completeTeamText(prompt)
   } catch {
-    return finish(id, data, '', '团队 AI 暂不可用，可在 Mac 客户端用本机 Codex 同步')
+    return finish(id, data, '', '当前可在桌面客户端用本机 AI 同步')
   }
   await finish(id, data, reply, '')
 }

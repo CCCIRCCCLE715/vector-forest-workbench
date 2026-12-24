@@ -3,12 +3,12 @@ import * as Dialog from '@radix-ui/react-dialog'
 import {
   ArrowRight, ArrowUpRight, Bookmark, CalendarDays, Check, ChevronDown, EyeOff, Film, Flame,
   FolderPlus, Heart, Image as ImageIcon, Layers, Lightbulb, Link2, MessageSquare,
-  Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, Sparkles, Star, Trash2, Users, X,
+  Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, Sparkles, Star, Trash2, Upload, Users, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import './topics.css'
-import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
+import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
 import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
 import { instagramCode } from './favorite-rules.js'
@@ -235,7 +235,7 @@ function TopicCommentsPanel({ item, user, postAction, dark = false }) {
   </div>
 }
 
-export default function TopicLibrary({ onPanel, members = [], refreshAuth, project, projects = [], onProjectChange, onWorkspaceUpdated }) {
+export default function TopicLibrary({ onPanel, members = [], refreshAuth, projects = [], onWorkspaceUpdated }) {
   const { user } = useAccount()
   const [nowTick, setNowTick] = useState(() => Date.now())
   const currentWeek = useMemo(() => topicWeekStart(new Date(nowTick)), [nowTick])
@@ -289,6 +289,28 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [editItem, setEditItem] = useState(null)
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState('')
+  const [supplementBusyId, setSupplementBusyId] = useState('')
+  const [supplementPct, setSupplementPct] = useState(0)
+  const [supplementErr, setSupplementErr] = useState('')
+  const detailVideoInputRef = useRef(null)
+
+  async function handleDetailVideoSupplement(targetItem, file) {
+    if (!targetItem?.id || !file || supplementBusyId) return
+    setSupplementBusyId(targetItem.id)
+    setSupplementPct(0)
+    setSupplementErr('')
+    try {
+      const res = await uploadTopicSupplementVideo(targetItem.id, file, setSupplementPct)
+      if (res?.items && Number.isFinite(res.revision)) {
+        setLibrary(cur => cur && cur.revision > res.revision ? cur : { revision: res.revision, items: res.items })
+      }
+      setNotice('已补档视频并存入云存储桶，现在支持站内秒播与 AI 助手极速拉片')
+    } catch (err) {
+      setSupplementErr(err.message || '视频补档失败')
+    } finally {
+      setSupplementBusyId('')
+    }
+  }
 
   const [mobilePeriodOpen, setMobilePeriodOpen] = useState(false)
   const [agentResult, setAgentResult] = useState(null)
@@ -306,15 +328,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       if (selectedWeek === prevWeek) setSelectedWeek(currentWeek)
     }
   }, [currentWeek, selectedWeek])
-
-  // G3：检测 URL 中指向的关联项目是否已失效或被删除
-  const routeProjectId = (() => {
-    const raw = typeof window !== 'undefined' ? window.location.hash.slice(1) : ''
-    const parts = raw.split('/')
-    if (parts[0] === 'topics' && parts[1] && parts[1] !== 'sync') return parts[1]
-    return ''
-  })()
-  const missingRouteProject = Boolean(routeProjectId && !project)
 
   async function refresh(signal) {
     try {
@@ -434,9 +447,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   const totalTopicsCount = useMemo(() => activeItems.filter(i => i.category === '选题').length, [activeItems])
   const totalRefsCount = activeItems.length - totalTopicsCount
-  const activePartition = partitionPref === 'auto'
-    ? (totalTopicsCount > 0 || totalRefsCount === 0 ? '选题' : '参考')
-    : partitionPref
+  const activePartition = partitionPref === '参考'
+    ? '参考'
+    : partitionPref === '选题'
+      ? '选题'
+      : (totalTopicsCount > 0 || totalRefsCount === 0 ? '选题' : '参考')
+
+  const partitionActiveItems = useMemo(
+    () => activeItems.filter(item => item.category === activePartition),
+    [activeItems, activePartition],
+  )
 
   // 默认收集类型与当前所在的主库保持同步（未展开填写时自动跟随）
   useEffect(() => {
@@ -447,9 +467,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   useEffect(() => {
     if (!library || !onPanel) return
-    onPanel({ items: activeItems, show: setAgentResult })
+    // 智能搜索严格限定在当前分库（选题库 / 参考视频库），绝不跨库混排
+    onPanel({ items: partitionActiveItems, partition: activePartition, show: setAgentResult })
     return () => onPanel(null)
-  }, [activeItems, library, onPanel])
+  }, [partitionActiveItems, activePartition, library, onPanel])
 
   useEffect(() => {
     if (!agentResult) return
@@ -576,7 +597,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   const shown = useMemo(() => {
     if (agentResult) {
-      const byId = new Map(activeItems.map(item => [item.id, item]))
+      if (agentResult.partition && agentResult.partition !== activePartition) return []
+      const byId = new Map(partitionActiveItems.map(item => [item.id, item]))
       return agentResult.ids.map(id => byId.get(id)).filter(Boolean)
     }
     const q = query.trim().toLowerCase()
@@ -622,7 +644,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       return [...filtered].sort((a, b) => (b.recommendations?.length || 0) - (a.recommendations?.length || 0))
     }
     return filtered
-  }, [agentResult, activeItems, partitionScoped, hideAutoSynced, platformFilter, decisionFilter, activePartition, query, sortBy])
+  }, [agentResult, partitionActiveItems, partitionScoped, hideAutoSynced, platformFilter, decisionFilter, activePartition, query, sortBy])
 
   useEffect(() => {
     setVisibleLimit(PAGE_BATCH_SIZE)
@@ -683,7 +705,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           recommendation: reason.trim(),
         }),
         category: draftCategory,
-        projectId: project?.id,
         upsertOwnRecommendation: true,
       }
       const result = await postAction('topics.add', payload)
@@ -906,21 +927,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
   }
 
-  const [linkError, setLinkError] = useState('')
-  async function toggleProjectReference(targetItem) {
-    if (!project || !targetItem) return
-    const isLinked = targetItem.projectIds?.includes(project.id)
-    setBusy(true)
-    setLinkError('')
-    try {
-      await postAction('topics.update', { id: targetItem.id, projectId: project.id, detach: isLinked })
-    } catch (error) {
-      setLinkError(error.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const favTargetLabel = selectedMember === 'team' ? '全队标星收藏' : selectedMember === 'all' ? '我的收藏' : `${selectedMember} 的收藏`
   const currentPeriodSummary = periodMode === 'favorites'
     ? favTargetLabel
@@ -937,66 +943,26 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   function renderPromotedProjectsBox(targetItem, dark = false) {
     if (targetItem.deletedAt) return null
-    const promotedList = linkedPromotedProjects(targetItem, projects)
-    const isRefLinked = project && targetItem.projectIds?.includes(project.id)
     return <div className={'topic-promoted-box' + (dark ? ' is-dark' : '')}>
       <div className="topic-promoted-head">
-        <strong>{promotedList.length > 0 ? `已关联立项项目（${promotedList.length}）` : '尚未立项'}</strong>
+        <strong>{targetItem.category === '参考' ? '参考素材操作' : '选题定题操作'}</strong>
         <div className="topic-promoted-btns">
           {targetItem.category === '参考' ? (
             <Button type="button" size="xs" variant="outline" onClick={e => openConvertModal(targetItem, e)}>
-              <Lightbulb size={12}/>先转为正式选题
+              <Lightbulb size={12}/>转为正式选题
             </Button>
           ) : (
             <Button type="button" size="xs" disabled={busy} onClick={e => openPromoteModal(targetItem, e)}>
-              <FolderPlus size={12}/>{promotedList.length > 0 ? '＋再立项一期 / 关联项目' : '定题立项进入排期'}
+              <FolderPlus size={12}/>定题立项进入排期
             </Button>
-          )}
-          {project && !promotedList.some(p => p.id === project.id) && (
-            topicReferenced(topicReferences(project), targetItem)
-              ? <span className="topic-ref-hint">当前项目已引用链接</span>
-              : <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => toggleProjectReference(targetItem)}>
-                {isRefLinked ? '移出当前项目参考' : `加入「${project.name}」参考`}
-              </Button>
           )}
         </div>
       </div>
-      {promotedList.length > 0 && (
-        <div className="topic-promoted-links">
-          {promotedList.map(proj => (
-            <a key={proj.id} href={'#studio/' + proj.id} className="topic-promoted-pill"
-              onClick={() => { setSelectedId(null); setPlayingId(null) }}>
-              <span>{proj.name}</span>
-              <small>{proj.month} · {proj.status}</small>
-              <ArrowUpRight size={12}/>
-            </a>
-          ))}
-        </div>
-      )}
-      {linkError && <p role="alert" className="form-error">{linkError}</p>}
     </div>
   }
 
   return <section className="topic-workspace">
-    {missingRouteProject && (
-      <div className="topic-error" role="alert">
-        <span>找不到链接指定的项目（可能已被删除），当前操作仅保存在选题中台。</span>
-        <Button size="sm" variant="outline" onClick={() => onProjectChange?.('')}>清除失效项目参数</Button>
-      </div>
-    )}
-
-    {projects.length > 0 && <div className="studio-association">
-      <label htmlFor="topic-project">关联项目</label>
-      <select id="topic-project" value={project?.id || ''} disabled={busy} onChange={e => onProjectChange(e.target.value)}>
-        <option value="">仅收录到选题中台</option>
-        {projects.map(item => <option key={item.id} value={item.id}>{item.name} · {item.month}</option>)}
-      </select>
-      {project && <><span>新收录的内容将自动关联到该项目参考</span><a href={'#studio/' + project.id + '/topic'}>查看项目 ↗</a></>}
-    </div>}
-
-    {project && <TopicPlan project={project} items={allItems} open={setSelectedId}/>}
-
-    {/* D5：清晰拆分的「选题库」与「参考视频库」一级主分区 */}
+    {/* D1/D5：严格拆分为完全独立的「选题库」与「参考视频库」两大分区，不混排展示，也不挂关联项目框 */}
     <div className="topic-library-tabs" role="tablist" aria-label="选题中台分区">
       <button type="button" role="tab" className="topic-library-tab"
         aria-selected={activePartition === '选题'}
@@ -1004,7 +970,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         <span className="topic-library-tab-icon is-topic"><Lightbulb size={17}/></span>
         <span className="topic-library-tab-body">
           <strong>选题库 <em>{totalTopicsCount}</em></strong>
-          <small>手动提交 · 必填选题描述 · 选题会与多项目立项</small>
+          <small>手动提交 · 必填选题描述 · 选题会讨论与立项</small>
         </span>
       </button>
       <button type="button" role="tab" className="topic-library-tab"
@@ -1015,12 +981,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           <strong>参考视频库 <em>{totalRefsCount}</em></strong>
           <small>日常视频与图文灵感 · 每周高赞与收藏夹默认归入</small>
         </span>
-      </button>
-      <button type="button" role="tab" className="topic-library-tab is-global"
-        aria-selected={activePartition === ''}
-        onClick={() => { setAgentResult(null); setPartitionPref('') }}>
-        <Layers size={15}/>
-        <span>跨库全部 <em>{activeItems.length}</em></span>
       </button>
     </div>
 
@@ -1204,7 +1164,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       <div className="topic-board-main">
         {agentResult ? <div className="topic-agent-results" ref={resultHeader}>
           <div role="status">
-            <strong><Search size={14}/> {agentResult.related ? '相关选题与参考' : 'Agent 搜索结果'} · {shown.length} 条</strong>
+            <strong><Search size={14}/> {activePartition === '选题' ? (agentResult.related ? '相关选题' : '选题库智能搜索结果') : (agentResult.related ? '相关参考视频' : '参考视频库智能搜索结果')} · {shown.length} 条</strong>
             <span title={agentResult.prompt}>{agentResult.prompt}</span>
           </div>
           <Button type="button" size="sm" variant="outline" onClick={() => setAgentResult(null)}><RotateCcw size={13}/>恢复原筛选</Button>
@@ -1352,17 +1312,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                     <p className="topic-row-reason">{matchedRec?.text || (isTopic ? '' : '暂无推荐理由')}</p>
                   ))}
 
-                {promotedList.length > 0 && (
-                  <div className="topic-card-projects" onClick={e => e.stopPropagation()}>
-                    <span>已立项：</span>
-                    {promotedList.map(proj => (
-                      <a key={proj.id} href={'#studio/' + proj.id} className="topic-card-project-link">
-                        {proj.name}<ArrowUpRight size={11}/>
-                      </a>
-                    ))}
-                  </div>
-                )}
-
                 {(item.tags?.length > 0) && <div className="topic-tags-row" onClick={e => e.stopPropagation()}>
                   {item.tags.map(tag => (
                     <button key={tag} type="button" className="topic-tag-btn" onClick={() => handleTagClick(tag)}>#{tag}</button>
@@ -1398,7 +1347,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 {!item.deletedAt && (
                   isTopic ? (
                     <button type="button" className="topic-side-btn is-promote" onClick={e => openPromoteModal(item, e)}>
-                      <FolderPlus size={13}/>{promotedList.length > 0 ? `＋再立项 (${promotedList.length})` : '定题立项'}
+                      <FolderPlus size={13}/>定题立项
                     </button>
                   ) : (
                     <button type="button" className="topic-side-btn is-convert" title="填写选题描述并转入正式选题库" onClick={e => openConvertModal(item, e)}>
@@ -1460,7 +1409,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   key={playingItem.id}
                   item={playingItem}
                   cache={mediaCache}
-                  onRefreshMedia={target => enrichItem(target, { force: true, silent: true })}/>
+                  onRefreshMedia={target => enrichItem(target, { force: true, silent: true })}
+                  onMediaUploaded={res => {
+                    if (res?.items && Number.isFinite(res.revision)) {
+                      setLibrary(cur => cur && cur.revision > res.revision ? cur : { revision: res.revision, items: res.items })
+                    }
+                  }}/>
               </div>
               <aside className="topic-player-sidebar">
                 <div className="topic-player-side-head">
@@ -1518,15 +1472,27 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     </Dialog.Root>
 
     {/* 选题详情弹窗 */}
-    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setLinkError('') } }}>
+    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setLinkError(''); setSupplementErr('') } }}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay"/>
-        <Dialog.Content className="dialog-content topic-detail">
+        <Dialog.Content
+          className="dialog-content topic-detail"
+          onDragOver={e => { if (selected && !selected.deletedAt && selected.mediaType !== 'image') e.preventDefault() }}
+          onDrop={e => {
+            if (!selected || selected.deletedAt || selected.mediaType === 'image') return
+            const f = e.dataTransfer?.files?.[0]
+            if (f) {
+              e.preventDefault()
+              void handleDetailVideoSupplement(selected, f)
+            }
+          }}
+        >
           {selected && <>
             <div className="dialog-head">
               <Dialog.Title>{selected.title || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
               <Dialog.Description>
                 {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : '参考视频库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
+                {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
               </Dialog.Description>
             </div>
             <Dialog.Close className="icon-button dialog-close" aria-label="关闭选题详情"><X size={18}/></Dialog.Close>
@@ -1535,10 +1501,39 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <OriginalTopicLink className="topic-detail-source" item={selected}>
                 <Link2 size={15}/><span>{(selected.url || '无外链原创选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={15}/>}
               </OriginalTopicLink>
-              {isPlayableTopicMedia(selected) && (
+              {(isPlayableTopicMedia(selected) || selected.mediaStatus === 'ready' || Boolean(selected.mediaKey)) && (
                 <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; setSelectedId(null); setPlayingId(id) }}>
                   <Play size={13}/>播放视频
                 </Button>
+              )}
+              {!selected.deletedAt && selected.mediaType !== 'image' && (
+                <>
+                  <input
+                    ref={detailVideoInputRef}
+                    type="file"
+                    accept="video/*,.mp4,.mov,.m4v,.webm"
+                    className="sr-only"
+                    tabIndex={-1}
+                    onChange={e => {
+                      const f = e.target.files?.[0]
+                      e.target.value = ''
+                      if (f) void handleDetailVideoSupplement(selected, f)
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={supplementBusyId === selected.id}
+                    title="遇到需登录态无法自动抓取的原帖，可直接拖入或选择本地视频补档"
+                    onClick={() => detailVideoInputRef.current?.click()}
+                  >
+                    <Upload size={13}/>
+                    {supplementBusyId === selected.id
+                      ? `补档中 ${supplementPct}%`
+                      : (selected.mediaStatus === 'ready' ? '替换补档视频' : '本地视频补档')}
+                  </Button>
+                </>
               )}
               {!selected.deletedAt && (
                 <Button type="button" size="sm" variant="outline" onClick={() => { setEditError(''); setEditItem(topicEditDraft(selected, user)) }}>
@@ -1546,6 +1541,17 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 </Button>
               )}
             </div>
+            {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}
+
+            {isWeeklyHotTopic(selected) && (
+              <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                <span className="topic-weekly-hot-chip"><Flame size={11}/>每周高赞</span>
+                {topicWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
+                {(selected.likesLabel || formatLikes(selected.likes)) && <span className="topic-stat-chip is-hot-likes"><Heart size={12}/>{selected.likesLabel || formatLikes(selected.likes)}</span>}
+                {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
+                {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
+              </div>
+            )}
 
             {isWeeklyHotTopic(selected) && (
               <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
@@ -1704,38 +1710,20 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       </Dialog.Portal>
     </Dialog.Root>
 
-    {/* D6：定题立项弹窗（支持一条选题关联/新建多个项目、补齐月份与分发平台、负责人未选即为待分配） */}
+    {/* 定题立项弹窗（直接新建立项进入排期，不在选题库内混挂关联已有项目） */}
     <Dialog.Root open={Boolean(promoteDraft)} onOpenChange={open => { if (!open && !busy) setPromoteDraft(null) }}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay"/>
         <Dialog.Content className="dialog-content">
-          {promoteDraft && (() => {
-            const topicObj = allItems.find(i => i.id === promoteDraft.topicId)
-            const alreadyLinked = linkedPromotedProjects(topicObj, projects)
-            const linkableProjects = projects.filter(p => !alreadyLinked.some(al => al.id === p.id))
-            return <form className="edit-form" onSubmit={submitPromote}>
+          {promoteDraft && (
+            <form className="edit-form" onSubmit={submitPromote}>
               <div className="dialog-head">
-                <Dialog.Title>{alreadyLinked.length > 0 ? '新增关联立项项目' : '选题会定题立项'}</Dialog.Title>
+                <Dialog.Title>选题会定题立项</Dialog.Title>
                 <Dialog.Description>
-                  支持一条选题拆成多期项目或关联多个已有项目；单次重复点击不会误建重复项目。
+                  将该条选题新建为排期项目并自动带入选题描述。
                 </Dialog.Description>
               </div>
               <Dialog.Close className="icon-button dialog-close" aria-label="关闭"><X size={18}/></Dialog.Close>
-
-              {alreadyLinked.length > 0 && (
-                <div className="span-2 topic-already-promoted-note">
-                  <span>已关联 {alreadyLinked.length} 个项目：</span>
-                  {alreadyLinked.map(p => <strong key={p.id}>{p.name}（{p.month}）</strong>)}
-                </div>
-              )}
-
-              <label className="span-2">立项方式
-                <select value={promoteDraft.existingProjectId}
-                  onChange={e => setPromoteDraft(cur => ({ ...cur, existingProjectId: e.target.value }))}>
-                  <option value="">＋ 新建立项并生成排期阶段</option>
-                  {linkableProjects.map(p => <option key={p.id} value={p.id}>关联已有项目：{p.name}（{p.month}）</option>)}
-                </select>
-              </label>
 
               {!promoteDraft.existingProjectId && <>
                 <label className="span-2">项目名称
@@ -1817,7 +1805,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 <Button disabled={busy}>{busy ? '处理中…' : '确认定题立项'}</Button>
               </div>
             </form>
-          })()}
+          )}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

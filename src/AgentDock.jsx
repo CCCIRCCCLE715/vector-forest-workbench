@@ -1,18 +1,22 @@
 import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
-import { Bot, Check, Cloud, KeyRound, Plug, Plus, RefreshCw, Send, Settings2, Sparkles, Trash2, Wrench, X } from 'lucide-react'
+import { Bot, CalendarClock, Check, Cloud, KeyRound, Plug, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles, Square, Trash2, Wrench, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { callNativeCli, hasNativeCliBridge, setPreferredLocalCli } from './local-cli-bridge.js'
 import AgentReply from './AgentReply.jsx'
 import { isTopicSearch, searchTopics, topicIndex, topicPrompt, topicReply } from './agent-topics.js'
+import { stageEnd, stageStart } from './model.js'
 import './agent.css'
 
 const providerMeta = {
-  'codex-cli': { label: '本机 Codex CLI（ChatGPT 会员）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机 Codex 会员登录，无需 API Key', localCli: true },
-  'antigravity-cli': { label: '本机 Antigravity CLI（反重力）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机反重力账号登录，无需 API Key', localCli: true },
-  gemini: { label: 'Gemini 云端 API', defaultModel: 'gemini-3.6-flash', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: '填写 Google AI Studio / Gemini API Key' },
-  openai: { label: 'OpenAI / Codex 兼容 API', defaultModel: 'gpt-6.2-sol', defaultUrl: 'https://api.openai.com/v1', keyHint: '填写 OpenAI 或兼容接口 API Key' },
-  'cloud-agent': { label: '云端 Agent / 云端电脑', defaultModel: '', defaultUrl: 'https://your-cloud-agent.example.com/run', keyHint: '可选：Bearer 鉴权 Token' },
+  'codex-cli': { label: '本机 Codex CLI（ChatGPT 会员）', presetName: 'Codex CLI（ChatGPT 会员）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机 Codex 会员登录，无需 API Key', localCli: true },
+  'antigravity-cli': { label: '本机 Antigravity CLI（反重力）', presetName: 'Antigravity CLI（反重力）', defaultModel: 'default', defaultUrl: '', keyHint: '自动复用本机反重力账号登录，无需 API Key', localCli: true },
+  gemini: { label: 'Gemini 云端 API', presetName: 'Gemini 云端助手', defaultModel: 'gemini-3.6-flash', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: '填写 Google AI Studio / Gemini API Key' },
+  openai: { label: 'OpenAI / Codex 兼容 API', presetName: 'Codex / OpenAI 云端助手', defaultModel: 'gpt-6.2-sol', defaultUrl: 'https://api.openai.com/v1', keyHint: '填写 OpenAI 或兼容接口 API Key' },
+  'cloud-agent': { label: '云端 Agent / 云端电脑', presetName: '我的云端电脑助手', defaultModel: '', defaultUrl: 'https://your-cloud-agent.example.com/run', keyHint: '可选：Bearer 鉴权 Token' },
 }
+
+const presetNames = new Set(Object.values(providerMeta).map(item => item.presetName))
+const scopeOf = provider => providerMeta[provider]?.localCli ? 'local' : 'cloud'
 
 const agyModelPresets = [
   'default',
@@ -27,13 +31,15 @@ const agyModelPresets = [
 
 const emptyForm = (provider = 'antigravity-cli') => ({
   id: '',
-  name: provider === 'codex-cli' ? 'Codex CLI（ChatGPT 会员）' : provider === 'antigravity-cli' ? 'Antigravity CLI（反重力）' : provider === 'gemini' ? 'Gemini 云端助手' : provider === 'openai' ? 'Codex / OpenAI' : '我的云端电脑 Agent',
+  name: providerMeta[provider].presetName,
   provider,
   model: providerMeta[provider].defaultModel,
   baseUrl: providerMeta[provider].defaultUrl,
   apiKey: '',
+  clearKey: false,
   systemPrompt: '',
-  setDefault: true,
+  setDefault: false,
+  nameCustomized: false,
 })
 
 const isPlainEnter = event =>
@@ -47,26 +53,39 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
   const [outbox, setOutbox] = useState([])
   const nextId = useRef(0)
   const active = outbox[0]
+  const activeControllerRef = useRef(null)
   const [problem, setProblem] = useState('')
   const [editing, setEditing] = useState(null)
   const [saving, setSaving] = useState(false)
   const [testingId, setTestingId] = useState('')
   const [testNotice, setTestNotice] = useState('')
+  const [nativeCliChecks, setNativeCliChecks] = useState({})
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmDeleteId, setConfirmDeleteId] = useState('')
+  const [decidingActionId, setDecidingActionId] = useState('')
   const [resizing, setResizing] = useState(false)
   const listRef = useRef(null)
   const inputRef = useRef(null)
   const dragOrigin = useRef(null)
-  const index = useMemo(() => topicPanel && topicIndex(topicPanel.items, state?.runs), [topicPanel, state?.runs])
+
+  const agents = state?.agents || []
+  const currentAgent = agents.find(item => item.id === selectedId) || agents[0]
+  const currentScope = currentAgent ? scopeOf(currentAgent.provider) : 'local'
+  const allRuns = state?.runs || []
+  // 本机与云端聊天历史分开展示与携带
+  const runs = useMemo(() => allRuns.filter(r => (r.scope || scopeOf(r.provider)) === currentScope), [allRuns, currentScope])
+  const index = useMemo(() => topicPanel && topicIndex(topicPanel.items, runs), [topicPanel, runs])
 
   function showTopics(items, prompt, related = false) {
-    topicPanel.show({ ids: items.map(item => item.id), prompt, related })
-    if (window.matchMedia('(max-width: 1100px)').matches) onClose()
+    topicPanel.show({ ids: items.map(item => item.id), partition: topicPanel.partition, prompt, related })
+    if (window.matchMedia('(max-width: 1279px)').matches) onClose()
   }
 
-  // 只有这个页面发起的新回复才自动联动。打开旧对话时由用户选择定位。
+  // 只有这个页面和当前分库发起的新回复才自动联动，切库后不把旧库结果混入当前分库。
   const showAnswer = useEffectEvent((run, turn) => {
-    if (!index || turn.context?.page !== 'topics' || turn.context.projectId !== context.projectId) return
-    const {items} = topicReply(run.reply, index)
+    if (!index || turn.context?.page !== 'topics') return
+    if (turn.context?.topicPartition && topicPanel?.partition && turn.context.topicPartition !== topicPanel.partition) return
+    const { items } = topicReply(run.reply, index)
     if (items.length) showTopics(items, turn.message)
     else if (isTopicSearch(turn.message)) {
       const related = /没有找到|没找到|未找到|没有匹配|未收录/.test(run.reply)
@@ -79,7 +98,7 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
     try {
       const response = await fetch('/api/workbench?agents=1', { signal })
       const result = await response.json()
-      if (!response.ok) throw new Error(result.error || '无法读取外接 Agent 配置')
+      if (!response.ok) throw new Error(result.error || '无法读取 AI 助手配置')
       setState(result)
       const defaultAgent = (result.agents || []).find(item => item.id === result.defaultId) || result.agents?.[0]
       if (defaultAgent) setPreferredLocalCli(defaultAgent)
@@ -89,6 +108,18 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
       if (!signal.aborted) setProblem(error.message)
     }
   }
+
+  // Mac 桌面端真实探测本机 CLI 是否已安装登录，避免未安装也假显示绿灯
+  useEffect(() => {
+    if (!open || !hasNativeCliBridge() || !currentAgent || !providerMeta[currentAgent.provider]?.localCli) return
+    const provider = currentAgent.provider
+    if (nativeCliChecks[provider] !== undefined) return
+    let cancelled = false
+    callNativeCli({ op: 'check', provider }, 12000)
+      .then(() => { if (!cancelled) setNativeCliChecks(prev => ({ ...prev, [provider]: true })) })
+      .catch(() => { if (!cancelled) setNativeCliChecks(prev => ({ ...prev, [provider]: false })) })
+    return () => { cancelled = true }
+  }, [open, currentAgent?.provider])
 
   // 收起侧栏时保持队列运行，重新打开时避免旧记录覆盖刚收到的回复。
   useEffect(() => {
@@ -107,34 +138,47 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
   useEffect(() => {
     if (!active || active.error) return
     const controller = new AbortController()
+    activeControllerRef.current = controller
     const { signal } = controller
-    runTurn(active, state.runs, signal).then(run => {
-      if (signal.aborted) return
-      setState(prev => ({ ...prev, runs: [...prev.runs, run] }))
+    const turnScope = scopeOf(active.agent.provider)
+    const scopedHistory = (state?.runs || []).filter(r => (r.scope || scopeOf(r.provider)) === turnScope)
+    runTurn(active, scopedHistory, signal).then(run => {
+      if (signal.aborted || !run) return
+      setState(prev => ({ ...prev, runs: [...(prev?.runs || []), { ...run, scope: turnScope }] }))
       setOutbox(queue => queue.slice(1))
       showAnswer(run, active)
       if (run.dataChanged) onDataChanged?.()
     }, error => {
       if (!signal.aborted) setOutbox(queue => [{ ...active, error: error.message || '发送失败' }, ...queue.slice(1)])
+    }).finally(() => {
+      if (activeControllerRef.current === controller) activeControllerRef.current = null
     })
     return () => controller.abort()
   }, [active])
+
   useEffect(() => {
     if (open && tab === 'chat' && window.innerWidth > 860) {
       requestAnimationFrame(() => inputRef.current?.focus())
     }
   }, [open, tab])
+
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight
-  }, [open, tab, state?.runs?.length, outbox])
+  }, [open, tab, runs.length, outbox])
+
+  useEffect(() => {
+    setConfirmClear(false)
+  }, [currentScope, selectedId])
 
   if (!open) return null
 
-  const agents = state?.agents || []
-  const currentAgent = agents.find(item => item.id === selectedId) || agents[0]
-  const runs = state?.runs || []
   const tools = state?.tools || []
-  const isAgentCliReady = agent => hasNativeCliBridge() || Boolean(state?.serverCli?.[agent?.provider])
+  const isAgentCliReady = agent => {
+    if (!agent) return false
+    const checked = nativeCliChecks[agent.provider]
+    if (hasNativeCliBridge()) return checked !== false
+    return checked === true || (checked !== false && Boolean(state?.serverCli?.[agent.provider]))
+  }
   const isCurrentLocalCli = Boolean(currentAgent && providerMeta[currentAgent.provider]?.localCli)
   const ready = Boolean(currentAgent && (
     isCurrentLocalCli
@@ -143,6 +187,15 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
         ? Boolean(currentAgent.baseUrl)
         : (currentAgent.hasKey || currentAgent.hasEnvKey)
   ))
+
+  function stopCurrentTurn() {
+    activeControllerRef.current?.abort()
+    activeControllerRef.current = null
+    if (active) {
+      setInput(prev => prev || active.message)
+      setOutbox(queue => queue.slice(1))
+    }
+  }
 
   function send(presetText) {
     const message = (typeof presetText === 'string' ? presetText : input).trim()
@@ -154,18 +207,37 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
     inputRef.current?.focus()
   }
 
-  async function runTurn({ message, agent: currentAgent, context }, runs, signal) {
-    const isLocalCli = providerMeta[currentAgent.provider]?.localCli
+  async function runTurn({ message, agent: turnAgent, context: turnCtx }, scopedRuns, signal) {
+    const isLocalCli = providerMeta[turnAgent.provider]?.localCli
     if (isLocalCli && hasNativeCliBridge()) {
       const [wb, tp] = await Promise.all([
-        fetch('/api/workbench').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/workbench?topics=1').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/workbench', { signal }).then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/workbench?topics=1', { signal }).then(r => r.ok ? r.json() : null).catch(() => null),
       ])
-      if (signal.aborted) return
-      const projects = (wb?.projects || []).slice(0, 20).map(p => ({ name: p.name, month: p.month, status: p.status, category: p.category }))
-      const topics = context?.page === 'topics' && tp
-        ? topicPrompt(topicIndex(tp.items, runs), message)
-        : JSON.stringify((tp?.items || []).filter(t => !t.deletedAt).slice(0, 20).map(t => ({ title: t.title, kind: t.kind === 'topic' ? '选题' : '参考视频', platform: t.platform, author: t.author, likes: t.likes })))
+      if (signal.aborted) return null
+      const memberName = id => (wb?.members || []).find(m => m.id === id)?.name || '待分配'
+      const projects = (wb?.projects || []).slice(0, 60).map(p => ({
+        id: p.id,
+        name: p.name,
+        month: p.month,
+        status: p.status,
+        category: p.category,
+        owner: (Array.isArray(p.ownerIds) && p.ownerIds.length ? p.ownerIds : (p.ownerId ? [p.ownerId] : [])).map(memberName).join('、') || '待分配',
+        start: p.start || '',
+        end: p.end || '',
+        stages: (wb?.stages || []).filter(s => s.projectId === p.id).map(s => ({
+          id: s.id,
+          kind: s.kind,
+          status: s.status,
+          start: stageStart(s, p) || '',
+          end: stageEnd(s, p) || '',
+        })),
+      }))
+      const topicPartition = turnCtx?.page === 'topics' ? (turnCtx.topicPartition || topicPanel?.partition || '') : ''
+      const scopedTopicItems = (tp?.items || []).filter(t => !t.deletedAt && (!topicPartition || t.category === topicPartition))
+      const topics = turnCtx?.page === 'topics' && tp
+        ? topicPrompt(topicIndex(scopedTopicItems, scopedRuns), message, { partition: topicPartition })
+        : JSON.stringify(scopedTopicItems.slice(0, 20).map(t => ({ title: t.title, kind: t.category === '选题' ? '选题' : '参考视频', platform: t.platform, author: t.author, likes: t.likes })))
       const toolSpecs = state?.toolSpecs || []
       const toolGuide = toolSpecs.length
         ? [
@@ -174,20 +246,21 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
           ].join('\n')
         : ''
       const system = [
-        currentAgent.systemPrompt || '你是向量森林视频团队的 Personal Agent，回答简洁务实。',
-        context?.summary ? `当前页面上下文：${context.summary}` : '',
+        turnAgent.systemPrompt || '你是向量森林视频团队的 AI 助手，回答简洁务实。',
+        turnCtx?.summary ? `当前页面上下文：${turnCtx.summary}` : '',
         `当前工作台实时数据：项目(${projects.length})=${JSON.stringify(projects)}；选题中台=${topics}`,
         toolGuide,
       ].filter(Boolean).join('\n')
-      const recent = runs.slice(-6).flatMap(item => [`用户：${item.prompt}`, ...(item.reply ? [`助手：${item.reply}`] : [])])
+      const recent = scopedRuns.slice(-6).flatMap(item => [`用户：${item.prompt}`, ...(item.reply ? [`助手：${item.reply}`] : [])])
       let rollingPrompt = [...recent, `用户：${message}`].join('\n\n')
       const toolCalls = []
+      const pendingActions = []
       let dataChanged = false
       let finalReply = ''
 
       for (let step = 0; step < 3; step++) {
-        const res = await callNativeCli({ op: 'chat', provider: currentAgent.provider, system, prompt: rollingPrompt, model: currentAgent.model || 'default' })
-        if (signal.aborted) return
+        const res = await callNativeCli({ op: 'chat', provider: turnAgent.provider, system, prompt: rollingPrompt, model: turnAgent.model || 'default' })
+        if (signal.aborted) return null
         const rawReply = String(res.reply || '').trim()
         const matches = [...rawReply.matchAll(/<workbench_tool>\s*([\s\S]*?)\s*<\/workbench_tool>/g)]
         if (!matches.length) {
@@ -200,9 +273,11 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
           try { parsed = JSON.parse(match[1]) } catch {}
           if (!parsed?.name) continue
           try {
-            const exec = await request('agent.tool', { name: parsed.name, args: parsed.args || {} })
+            const needsConfirm = parsed.name === 'update_stage' || parsed.name === 'add_review_comment'
+            const exec = await request('agent.tool', { name: parsed.name, args: parsed.args || {}, proposeOnly: needsConfirm })
             if (exec.dataChanged) dataChanged = true
-            toolCalls.push({ name: parsed.name, ok: true })
+            if (exec.proposal) pendingActions.push(exec.proposal)
+            toolCalls.push({ name: parsed.name, ok: true, ...(exec.proposal ? { pending: true } : {}) })
             results.push({ tool: parsed.name, ok: true, result: exec.result })
           } catch (err) {
             toolCalls.push({ name: parsed.name, ok: false, error: err.message })
@@ -213,21 +288,49 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
           finalReply = rawReply.replace(/<workbench_tool>[\s\S]*?<\/workbench_tool>/g, '').trim() || rawReply
           break
         }
-        rollingPrompt += `\n\n助手工具调用：${matches.map(m => m[1]).join(' ; ')}\n中台工具执行结果：${JSON.stringify(results)}\n请基于以上真实执行结果，用简洁中文向用户汇报最终结果（不要再重复调用已成功的工具）。`
+        rollingPrompt += `\n\n助手工具调用：${matches.map(m => m[1]).join(' ; ')}\n中台工具执行结果：${JSON.stringify(results)}\n请基于以上真实执行结果，用简洁中文向用户汇报最终结果（不要再重复调用已成功或已生成待确认卡片的工具）。`
       }
-      if (!finalReply) finalReply = '已完成中台工具调用。'
+      if (!finalReply) finalReply = pendingActions.length ? '已生成排期修改待确认卡片，请点击下方确认后生效。' : '已完成中台工具调用。'
       return request('agent.recordRun', {
-        agentId: currentAgent.id,
-        agentName: currentAgent.name,
-        provider: currentAgent.provider,
+        agentId: turnAgent.id,
+        agentName: turnAgent.name,
+        provider: turnAgent.provider,
         prompt: message,
         reply: finalReply,
         toolCalls,
+        pendingActions,
         dataChanged,
-        contextSummary: context?.summary || '',
+        contextSummary: turnCtx?.summary || '',
       })
     }
-    return request('agent.chat', { agentId: currentAgent.id, message, context })
+    const response = await fetch('/api/workbench', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({ action: 'agent.chat', input: { agentId: turnAgent.id, message, context: turnCtx } }),
+    })
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.error || '发送失败，请稍后重试')
+    return result
+  }
+
+  async function decidePendingAction(runId, actionId, decision) {
+    setDecidingActionId(actionId)
+    setProblem('')
+    try {
+      const res = await request('agent.decideAction', { runId, actionId, decision })
+      if (res?.run) {
+        setState(prev => ({
+          ...prev,
+          runs: (prev?.runs || []).map(item => item.id === runId ? res.run : item),
+        }))
+      }
+      if (res?.dataChanged) onDataChanged?.()
+    } catch (error) {
+      setProblem(error.message)
+    } finally {
+      setDecidingActionId('')
+    }
   }
 
   async function saveAgent(event) {
@@ -241,7 +344,7 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
       setState(prev => ({ ...(prev || { runs: [], tools: [] }), ...updated }))
       const nextDefault = (updated.agents || []).find(item => item.id === updated.defaultId)
       if (nextDefault) setPreferredLocalCli(nextDefault)
-      setSelectedId(updated.defaultId)
+      if (editing.setDefault || !selectedId) setSelectedId(updated.defaultId)
       setEditing(null)
     } catch (error) {
       setProblem(error.message)
@@ -251,11 +354,11 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
   }
 
   async function removeAgent(id) {
-    if (!confirm('移除这个外接 Agent 配置？')) return
     setProblem('')
     try {
       const updated = await request('agent.delete', { id })
       setState(prev => ({ ...prev, ...updated }))
+      setConfirmDeleteId('')
       if (selectedId === id) setSelectedId(updated.defaultId)
     } catch (error) {
       setProblem(error.message)
@@ -266,16 +369,23 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
     setTestingId(id)
     setProblem('')
     setTestNotice('')
+    const target = agents.find(item => item.id === id)
     try {
-      const target = agents.find(item => item.id === id)
       if (target && providerMeta[target.provider]?.localCli && hasNativeCliBridge()) {
         const res = await callNativeCli({ op: 'check', provider: target.provider })
+        setNativeCliChecks(prev => ({ ...prev, [target.provider]: true }))
         setTestNotice(res.detail || '本机 CLI 已就绪')
       } else {
         const result = await request('agent.test', { id })
+        if (target && providerMeta[target.provider]?.localCli) {
+          setNativeCliChecks(prev => ({ ...prev, [target.provider]: true }))
+        }
         setTestNotice(result.detail || '连接正常')
       }
     } catch (error) {
+      if (target && providerMeta[target.provider]?.localCli) {
+        setNativeCliChecks(prev => ({ ...prev, [target.provider]: false }))
+      }
       setProblem(error.message)
     } finally {
       setTestingId('')
@@ -296,12 +406,12 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
   }
 
   async function clearHistory() {
-    if (!runs.length || !confirm('清空当前成员的 Agent 对话记录？')) return
-    const updated = await request('agent.clear', {})
+    if (!runs.length) return
+    const updated = await request('agent.clear', { scope: currentScope })
     setState(prev => ({ ...prev, runs: updated.runs }))
+    setConfirmClear(false)
   }
 
-  // The grid may have reduced a saved width after the window was resized.
   function visibleWidth(event) {
     return event.currentTarget.parentElement?.getBoundingClientRect().width || width
   }
@@ -331,193 +441,263 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
 
   return <>
     <div className="agent-backdrop" aria-hidden="true" onClick={onClose}/>
-    <aside className={'agent-dock' + (resizing ? ' is-resizing' : '')} aria-label="外接 Agent 助手">
-    <div className="agent-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整 Agent 聊天框宽度"
-      tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
-      onKeyDown={event => {
-        if (!onResize) return
-        if (event.key === 'ArrowLeft') { event.preventDefault(); onResize(visibleWidth(event) + 24) }
-        else if (event.key === 'ArrowRight') { event.preventDefault(); onResize(visibleWidth(event) - 24) }
-        else if (event.key === 'Escape' && dragOrigin.current) {
-          onResize(dragOrigin.current.startWidth)
-          dragOrigin.current = null
-          setResizing(false)
-        }
-      }}/>
-    <header className="agent-dock-head">
-      <div className="agent-dock-title">
-        <span className="agent-badge-icon"><Bot size={16}/></span>
-        <div>
-          <strong>本地 Agent</strong>
-          <small>{!state ? '读取中…' : currentAgent ? currentAgent.name : '未配置'}</small>
-        </div>
-      </div>
-      <div className="agent-dock-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'chat'} onClick={() => { setTab('chat'); setEditing(null) }}>对话</button>
-        <button type="button" role="tab" aria-selected={tab === 'config'} onClick={() => setTab('config')}>外接管理</button>
-      </div>
-      <button type="button" className="icon-button" aria-label="关闭 Agent 侧栏" onClick={onClose}><X size={16}/></button>
-    </header>
-
-    {tab === 'chat' ? <>
-      <div className="agent-bar">
-        <select aria-label="选择外接 Agent" value={currentAgent?.id || ''} onChange={event => {
-          const id = event.target.value
-          setSelectedId(id)
-          const picked = agents.find(item => item.id === id)
-          if (picked) setPreferredLocalCli(picked)
-        }}>
-          {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select>
-        <span className={'agent-status ' + (ready ? 'is-ready' : 'is-pending')}>
-          <i/>{ready ? (isCurrentLocalCli ? 'CLI 就绪' : '云端就绪') : (isCurrentLocalCli ? '仅桌面端' : '待填 Key')}
-        </span>
-        {!ready && <Button size="xs" variant="outline" onClick={() => { setTab('config'); if (currentAgent && !isCurrentLocalCli) setEditing({ ...currentAgent, apiKey: '' }) }}><KeyRound size={12}/>{isCurrentLocalCli ? '切换' : '去配置'}</Button>}
-        {runs.length > 0 && <button type="button" className="agent-link-btn" disabled={Boolean(active)} onClick={clearHistory}>清空</button>}
-      </div>
-
-      {context?.summary && <div className="agent-context"><Sparkles size={13}/><span>上下文：{context.summary}</span></div>}
-      {isCurrentLocalCli && !ready && <div className="agent-cli-hint">本机 CLI 复用 Mac 客户端上的会员登录；在手机或网页端可点击「外接管理 → 新增」配置云端 API Agent，或在 Mac 客户端中使用。</div>}
-
-      <div className="agent-messages" ref={listRef}>
-        {!state ? <div className="agent-empty">
-          <RefreshCw size={22} className="spin"/>
-          <strong>正在读取 Agent 配置…</strong>
-        </div> : runs.length === 0 && !active ? <div className="agent-empty">
-          <Bot size={26} strokeWidth={1.4}/>
-          <strong>{ready ? '外接 Agent 已就位' : isCurrentLocalCli ? '当前为桌面端本机 CLI 模式' : '外接云端 Agent 待配置'}</strong>
-          <p>{ready ? '直接下达任务，Agent 会调用中台工具读写项目、排期、审片意见或选题。' : isCurrentLocalCli ? '手机与网页浏览器无法直接调用你 Mac 电脑上的本地会员 CLI；在 Mac 桌面客户端打开即可零费用对话，也可在「外接管理」新增云端接口。' : '请先在「外接管理」填入 API Key（或接入云端电脑 Agent），即可直接操作中台。'}</p>
-          <div className="agent-quick-list">
-            {['帮我汇总当前所有项目的进度和排期', '新建一个本月的 AIGC 视频项目', '查看选题中台最近收集了哪些参考'].map(prompt => (
-              <button key={prompt} type="button" disabled={!ready} onClick={() => send(prompt)}>{prompt}</button>
-            ))}
+    <aside className={'agent-dock' + (resizing ? ' is-resizing' : '')} aria-label="AI 助手">
+      <div className="agent-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整 AI 助手侧栏宽度"
+        tabIndex={0} onPointerDown={startResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
+        onKeyDown={event => {
+          if (!onResize) return
+          if (event.key === 'ArrowLeft') { event.preventDefault(); onResize(visibleWidth(event) + 24) }
+          else if (event.key === 'ArrowRight') { event.preventDefault(); onResize(visibleWidth(event) - 24) }
+          else if (event.key === 'Escape' && dragOrigin.current) {
+            onResize(dragOrigin.current.startWidth)
+            dragOrigin.current = null
+            setResizing(false)
+          }
+        }}/>
+      <header className="agent-dock-head">
+        <div className="agent-dock-title">
+          <span className="agent-badge-icon"><Bot size={16}/></span>
+          <div>
+            <strong>AI 助手</strong>
+            <small>{!state ? '读取中…' : currentAgent ? currentAgent.name : '未配置'}</small>
           </div>
-        </div> : runs.map(run => <div className="agent-turn" key={run.id}>
-          <div className="agent-bubble is-user">{run.prompt}</div>
-          <div className="agent-bubble is-model">
-            <div className="agent-bubble-meta"><span>{run.agentName}</span></div>
-            {run.toolCalls?.length > 0 && <div className="agent-tool-chips">
-              {run.toolCalls.map((call, idx) => <span key={idx} className={call.ok ? 'ok' : 'err'}><Wrench size={11}/>{call.name}{call.ok ? '' : '（失败）'}</span>)}
-            </div>}
-            <AgentReply run={run} index={index} onShow={showTopics}/>
-          </div>
-        </div>)}
-        {outbox.map((turn, index) => <div className="agent-turn" key={turn.id}>
-          <div className="agent-bubble is-user">{turn.message}</div>
-          {index > 0
-            ? <div className="agent-queued">
-              <span>排队中 · 第 {index} 条</span>
-              <button type="button" className="agent-link-btn" onClick={() => setOutbox(queue => queue.filter(item => item !== turn))}>取消</button>
-            </div>
-            : turn.error
-              ? <div className="agent-error" role="alert">{turn.error}
-                <div className="agent-queue-actions">
-                  <Button type="button" size="xs" variant="outline" onClick={() => setOutbox(queue => [{ ...turn, error: '' }, ...queue.slice(1)])}>重试</Button>
-                  <Button type="button" size="xs" variant="ghost" onClick={() => setOutbox(queue => queue.slice(1))}>{outbox.length > 1 ? '跳过并继续' : '移除'}</Button>
-                </div>
-              </div>
-              : <div className="agent-bubble is-model is-loading" role="status"><RefreshCw size={13} className="spin"/>{turn.agent.name} 正在回复…</div>}
-        </div>)}
-      </div>
-
-      {problem && <p className="agent-error" role="alert">{problem}</p>}
-
-      <form className="agent-composer" onSubmit={event => { event.preventDefault(); send() }}>
-        <textarea ref={inputRef} value={input} rows={3} maxLength={4000}
-          disabled={!ready}
-          onChange={event => setInput(event.target.value)}
-          onKeyDown={event => { if (isPlainEnter(event)) { event.preventDefault(); send() } }}
-          placeholder={ready ? (active ? '继续补充… 回车发送，Shift + 回车换行' : '交代任务… 回车发送，Shift + 回车换行') : isCurrentLocalCli ? '请在 Mac 桌面客户端使用本机 CLI，或在「外接管理」切换云端 Agent' : '请先在「外接管理」中填入 API Key'}/>
-        <div className="agent-composer-foot">
-          <span aria-live="polite">{active?.error ? '发送失败，队列已暂停' : active
-            ? (outbox.length > 1 ? `还有 ${outbox.length - 1} 条待发送` : '可继续追加，将按顺序发送')
-            : '支持直接读写项目、排期、审片意见与选题'}</span>
-          <Button size="sm" disabled={!ready || !input.trim()}><Send size={13}/>{active ? '追加' : '发送'}</Button>
         </div>
-      </form>
-    </> : <div className="agent-config-body">
-      <div className="agent-config-head">
-        <div>
-          <h3>已接入的 Agent</h3>
-          <p>支持本机 Antigravity（反重力）/ Codex 会员 CLI，或接入 Gemini、OpenAI 云端 Agent。</p>
+        <div className="agent-dock-tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={tab === 'chat'} onClick={() => { setTab('chat'); setEditing(null) }}>对话</button>
+          <button type="button" role="tab" aria-selected={tab === 'config'} onClick={() => setTab('config')}>配置</button>
         </div>
-        {!editing && <Button size="sm" onClick={() => { setEditing(emptyForm('antigravity-cli')); setTestNotice('') }}><Plus size={14}/>新增</Button>}
-      </div>
+        <button type="button" className="icon-button" aria-label="关闭 AI 助手侧栏" onClick={onClose}><X size={16}/></button>
+      </header>
 
-      {problem && <p className="agent-error" role="alert">{problem}</p>}
-      {testNotice && <p className="agent-notice" role="status"><Check size={13}/>{testNotice}</p>}
-
-      {editing ? <form className="agent-form" onSubmit={saveAgent}>
-        <label>接入方式
-          <select value={editing.provider} onChange={event => {
-            const nextProvider = event.target.value
-            setEditing(prev => ({
-              ...prev,
-              provider: nextProvider,
-              model: providerMeta[nextProvider].defaultModel,
-              baseUrl: providerMeta[nextProvider].defaultUrl,
-            }))
+      {tab === 'chat' ? <>
+        <div className="agent-bar">
+          <select aria-label="选择 AI 助手" value={currentAgent?.id || ''} onChange={event => {
+            const id = event.target.value
+            setSelectedId(id)
+            const picked = agents.find(item => item.id === id)
+            if (picked) setPreferredLocalCli(picked)
           }}>
-            {Object.entries(providerMeta).map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
+            {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
           </select>
-        </label>
-        <label>显示名称
-          <input value={editing.name} onChange={event => setEditing(prev => ({ ...prev, name: event.target.value }))} placeholder="例如：Gemini 2.5 Pro / 云端 Codex" required/>
-        </label>
-        {editing.provider !== 'cloud-agent' && <label>{providerMeta[editing.provider]?.localCli ? '指定模型（填 default 自动用本机默认）' : '模型名称'}
-          <input list={editing.provider === 'antigravity-cli' ? 'agy-cli-models' : undefined} value={editing.model} onChange={event => setEditing(prev => ({ ...prev, model: event.target.value }))} placeholder={providerMeta[editing.provider].defaultModel} required/>
-          {editing.provider === 'antigravity-cli' && <datalist id="agy-cli-models">{agyModelPresets.map(m => <option key={m} value={m}/>)}</datalist>}
-        </label>}
-        {!providerMeta[editing.provider]?.localCli && <label>{editing.provider === 'cloud-agent' ? '云端 Agent 端点 URL' : 'API 接口地址'}
-          <input value={editing.baseUrl} onChange={event => setEditing(prev => ({ ...prev, baseUrl: event.target.value }))} placeholder={providerMeta[editing.provider].defaultUrl}/>
-        </label>}
-        {!providerMeta[editing.provider]?.localCli && <label>{editing.provider === 'cloud-agent' ? '访问 Token（可选）' : 'API Key'}
-          <input type="password" value={editing.apiKey} onChange={event => setEditing(prev => ({ ...prev, apiKey: event.target.value }))}
-            placeholder={editing.hasKey ? `已保存（${editing.maskedKey}），留空则保持不变` : providerMeta[editing.provider].keyHint}/>
-        </label>}
-        <label>个人偏好 / 系统指令（可选）
-          <textarea rows={3} value={editing.systemPrompt} onChange={event => setEditing(prev => ({ ...prev, systemPrompt: event.target.value }))} placeholder="例如：回复尽量精炼，排期按工作日安排"/>
-        </label>
-        <div className="agent-form-actions">
-          <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(null)}>取消</Button>
-          <Button type="submit" size="sm" disabled={saving}><Check size={14}/>{saving ? '保存中…' : '保存配置'}</Button>
-        </div>
-      </form> : <>
-        <div className="agent-cards">
-          {agents.map(agent => {
-            const isDefault = agent.id === state?.defaultId
-            const isLocal = Boolean(providerMeta[agent.provider]?.localCli)
-            const hasCred = isLocal ? isAgentCliReady(agent) : agent.provider === 'cloud-agent' ? Boolean(agent.baseUrl) : (agent.hasKey || agent.hasEnvKey)
-            return <div className={'agent-card' + (isDefault ? ' is-default' : '')} key={agent.id}>
-              <div className="agent-card-top">
-                <span className="agent-card-icon">{agent.provider === 'cloud-agent' ? <Cloud size={15}/> : <Plug size={15}/>}</span>
-                <div className="agent-card-info">
-                  <strong>{agent.name} {isDefault && <em>默认</em>}</strong>
-                  <small>{providerMeta[agent.provider]?.label}{agent.model ? ' · ' + agent.model : ''}</small>
-                </div>
-                <span className={'agent-dot ' + (hasCred ? 'ok' : 'warn')} title={hasCred ? '已就绪' : isLocal ? '仅在 Mac 桌面客户端可用' : '待配置凭据'}/>
-              </div>
-              <div className="agent-card-meta">
-                <span>{isLocal ? (hasCred ? '已连接本机会员 CLI（0 API 费用）' : '需在 Mac 桌面客户端运行本机 CLI') : agent.hasKey ? `Key: ${agent.maskedKey}` : agent.hasEnvKey ? '使用服务端环境变量 Key' : '尚未填写 API Key'}</span>
-              </div>
-              <div className="agent-card-actions">
-                {!isDefault && <button type="button" onClick={() => setDefault(agent.id)}>设为默认</button>}
-                <button type="button" disabled={testingId === agent.id} onClick={() => testAgent(agent.id)}>{testingId === agent.id ? '测试中…' : '测试连接'}</button>
-                <button type="button" disabled={outbox.some(turn => turn.agent.id === agent.id)} onClick={() => { setEditing({ ...agent, apiKey: '' }); setTestNotice('') }}><Settings2 size={12}/>编辑</button>
-                {agents.length > 1 && <button type="button" className="danger" disabled={outbox.some(turn => turn.agent.id === agent.id)} onClick={() => removeAgent(agent.id)}><Trash2 size={12}/></button>}
-              </div>
-            </div>
-          })}
+          <span className={'agent-status ' + (!state ? '' : ready ? 'is-ready' : 'is-pending')}>
+            <i/>{!state ? '读取中…' : ready ? (isCurrentLocalCli ? '本机就绪' : '接口就绪') : (isCurrentLocalCli ? 'CLI 未连接' : '待配置')}
+          </span>
+          {Boolean(state) && !ready && <Button size="xs" variant="outline" onClick={() => { setTab('config'); if (currentAgent && !isCurrentLocalCli) setEditing({ ...currentAgent, apiKey: '', clearKey: false, setDefault: currentAgent.id === state?.defaultId, nameCustomized: true }) }}><KeyRound size={12}/>{isCurrentLocalCli ? '查看配置' : '去配置'}</Button>}
+          {runs.length > 0 && (
+            confirmClear ? <span className="agent-inline-confirm">
+              <button type="button" className="agent-link-btn is-danger" disabled={Boolean(active)} onClick={clearHistory}>确认清空</button>
+              <button type="button" className="agent-link-btn" onClick={() => setConfirmClear(false)}>取消</button>
+            </span> : <button type="button" className="agent-link-btn" disabled={Boolean(active)} onClick={() => setConfirmClear(true)}>清空</button>
+          )}
         </div>
 
-        <details className="agent-tools-box">
-          <summary><Wrench size={13}/>中台已开放的 Agent 工具（{tools.length}）</summary>
-          <ul>
-            {tools.map(tool => <li key={tool.name}><code>{tool.name}</code><span>{tool.description}</span></li>)}
-          </ul>
-        </details>
-      </>}
-    </div>}
-  </aside>
+        <div className="agent-privacy-strip">
+          <ShieldCheck size={13}/>
+          <span>{currentScope === 'local' ? '本机 CLI 模式（零接口费用，直接使用本机登录）' : '外部接口对话历史（已与本机对话隔离）'}</span>
+        </div>
+
+        {context?.summary && <div className="agent-context"><Sparkles size={13}/><span>上下文：{context.summary}</span></div>}
+        {isCurrentLocalCli && !ready && <div className="agent-cli-hint">当前环境未检测到本机命令行通道；请在 Mac 桌面客户端或本机启动的网页中调用本机 Codex / 反重力 CLI。</div>}
+
+        <div className="agent-messages" ref={listRef}>
+          {!state ? <div className="agent-empty">
+            <RefreshCw size={22} className="spin"/>
+            <strong>正在读取助手配置…</strong>
+          </div> : runs.length === 0 && !active ? <div className="agent-empty">
+            <Bot size={26}/>
+            <strong>{ready ? 'AI 助手已就位' : isCurrentLocalCli ? '等待连接本机 CLI' : '接口待配置'}</strong>
+            <p>{ready ? '直接交代任务，助手可查询项目与选题、新建草稿；写审片批注和修改已有排期会先生成预览卡片，人工确认后再写入。' : isCurrentLocalCli ? '团队默认在各自电脑本机调用 Codex / 反重力 CLI；请在 Mac 桌面客户端打开工作台即可直接对话。' : '请先在「配置」填写你本人的接口凭据。'}</p>
+            <div className="agent-quick-list">
+              {['帮我汇总当前所有项目的进度和排期', '新建一个本月的 AIGC 视频项目', '查看选题中台最近收集了哪些参考'].map(prompt => (
+                <button key={prompt} type="button" disabled={!ready} onClick={() => send(prompt)}>{prompt}</button>
+              ))}
+            </div>
+          </div> : runs.map(run => <div className="agent-turn" key={run.id}>
+            <div className="agent-bubble is-user">{run.prompt}</div>
+            <div className="agent-bubble is-model">
+              <div className="agent-bubble-meta"><span>{run.agentName}</span></div>
+              {run.toolCalls?.length > 0 && <div className="agent-tool-chips">
+                {run.toolCalls.map((call, idx) => <span key={idx} className={call.ok ? (call.pending ? 'pending' : 'ok') : 'err'}><Wrench size={11}/>{call.name}{call.ok ? (call.pending ? '（待确认）' : '') : '（失败）'}</span>)}
+              </div>}
+              <AgentReply run={run} index={index} onShow={showTopics}/>
+              {run.pendingActions?.length > 0 && <div className="agent-proposal-list">
+                {run.pendingActions.map(action => (
+                  <div key={action.id} className={'agent-proposal-card is-' + action.state}>
+                    <div className="agent-proposal-head">
+                      <CalendarClock size={14}/>
+                      <strong>{action.tool === 'add_review_comment' ? `审片批注确认 · ${action.projectName}（${action.stageKind}）` : `排期变更确认 · ${action.projectName}（${action.stageKind}）`}</strong>
+                    </div>
+                    {action.tool === 'add_review_comment' ? (
+                      <div className="agent-proposal-diff">
+                        <span>时间点：<b>{action.timeLabel}</b>{action.videoName ? ` · ${action.videoName}` : ''}</span>
+                        <span>批注内容：<b>{action.commentText}</b></span>
+                      </div>
+                    ) : (
+                      <div className="agent-proposal-diff">
+                        <span>原状态：{action.beforeLabel}</span>
+                        <span>改为：<b>{action.afterLabel}</b></span>
+                      </div>
+                    )}
+                    {action.state === 'pending' ? (
+                      <div className="agent-proposal-actions">
+                        <Button type="button" size="xs" variant="ghost" disabled={decidingActionId === action.id} onClick={() => decidePendingAction(run.id, action.id, 'cancel')}>取消</Button>
+                        <Button type="button" size="xs" disabled={decidingActionId === action.id} onClick={() => decidePendingAction(run.id, action.id, 'confirm')}>
+                          <Check size={13}/>{decidingActionId === action.id ? '写入中…' : '确认写入'}
+                        </Button>
+                      </div>
+                    ) : (
+                      <small className="agent-proposal-state">{action.state === 'confirmed' ? '已确认写入工作台' : '已取消本次写入'}</small>
+                    )}
+                  </div>
+                ))}
+              </div>}
+            </div>
+          </div>)}
+          {outbox.map((turn, idx) => <div className="agent-turn" key={turn.id}>
+            <div className="agent-bubble is-user">{turn.message}</div>
+            {idx > 0
+              ? <div className="agent-queued">
+                <span>排队中 · 第 {idx} 条</span>
+                <button type="button" className="agent-link-btn" onClick={() => setOutbox(queue => queue.filter(item => item !== turn))}>取消</button>
+              </div>
+              : turn.error
+                ? <div className="agent-error" role="alert">{turn.error}
+                  <div className="agent-queue-actions">
+                    <Button type="button" size="xs" variant="outline" onClick={() => setOutbox(queue => [{ ...turn, error: '' }, ...queue.slice(1)])}>重试</Button>
+                    <Button type="button" size="xs" variant="ghost" onClick={() => setOutbox(queue => queue.slice(1))}>{outbox.length > 1 ? '跳过并继续' : '移除'}</Button>
+                  </div>
+                </div>
+                : <div className="agent-bubble is-model is-loading" role="status">
+                  <RefreshCw size={13} className="spin"/>
+                  <span>{turn.agent.name} 正在回复…</span>
+                  <button type="button" className="agent-stop-inline" onClick={stopCurrentTurn}><Square size={10}/>停止</button>
+                </div>}
+          </div>)}
+        </div>
+
+        {problem && <p className="agent-error" role="alert">{problem}</p>}
+
+        <form className="agent-composer" onSubmit={event => { event.preventDefault(); send() }}>
+          <textarea ref={inputRef} value={input} rows={3} maxLength={4000}
+            disabled={!ready}
+            onChange={event => setInput(event.target.value)}
+            onKeyDown={event => { if (isPlainEnter(event)) { event.preventDefault(); send() } }}
+            placeholder={!state ? '正在连接本机 AI 助手…' : ready ? (active ? '继续补充… 回车发送，Shift + 回车换行' : '交代任务… 回车发送，Shift + 回车换行') : isCurrentLocalCli ? '请在 Mac 桌面客户端或本机环境调用 Codex / 反重力 CLI' : '请先在「配置」中填写接口凭据'}/>
+          <div className="agent-composer-foot">
+            <span aria-live="polite">{active?.error ? '发送失败，队列已暂停' : active
+              ? (outbox.length > 1 ? `还有 ${outbox.length - 1} 条待发送` : '正在回复，可随时停止或继续追加')
+              : '查询与建草稿直接生效，改排期需点确认'}</span>
+            {active && !active.error && !input.trim()
+              ? <Button type="button" size="sm" variant="outline" onClick={stopCurrentTurn}><Square size={12}/>停止</Button>
+              : <Button size="sm" disabled={!ready || !input.trim()}><Send size={13}/>{active ? '追加' : '发送'}</Button>}
+          </div>
+        </form>
+      </> : <div className="agent-config-body">
+        <div className="agent-config-head">
+          <div>
+            <h3>已配置的 AI 助手</h3>
+            <p>默认调用各自电脑本机的反重力 / Codex CLI（无需云端算力）。</p>
+          </div>
+          {!editing && <Button size="sm" onClick={() => { setEditing(emptyForm('antigravity-cli')); setTestNotice('') }}><Plus size={14}/>新增</Button>}
+        </div>
+
+        {problem && <p className="agent-error" role="alert">{problem}</p>}
+        {testNotice && <p className="agent-notice" role="status"><Check size={13}/>{testNotice}</p>}
+
+        {editing ? <form className="agent-form" onSubmit={saveAgent}>
+          <label>接入方式
+            <select value={editing.provider} onChange={event => {
+              const nextProvider = event.target.value
+              setEditing(prev => {
+                const shouldSyncName = !prev.id && (!prev.nameCustomized || !prev.name.trim() || presetNames.has(prev.name.trim()))
+                return {
+                  ...prev,
+                  provider: nextProvider,
+                  name: shouldSyncName ? providerMeta[nextProvider].presetName : prev.name,
+                  model: providerMeta[nextProvider].defaultModel,
+                  baseUrl: providerMeta[nextProvider].defaultUrl,
+                  clearKey: false,
+                }
+              })
+            }}>
+              {Object.entries(providerMeta).map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
+            </select>
+          </label>
+          <label>显示名称
+            <input value={editing.name} onChange={event => setEditing(prev => ({ ...prev, name: event.target.value, nameCustomized: true }))} placeholder="例如：Gemini 云端助手 / 云端 Codex" required/>
+          </label>
+          {editing.provider !== 'cloud-agent' && <label>{providerMeta[editing.provider]?.localCli ? '指定模型（填 default 自动用本机默认）' : '模型名称'}
+            <input list={editing.provider === 'antigravity-cli' ? 'agy-cli-models' : undefined} value={editing.model} onChange={event => setEditing(prev => ({ ...prev, model: event.target.value }))} placeholder={providerMeta[editing.provider].defaultModel} required/>
+            {editing.provider === 'antigravity-cli' && <datalist id="agy-cli-models">{agyModelPresets.map(m => <option key={m} value={m}/>)}</datalist>}
+          </label>}
+          {!providerMeta[editing.provider]?.localCli && <label>{editing.provider === 'cloud-agent' ? '云端助手端点 URL' : 'API 接口地址'}
+            <input value={editing.baseUrl} onChange={event => setEditing(prev => ({ ...prev, baseUrl: event.target.value }))} placeholder={providerMeta[editing.provider].defaultUrl}/>
+          </label>}
+          {!providerMeta[editing.provider]?.localCli && <label>
+            <span className="agent-label-row">
+              <span>{editing.provider === 'cloud-agent' ? '访问 Token（可选）' : 'API Key'}</span>
+              {editing.hasKey && !editing.clearKey && (
+                <button type="button" className="agent-link-btn is-danger" onClick={() => setEditing(prev => ({ ...prev, apiKey: '', clearKey: true }))}>清除已存密钥</button>
+              )}
+              {editing.clearKey && (
+                <button type="button" className="agent-link-btn" onClick={() => setEditing(prev => ({ ...prev, clearKey: false }))}>撤销清除</button>
+              )}
+            </span>
+            <input type="password" value={editing.apiKey} onChange={event => setEditing(prev => ({ ...prev, apiKey: event.target.value, clearKey: false }))}
+              placeholder={editing.clearKey ? '保存后将清空原密钥，也可直接输入新密钥' : editing.hasKey ? `已保存（${editing.maskedKey}），留空则保持不变` : providerMeta[editing.provider].keyHint}/>
+          </label>}
+          <label>个人偏好 / 系统指令（可选）
+            <textarea rows={3} value={editing.systemPrompt} onChange={event => setEditing(prev => ({ ...prev, systemPrompt: event.target.value }))} placeholder="例如：回复尽量精炼，排期按工作日安排"/>
+          </label>
+          <label className="agent-check-row">
+            <input type="checkbox" checked={Boolean(editing.setDefault)} onChange={event => setEditing(prev => ({ ...prev, setDefault: event.target.checked }))}/>
+            <span>保存后设为我的默认 AI 助手</span>
+          </label>
+          <div className="agent-form-actions">
+            <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(null)}>取消</Button>
+            <Button type="submit" size="sm" disabled={saving}><Check size={14}/>{saving ? '保存中…' : '保存配置'}</Button>
+          </div>
+        </form> : <>
+          <div className="agent-cards">
+            {agents.map(agent => {
+              const isDefault = agent.id === state?.defaultId
+              const isLocal = Boolean(providerMeta[agent.provider]?.localCli)
+              const hasCred = isLocal ? isAgentCliReady(agent) : agent.provider === 'cloud-agent' ? Boolean(agent.baseUrl) : (agent.hasKey || agent.hasEnvKey)
+              return <div className={'agent-card' + (isDefault ? ' is-default' : '')} key={agent.id}>
+                <div className="agent-card-top">
+                  <span className="agent-card-icon">{agent.provider === 'cloud-agent' ? <Cloud size={15}/> : <Plug size={15}/>}</span>
+                  <div className="agent-card-info">
+                    <strong>{agent.name} {isDefault && <em>默认</em>}</strong>
+                    <small>{providerMeta[agent.provider]?.label}{agent.model ? ' · ' + agent.model : ''}</small>
+                  </div>
+                  <span className={'agent-dot ' + (hasCred ? 'ok' : 'warn')} title={hasCred ? '已就绪' : isLocal ? '本机 CLI 未连接' : '待配置凭据'}/>
+                </div>
+                <div className="agent-card-meta">
+                  <span>{isLocal ? (hasCred ? '已连接本机会员 CLI（零接口费用）' : '需在已登录 CLI 的 Mac 上运行') : agent.hasKey ? `已保存密钥：${agent.maskedKey}` : agent.hasEnvKey ? '使用服务端统一环境变量密钥' : '尚未填写 API Key'}</span>
+                </div>
+                <div className="agent-card-actions">
+                  {!isDefault && <button type="button" onClick={() => setDefault(agent.id)}>设为默认</button>}
+                  <button type="button" disabled={testingId === agent.id} onClick={() => testAgent(agent.id)}>{testingId === agent.id ? '测试中…' : '测试连接'}</button>
+                  <button type="button" disabled={outbox.some(turn => turn.agent.id === agent.id)} onClick={() => { setEditing({ ...agent, apiKey: '', clearKey: false, setDefault: isDefault, nameCustomized: true }); setTestNotice('') }}><Settings2 size={12}/>编辑</button>
+                  {agents.length > 1 && (
+                    confirmDeleteId === agent.id ? <span className="agent-inline-confirm ml-auto">
+                      <button type="button" className="danger" onClick={() => removeAgent(agent.id)}>确认移除</button>
+                      <button type="button" onClick={() => setConfirmDeleteId('')}>取消</button>
+                    </span> : <button type="button" className="danger" disabled={outbox.some(turn => turn.agent.id === agent.id)} aria-label={`移除 ${agent.name}`} onClick={() => setConfirmDeleteId(agent.id)}><Trash2 size={12}/></button>
+                  )}
+                </div>
+              </div>
+            })}
+          </div>
+
+          <details className="agent-tools-box">
+            <summary><Wrench size={13}/>工作台已开放的助手能力（{tools.length}）</summary>
+            <ul>
+              {tools.map(tool => <li key={tool.name}><code>{tool.name}</code><span>{tool.description}</span></li>)}
+            </ul>
+          </details>
+        </>}
+      </div>}
+    </aside>
   </>
 }

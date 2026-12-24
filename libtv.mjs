@@ -30,16 +30,42 @@ async function execLibtv(args, { timeout = 300000 } = {}) {
   return stdout.trim()
 }
 
+export function parseLibtvJsonOutput(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return {}
+  try {
+    return JSON.parse(trimmed)
+  } catch {}
+  // Extract the last complete JSON object or array when CLI prints progress lines before JSON
+  let lastParsed = null
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (ch !== '{' && ch !== '[') continue
+    try {
+      lastParsed = JSON.parse(trimmed.slice(i))
+      break
+    } catch {}
+  }
+  if (lastParsed !== null) return lastParsed
+  const line = trimmed.split('\n').map(s => s.trim()).filter(l => l.startsWith('{') || l.startsWith('[')).pop()
+  return line ? JSON.parse(line) : {}
+}
+
 async function execLibtvJson(args, opts) {
   const raw = await execLibtv(args, opts)
-  const line = raw.split('\n').map(s => s.trim()).filter(Boolean).pop() || '{}'
-  return JSON.parse(line)
+  return parseLibtvJsonOutput(raw)
 }
 
 export async function getLibtvStatus() {
   try {
     const info = await execLibtvJson(['account', 'info'], { timeout: 10000 })
-    const name = info?.nickname || info?.userName || info?.accountName || info?.data?.nickname || '已登录'
+    const name = info?.user?.nickname ||
+      info?.activeAccount?.accountName ||
+      info?.nickname ||
+      info?.userName ||
+      info?.accountName ||
+      info?.data?.nickname ||
+      '已登录'
     return { installed: true, loggedIn: true, account: name }
   } catch (error) {
     if (error.code === 'ENOENT') return { installed: false, loggedIn: false, error: '未安装 libtv CLI' }
@@ -49,10 +75,11 @@ export async function getLibtvStatus() {
   }
 }
 
-async function ensureCoverCanvas() {
+async function ensureCoverCanvas({ forceRefresh = false } = {}) {
   const configured = process.env.LIBTV_COVER_PROJECT_UUID?.trim()
   if (configured) return configured
-  if (cachedProjectUuid) return cachedProjectUuid
+  if (!forceRefresh && cachedProjectUuid) return cachedProjectUuid
+  cachedProjectUuid = ''
   const list = await execLibtvJson(['project', 'list', '--name', canvasName, '-p', '1', '-s', '10'], { timeout: 20000 })
   const items = Array.isArray(list) ? list : (list.list || list.items || list.projects || list.data || [])
   const existing = items.find(item => item?.uuid || item?.projectUuid)
@@ -64,6 +91,11 @@ async function ensureCoverCanvas() {
   cachedProjectUuid = created?.uuid || created?.projectUuid || created?.data?.uuid || ''
   if (!cachedProjectUuid) throw new Error('LibTV 未返回画布 UUID')
   return cachedProjectUuid
+}
+
+function isCanvasMissingError(error) {
+  const msg = String(error?.stderr || error?.stdout || error?.message || '')
+  return /404|not\s*found|不存在|project.*invalid|canvas.*invalid|画布不存在/i.test(msg)
 }
 
 async function downloadNodeImage(projectUuid, nodeId, outDir) {
@@ -81,54 +113,78 @@ async function downloadNodeImage(projectUuid, nodeId, outDir) {
   return ''
 }
 
-export async function renderCoverWithLibtv(prompt, face, { ratio = '3:4', refLabel = '人物参考' } = {}) {
+async function runLibtvGenerationOnCanvas(projectUuid, workDir, prompt, face, { ratio, refLabel, extraReference, extraRefLabel }) {
+  const tag = randomUUID().slice(0, 8)
+  const model = process.env.LIBTV_IMAGE_MODEL?.trim() || 'Lib Image 2.6 Pro'
+  const refNodes = []
+
+  if (face?.bytes?.length) {
+    const ext = face.type === 'image/png' ? 'png' : face.type === 'image/webp' ? 'webp' : 'jpg'
+    const facePath = join(workDir, `face.${ext}`)
+    await writeFile(facePath, face.bytes)
+    const faceNodeName = `${refLabel}-${tag}`
+    await execLibtvJson(['upload', faceNodeName, '-p', projectUuid, '-t', 'image', '-f', facePath], { timeout: 60000 })
+    refNodes.push({ name: faceNodeName, role: refLabel === '人物参考' ? '真实人物五官与身份锚点（严格保持同一人五官、脸型与气质，不复制原图背景与姿势）' : refLabel })
+  }
+
+  if (extraReference?.bytes?.length) {
+    const ext = extraReference.type === 'image/png' ? 'png' : extraReference.type === 'image/webp' ? 'webp' : 'jpg'
+    const extraPath = join(workDir, `extra.${ext}`)
+    await writeFile(extraPath, extraReference.bytes)
+    const extraNodeName = `${extraRefLabel}-${tag}`
+    await execLibtvJson(['upload', extraNodeName, '-p', projectUuid, '-t', 'image', '-f', extraPath], { timeout: 60000 })
+    refNodes.push({ name: extraNodeName, role: `${extraRefLabel}（保持同系列配色、核心道具、字体风格与视觉设定）` })
+  }
+
+  const coverNodeName = `封面-${ratio.replace(':', 'x')}-${tag}`
+  const refHeader = refNodes.length
+    ? refNodes.map(node => `参考 {{Node "${node.name}"}} 作为${node.role}。`).join('\n') + '\n'
+    : ''
+  const finalPrompt = refHeader + prompt
+
+  const leftArgs = refNodes.flatMap(node => ['--left', node.name])
+  const args = [
+    'node', 'create', coverNodeName,
+    '-p', projectUuid,
+    '-t', 'image',
+    '--prompt', finalPrompt,
+    '--set', `model=${model}`,
+    '--set', `ratio=${ratio}`,
+    '--set', 'quality=high',
+    '--set', 'resolution=2K',
+    ...leftArgs,
+    '--run',
+  ]
+  const created = await execLibtvJson(args, { timeout: 300000 })
+  const nodeRef = created?.nodeKey || created?.id || coverNodeName
+  const downloadedPath = await downloadNodeImage(projectUuid, nodeRef, workDir)
+  if (!downloadedPath) return { imageDataUrl: '', canvasUrl: `https://www.liblib.tv/canvas?projectId=${projectUuid}` }
+
+  const bytes = await readFile(downloadedPath)
+  const ext = extname(downloadedPath).toLowerCase()
+  const mediaType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg'
+  return {
+    imageDataUrl: `data:${mediaType};base64,${bytes.toString('base64')}`,
+    canvasUrl: `https://www.liblib.tv/canvas?projectId=${projectUuid}`,
+    engine: `本机 LibTV CLI (${model} · 2K)`,
+  }
+}
+
+export async function renderCoverWithLibtv(prompt, face, { ratio = '3:4', refLabel = '人物参考', extraReference = null, extraRefLabel = '定稿竖版母版' } = {}) {
   const status = await getLibtvStatus()
   if (!status.loggedIn) return { imageDataUrl: '', canvasUrl: '', skipped: true, reason: status.error }
 
   const workDir = await mkdtemp(join(tmpdir(), 'workbench-libtv-'))
   try {
-    const projectUuid = await ensureCoverCanvas()
-    const tag = randomUUID().slice(0, 8)
-    const model = process.env.LIBTV_IMAGE_MODEL?.trim() || 'Lib Image 2.6 Pro'
-    let faceNodeName = ''
-
-    if (face?.bytes?.length) {
-      const ext = face.type === 'image/png' ? 'png' : face.type === 'image/webp' ? 'webp' : 'jpg'
-      const facePath = join(workDir, `face.${ext}`)
-      await writeFile(facePath, face.bytes)
-      faceNodeName = `${refLabel}-${tag}`
-      await execLibtvJson(['upload', faceNodeName, '-p', projectUuid, '-t', 'image', '-f', facePath], { timeout: 60000 })
-    }
-
-    const coverNodeName = `封面-${ratio.replace(':', 'x')}-${tag}`
-    const finalPrompt = faceNodeName
-      ? `参考 {{Node "${faceNodeName}"}} 的主体与视觉特征。\n${prompt}`
-      : prompt
-
-    const args = [
-      'node', 'create', coverNodeName,
-      '-p', projectUuid,
-      '-t', 'image',
-      '--prompt', finalPrompt,
-      '--set', `model=${model}`,
-      '--set', `ratio=${ratio}`,
-      '--set', 'quality=high',
-      '--set', 'resolution=2K',
-      ...(faceNodeName ? ['--left', faceNodeName] : []),
-      '--run',
-    ]
-    const created = await execLibtvJson(args, { timeout: 300000 })
-    const nodeRef = created?.nodeKey || created?.id || coverNodeName
-    const downloadedPath = await downloadNodeImage(projectUuid, nodeRef, workDir)
-    if (!downloadedPath) return { imageDataUrl: '', canvasUrl: `https://www.liblib.tv/canvas?projectId=${projectUuid}` }
-
-    const bytes = await readFile(downloadedPath)
-    const ext = extname(downloadedPath).toLowerCase()
-    const mediaType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg'
-    return {
-      imageDataUrl: `data:${mediaType};base64,${bytes.toString('base64')}`,
-      canvasUrl: `https://www.liblib.tv/canvas?projectId=${projectUuid}`,
-      engine: `LibTV CLI (${model})`,
+    let projectUuid = await ensureCoverCanvas()
+    try {
+      return await runLibtvGenerationOnCanvas(projectUuid, workDir, prompt, face, { ratio, refLabel, extraReference, extraRefLabel })
+    } catch (error) {
+      if (!process.env.LIBTV_COVER_PROJECT_UUID?.trim() && isCanvasMissingError(error)) {
+        projectUuid = await ensureCoverCanvas({ forceRefresh: true })
+        return await runLibtvGenerationOnCanvas(projectUuid, workDir, prompt, face, { ratio, refLabel, extraReference, extraRefLabel })
+      }
+      throw error
     }
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => {})

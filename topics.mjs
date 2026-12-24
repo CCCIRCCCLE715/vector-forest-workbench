@@ -1,14 +1,24 @@
 import { canonicalPostKey, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
 import { randomUUID } from 'node:crypto'
-import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { createWriteStream, existsSync } from 'node:fs'
+import { unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { inferTopicPlatform, queryTopicsIndex } from './db.mjs'
+import { isTosEnabled } from './volc-tos.mjs'
 import {
   extractVideoShare, isPlaceholderShareTitle, matchesAccount, normalizeTopicTags,
   shanghaiDate, topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
-  captureTopicThumbnail, cleanupOrphanTopicThumbs, favoriteCoverURL,
-  fetchFavoriteCover, imageType, isSafePublicUrl, parseTopicMetadata, saveFavoriteCover,
+  MAX_TOPIC_VIDEO_BYTES, cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
+  favoriteCoverURL, fetchFavoriteCover, imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
+  parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
+  resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
 import { normalizePlatformKey, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
 
@@ -17,6 +27,109 @@ const empty = () => ({ revision: 0, items: [] })
 const videoPlatformHost = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
 const PARSING_TIMEOUT_MS = 45000
 let writes = Promise.resolve()
+const activeVideoCacheJobs = new Map()
+const videoCacheQueue = []
+let activeCacheWorkers = 0
+const MAX_CACHE_WORKERS = 2
+
+export function isTopicProjectProtected(item) {
+  return Boolean(
+    item?.promotedProjectId ||
+    (Array.isArray(item?.promotedProjectIds) && item.promotedProjectIds.length > 0) ||
+    (Array.isArray(item?.projectIds) && item.projectIds.length > 0)
+  )
+}
+
+function drainVideoCacheQueue() {
+  while (activeCacheWorkers < MAX_CACHE_WORKERS && videoCacheQueue.length > 0) {
+    const nextJob = videoCacheQueue.shift()
+    activeCacheWorkers++
+    nextJob().finally(() => {
+      activeCacheWorkers--
+      drainVideoCacheQueue()
+    })
+  }
+}
+
+export function enqueueTopicVideoCache(topicId, options = {}) {
+  if (cloud || !topicId) return Promise.resolve(null)
+  if (activeVideoCacheJobs.has(topicId)) return activeVideoCacheJobs.get(topicId)
+  const expectedDir = getDataDirectory()
+  const promise = new Promise(resolveJob => {
+    videoCacheQueue.push(async () => {
+      try {
+        if (!existsSync(join(expectedDir, 'workbench.sqlite'))) return resolveJob(null)
+        const res = await cacheTopicVideoById(topicId, { ...options, expectedDir })
+        resolveJob(res)
+      } catch {
+        resolveJob(null)
+      }
+    })
+    drainVideoCacheQueue()
+  }).finally(() => {
+    activeVideoCacheJobs.delete(topicId)
+  })
+  activeVideoCacheJobs.set(topicId, promise)
+  return promise
+}
+
+export async function cacheTopicVideoById(topicId, { force = false, expectedDir = '' } = {}) {
+  const id = cleanText(topicId, 80)
+  if (cloud || !id) return null
+  if (expectedDir && expectedDir !== getDataDirectory()) return null
+  const current = (await readJson(path, empty)).data
+  const target = (current.items || []).find(row => row.id === id && !row.deletedAt)
+  if (!target || !target.url || target.mediaType === 'image') return null
+  if (!force && target.mediaStatus === 'ready' && target.mediaKey) return target
+
+  const commit = commitTopicVideo(target, { expectedDir })
+  const cached = await cacheRemoteTopicVideo(id, {
+    pageUrl: target.resolvedUrl || target.url,
+    videoUrl: target.videoUrl || '',
+    needThumb: !target.hasThumb,
+    commit,
+  })
+  return cached || commit(null)
+}
+
+// 下载、转码期间可能已立项、删卡或手动补档，落盘前按最新记录确定目标目录。
+function commitTopicVideo(target, { actor, expectedDir } = {}) {
+  return save => runWrite(async () => {
+    if (expectedDir && (!existsSync(join(expectedDir, 'workbench.sqlite')) || expectedDir !== getDataDirectory())) return null
+    const { data, etag } = await readJson(path, empty, true)
+    const item = data.items.find(row => row.id === target.id && !row.deletedAt)
+    if (!item) {
+      if (actor) fail('找不到这条选题记录', 404)
+      return null
+    }
+    if (!actor && (item.mediaCachedAt !== target.mediaCachedAt || item.url !== target.url)) return item
+    if (save) {
+      const protectedNow = isTopicProjectProtected(item) || (await projectSourceIds()).has(item.id)
+      const stored = await save(protectedNow)
+      item.mediaKey = stored.mediaKey
+      item.mediaSize = stored.sizeBytes
+      item.mediaStatus = 'ready'
+      item.mediaCachedAt = new Date().toISOString()
+      item.mediaProtected = protectedNow
+      if (actor) {
+        if (item.mediaType === 'image') delete item.mediaType
+        item.mediaUploadedBy = { id: actor.id, name: actor.name }
+        item.itemRevision = (item.itemRevision || 1) + 1
+      }
+      if (stored.duration && !item.duration) item.duration = stored.duration
+      if (stored.hasThumb) {
+        item.hasThumb = true
+        if (stored.thumbKey) item.thumbKey = stored.thumbKey
+        item.thumbUpdatedAt = Date.now()
+      }
+    } else {
+      item.mediaStatus = item.mediaKey ? 'ready' : 'link_only'
+    }
+    data.revision++
+    await writeJson(path, data, etag)
+    return actor ? { ...libraryView(data), topic: item } : item
+  })
+}
 
 const cleanText = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 
@@ -97,14 +210,56 @@ export async function readTopics() {
   return { revision: data.revision, items: check.items }
 }
 
-export async function cleanupTopicMedia() {
-  const { data } = await readJson(path, empty)
-  const keepIds = new Set((data.items || []).filter(item => item && !item.deletedAt).map(item => item.id))
-  // 已删除但仍在回收站中的记录保留封面以便恢复；已彻底排除或不存在的孤儿封面自动清理
-  for (const item of data.items || []) {
-    if (item?.id) keepIds.add(item.id)
+async function projectSourceIds() {
+  const { data } = await readJson(storagePrefix + 'workbench.json', () => ({ projects: [] }))
+  return new Set((data.projects || []).flatMap(p => [p.sourceTopicId, ...(p.sourceTopicIds || [])]).filter(Boolean))
+}
+
+function retainedMediaKeys(data) {
+  return new Set(data.items.map(row => row.mediaKey).filter(Boolean))
+}
+
+async function saveWithProtection(data, etag, items) {
+  const oldKeys = new Set()
+  for (const item of items) {
+    if (!item.mediaKey) continue
+    const source = item.mediaKey
+    const key = await promoteTopicVideoProtection(item.id, source).catch(() => '')
+    item.mediaProtected = Boolean(key)
+    if (key) {
+      item.mediaKey = key
+      if (source !== key && source.startsWith('topic-media/videos/')) oldKeys.add(source)
+    }
   }
-  return cleanupOrphanTopicThumbs(keepIds)
+  await writeJson(path, data, etag)
+  if (oldKeys.size) {
+    const retained = retainedMediaKeys(data)
+    await removeTopicVideoKeys([...oldKeys].filter(key => !retained.has(key))).catch(() => {})
+  }
+}
+
+export function cleanupTopicMedia() {
+  return runWrite(async () => {
+    const { data, etag } = await readJson(path, empty, true)
+    const linked = await projectSourceIds()
+    const pending = data.items.filter(item => item.mediaKey && item.mediaKey !== topicVideoKey(item.id, true)
+      && (isTopicProjectProtected(item) || linked.has(item.id)))
+    if (pending.length && !cloud) {
+      data.revision++
+      await saveWithProtection(data, etag, pending)
+    }
+    const thumbKeepIds = new Set()
+    const activeVideoKeepIds = new Set()
+    for (const item of data.items) {
+      if (!item?.id) continue
+      thumbKeepIds.add(item.id)
+      if (!item.deletedAt || isTopicProjectProtected(item) || linked.has(item.id)) activeVideoKeepIds.add(item.id)
+      // 合并后的卡片可能仍使用原卡片编号命名的视频。
+      const owner = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(item.mediaKey || '')
+      if (owner) activeVideoKeepIds.add(owner[1])
+    }
+    return cleanupOrphanTopicThumbs(thumbKeepIds, { activeVideoKeepIds })
+  })
 }
 
 export async function findTopicById(topicId) {
@@ -257,12 +412,12 @@ export async function importWeeklyHot(input = {}) {
   const pendingBase64Covers = []
   const pendingUrlCovers = []
   const pendingEnrichIds = []
+  const addedVideoIds = []
 
   const counts = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const knownByKey = new Map()
     const knownByUrl = new Map()
-    // 先索引已删除记录防复活，再用未删除活跃记录覆盖以便命中活跃卡片做缺失字段补全
     for (const item of data.items) {
       if (!item?.deletedAt) continue
       const k = canonicalPostKey(item)
@@ -367,6 +522,7 @@ export async function importWeeklyHot(input = {}) {
               if (cloud) existing.thumbnail = coverInfo.dataUrl
               else pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
               existing.hasThumb = true
+              if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
               mutatedExisting = true
             } else if (coverInfo.coverUrl) {
               existing.thumbnail = coverInfo.coverUrl
@@ -422,6 +578,7 @@ export async function importWeeklyHot(input = {}) {
         ...(filterVerifyAttempts !== null ? { filterVerifyAttempts } : {}),
         ...(embedUrl ? { embedUrl } : {}),
         parseStatus: hasCoreFields && hasCover ? 'done' : 'partial',
+        mediaStatus: embedUrl ? 'link_only' : 'pending',
         owner: { id: 'weekly-hot', name: '每周高赞' },
         collectedOn,
         weekStart,
@@ -445,6 +602,7 @@ export async function importWeeklyHot(input = {}) {
         if (cloud) item.thumbnail = coverInfo.dataUrl
         else pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
         item.hasThumb = true
+        if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
       } else if (coverInfo.coverUrl) {
         item.thumbnail = coverInfo.coverUrl
         pendingUrlCovers.push({ id, coverUrl: coverInfo.coverUrl })
@@ -453,6 +611,7 @@ export async function importWeeklyHot(input = {}) {
       if (shouldAutoParse && (!hasCoreFields || !hasCover)) {
         pendingEnrichIds.push(id)
       }
+      addedVideoIds.push(id)
 
       if (key) knownByKey.set(key, item)
       knownByUrl.set(url, item)
@@ -473,8 +632,7 @@ export async function importWeeklyHot(input = {}) {
 
   const runRecord = await recordJobRun(input, counts)
 
-  // 后台异步下载封面与补全缺失基础字段（绝不覆盖已核实字段，也不阻塞入库接口返回）
-  if (!cloud && (pendingUrlCovers.length > 0 || pendingEnrichIds.length > 0)) {
+  if (!cloud && (pendingUrlCovers.length > 0 || pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')) {
     void (async () => {
       const downloadedIds = []
       for (let i = 0; i < pendingUrlCovers.length; i += 4) {
@@ -491,6 +649,7 @@ export async function importWeeklyHot(input = {}) {
             const target = latest.data.items.find(row => row.id === id)
             if (target && !target.hasThumb) {
               target.hasThumb = true
+              if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
               changed = true
             }
           }
@@ -503,6 +662,11 @@ export async function importWeeklyHot(input = {}) {
       if (process.env.VF_DISABLE_ASYNC_ENRICH !== '1') {
         for (const id of pendingEnrichIds.slice(0, 20)) {
           await enrichTopic({ id, preserveVerified: true }).catch(() => {})
+        }
+        if (isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1') {
+          for (const id of addedVideoIds) {
+            void enqueueTopicVideoCache(id)
+          }
         }
       }
     })().catch(() => {})
@@ -559,6 +723,7 @@ async function collectFavorites(rows, actor, options = {}) {
         publishedAt: row.publishedAt, favoriteTheme: theme,
         owner: { id: actor.id, name: actor.name }, collectedOn, weekStart, weekEnd: topicWeekEnd(weekStart),
         month: collectedOn.slice(0, 7), createdAt: now, parseStatus: 'partial',
+        mediaStatus: mediaType === 'image' ? 'none' : 'pending',
         recommendations: [{
           id: randomUUID(), accountId: actor.id, username: actor.username, author: actor.name,
           sourceType: 'browser-favorite',
@@ -596,6 +761,13 @@ async function collectFavorites(rows, actor, options = {}) {
           console.warn('收藏封面暂未保存', item.id, error.message)
         }
       }))
+    }
+    if (isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1') {
+      for (const item of added) {
+        if (item.url && item.mediaType !== 'image') {
+          void enqueueTopicVideoCache(item.id)
+        }
+      }
     }
   }
   return result
@@ -668,6 +840,12 @@ function mergeDuplicateItems(primary, secondary) {
   if (!primary.angle && secondary.angle) primary.angle = secondary.angle
   if (!primary.meetingDecision && secondary.meetingDecision) primary.meetingDecision = secondary.meetingDecision
   if (!primary.meetingNote && secondary.meetingNote) primary.meetingNote = secondary.meetingNote
+  if (!primary.mediaKey && secondary.mediaKey) {
+    primary.mediaKey = secondary.mediaKey
+    primary.mediaStatus = secondary.mediaStatus || 'ready'
+    primary.mediaSize = secondary.mediaSize
+    primary.mediaCachedAt = secondary.mediaCachedAt
+  }
 }
 
 export function addTopic(input, actor) {
@@ -842,7 +1020,7 @@ export function addTopic(input, actor) {
         ...(angle ? { angle } : {}),
         ...(meetingDecision ? { meetingDecision } : {}),
         ...(meetingNote ? { meetingNote } : {}),
-        ...(shouldAutoParse ? { parseStatus: 'parsing', parsingStartedAt: now } : {}),
+        ...(shouldAutoParse ? { parseStatus: 'parsing', parsingStartedAt: now, mediaStatus: 'pending' } : {}),
         owner: { id: actor.id, name: actor.name },
         collectedOn,
         weekStart,
@@ -860,7 +1038,7 @@ export function addTopic(input, actor) {
     }
     data.revision++
     await writeJson(path, data, etag)
-    if (shouldAutoParse && targetId && (!existing || !existing.videoUrl)) {
+    if (shouldAutoParse && targetId && (!existing || !existing.videoUrl || existing.mediaStatus !== 'ready')) {
       void enrichTopic({ id: targetId }).catch(() => {})
     }
     return {
@@ -901,12 +1079,20 @@ export async function enrichTopic(input) {
     meta = {}
   }
 
-  return runWrite(async () => {
+  let shouldQueueVideoCache = false
+  let cleanupArtifactsForId = ''
+  let cleanupMediaKey = ''
+
+  const resultView = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id)
-    if (!item) return libraryView(data)
+    if (!item || item.deletedAt) return libraryView(data)
+    const linked = await projectSourceIds()
+    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
     delete item.parsingStartedAt
-    if (excluded) {
+    if (excluded && !protectedTopic) {
+      cleanupArtifactsForId = id
+      cleanupMediaKey = item.mediaKey || ''
       item.sourcePostId = postKey(resolved) || item.sourcePostId
       if (meta.sourceAuthor) item.sourceAuthor = meta.sourceAuthor
       data.items = data.items.filter(row => row.id !== id)
@@ -920,14 +1106,20 @@ export async function enrichTopic(input) {
     // 短链解开后若发现库内已有同一原帖卡片，自动合并推荐理由与评论，消除短链重复卡
     if (resolvedKey) {
       const existingSame = data.items.find(row => row.id !== id && !row.deletedAt && canonicalPostKey(row) === resolvedKey)
-      if (existingSame) {
+      if (existingSame && !protectedTopic) {
+        const adoptedMedia = !existingSame.mediaKey && Boolean(item.mediaKey)
         mergeDuplicateItems(existingSame, item)
         if (!existingSame.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(existingSame.url || '')) {
           existingSame.resolvedUrl = resolved
         }
+        if (!adoptedMedia) {
+          cleanupArtifactsForId = id
+          cleanupMediaKey = item.mediaKey || ''
+        }
         data.items = data.items.filter(row => row.id !== id)
         data.revision++
-        await writeJson(path, data, etag)
+        const protectMerged = isTopicProjectProtected(existingSame) || linked.has(existingSame.id)
+        await saveWithProtection(data, etag, protectMerged ? [existingSame] : [])
         return { ...libraryView(data), mergedIntoId: existingSame.id }
       }
     }
@@ -947,6 +1139,7 @@ export async function enrichTopic(input) {
     if (meta.thumbnail && (!preserveVerified || !item.thumbnail)) item.thumbnail = meta.thumbnail
     if (hasThumb) {
       item.hasThumb = true
+      if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
       if (force) item.thumbUpdatedAt = Date.now()
     }
     if (meta.videoUrl && (!preserveVerified || !item.videoUrl)) {
@@ -958,11 +1151,29 @@ export async function enrichTopic(input) {
       delete item.videoUrlFetchedAt
     }
     if (meta.embedUrl && (!preserveVerified || !item.embedUrl)) item.embedUrl = meta.embedUrl
+    if (item.mediaType === 'image') {
+      item.mediaStatus = 'none'
+    } else if (item.mediaKey && !force) {
+      item.mediaStatus = 'ready'
+    } else {
+      item.mediaStatus = 'pending'
+      shouldQueueVideoCache = true
+    }
     item.parseStatus = (item.likes != null || item.publishedAt || item.videoUrl || item.embedUrl || hasThumb) ? 'done' : 'partial'
     data.revision++
     await writeJson(path, data, etag)
     return libraryView(data)
   })
+
+  if (cleanupArtifactsForId) {
+    await runWrite(async () => {
+      const { data } = await readJson(path, empty)
+      await removeTopicMediaArtifacts(cleanupArtifactsForId, { mediaKey: cleanupMediaKey, retainedKeys: retainedMediaKeys(data) }).catch(() => {})
+    })
+  } else if (shouldQueueVideoCache && !cloud) {
+    void enqueueTopicVideoCache(id, { force })
+  }
+  return resultView
 }
 
 // 本机只回传当前原帖的可见字段与封面，不接收登录信息、视频直链或任意抓取地址。全员平级均可补充。
@@ -1017,9 +1228,16 @@ export function updateTopic(input, actor) {
     const item = data.items.find(row => row.id === id && !row.deletedAt)
     if (!item) fail('找不到这条记录', 404)
     if (input.instagram) {
+      if (isOwnAuthor(input.instagram.author, '', 'instagram') && (isTopicProjectProtected(item) || (await projectSourceIds()).has(id))) {
+        fail('该记录仍关联项目，无法自动排除', 409)
+      }
+      const prevMediaKey = item.mediaKey || ''
       const igRes = await applyInstagramPost(data, item, input.instagram)
       data.revision++
       await writeJson(path, data, etag)
+      if (igRes.excludedOwn) {
+        await removeTopicMediaArtifacts(id, { keepThumb: false, mediaKey: prevMediaKey, retainedKeys: retainedMediaKeys(data) }).catch(() => {})
+      }
       return igRes.excludedOwn ? { ...libraryView(data), excludedOwn: true, excludedId: id } : libraryView(data)
     }
 
@@ -1101,7 +1319,7 @@ export function updateTopic(input, actor) {
     }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
-    await writeJson(path, data, etag)
+    await saveWithProtection(data, etag, isTopicProjectProtected(item) ? [item] : [])
     return libraryView(data)
   })
 }
@@ -1136,7 +1354,11 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
     if (actor) item.decidedBy = { id: actor.id, name: actor.name }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
-    await writeJson(path, data, etag)
+    await saveWithProtection(data, etag, [item])
+    if (snapshot.mediaKey && item.mediaProtected) {
+      snapshot.mediaKey = item.mediaKey
+      snapshot.mediaProtected = true
+    }
 
     const rollback = () => runWrite(async () => {
       const latest = await readJson(path, empty, true)
@@ -1229,11 +1451,16 @@ export function setTopicDeleted(input, actor) {
   const id = cleanText(input.id, 80)
   if (!id) fail('缺少选题标识')
   const restore = Boolean(input.restore)
+  const purge = Boolean(input.purge)
 
   return runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id)
     if (!item) fail('找不到这条记录', 404)
+    const linked = await projectSourceIds()
+    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
+    let mediaToClean = null
+    const toProtect = []
     if (restore) {
       delete item.deletedAt
       delete item.deletedBy
@@ -1244,16 +1471,180 @@ export function setTopicDeleted(input, actor) {
           (item.url && (other.url === item.url || (key && canonicalPostKey(other) === key)))
         )
       )
-      if (duplicateActive) {
+      if (duplicateActive && !protectedTopic) {
+        const adoptedMedia = !duplicateActive.mediaKey && Boolean(item.mediaKey)
         mergeDuplicateItems(duplicateActive, item)
+        if (isTopicProjectProtected(duplicateActive) || linked.has(duplicateActive.id)) toProtect.push(duplicateActive)
+        if (!adoptedMedia) mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
         data.items = data.items.filter(other => other.id !== id)
       }
+    } else if (purge) {
+      if (protectedTopic) fail('该记录仍关联项目，请先解除关联再彻底删除', 409)
+      if (!item.deletedAt) fail('请先将记录移入回收站', 409)
+      mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
+      data.items = data.items.filter(other => other.id !== id)
     } else {
       item.deletedAt = new Date().toISOString()
       if (actor) item.deletedBy = { id: actor.id, name: actor.name }
+      if (!protectedTopic && item.mediaKey) {
+        mediaToClean = { id, keepThumb: true, mediaKey: item.mediaKey }
+        delete item.mediaKey
+        delete item.mediaSize
+        delete item.mediaCachedAt
+        item.mediaStatus = item.url && item.mediaType !== 'image' ? 'link_only' : 'none'
+      }
     }
     data.revision++
-    await writeJson(path, data, etag)
+    await saveWithProtection(data, etag, toProtect)
+    if (mediaToClean) {
+      await removeTopicMediaArtifacts(mediaToClean.id, {
+        keepThumb: mediaToClean.keepThumb,
+        mediaKey: mediaToClean.mediaKey,
+        retainedKeys: retainedMediaKeys(data),
+      }).catch(() => {})
+    }
     return libraryView(data)
   })
+}
+
+export async function uploadTopicLocalVideo(request, query, actor) {
+  if (cloud) fail('请在团队服务器上传补档视频', 501)
+  const id = cleanText(query.get('id'), 80)
+  if (!id) fail('缺少选题标识')
+  const size = Number(request.headers['content-length'])
+  if (!Number.isInteger(size) || size < 1 || size > MAX_TOPIC_VIDEO_BYTES) {
+    fail('视频不能为空且单条不超过 150 MB', 413)
+  }
+
+  const current = (await readJson(path, empty)).data
+  const existing = (current.items || []).find(row => row.id === id && !row.deletedAt)
+  if (!existing) fail('找不到这条选题记录', 404)
+
+  const tmpPath = join(tmpdir(), `vf-topic-manual-${id}-${randomUUID()}.tmp`)
+  let received = 0
+  const limiter = new Transform({
+    transform(chunk, _enc, cb) {
+      received += chunk.length
+      if (received > MAX_TOPIC_VIDEO_BYTES) {
+        cb(Object.assign(new Error('上传视频超过 150 MB 上限'), { status: 413 }))
+        return
+      }
+      cb(null, chunk)
+    },
+  })
+
+  try {
+    await pipeline(request, limiter, createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 }))
+    if (received !== size) fail('视频上传未完成，请重试')
+
+    return await normalizeAndStoreTopicVideoFile(id, tmpPath, {
+      needThumb: !existing.hasThumb,
+      commit: commitTopicVideo(existing, { actor }),
+    })
+  } finally {
+    await unlink(tmpPath).catch(() => {})
+  }
+}
+
+export function getTopicsAgentIndex(searchParams) {
+  const getParam = name => (searchParams?.get ? (searchParams.get(name) || '') : (searchParams?.[name] || ''))
+  const libraryKind = getParam('libraryKind') || getParam('category')
+  const month = getParam('month')
+  const member = getParam('member')
+  const platform = getParam('platform')
+  const q = getParam('q') || getParam('keyword')
+  const rawCached = getParam('hasCachedVideo')
+  const hasCachedVideo = rawCached === '1' || rawCached === 'true'
+    ? true
+    : (rawCached === '0' || rawCached === 'false' ? false : undefined)
+  const limit = Math.max(1, Math.min(Math.trunc(Number(getParam('limit'))) || 5000, 20000))
+  const start = Number(getParam('offset'))
+  const offset = Number.isSafeInteger(start) && start > 0 ? start : 0
+
+  const { rows, total } = queryTopicsIndex({
+    paginate: true,
+    offset,
+    libraryKind,
+    month,
+    member,
+    platform,
+    q,
+    hasCachedVideo,
+    limit,
+  })
+
+  const hasMore = offset + rows.length < total
+  return {
+    total, offset, limit, hasMore,
+    nextOffset: hasMore ? offset + rows.length : null,
+    generatedAt: new Date().toISOString(),
+    items: rows.map(row => ({
+      id: row.id,
+      libraryKind: row.libraryKind,
+      title: row.title,
+      platform: row.platform,
+      author: row.author,
+      likes: row.likes,
+      publishedAt: row.publishedAt,
+      collectedOn: row.collectedOn,
+      sourceDescription: row.sourceDescription,
+      topicDescription: row.topicDescription,
+      reasons: row.reasons,
+      tags: row.tags,
+      linkedProjectIds: row.linkedProjectIds,
+      hasCachedVideo: row.hasCachedVideo,
+      mediaStatus: row.mediaStatus,
+      url: row.url,
+    })),
+  }
+}
+
+export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
+  const id = cleanText(topicId, 80)
+  if (!id) fail('缺少选题标识')
+  const item = await findTopicById(id)
+  if (!item) fail('找不到这条选题记录', 404)
+
+  const mediaInfo = await resolveTopicSignedMediaInfo(item, requestOrigin)
+  const linkedProjectIds = [...new Set([
+    ...(Array.isArray(item.promotedProjectIds) ? item.promotedProjectIds : []),
+    item.promotedProjectId,
+    ...(Array.isArray(item.projectIds) ? item.projectIds : []),
+  ].filter(Boolean))]
+  const reasons = Array.isArray(item.recommendations)
+    ? item.recommendations.map(r => r?.text ? (r.author ? `${r.author}：${r.text}` : r.text) : '').filter(Boolean)
+    : []
+
+  return {
+    id: item.id,
+    hasCachedVideo: mediaInfo.hasCachedVideo,
+    mediaStatus: mediaInfo.hasCachedVideo ? 'ready' : (item.mediaStatus || (item.url ? 'link_only' : 'none')),
+    downloadUrl: mediaInfo.downloadUrl,
+    thumbUrl: mediaInfo.thumbUrl,
+    expiresIn: mediaInfo.expiresIn,
+    sizeBytes: mediaInfo.sizeBytes,
+    sourceUrl: item.resolvedUrl || item.url || '',
+    fallbackVideoUrl: item.videoUrl || '',
+    embedUrl: item.embedUrl || '',
+    metadata: {
+      libraryKind: item.category === '选题' ? 'topic' : 'reference',
+      category: item.category,
+      title: item.title || '',
+      platform: inferTopicPlatform(item),
+      sourcePostId: item.sourcePostId || '',
+      author: item.sourceAuthor || '',
+      likes: item.likes ?? null,
+      publishedAt: item.publishedAt || '',
+      collectedOn: item.collectedOn || '',
+      duration: item.duration ?? null,
+      mediaType: item.mediaType || (item.url ? 'video' : 'original'),
+      sourceDescription: item.sourceDescription || '',
+      topicDescription: item.description || '',
+      angle: item.angle || '',
+      meetingDecision: item.meetingDecision || '',
+      reasons,
+      tags: Array.isArray(item.tags) ? item.tags : [],
+      linkedProjectIds,
+    },
+  }
 }

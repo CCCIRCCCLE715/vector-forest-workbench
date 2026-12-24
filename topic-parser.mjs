@@ -1,10 +1,25 @@
 import { execFile } from 'node:child_process'
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
-import { Readable } from 'node:stream'
-import { cloud, directory, fail } from './storage.mjs'
+import { Readable, Transform } from 'node:stream'
+import { randomUUID } from 'node:crypto'
+import { cloud, fail, getDataDirectory } from './storage.mjs'
+import { removeMediaObjects, upsertMediaObject } from './db.mjs'
+import {
+  copyObject,
+  deleteObjects,
+  getObjectStream,
+  headObject,
+  isTosEnabled,
+  listObjects,
+  presignGetUrl,
+  putObject,
+  uploadFileToObject,
+} from './volc-tos.mjs'
 import { favoriteKey } from './src/favorite-rules.js'
 import { shanghaiDate } from './src/topic-week.js'
 
@@ -12,6 +27,16 @@ const runFile = promisify(execFile)
 const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+export const MAX_TOPIC_VIDEO_BYTES = 150 * 1024 * 1024
+
+export const topicVideoKey = (id, isProtected = false) =>
+  isProtected ? `topic-media/protected/${id}.mp4` : `topic-media/videos/${id}.mp4`
+export const topicThumbObjectKey = id => `topic-media/thumbs/${id}.jpg`
+
+const mediaPathEnv = () => ({
+  ...process.env,
+  PATH: [process.env.HOME ? `${process.env.HOME}/.local/bin` : '', '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH || ''].filter(Boolean).join(':'),
+})
 
 // 拦截本机回环、局域网与云元数据地址，防止通过解析或封面转发探测服务器内网。
 export function isSafePublicUrl(rawUrl) {
@@ -40,7 +65,7 @@ export function isSafePublicUrl(rawUrl) {
   return true
 }
 
-function platformReferer(rawUrl) {
+export function platformReferer(rawUrl) {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase()
     if (/(?:bilivideo|hdslb|bilibili)\.(?:com|cn)$/.test(host)) return 'https://www.bilibili.com/'
@@ -216,7 +241,6 @@ function selectBestMuxedMp4(formats) {
   muxed.sort((a, b) => {
     const ah = Number(a.height) || 0
     const bh = Number(b.height) || 0
-    // 优先选择 720p ~ 1080p 的音画合一高清流，避免选到 144p 最低清流
     const aPreferred = ah >= 540 && ah <= 1080 ? 1 : 0
     const bPreferred = bh >= 540 && bh <= 1080 ? 1 : 0
     if (aPreferred !== bPreferred) return bPreferred - aPreferred
@@ -228,10 +252,7 @@ function selectBestMuxedMp4(formats) {
 
 async function runYtDlp(url) {
   if (!isSafePublicUrl(url)) return {}
-  const env = {
-    ...process.env,
-    PATH: [process.env.HOME ? `${process.env.HOME}/.local/bin` : '', '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH || ''].filter(Boolean).join(':'),
-  }
+  const env = mediaPathEnv()
   try {
     const { stdout } = await runFile('yt-dlp', ['--dump-single-json', '--no-download', '--no-warnings', url], {
       encoding: 'utf8',
@@ -314,7 +335,7 @@ export async function parseTopicMetadata(rawUrl, skipUrl) {
   return result
 }
 
-const thumbDir = () => join(directory, 'topic-thumbs')
+const thumbDir = () => join(getDataDirectory(), 'topic-thumbs')
 const thumbFile = id => join(thumbDir(), `${id}.jpg`)
 
 // 收藏卡片有时给出 HTTP 地址。只从平台图片域名走 HTTPS，不跟随跳转。
@@ -359,62 +380,105 @@ export async function fetchFavoriteCover(value) {
 }
 
 export async function saveFavoriteCover(id, bytes) {
+  if (isTosEnabled()) {
+    const key = topicThumbObjectKey(id)
+    await putObject(key, bytes, imageType(bytes) || 'image/jpeg')
+    upsertMediaObject({
+      objectKey: key,
+      category: 'topic-thumb',
+      ownerId: id,
+      sizeBytes: bytes.length,
+    })
+    return key
+  }
   await mkdir(thumbDir(), { recursive: true, mode: 0o700 })
   await writeFile(thumbFile(id), bytes, { mode: 0o600 })
+  upsertMediaObject({
+    objectKey: `topic-thumbs/${id}.jpg`,
+    category: 'topic-thumb',
+    ownerId: id,
+    sizeBytes: bytes.length,
+  })
+  return `topic-thumbs/${id}.jpg`
 }
 
-async function tryDownloadThumb(url, target) {
-  if (!isSafePublicUrl(url)) return false
+async function tryDownloadThumbBytes(url) {
+  if (!isSafePublicUrl(url)) return null
   try {
     const referer = platformReferer(url)
     const headers = { 'User-Agent': DESKTOP_UA, ...(referer ? { Referer: referer } : {}) }
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(10000) })
-    if (!res.ok) return false
-    const buf = await readBoundedImageBytes(res)
-    await writeFile(target, buf, { mode: 0o600 })
-    return true
+    if (!res.ok) return null
+    return await readBoundedImageBytes(res)
   } catch {
-    return false
+    return null
   }
 }
 
 export async function captureTopicThumbnail(id, { thumbnail, videoUrl }) {
   if (cloud) return Boolean(thumbnail && isSafePublicUrl(thumbnail))
   if (!id) return false
-  const target = thumbFile(id)
-  await mkdir(thumbDir(), { recursive: true, mode: 0o700 })
   const isDegradedPreview = typeof thumbnail === 'string' && /!nd_prv_/i.test(thumbnail)
-  if (thumbnail && !isDegradedPreview && await tryDownloadThumb(thumbnail, target)) {
-    return true
+  if (thumbnail && !isDegradedPreview) {
+    const bytes = await tryDownloadThumbBytes(thumbnail)
+    if (bytes) {
+      await saveFavoriteCover(id, bytes)
+      return true
+    }
   }
   if (videoUrl && isSafePublicUrl(videoUrl)) {
-    const env = {
-      ...process.env,
-      PATH: [process.env.HOME ? `${process.env.HOME}/.local/bin` : '', '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH || ''].filter(Boolean).join(':'),
-    }
+    const env = mediaPathEnv()
     const referer = platformReferer(videoUrl)
     const headerArgs = referer ? ['-headers', `Referer: ${referer}\r\nUser-Agent: ${DESKTOP_UA}\r\n`] : []
-    for (const seek of ['00:00:00.2', '00:00:01', '00:00:00']) {
-      try {
-        await runFile('ffmpeg', ['-y', ...headerArgs, '-ss', seek, '-i', videoUrl, '-frames:v', '1', '-update', '1', '-q:v', '2', target], {
-          timeout: 15000,
-          env,
-        })
-        const info = await stat(target)
-        if (info.size > 512) return true
-      } catch {}
+    const tmpThumb = join(tmpdir(), `vf-topic-thumb-${id}-${randomUUID()}.jpg`)
+    try {
+      for (const seek of ['00:00:00.2', '00:00:01', '00:00:00']) {
+        try {
+          await runFile('ffmpeg', ['-y', ...headerArgs, '-ss', seek, '-i', videoUrl, '-frames:v', '1', '-update', '1', '-q:v', '2', tmpThumb], {
+            timeout: 15000,
+            env,
+          })
+          const info = await stat(tmpThumb)
+          if (info.size > 512) {
+            const bytes = await readFile(tmpThumb)
+            await saveFavoriteCover(id, bytes)
+            return true
+          }
+        } catch {}
+      }
+    } finally {
+      await unlink(tmpThumb).catch(() => {})
     }
   }
-  if (thumbnail && isDegradedPreview && await tryDownloadThumb(thumbnail, target)) {
-    return true
+  if (thumbnail && isDegradedPreview) {
+    const bytes = await tryDownloadThumbBytes(thumbnail)
+    if (bytes) {
+      await saveFavoriteCover(id, bytes)
+      return true
+    }
   }
-  // 本地模式下若图片下载与视频抽帧均失败，不再误标为有封面，避免页面出现裂图。
   return false
 }
 
-// 本地已缓存的封面直接返回，免去每次请求单张封面都要重读整份 topics.json。
+// 本地或存储桶已缓存的封面直接响应，无需重读整份选题库。
 export async function sendCachedTopicThumbById(id, response, method = 'GET') {
   if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return false
+  if (isTosEnabled()) {
+    const key = topicThumbObjectKey(id)
+    const meta = await headObject(key).catch(() => null)
+    if (meta) {
+      const signedUrl = presignGetUrl(key, {
+        expiresIn: 86400,
+        responseContentType: meta.contentType || 'image/jpeg',
+      })
+      response.writeHead(302, {
+        Location: signedUrl,
+        'Cache-Control': 'private, max-age=3600',
+      })
+      response.end()
+      return true
+    }
+  }
   try {
     const buf = await readFile(thumbFile(id))
     response.writeHead(200, {
@@ -431,12 +495,7 @@ export async function sendCachedTopicThumbById(id, response, method = 'GET') {
 
 export async function sendTopicThumb(item, response) {
   if (!cloud && item?.id) {
-    try {
-      const buf = await readFile(thumbFile(item.id))
-      response.writeHead(200, { 'Content-Type': imageType(buf) || 'image/jpeg', 'Cache-Control': 'private, max-age=86400' })
-      response.end(buf)
-      return
-    } catch {}
+    if (await sendCachedTopicThumbById(item.id, response, 'GET')) return
   }
   if (typeof item?.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')) {
     const match = item.thumbnail.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i)
@@ -452,41 +511,421 @@ export async function sendTopicThumb(item, response) {
   if (item?.thumbnail && isSafePublicUrl(item.thumbnail)) {
     if (item.favoriteTheme && favoriteCoverURL(item.thumbnail)) {
       const bytes = await fetchFavoriteCover(item.thumbnail)
-      if (!cloud) await saveFavoriteCover(item.id, bytes)
+      if (!cloud && item.id) await saveFavoriteCover(item.id, bytes).catch(() => {})
       response.writeHead(200, { 'Content-Type': imageType(bytes), 'Cache-Control': 'private, max-age=86400' })
       return response.end(bytes)
     }
-    try {
-      const referer = platformReferer(item.thumbnail)
-      const headers = { 'User-Agent': DESKTOP_UA, ...(referer ? { Referer: referer } : {}) }
-      const res = await fetch(item.thumbnail, { headers, signal: AbortSignal.timeout(10000) })
-      if (res.ok) {
-        const buf = await readBoundedImageBytes(res)
-        if (!cloud && item.id) await saveFavoriteCover(item.id, buf).catch(() => {})
-        response.writeHead(200, { 'Content-Type': imageType(buf) || 'image/jpeg', 'Cache-Control': 'private, max-age=86400' })
-        response.end(buf)
-        return
-      }
-    } catch {}
+    const buf = await tryDownloadThumbBytes(item.thumbnail)
+    if (buf) {
+      if (!cloud && item.id) await saveFavoriteCover(item.id, buf).catch(() => {})
+      response.writeHead(200, { 'Content-Type': imageType(buf) || 'image/jpeg', 'Cache-Control': 'private, max-age=86400' })
+      response.end(buf)
+      return
+    }
   }
   fail('暂无视频封面', 404)
 }
 
-export async function cleanupOrphanTopicThumbs(validIds) {
+async function downloadDirectStreamToFile(videoUrl, destFile) {
+  if (!videoUrl || !isSafePublicUrl(videoUrl)) return false
+  const referer = platformReferer(videoUrl)
+  const headers = {
+    'User-Agent': DESKTOP_UA,
+    ...(referer ? { Referer: referer } : {}),
+  }
+  const res = await fetch(videoUrl, {
+    headers,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(90000),
+  })
+  if (!res.ok || !res.body) return false
+  const declaredLen = Number(res.headers.get('content-length') || 0)
+  if (declaredLen > MAX_TOPIC_VIDEO_BYTES) {
+    res.body.cancel?.().catch?.(() => {})
+    throw Object.assign(new Error('视频超过 150 MB 转存上限'), { code: 'ETOOLARGE' })
+  }
+  let received = 0
+  const limiter = new Transform({
+    transform(chunk, _enc, cb) {
+      received += chunk.length
+      if (received > MAX_TOPIC_VIDEO_BYTES) {
+        cb(Object.assign(new Error('视频超过 150 MB 转存上限'), { code: 'ETOOLARGE' }))
+        return
+      }
+      cb(null, chunk)
+    },
+  })
+  await pipeline(Readable.fromWeb(res.body), limiter, createWriteStream(destFile, { mode: 0o600 }))
+  return received > 1024
+}
+
+async function downloadViaYtDlpToFile(pageUrl, workDir) {
+  if (!pageUrl || !isSafePublicUrl(pageUrl)) return ''
+  const env = mediaPathEnv()
+  const outTemplate = join(workDir, 'ytdlp-src.%(ext)s')
+  await runFile('yt-dlp', [
+    '--no-playlist',
+    '--no-warnings',
+    '--max-filesize', '150M',
+    '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best',
+    '--merge-output-format', 'mp4',
+    '-o', outTemplate,
+    pageUrl,
+  ], {
+    timeout: 180000,
+    maxBuffer: 4 * 1024 * 1024,
+    env,
+  })
+  const files = await readdir(workDir)
+  const hit = files.find(f => f.startsWith('ytdlp-src.') && !f.endsWith('.part') && !f.endsWith('.ytdl'))
+  return hit ? join(workDir, hit) : ''
+}
+
+export async function normalizeAndStoreTopicVideoFile(id, inputFilePath, {
+  isProtected = false,
+  needThumb = false,
+  commit,
+} = {}) {
+  const env = mediaPathEnv()
+  const workDir = join(tmpdir(), `vf-topic-mux-${id}-${randomUUID()}`)
+  const outMp4 = join(workDir, 'standard.mp4')
+  const outThumb = join(workDir, 'thumb.jpg')
+
+  try {
+    await mkdir(workDir, { recursive: true, mode: 0o700 })
+    const rawInfo = await stat(inputFilePath)
+    if (!rawInfo.size || rawInfo.size > MAX_TOPIC_VIDEO_BYTES) {
+      fail('参考视频不能为空且单条不超过 150 MB', 413)
+    }
+
+    let probe = null
+    let hasFfmpeg = true
+    try {
+      const { stdout } = await runFile('ffprobe', [
+        '-v', 'error',
+        '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height:format=duration',
+        '-of', 'json',
+        inputFilePath,
+      ], { encoding: 'utf8', timeout: 15000, env })
+      probe = JSON.parse(stdout)
+    } catch (err) {
+      if (err?.code === 'ENOENT') hasFfmpeg = false
+      else fail('无法识别该视频文件，请确认是有效的视频格式', 422)
+    }
+
+    let uploadSourcePath = inputFilePath
+    let duration
+    if (hasFfmpeg && probe) {
+      const streams = Array.isArray(probe.streams) ? probe.streams : []
+      const vStream = streams.find(s => s.codec_type === 'video')
+      const aStream = streams.find(s => s.codec_type === 'audio')
+      if (!vStream) fail('文件中未检测到视频画面流', 422)
+      const rawDur = Number(probe.format?.duration)
+      if (Number.isFinite(rawDur) && rawDur > 0) duration = Math.round(rawDur)
+
+      const isH264Safe = vStream.codec_name === 'h264' &&
+        ['yuv420p', 'yuvj420p'].includes(vStream.pix_fmt) &&
+        Math.max(Number(vStream.width) || 0, Number(vStream.height) || 0) <= 1080
+      const isAacSafe = !aStream || aStream.codec_name === 'aac'
+
+      const args = [
+        '-nostdin', '-v', 'error', '-y', '-i', inputFilePath,
+        '-map', '0:v:0', '-map', '0:a:0?',
+        ...(isH264Safe
+          ? ['-c:v', 'copy']
+          : [
+              '-vf', "scale='min(1080,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-threads', '2',
+            ]),
+        ...(isAacSafe ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']),
+        '-movflags', '+faststart',
+        outMp4,
+      ]
+      await runFile('ffmpeg', args, { timeout: 300000, env })
+      const muxStat = await stat(outMp4)
+      if (muxStat.size > MAX_TOPIC_VIDEO_BYTES) {
+        fail('封装后的视频超过 150 MB 上限', 413)
+      }
+      if (muxStat.size > 0) uploadSourcePath = outMp4
+
+      if (needThumb) {
+        for (const seek of ['00:00:00.2', '00:00:00']) {
+          try {
+            await runFile('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-ss', seek, '-i', uploadSourcePath, '-frames:v', '1', '-update', '1', '-q:v', '2', outThumb], {
+              timeout: 15000,
+              env,
+            })
+            const tInfo = await stat(outThumb)
+            if (tInfo.size > 512) break
+          } catch {}
+        }
+      }
+    }
+
+    const finalInfo = await stat(uploadSourcePath)
+    const save = async protectedNow => {
+      const targetVideoKey = topicVideoKey(id, protectedNow)
+      await uploadFileToObject(targetVideoKey, uploadSourcePath, 'video/mp4')
+      upsertMediaObject({
+        objectKey: targetVideoKey,
+        category: 'topic-video',
+        ownerId: id,
+        sizeBytes: finalInfo.size,
+      })
+
+      let savedThumbKey = ''
+      if (needThumb) {
+        const thumbBytes = await readFile(outThumb).catch(() => null)
+        if (thumbBytes && thumbBytes.length > 512) {
+          savedThumbKey = await saveFavoriteCover(id, thumbBytes)
+        }
+      }
+
+      return {
+        mediaKey: targetVideoKey,
+        sizeBytes: finalInfo.size,
+        ...(duration ? { duration } : {}),
+        ...(savedThumbKey ? { thumbKey: savedThumbKey, hasThumb: true } : {}),
+      }
+    }
+    return await (commit ? commit(save) : save(isProtected))
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+export async function cacheRemoteTopicVideo(id, {
+  pageUrl = '',
+  videoUrl = '',
+  isProtected = false,
+  needThumb = false,
+  commit,
+} = {}) {
+  if (cloud || !id) return null
+  const workDir = join(tmpdir(), `vf-topic-dl-${id}-${randomUUID()}`)
+  const directFile = join(workDir, 'direct.mp4')
+  try {
+    await mkdir(workDir, { recursive: true, mode: 0o700 })
+    let downloadedPath = ''
+    if (videoUrl && isSafePublicUrl(videoUrl)) {
+      const ok = await downloadDirectStreamToFile(videoUrl, directFile).catch(() => false)
+      if (ok) downloadedPath = directFile
+    }
+    if (!downloadedPath && pageUrl && isSafePublicUrl(pageUrl)) {
+      downloadedPath = await downloadViaYtDlpToFile(pageUrl, workDir).catch(() => '')
+    }
+    if (!downloadedPath) return null
+    return await normalizeAndStoreTopicVideoFile(id, downloadedPath, { isProtected, needThumb, commit })
+  } catch {
+    return null
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+export async function promoteTopicVideoProtection(id, currentMediaKey = '') {
+  if (cloud || !id) return ''
+  const protectedKey = topicVideoKey(id, true)
+  const source = currentMediaKey || topicVideoKey(id)
+  if (source === protectedKey) return protectedKey
+  const meta = await headObject(source)
+  if (!meta) return (await headObject(protectedKey)) ? protectedKey : ''
+  // 以卡片当前引用为准，旧保护副本可能早于最近一次补档。提交新引用后才能清理源文件。
+  await copyObject(source, protectedKey)
+  const copied = await headObject(protectedKey)
+  if (!copied || copied.size !== meta.size) throw new Error('选题视频保护副本校验失败')
+  upsertMediaObject({
+    objectKey: protectedKey,
+    category: 'topic-video',
+    ownerId: id,
+    sizeBytes: meta.size,
+  })
+  return protectedKey
+}
+
+export async function removeTopicVideoKeys(keys) {
+  if (cloud || !keys.length) return
+  await deleteObjects(keys)
+  removeMediaObjects(keys)
+}
+
+export async function removeTopicMediaArtifacts(id, { keepThumb = false, mediaKey = '', retainedKeys = new Set() } = {}) {
+  if (cloud || !id) return
+  const videoKeys = [...new Set([mediaKey, topicVideoKey(id, false), topicVideoKey(id, true)].filter(Boolean))]
+  await removeTopicVideoKeys(videoKeys.filter(key => !retainedKeys.has(key)))
+
+  if (!keepThumb) {
+    const tosThumbKey = topicThumbObjectKey(id)
+    if (isTosEnabled()) {
+      await deleteObjects([tosThumbKey])
+    }
+    await unlink(thumbFile(id)).catch(() => {})
+    removeMediaObjects([tosThumbKey, `topic-thumbs/${id}.jpg`])
+  }
+}
+
+export async function sendCachedTopicVideo(item, request, response) {
+  if (cloud || !item?.id) return false
+  const candidates = [...new Set([
+    item.mediaKey,
+    topicVideoKey(item.id, true),
+    topicVideoKey(item.id, false),
+  ].filter(Boolean))]
+
+  if (isTosEnabled()) {
+    for (const key of candidates) {
+      const meta = await headObject(key).catch(() => null)
+      if (meta) {
+        const signedUrl = presignGetUrl(key, {
+          expiresIn: 3600,
+          responseContentType: 'video/mp4',
+        })
+        response.writeHead(302, {
+          Location: signedUrl,
+          'Cache-Control': 'private, no-store',
+        })
+        response.end()
+        return true
+      }
+    }
+    return false
+  }
+
+  for (const key of candidates) {
+    const obj = await getObjectStream(key, { range: request.headers.range || '' }).catch(() => null)
+    if (!obj) continue
+    if (obj.status === 416) {
+      response.writeHead(416, { 'Content-Range': obj.contentRange })
+      response.end()
+      return true
+    }
+    const headers = {
+      'Content-Type': 'video/mp4',
+      'Accept-Ranges': 'bytes',
+      'Content-Length': obj.contentLength,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...(obj.contentRange ? { 'Content-Range': obj.contentRange } : {}),
+    }
+    response.writeHead(obj.status, headers)
+    if (request.method === 'HEAD' || !obj.stream) {
+      obj.stream?.destroy?.()
+      response.end()
+      return true
+    }
+    try {
+      await pipeline(obj.stream, response)
+    } catch (error) {
+      if (error?.code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error
+    }
+    return true
+  }
+  return false
+}
+
+export async function resolveTopicSignedMediaInfo(item, requestOrigin = '') {
+  if (!item?.id) return { hasCachedVideo: false, downloadUrl: null, thumbUrl: null, sizeBytes: 0, mediaKey: '' }
+  const candidates = [...new Set([
+    item.mediaKey,
+    topicVideoKey(item.id, true),
+    topicVideoKey(item.id, false),
+  ].filter(Boolean))]
+
+  let foundVideoKey = ''
+  let sizeBytes = Number(item.mediaSize) || 0
+  for (const key of candidates) {
+    const meta = await headObject(key).catch(() => null)
+    if (meta) {
+      foundVideoKey = key
+      sizeBytes = meta.size || sizeBytes
+      break
+    }
+  }
+
+  let downloadUrl = null
+  if (foundVideoKey) {
+    downloadUrl = isTosEnabled()
+      ? presignGetUrl(foundVideoKey, { expiresIn: 3600, responseContentType: 'video/mp4' })
+      : `${requestOrigin}/api/workbench?topicMedia=1&id=${encodeURIComponent(item.id)}`
+  }
+
+  let thumbUrl = null
+  if (isTosEnabled()) {
+    const tKey = topicThumbObjectKey(item.id)
+    const tMeta = await headObject(tKey).catch(() => null)
+    if (tMeta) {
+      thumbUrl = presignGetUrl(tKey, { expiresIn: 3600, responseContentType: tMeta.contentType || 'image/jpeg' })
+    }
+  } else {
+    const localThumbExists = await stat(thumbFile(item.id)).then(() => true).catch(() => false)
+    if (localThumbExists) {
+      thumbUrl = `${requestOrigin}/api/workbench?topicThumb=1&id=${encodeURIComponent(item.id)}`
+    }
+  }
+
+  return {
+    hasCachedVideo: Boolean(foundVideoKey),
+    mediaKey: foundVideoKey,
+    downloadUrl,
+    thumbUrl,
+    sizeBytes,
+    expiresIn: foundVideoKey ? 3600 : 0,
+  }
+}
+
+export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null } = {}) {
   if (cloud) return 0
-  let files
-  try { files = await readdir(thumbDir()) } catch { return 0 }
   const keep = validIds instanceof Set ? validIds : new Set(validIds)
+  const keepVideos = activeVideoKeepIds instanceof Set ? activeVideoKeepIds : keep
   let removed = 0
+
+  if (isTosEnabled()) {
+    const [thumbs, videos] = await Promise.all([
+      listObjects('topic-media/thumbs/').catch(() => []),
+      listObjects('topic-media/videos/').catch(() => []),
+    ])
+    const toDelete = []
+    for (const obj of thumbs) {
+      const m = /^topic-media\/thumbs\/([\w-]+)\.jpg$/.exec(obj.key)
+      if (m && !keep.has(m[1])) toDelete.push(obj.key)
+    }
+    for (const obj of videos) {
+      const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(obj.key)
+      if (m && !keepVideos.has(m[1])) toDelete.push(obj.key)
+    }
+    if (toDelete.length) {
+      await removeTopicVideoKeys(toDelete)
+      removed += toDelete.length
+    }
+  }
+
+  let files = []
+  try { files = await readdir(thumbDir()) } catch {}
   for (const name of files) {
     if (!name.endsWith('.jpg')) continue
     const id = name.slice(0, -4)
     if (keep.has(id)) continue
     try {
       await unlink(join(thumbDir(), name))
+      removeMediaObjects([`topic-thumbs/${name}`])
       removed++
     } catch {}
   }
+
+  const localVideosDir = join(getDataDirectory(), 'topic-media', 'videos')
+  let vFiles = []
+  try { vFiles = await readdir(localVideosDir) } catch {}
+  for (const name of vFiles) {
+    if (!name.endsWith('.mp4')) continue
+    const id = name.slice(0, -4)
+    if (keepVideos.has(id)) continue
+    try {
+      await unlink(join(localVideosDir, name))
+      removeMediaObjects([`topic-media/videos/${name}`])
+      removed++
+    } catch {}
+  }
+
   return removed
 }
 

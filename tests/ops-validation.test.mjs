@@ -10,6 +10,7 @@ const tempDir = await mkdtemp(join(tmpdir(), 'workbench-ops-validation-'))
 process.env.VERCEL = '0'
 process.env.WORKBENCH_DATA = tempDir
 const { addAttendance, addExpense, deleteExpense, readTeamOps } = await import('../team-ops.mjs')
+const { kvWriteRawPayload } = await import('../db.mjs')
 test.after(() => rm(tempDir, { recursive: true, force: true }))
 
 const actor = { id: 'ops-test', name: '测试员' }
@@ -68,7 +69,7 @@ test('无效金额、日期、损坏的附件或用 PDF 代替交易截图时拒
 })
 
 test('报销记录不能保存时清理本次上传的附件', async () => {
-  await writeFile(join(tempDir, 'team-ops.json'), '{')
+  kvWriteRawPayload('team-ops.json', '{', tempDir)
   await assert.rejects(addExpense(invoice, actor), SyntaxError)
   assert.deepEqual(await readdir(join(tempDir, 'ops-files')), [])
 })

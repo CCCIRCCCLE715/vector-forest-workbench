@@ -29,16 +29,24 @@ export function useProjectPlans(project) {
     if (!active) return
     const controller = new AbortController()
     let timer
+    let retries = 0
     async function read() {
       try {
         const response = await fetch('/api/workbench?projectPlans=' + encodeURIComponent(projectId), { signal: controller.signal })
         if (!response.ok) throw new Error('未能读取项目方案')
         const plans = await response.json()
         if (controller.signal.aborted) return
+        retries = 0
         setResult({ version, plans })
         if (Object.values(plans).some(plan => plan.pending)) timer = setTimeout(read, 1800)
       } catch (error) {
-        if (!controller.signal.aborted) setResult({ version, error: error.message })
+        if (controller.signal.aborted) return
+        if (retries < 3) {
+          retries++
+          timer = setTimeout(read, 2500 * retries)
+          return
+        }
+        setResult({ version, error: error.message })
       }
     }
     read()
@@ -98,7 +106,7 @@ export function ProjectLinks({ project, drafts, syncSource, progress }) {
   }
   return <>
     <div className="project-links" aria-label="项目联动">
-      {entry(<BookOpen size={16}/>, '选题中台', topics, 'brief', '#topics/' + project.id, '按项目资料推荐选题')}
+      {entry(<BookOpen size={16}/>, '选题中台', topics, 'brief', '#topics', '打开独立选题中台')}
       {entry(<Image size={16}/>, '封面与文案', cover, 'script', '#cover/' + project.id, '从项目文档读取脚本')}
     </div>
     {(error || problem) && <p role="alert" className="form-error">{problem || error}</p>}

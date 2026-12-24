@@ -1,0 +1,322 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  countPendingNotifications,
+  countUnreadNotifications,
+  deriveNotifications,
+  dismissAllToastNotifications,
+  dismissToastNotification,
+  emptyNotificationState,
+  filterNotifications,
+  loadNotificationState,
+  markAllNotificationsRead,
+  markNotificationRead,
+  reconcileNotificationState,
+  saveNotificationState,
+} from '../src/notifications.js'
+
+function createMemoryStorage() {
+  const map = new Map()
+  return {
+    getItem: key => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => { map.set(key, String(value)) },
+    removeItem: key => { map.delete(key) },
+  }
+}
+
+function makeBaseData() {
+  return {
+    revision: 1,
+    members: [
+      { id: 'u-huangbai', name: '黄白' },
+      { id: 'u-editor', name: '小王' },
+      { id: 'u-reviewer', name: '阿杰' },
+    ],
+    projects: [
+      { id: 'p1', name: 'AI 编程工作流实测', month: '2026-12', status: '已排期' },
+      { id: 'p2', name: '年度效率工具盘点', month: '2026-12', status: '已排期' },
+      { id: 'p3', name: '桌面自动化教程', month: '2026-12', status: '已完成' },
+    ],
+    stages: [
+      {
+        id: 's1',
+        projectId: 'p1',
+        kind: '口播粗剪',
+        status: '进行中',
+        videos: [],
+      },
+      {
+        id: 's2',
+        projectId: 'p2',
+        kind: '视频初稿',
+        status: '进行中',
+        videos: [],
+      },
+      {
+        id: 's3',
+        projectId: 'p3',
+        kind: '视频修改',
+        status: '已完成',
+        videos: [
+          {
+            id: 'v-old-approved',
+            name: '自动化教程-终版.mp4',
+            createdAt: '2026-12-18T03:00:00.000Z',
+            review: {
+              status: 'approved',
+              submittedAt: '2026-12-18T03:10:00.000Z',
+              submitter: '小王',
+              submittedBy: { id: 'u-editor', name: '小王' },
+              decidedAt: '2026-12-18T04:00:00.000Z',
+              decidedBy: { id: 'u-reviewer', name: '阿杰' },
+              reason: '节奏干净，字幕无误，可排期发布',
+            },
+          },
+        ],
+      },
+    ],
+  }
+}
+
+test('站内常驻 Toast 与通知中心：多条并发不漏报、退回原因与改稿截止展示、过时自动移除与按用户持久化', async t => {
+  const currentUser = { id: 'u-huangbai', name: '黄白' }
+
+  await t.test('1. 首次基线加载不乱弹历史旧弹窗，后续多条提审/退回/通过同时到达全部进入常驻队列', () => {
+    const data = makeBaseData()
+    const initialList = deriveNotifications(data)
+    assert.equal(initialList.length, 2) // 1 条审核通过 + 1 条曾提审历史记录
+
+    const first = reconcileNotificationState(emptyNotificationState(), initialList, currentUser)
+    assert.equal(first.state.initialized, true)
+    assert.equal(first.activeToasts.length, 0, '首次登录不应把历史已完结记录刷屏弹出')
+
+    // 同一轮轮询同时到达 3 条不同类型的新审片动态（新提审 + 退回修改 + 审核通过）
+    data.revision = 2
+    data.stages[0].videos.push({
+      id: 'v-sub-1',
+      name: 'AI编程粗剪-v1.mp4',
+      createdAt: '2026-12-21T02:00:00.000Z',
+      review: {
+        status: 'submitted',
+        submittedAt: '2026-12-21T02:01:00.000Z',
+        submitter: '小王',
+        submittedBy: { id: 'u-editor', name: '小王' },
+      },
+    })
+    data.stages[1].videos.push(
+      {
+        id: 'v-ret-1',
+        name: '效率盘点初稿-v1.mp4',
+        createdAt: '2026-12-21T01:30:00.000Z',
+        review: {
+          status: 'changes_requested',
+          submittedAt: '2026-12-21T01:35:00.000Z',
+          submitter: '小王',
+          submittedBy: { id: 'u-editor', name: '小王' },
+          decidedAt: '2026-12-21T02:02:00.000Z',
+          decidedBy: { id: 'u-reviewer', name: '阿杰' },
+          reason: '前 5 秒切镜偏慢，第 42 秒产品名打错',
+          rework: {
+            state: 'open',
+            ownerId: 'u-editor',
+            dueDate: '2026-12-23',
+            duePeriod: 'pm',
+          },
+        },
+      },
+      {
+        id: 'v-app-2',
+        name: '效率盘点花絮-v1.mp4',
+        createdAt: '2026-12-21T01:50:00.000Z',
+        review: {
+          status: 'approved',
+          submittedAt: '2026-12-21T01:55:00.000Z',
+          submitter: '小王',
+          submittedBy: { id: 'u-editor', name: '小王' },
+          decidedAt: '2026-12-21T02:03:00.000Z',
+          decidedBy: { id: 'u-reviewer', name: '阿杰' },
+          reason: '画面声画对齐通过',
+        },
+      }
+    )
+
+    const batchList = deriveNotifications(data)
+    const second = reconcileNotificationState(first.state, batchList, currentUser)
+    assert.equal(second.newlyArrived.length, 3, '同批 3 条新动态不得只取第 1 条')
+    assert.equal(second.activeToasts.length, 3, '3 条常驻 Toast 应全部入队展示')
+    assert.deepEqual(
+      second.activeToasts.map(item => item.type),
+      ['approved', 'changes_requested', 'submitted']
+    )
+
+    // 校验退回修改通知完整携带退回原因、改稿截止时间与执行负责人
+    const returnedItem = second.activeToasts.find(item => item.type === 'changes_requested')
+    assert.equal(returnedItem.reason, '前 5 秒切镜偏慢，第 42 秒产品名打错')
+    assert.equal(returnedItem.deadlineLabel, '12/23 下午')
+    assert.equal(returnedItem.reworkOwnerName, '小王')
+
+    // 后续多次轮询无操作时，常驻 Toast 一直保持，不会自动消失
+    const third = reconcileNotificationState(second.state, batchList, currentUser)
+    assert.equal(third.activeToasts.length, 3, '常驻 Toast 在未点击查看或关闭前不得自动消失')
+  })
+
+  await t.test('2. 待审视频被撤回、已审核、重提新版本或项目删除时，自动移除过时的常驻 Toast', () => {
+    const data = makeBaseData()
+    const init = reconcileNotificationState(emptyNotificationState(), deriveNotifications(data), currentUser)
+
+    // 新增两条待审视频
+    data.stages[0].videos.push({
+      id: 'v-withdraw',
+      name: '待撤回粗剪.mp4',
+      createdAt: '2026-12-21T03:00:00.000Z',
+      review: {
+        status: 'submitted',
+        submittedAt: '2026-12-21T03:01:00.000Z',
+        submittedBy: { id: 'u-editor', name: '小王' },
+      },
+    })
+    data.stages[1].videos.push({
+      id: 'v-decide',
+      name: '待审初稿.mp4',
+      createdAt: '2026-12-21T03:02:00.000Z',
+      review: {
+        status: 'submitted',
+        submittedAt: '2026-12-21T03:03:00.000Z',
+        submittedBy: { id: 'u-editor', name: '小王' },
+      },
+    })
+
+    const popped = reconcileNotificationState(init.state, deriveNotifications(data), currentUser)
+    assert.equal(popped.activeToasts.length, 2)
+
+    // 第一条撤回提审，第二条被阿杰退回修改
+    delete data.stages[0].videos[0].review
+    data.stages[1].videos[0].review = {
+      status: 'changes_requested',
+      submittedAt: '2026-12-21T03:03:00.000Z',
+      submittedBy: { id: 'u-editor', name: '小王' },
+      decidedAt: '2026-12-21T03:20:00.000Z',
+      decidedBy: { id: 'u-reviewer', name: '阿杰' },
+      reason: '片尾口播漏了一句',
+      rework: { state: 'open', ownerId: 'u-editor', dueDate: '2026-12-22', duePeriod: 'am' },
+    }
+
+    const afterProcess = reconcileNotificationState(popped.state, deriveNotifications(data), currentUser)
+    assert.equal(afterProcess.activeToasts.length, 1, '已撤回和已被审核的旧待审 Toast 必须自动清除')
+    assert.equal(afterProcess.activeToasts[0].type, 'changes_requested')
+    assert.equal(afterProcess.activeToasts[0].deadlineLabel, '12/22 上午')
+
+    // 当小王已上传新片重提（rework.state 变为 resubmitted）后，旧退回提醒也自动退场，换新提审提醒
+    data.stages[1].videos[0].review.rework.state = 'resubmitted'
+    data.stages[1].videos[0].review.rework.resubmittedVideoId = 'v-decide-v2'
+    data.stages[1].videos.push({
+      id: 'v-decide-v2',
+      name: '待审初稿-v2.mp4',
+      createdAt: '2026-12-21T04:00:00.000Z',
+      review: {
+        status: 'submitted',
+        submittedAt: '2026-12-21T04:01:00.000Z',
+        submittedBy: { id: 'u-editor', name: '小王' },
+      },
+    })
+
+    const afterResubmit = reconcileNotificationState(afterProcess.state, deriveNotifications(data), currentUser)
+    assert.equal(afterResubmit.activeToasts.length, 1)
+    assert.equal(afterResubmit.activeToasts[0].videoId, 'v-decide-v2')
+    assert.equal(afterResubmit.activeToasts[0].type, 'submitted')
+  })
+
+  await t.test('3. 通知中心筛选（全部/未读/待处理）、单条已读、全部已读、关闭持久化与多账号隔离', () => {
+    const storage = createMemoryStorage()
+    const userA = { id: 'u-huangbai', name: '黄白' }
+    const userB = { id: 'u-reviewer', name: '阿杰' }
+
+    const data = makeBaseData()
+    const baseInit = reconcileNotificationState(emptyNotificationState(), deriveNotifications(data), userA)
+    saveNotificationState(userA.id, baseInit.state, storage)
+
+    // 新增：小王提审 1 条、阿杰退回 1 条、黄白自己通过 1 条
+    data.stages[0].videos.push({
+      id: 'v1',
+      name: '粗剪v1.mp4',
+      createdAt: '2026-12-21T05:00:00.000Z',
+      review: {
+        status: 'submitted',
+        submittedAt: '2026-12-21T05:01:00.000Z',
+        submittedBy: { id: 'u-editor', name: '小王' },
+      },
+    })
+    data.stages[1].videos.push(
+      {
+        id: 'v2',
+        name: '初稿v1.mp4',
+        createdAt: '2026-12-21T05:02:00.000Z',
+        review: {
+          status: 'changes_requested',
+          submittedAt: '2026-12-21T04:50:00.000Z',
+          submittedBy: { id: 'u-editor', name: '小王' },
+          decidedAt: '2026-12-21T05:05:00.000Z',
+          decidedBy: { id: 'u-reviewer', name: '阿杰' },
+          reason: '需要补字幕高亮',
+          rework: { state: 'open', ownerId: 'u-editor', dueDate: '2026-12-24', duePeriod: 'pm' },
+        },
+      },
+      {
+        id: 'v3',
+        name: '初稿v2.mp4',
+        createdAt: '2026-12-21T05:08:00.000Z',
+        review: {
+          status: 'approved',
+          submittedAt: '2026-12-21T05:06:00.000Z',
+          submittedBy: { id: 'u-editor', name: '小王' },
+          decidedAt: '2026-12-21T05:10:00.000Z',
+          decidedBy: { id: 'u-huangbai', name: '黄白' },
+        },
+      }
+    )
+
+    const list = deriveNotifications(data)
+    const syncedA = reconcileNotificationState(loadNotificationState(userA.id, storage), list, userA)
+    saveNotificationState(userA.id, syncedA.state, storage)
+
+    // 黄白自己操作的 v3 通过在「全部」中可见（G1 平级透明），但不给自己弹常驻 Toast、也不算自己的未读
+    assert.ok(list.some(item => item.videoId === 'v3' && item.type === 'approved'))
+    assert.equal(syncedA.activeToasts.length, 2)
+    assert.equal(countUnreadNotifications(list, syncedA.state.readKeys, userA), 2)
+    assert.equal(countPendingNotifications(list), 2)
+    assert.equal(filterNotifications(list, 'unread', syncedA.state.readKeys, userA).length, 2)
+    assert.equal(filterNotifications(list, 'pending', syncedA.state.readKeys, userA).length, 2)
+
+    // 关闭其中一条 Toast（点「知道了」）并模拟刷新页面：已关掉的不重复弹出，未关掉的保留，且未读里仍可查到
+    const targetDismissKey = syncedA.activeToasts[0].key
+    const afterDismiss = dismissToastNotification(syncedA.state, targetDismissKey)
+    saveNotificationState(userA.id, afterDismiss, storage)
+
+    const afterReload = reconcileNotificationState(loadNotificationState(userA.id, storage), list, userA)
+    assert.equal(afterReload.activeToasts.length, 1, '刷新页面后已关闭的 Toast 绝不重复弹出，未关闭的继续保留')
+    assert.notEqual(afterReload.activeToasts[0].key, targetDismissKey)
+    assert.equal(countUnreadNotifications(list, afterReload.state.readKeys, userA), 2, '仅关闭浮窗不丢失通知中心未读记录')
+
+    // 单条标为已读
+    const afterSingleRead = markNotificationRead(afterReload.state, targetDismissKey)
+    assert.equal(countUnreadNotifications(list, afterSingleRead.readKeys, userA), 1)
+
+    // 全部已读 + 清空所有常驻 Toast
+    const afterAllRead = markAllNotificationsRead(afterSingleRead, list)
+    saveNotificationState(userA.id, afterAllRead, storage)
+    assert.equal(countUnreadNotifications(list, afterAllRead.readKeys, userA), 0)
+    assert.equal(afterAllRead.activeToastKeys.length, 0)
+
+    // 切换到另一成员 userB 时，userA 的已读状态不影响 userB
+    const loadedB = loadNotificationState(userB.id, storage)
+    assert.equal(loadedB.initialized, false)
+    const syncedB = reconcileNotificationState(loadedB, list, userB)
+    // 对阿杰而言，小王提审的 v1 仍为未读待处理（阿杰自己退回的 v2 不算阿杰本人的未读）
+    assert.equal(countUnreadNotifications(list, syncedB.state.readKeys, userB), 1)
+
+    // 批量「全部知道了」测试
+    const fakeWithToasts = { ...syncedA.state, activeToastKeys: syncedA.activeToasts.map(i => i.key) }
+    const dismissedAll = dismissAllToastNotifications(fakeWithToasts)
+    assert.equal(dismissedAll.activeToastKeys.length, 0)
+  })
+})

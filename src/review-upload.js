@@ -1,7 +1,7 @@
 import { createSHA256 } from 'hash-wasm'
 
 function readBlock(chunk, signal) {
-  if (!signal) return chunk.arrayBuffer()
+  if (!signal || typeof FileReader === 'undefined') return chunk.arrayBuffer()
   return new Promise((resolve,reject) => {
     const reader = new FileReader()
     const abort = () => reader.abort()
@@ -18,18 +18,22 @@ function readBlock(chunk, signal) {
 }
 
 // The team desktop app also runs over HTTP, where crypto.subtle isn't available.
-export async function findMatchingUpload(file, candidates, signal, onCheck) {
+export async function videoDigest(file, signal, onCheck, start = 0, end = file.size) {
   const hash = await createSHA256()
   const block = 8 * 1024 * 1024
+  for (let pos = start; pos < end; pos += block) {
+    if (signal?.aborted) throw signal.reason
+    const chunk = file.slice(pos, Math.min(pos + block, end))
+    hash.update(new Uint8Array(await readBlock(chunk, signal)))
+    onCheck?.(Math.round((pos + chunk.size) * 100 / end))
+  }
+  return hash.digest('hex')
+}
+
+export async function findMatchingUpload(file, candidates, signal, onCheck) {
   for (const candidate of candidates) {
-    hash.init()
-    for (let start = candidate.start || 0; start < candidate.offset; start += block) {
-      if (signal?.aborted) throw signal.reason
-      const chunk = file.slice(start, Math.min(start + block, candidate.offset))
-      hash.update(new Uint8Array(await readBlock(chunk,signal)))
-      onCheck?.(Math.round((start + chunk.size) * 100 / candidate.offset))
-    }
-    if (hash.digest('hex') === candidate.digest) return candidate
+    const digest = await videoDigest(file, signal, onCheck, candidate.start, candidate.offset)
+    if (digest === candidate.digest) return candidate
   }
 }
 
@@ -59,8 +63,66 @@ export async function uploadVideoParts(transfer, send, onProgress) {
     if (target.maxPartSize) {
       const elapsed = performance.now() - started
       if (elapsed < 7000) step = Math.min(step * 2, target.maxPartSize)
-      else if (elapsed > 16000) step = Math.max(step / 2, target.minPartSize || target.partSize)
+      else if (elapsed > 16000) step = Math.max(Math.floor(step / 2), target.minPartSize || target.partSize)
     }
+  }
+}
+
+// Direct upload to Volcengine Shanghai TOS via S3 V4 presigned single or multipart URLs.
+export async function uploadTosDirect(transfer, putDirect, onProgress) {
+  const { file, target } = transfer
+  if (target.uploadMode === 'single') {
+    await putDirect(target.uploadUrl, file, target.type, loaded => {
+      onProgress(Math.min(99, Math.floor(loaded * 100 / file.size)), loaded)
+    })
+    transfer.offset = file.size
+    return { parts: [] }
+  }
+
+  const partSize = target.partSize || (8 * 1024 * 1024)
+  const totalParts = target.totalParts || Math.ceil(file.size / partSize)
+  const completed = new Map()
+  for (const p of target.uploadedParts || []) {
+    if (p?.partNumber && p?.etag) completed.set(Number(p.partNumber), String(p.etag))
+  }
+  for (const p of transfer.completedParts || []) {
+    if (p?.partNumber && p?.etag) completed.set(Number(p.partNumber), String(p.etag))
+  }
+
+  let uploadedBytes = 0
+  for (let pn = 1; pn <= totalParts; pn++) {
+    if (completed.has(pn)) {
+      const start = (pn - 1) * partSize
+      const end = Math.min(file.size, pn * partSize)
+      uploadedBytes += (end - start)
+    }
+  }
+  transfer.offset = uploadedBytes
+  onProgress(Math.min(99, Math.floor(uploadedBytes * 100 / file.size)), uploadedBytes)
+
+  for (let pn = 1; pn <= totalParts; pn++) {
+    const start = (pn - 1) * partSize
+    const end = Math.min(file.size, pn * partSize)
+    if (completed.has(pn)) continue
+    const url = target.partUrls?.[pn]
+    if (!url) throw new Error(`缺少第 ${pn} 分片预签名上传地址`)
+    const res = await putDirect(url, file.slice(start, end), target.type, loaded => {
+      const totalLoaded = uploadedBytes + loaded
+      onProgress(Math.min(99, Math.floor(totalLoaded * 100 / file.size)), totalLoaded)
+    })
+    if (res?.etag) {
+      completed.set(pn, res.etag)
+    }
+    uploadedBytes += (end - start)
+    transfer.offset = uploadedBytes
+    transfer.completedParts = [...completed.entries()].map(([partNumber, etag]) => ({ partNumber, etag }))
+  }
+
+  return {
+    uploadId: target.uploadId,
+    parts: [...completed.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([partNumber, etag]) => ({ partNumber, etag })),
   }
 }
 
@@ -76,7 +138,7 @@ export async function finishVideoUpload(uploaded, commit, confirmReplacement) {
       if (error.code === 'VIDEO_REPLACEMENT_REQUIRED') {
         if (!error.replaceVideoId) throw error
         if (!confirmReplacement(error.message)) {
-          throw new Error('已保留原有版本。要继续上传这份视频，请重试生成链接。')
+          throw new Error('已保留原有版本。要继续上传这份视频，请点击「重试同步」。')
         }
         input = { ...input, replaceVideoId: error.replaceVideoId }
       } else {

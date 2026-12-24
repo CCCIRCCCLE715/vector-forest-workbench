@@ -1,115 +1,434 @@
 import { addDays, dayNumber, todayDate } from './model.js'
+import { workKey } from './studio-links.js'
+import { normalizeDate, normalizeSnapshot } from './analytics-import.js'
 
 export const platforms = [
-  { id:'xhs', name:'小红书', color:'var(--chart-1)', source:'https://creator.xiaohongshu.com/statistics/account/v2?source=official' },
-  { id:'douyin', name:'抖音', color:'var(--chart-3)' },
-  { id:'bilibili', name:'B 站', color:'var(--chart-2)' },
-  { id:'channels', name:'视频号', color:'var(--chart-4)' },
+  { id: 'xhs', name: '小红书', color: 'var(--chart-1)', source: 'https://creator.xiaohongshu.com/statistics/account/v2?source=official' },
+  { id: 'douyin', name: '抖音', color: 'var(--chart-3)', source: 'https://creator.douyin.com/creator-micro/data/stats/overview' },
+  { id: 'bilibili', name: 'B 站', color: 'var(--chart-2)', source: 'https://member.bilibili.com/platform/data-up/index' },
+  { id: 'channels', name: '视频号', color: 'var(--chart-4)', source: 'https://channels.weixin.qq.com/platform/statistic/Overview' },
 ]
 
 export const metrics = [
-  { id:'views', label:'观看 / 阅读', short:'观看', description:'各平台后台上报的观看或阅读次数之和，未跨平台去重。' },
-  { id:'impressions', label:'曝光次数', short:'曝光', description:'内容展示次数，仅汇入上报了曝光的账号。' },
-  { id:'engagement', label:'互动次数', short:'互动', description:'点赞、评论、收藏和分享的合计。四项齐全时才计入。' },
-  { id:'netFollowers', label:'净增粉丝', short:'净增粉', description:'采用各后台提供的净增粉丝，未跨平台去重。' },
-  { id:'published', label:'发布作品', short:'发布', description:'统计期内各账号的发布次数，同一作品在不同平台分别计数。' },
+  { id: 'views', label: '观看 / 阅读', short: '观看', unit: '次', description: '各平台后台上报的观看或阅读次数之和，未跨平台去重。' },
+  { id: 'impressions', label: '曝光次数', short: '曝光', unit: '次', description: '内容展示次数，汇总已有曝光记录的账号。' },
+  { id: 'engagement', label: '互动次数', short: '互动', unit: '次', description: '点赞、评论、收藏和分享的合计。缺少单项时按已有项累加并标注。' },
+  { id: 'netFollowers', label: '净增粉丝', short: '净增粉', unit: '人', description: '各平台统计期内的净增粉丝之和，未跨平台去重。' },
+  { id: 'published', label: '发布作品', short: '发布', unit: '条', description: '统计期内各账号的发布作品数量，同一作品在不同平台分别计数。' },
 ]
 
 const number = new Intl.NumberFormat('zh-CN')
-const fraction = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:1})
+const fraction = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
 export const exactNumber = value => Number.isFinite(value) ? number.format(value) : '—'
 export const metricNumber = value => {
   if (!Number.isFinite(value)) return '—'
-  if (Math.abs(value)>=100000000) return fraction.format(value/100000000)+' 亿'
-  if (Math.abs(value)>=10000) return fraction.format(value/10000)+' 万'
+  if (Math.abs(value) >= 100000000) return fraction.format(value / 100000000) + ' 亿'
+  if (Math.abs(value) >= 10000) return fraction.format(value / 10000) + ' 万'
   return number.format(value)
 }
-export const formatDay = date => date ? date.slice(5).replace('-','/') : '—'
-export const dateWithin = (date,range) => date >= range.from && date <= range.to
+
+export const formatDay = (date, showYear = false) => {
+  const clean = normalizeDate(date)
+  if (!clean) return '—'
+  return showYear ? clean.replace(/-/g, '/') : clean.slice(5).replace('-', '/')
+}
+
+export function formatRangeLabel(range, currentYear = todayDate().slice(0, 4)) {
+  if (!range) return '暂无统计周期'
+  if (range.all) return '全部时间'
+  const from = normalizeDate(range.from)
+  const to = normalizeDate(range.to)
+  if (!from || !to) return '暂无统计周期'
+  const showYear = from.slice(0, 4) !== to.slice(0, 4) || to.slice(0, 4) !== currentYear
+  return `${formatDay(from, showYear)} – ${formatDay(to, showYear)}`
+}
+
+export function snapshotLagDays(snapshot, referenceToday = todayDate()) {
+  const end = normalizeDate(snapshot?.end || snapshot?.date)
+  const today = normalizeDate(referenceToday)
+  if (!end || !today) return 0
+  return Math.max(0, Math.round(dayNumber(today) - dayNumber(end)))
+}
+
+export const dateWithin = (date, range) => {
+  if (!range) return false
+  if (range.all) return true
+  const clean = normalizeDate(date)
+  if (!clean || !range.from || !range.to) return false
+  return clean >= range.from && clean <= range.to
+}
+
 export const addSeparate = numbers => {
-  const known=numbers.filter(Number.isFinite)
-  return known.length ? known.reduce((sum,n)=>sum+n,0) : null
-}
-export const contentEngagement = item => [item.likes,item.comments,item.saves,item.shares].every(Number.isFinite)
-  ? item.likes+item.comments+item.saves+item.shares : null
-
-export const sourceState = (snapshot,platform) => snapshot.accounts.some(account=>account.platform===platform) ? '已读取快照' : '待接入'
-export const emptySnapshot = { kind:'empty', date:null, end:null, accounts:[], daily:[], summaries:[], contents:[] }
-export const makeRange = (days,end) => ({ from:addDays(end,-days+1),to:end })
-export function previousRange(range) {
-  const span=dayNumber(range.to)-dayNumber(range.from)+1
-  return { from:addDays(range.from,-span),to:addDays(range.to,-span) }
+  const known = numbers.filter(Number.isFinite)
+  return known.length ? known.reduce((sum, n) => sum + n, 0) : null
 }
 
-export function accountValues(snapshot,id,range) {
-  const exact=snapshot.summaries.find(row=>row.accountId===id&&row.from===range.from&&row.to===range.to)
-  if (exact) return exact
-  const daily=new Map(snapshot.daily.filter(row=>row.accountId===id&&dateWithin(row.day,range)).map(row=>[row.day,row.values]))
-  const length=dayNumber(range.to)-dayNumber(range.from)+1
-  const values=Object.fromEntries(metrics.map(({id:key})=>{
-    const parts=[...daily.values()].map(row=>row[key])
-    return [key,parts.length===length && parts.every(Number.isFinite) ? addSeparate(parts) : null]
-  }))
-  return { values, comparisons:{}, approximate:[] }
-}
+const ENGAGEMENT_PARTS = [
+  ['likes', '点赞'],
+  ['comments', '评论'],
+  ['saves', '收藏'],
+  ['shares', '分享'],
+]
 
-export function metricSummary(snapshot,accounts,range) {
-  const source=accounts.map(account=>({ account,...accountValues(snapshot,account.id,range),before:accountValues(snapshot,account.id,previousRange(range)) }))
-  return Object.fromEntries(metrics.map(({id})=>{
-    const rows=source.filter(item=>Number.isFinite(item.values[id]))
-    const value=addSeparate(rows.map(item=>item.values[id]))
-    const compareFrom=rows.every(item=>Number.isFinite(item.before.values[id])) ? addSeparate(rows.map(item=>item.before.values[id])) : null
-    const comparison=rows.length===1 && Number.isFinite(rows[0].comparisons[id]) ? rows[0].comparisons[id] :
-      Number.isFinite(compareFrom)&&compareFrom!==0 ? (value-compareFrom)/Math.abs(compareFrom)*100 : null
-    return [id,{value,comparison,coverage:rows.length,approximate:rows.some(row=>row.approximate.includes(id))}]
-  }))
-}
-
-export function dailyPoints(snapshot,accounts,range,metric) {
-  const selected=new Set(accounts.map(account=>account.id))
-  const reporting=new Set()
-  const grouped=new Map()
-  for (const row of snapshot.daily) {
-    if (!selected.has(row.accountId)||!dateWithin(row.day,range)||!Number.isFinite(row.values[metric])) continue
-    reporting.add(row.accountId)
-    const values=grouped.get(row.day)||new Map()
-    values.set(row.accountId,row.values[metric])
-    grouped.set(row.day,values)
+export function contentEngagementMeta(item) {
+  if (!item || typeof item !== 'object') return { value: null, partial: false, present: [], missing: ['点赞', '评论', '收藏', '分享'] }
+  const present = []
+  const missing = []
+  let sum = 0
+  for (const [key, label] of ENGAGEMENT_PARTS) {
+    if (Number.isFinite(item[key])) {
+      present.push(label)
+      sum += item[key]
+    } else {
+      missing.push(label)
+    }
   }
-  if (grouped.size===0) return []
-  const size=dayNumber(range.to)-dayNumber(range.from)+1
-  return Array.from({length:size},(_,index)=>{
-    const day=addDays(range.from,index)
-    const values=grouped.get(day)
-    return { day,value:values?.size===reporting.size ? addSeparate([...values.values()]) : null}
+  if (!present.length) return { value: null, partial: false, present, missing }
+  return {
+    value: sum,
+    partial: missing.length > 0,
+    present,
+    missing,
+  }
+}
+
+export const contentEngagement = item => contentEngagementMeta(item).value
+
+export function contentInteractionRate(item) {
+  const eng = contentEngagement(item)
+  if (!Number.isFinite(eng) || !Number.isFinite(item?.views) || item.views <= 0) return null
+  return Number(((eng / item.views) * 100).toFixed(1))
+}
+
+export const sourceState = (snapshot, platform) =>
+  (snapshot?.accounts || []).some(account => account.platform === platform) ? '已读取快照' : '待接入'
+
+export const emptySnapshot = { kind: 'empty', date: null, end: null, accounts: [], daily: [], summaries: [], contents: [] }
+
+export function safeSnapshot(raw) {
+  if (!raw || raw.kind === 'empty') return emptySnapshot
+  if (raw.kind === 'sample' && Array.isArray(raw.accounts) && Array.isArray(raw.daily) && Array.isArray(raw.contents)) return raw
+  return normalizeSnapshot(raw)
+}
+
+export function makeRange(days, end, customFrom = '', customTo = '') {
+  const safeEnd = normalizeDate(end) || todayDate()
+  if (days === 'all') {
+    return { all: true, from: '', to: safeEnd }
+  }
+  if (days === 'custom') {
+    const f = normalizeDate(customFrom) || addDays(safeEnd, -6)
+    const t = normalizeDate(customTo) || safeEnd
+    return f <= t ? { from: f, to: t } : { from: t, to: f }
+  }
+  const span = Number.isFinite(Number(days)) && Number(days) > 0 ? Math.round(Number(days)) : 7
+  return { from: addDays(safeEnd, -span + 1), to: safeEnd }
+}
+
+export function previousRange(range) {
+  if (!range || range.all || !range.from || !range.to) return null
+  const span = Math.max(1, Math.round(dayNumber(range.to) - dayNumber(range.from) + 1))
+  return { from: addDays(range.from, -span), to: addDays(range.to, -span) }
+}
+
+export function accountValues(snapshot, id, range) {
+  if (!snapshot || !id || !range) {
+    return { values: {}, comparisons: {}, approximate: [], dayCoverage: {}, details: null, detailsScope: null }
+  }
+  const summaries = Array.isArray(snapshot.summaries) ? snapshot.summaries : []
+  const dailyList = Array.isArray(snapshot.daily) ? snapshot.daily : []
+  const contentList = Array.isArray(snapshot.contents) ? snapshot.contents : []
+  const account = (snapshot.accounts || []).find(a => a.id === id)
+
+  const exact = !range.all
+    ? summaries.find(row => row.accountId === id && row.from === range.from && row.to === range.to)
+    : null
+
+  const dailyByDay = new Map()
+  for (const row of dailyList) {
+    if (row?.accountId === id && dateWithin(row.day, range) && row.values) {
+      dailyByDay.set(row.day, row.values)
+    }
+  }
+
+  const spanDays = range.all
+    ? Math.max(1, dailyByDay.size)
+    : Math.max(1, Math.round(dayNumber(range.to) - dayNumber(range.from) + 1))
+
+  const values = {}
+  const approximateSet = new Set(Array.isArray(exact?.approximate) ? exact.approximate : [])
+  const dayCoverage = {}
+
+  for (const { id: key } of metrics) {
+    // 1. Prefer exact summary value when finite; fall back to daily series if exact summary omitted this metric
+    if (exact?.values && Number.isFinite(exact.values[key])) {
+      values[key] = exact.values[key]
+      dayCoverage[key] = { reported: spanDays, total: spanDays }
+      continue
+    }
+    // 2. Sum available daily points without zeroing out accounts that missed a few days
+    const dailyParts = [...dailyByDay.values()].map(v => v[key]).filter(Number.isFinite)
+    if (dailyParts.length > 0) {
+      values[key] = addSeparate(dailyParts)
+      dayCoverage[key] = { reported: dailyParts.length, total: spanDays }
+      if (!range.all && dailyParts.length < spanDays) approximateSet.add(key)
+      continue
+    }
+    // 3. Fallback for `published`: count works in `contents` published within the range
+    if (key === 'published') {
+      const accountWorks = contentList.filter(item => item.accountId === id && item.published)
+      if (accountWorks.length > 0) {
+        values[key] = accountWorks.filter(item => dateWithin(item.published, range)).length
+        dayCoverage[key] = { reported: spanDays, total: spanDays, fromContents: true }
+        continue
+      }
+    }
+    values[key] = null
+  }
+
+  const comparisons = exact?.comparisons && typeof exact.comparisons === 'object' ? exact.comparisons : {}
+  const details = exact?.details || account?.details || null
+  const detailsScope = exact?.details ? 'range' : account?.details ? 'snapshot' : null
+
+  return {
+    values,
+    comparisons,
+    approximate: [...approximateSet],
+    dayCoverage,
+    details,
+    detailsScope,
+  }
+}
+
+export function metricSummary(snapshot, accounts, range) {
+  const prev = previousRange(range)
+  const list = Array.isArray(accounts) ? accounts : []
+  const source = list.map(account => ({
+    account,
+    ...accountValues(snapshot, account.id, range),
+    before: prev ? accountValues(snapshot, account.id, prev) : { values: {} },
+  }))
+
+  return Object.fromEntries(metrics.map(({ id }) => {
+    const rows = source.filter(item => Number.isFinite(item.values[id]))
+    const value = addSeparate(rows.map(item => item.values[id]))
+
+    // Comparable subset: accounts that have finite numbers in both current and previous period
+    const comparable = prev ? rows.filter(item => Number.isFinite(item.before.values[id])) : []
+    const currentComparableSum = comparable.length ? addSeparate(comparable.map(item => item.values[id])) : null
+    const beforeComparableSum = comparable.length ? addSeparate(comparable.map(item => item.before.values[id])) : null
+
+    let comparison = null
+    let deltaDiff = null
+
+    if (rows.length === 1 && Number.isFinite(rows[0].comparisons?.[id])) {
+      comparison = rows[0].comparisons[id]
+    } else if (comparable.length > 0 && Number.isFinite(currentComparableSum) && Number.isFinite(beforeComparableSum)) {
+      if (id === 'netFollowers' && beforeComparableSum <= 0) {
+        deltaDiff = currentComparableSum - beforeComparableSum
+      } else if (beforeComparableSum !== 0) {
+        comparison = ((currentComparableSum - beforeComparableSum) / Math.abs(beforeComparableSum)) * 100
+      } else if (id === 'published' || currentComparableSum !== 0) {
+        deltaDiff = currentComparableSum - beforeComparableSum
+      }
+    }
+
+    const partialDays = rows.some(row => row.dayCoverage?.[id] && row.dayCoverage[id].reported < row.dayCoverage[id].total)
+    return [id, {
+      value,
+      comparison,
+      deltaDiff,
+      comparableCount: comparable.length,
+      coverage: rows.length,
+      partialDays,
+      approximate: rows.some(row => row.approximate.includes(id)),
+    }]
+  }))
+}
+
+export function dailyPoints(snapshot, accounts, range, metric) {
+  const list = Array.isArray(accounts) ? accounts : []
+  if (!snapshot || !list.length || !range) return []
+  const selected = new Set(list.map(account => account.id))
+  const dailyList = Array.isArray(snapshot.daily) ? snapshot.daily : []
+  const contentList = Array.isArray(snapshot.contents) ? snapshot.contents : []
+
+  const grouped = new Map()
+  const reporting = new Set()
+
+  for (const row of dailyList) {
+    if (!row || !selected.has(row.accountId) || !dateWithin(row.day, range)) continue
+    const val = row.values?.[metric]
+    if (!Number.isFinite(val)) continue
+    reporting.add(row.accountId)
+    const perDay = grouped.get(row.day) || new Map()
+    perDay.set(row.accountId, val)
+    grouped.set(row.day, perDay)
+  }
+
+  // Fallback for `published` daily trend from `contents` publish dates for accounts without daily published series
+  if (metric === 'published') {
+    const accountsWithDailyPub = new Set(reporting)
+    for (const item of contentList) {
+      if (!item || !selected.has(item.accountId) || accountsWithDailyPub.has(item.accountId)) continue
+      if (!item.published || !dateWithin(item.published, range)) continue
+      reporting.add(item.accountId)
+      const perDay = grouped.get(item.published) || new Map()
+      perDay.set(item.accountId, (perDay.get(item.accountId) || 0) + 1)
+      grouped.set(item.published, perDay)
+    }
+  }
+
+  if (grouped.size === 0) return []
+
+  let fromDay = range.from
+  let toDay = range.to
+  if (range.all || !fromDay || !toDay) {
+    const days = [...grouped.keys()].sort()
+    fromDay = days[0]
+    toDay = days.at(-1)
+  }
+  const size = Math.max(1, Math.min(400, Math.round(dayNumber(toDay) - dayNumber(fromDay) + 1)))
+  return Array.from({ length: size }, (_, index) => {
+    const day = addDays(fromDay, index)
+    const perDay = grouped.get(day)
+    const value = perDay && perDay.size > 0 ? addSeparate([...perDay.values()]) : null
+    return {
+      day,
+      value,
+      reportedCount: perDay ? perDay.size : 0,
+      totalAccounts: list.length,
+      partial: Boolean(perDay && perDay.size > 0 && perDay.size < list.length),
+    }
   })
 }
 
-export function makeSample(end=addDays(todayDate(),-1)) {
-  const accountList=[
-    { id:'demo-xhs',platform:'xhs',name:'示例创作账号',followers:128400,weight:1,details:{coverCtr:6.8,averageWatch:34,completion:5.7,profileVisitors:22470} },
-    { id:'demo-douyin',platform:'douyin',name:'示例视频账号',followers:118500,weight:0.86,details:{averageWatch:24,completion:11.3} },
-    { id:'demo-bilibili',platform:'bilibili',name:'示例教程账号',followers:64200,weight:0.61,details:{averageWatch:94,completion:24.2} },
-    { id:'demo-channels',platform:'channels',name:'示例分享账号',followers:38200,weight:0.41,details:{averageWatch:27} },
-  ]
-  const titles=['从草稿到一支完整短片','把随手拍变成一张杂志封面','一个能复用的个人网站','有参考图以后，镜头会更稳吗','新手也能看懂的动态排版','同一个脚本做三种开头','把电脑里的素材整理成作品集','给一段 15 秒视频重新配色']
-  const contents=accountList.flatMap((account,i)=>titles.map((title,j)=>{
-    const views=Math.round((18500+(titles.length-j)*9900+(j*1913+i*1157)%25000)*account.weight)
+export function chartTicks(minValue, maxValue) {
+  const low = Math.min(0, Number.isFinite(minValue) ? minValue : 0)
+  const high = Math.max(1, Number.isFinite(maxValue) ? maxValue : 1)
+  const span = high - low
+
+  if (span <= 4) {
+    const topInt = Math.ceil(high)
+    const botInt = Math.floor(low)
+    const step = Math.max(1, Math.ceil((topInt - botInt) / 4))
+    const ticks = []
+    for (let v = topInt; v >= botInt; v -= step) ticks.push(v)
+    if (ticks.at(-1) !== botInt) ticks.push(botInt)
+    if (botInt < 0 && !ticks.includes(0)) ticks.push(0)
+    return [...new Set(ticks)].sort((a, b) => b - a)
+  }
+
+  const rawStep = span / 4
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep))
+  const residual = rawStep / magnitude
+  const niceFactor = residual <= 1 ? 1 : residual <= 2 ? 2 : residual <= 2.5 ? 2.5 : residual <= 5 ? 5 : 10
+  const step = Math.max(1, Math.round(niceFactor * magnitude))
+  const niceBottom = low < 0 ? -Math.ceil(Math.abs(low) / step) * step : 0
+  const niceTop = Math.max(step, Math.ceil(high / step) * step)
+  const count = Math.min(6, Math.max(2, Math.round((niceTop - niceBottom) / step)))
+  const actualStep = (niceTop - niceBottom) / count
+  const ticks = Array.from({ length: count + 1 }, (_, i) => Math.round(niceTop - actualStep * i))
+  return [...new Set(ticks)].sort((a, b) => b - a)
+}
+
+export function deduplicateContents(contents) {
+  const seen = new Map()
+  for (const item of Array.isArray(contents) ? contents : []) {
+    if (!item || typeof item !== 'object') continue
+    const key = item.accountId && item.id ? workKey(item) : JSON.stringify([item.accountId || '', item.title || '', item.published || ''])
+    seen.set(key, seen.has(key) ? { ...seen.get(key), ...item } : item)
+  }
+  return [...seen.values()]
+}
+
+export function groupContentsByProject(contents, accounts, projects, ownerMap) {
+  const accountMap = Object.fromEntries((accounts || []).map(a => [a.id, a]))
+  const projectMap = Object.fromEntries((projects || []).map(p => [p.id, p]))
+  const groups = new Map()
+
+  for (const item of contents) {
+    const key = workKey(item)
+    const ownerEntry = ownerMap?.get(key)
+    const projectId = typeof ownerEntry === 'string' ? ownerEntry : ownerEntry?.owner
+    if (!projectId || !projectMap[projectId]) continue
+    const proj = projectMap[projectId]
+    const account = accountMap[item.accountId]
+    const platformId = account?.platform || ''
+    if (!groups.has(projectId)) {
+      groups.set(projectId, {
+        projectId,
+        project: proj,
+        items: [],
+        byPlatform: {},
+      })
+    }
+    const group = groups.get(projectId)
+    group.items.push({ item, account })
+    if (platformId) {
+      group.byPlatform[platformId] ??= []
+      group.byPlatform[platformId].push({ item, account })
+    }
+  }
+
+  return [...groups.values()].map(group => {
+    const allItems = group.items.map(x => x.item)
+    const views = addSeparate(allItems.map(x => x.views))
+    const impressions = addSeparate(allItems.map(x => x.impressions))
+    const engagement = addSeparate(allItems.map(x => contentEngagement(x)))
+    const gained = addSeparate(allItems.map(x => x.gained))
+    const latestPublished = allItems.map(x => x.published).filter(Boolean).sort().at(-1) || ''
     return {
-      id:account.id+'-'+j,accountId:account.id,title,
-      published:addDays(end,-j*3-i%2),type:j%5===3?'图文':'视频',views,
-      impressions:Math.round(views*2.4), likes:Math.round(views*0.052),comments:Math.round(views*0.005),
-      saves:Math.round(views*0.037),shares:Math.round(views*0.014),
-      gained:Math.round(views*0.006),coverCtr:i===0?Number((4.4+j*0.47).toFixed(1)):null,averageWatch:j%5===3?null:22+j*3,
+      ...group,
+      views,
+      impressions,
+      engagement,
+      gained,
+      latestPublished,
+      platformCount: Object.keys(group.byPlatform).length,
+    }
+  }).sort((a, b) => (b.views ?? -1) - (a.views ?? -1))
+}
+
+export function makeSample(end = addDays(todayDate(), -1)) {
+  const safeEnd = normalizeDate(end) || addDays(todayDate(), -1)
+  const accountList = [
+    { id: 'demo-xhs', platform: 'xhs', name: '示例创作账号', followers: 128400, weight: 1, details: { coverCtr: 6.8, averageWatch: 34, completion: 5.7, profileVisitors: 22470, newFollowers: 1640, lostFollowers: 210 } },
+    { id: 'demo-douyin', platform: 'douyin', name: '示例视频账号', followers: 118500, weight: 0.86, details: { averageWatch: 24, completion: 11.3, newFollowers: 1420, lostFollowers: 195 } },
+    { id: 'demo-bilibili', platform: 'bilibili', name: '示例教程账号', followers: 64200, weight: 0.61, details: { coverCtr: 8.2, averageWatch: 94, completion: 24.2, newFollowers: 830, lostFollowers: 88 } },
+    { id: 'demo-channels', platform: 'channels', name: '示例分享账号', followers: 38200, weight: 0.41, details: { averageWatch: 27, completion: 14.6, newFollowers: 510, lostFollowers: 62 } },
+  ]
+  const titles = ['从草稿到一支完整短片', '把随手拍变成一张杂志封面', '一个能复用的个人网站', '有参考图以后，镜头会更稳吗', '新手也能看懂的动态排版', '同一个脚本做三种开头', '把电脑里的素材整理成作品集', '给一段 15 秒视频重新配色']
+  const contents = accountList.flatMap((account, i) => titles.map((title, j) => {
+    const views = Math.round((18500 + (titles.length - j) * 9900 + (j * 1913 + i * 1157) % 25000) * account.weight)
+    return {
+      id: account.id + '-' + j, accountId: account.id, title,
+      published: addDays(safeEnd, -j * 3 - i % 2), type: j % 5 === 3 ? '图文' : '视频', views,
+      impressions: Math.round(views * 2.4), likes: Math.round(views * 0.052), comments: Math.round(views * 0.005),
+      saves: Math.round(views * 0.037), shares: Math.round(views * 0.014),
+      gained: Math.round(views * 0.006),
+      coverCtr: i === 0 || i === 2 ? Number((4.4 + j * 0.47).toFixed(1)) : null,
+      averageWatch: j % 5 === 3 ? null : 22 + j * 3,
+      completion: j % 5 === 3 ? null : Number((12.5 + j * 1.8 + i * 2.1).toFixed(1)),
     }
   }))
-  const daily=accountList.flatMap((account,index)=>Array.from({length:90},(_,i)=>{
-    const day=addDays(end,i-89)
-    const wave=(1+Math.sin(i*0.43+index))/2
-    const beat=(i*37+index*17)%19/19
-    const published=contents.filter(item=>item.accountId===account.id&&item.published===day).length
-    const views=Math.round((4860+6500*wave+4000*beat+i*71+published*4300)*account.weight)
-    return {day,accountId:account.id,values:{views,impressions:Math.round(views*(2.1+wave*0.5)),engagement:Math.round(views*(0.043+beat*0.041)),netFollowers:Math.round(views*(0.004+0.003*wave)),published}}
+  const daily = accountList.flatMap((account, index) => Array.from({ length: 120 }, (_, i) => {
+    const day = addDays(safeEnd, i - 119)
+    const wave = (1 + Math.sin(i * 0.43 + index)) / 2
+    const beat = (i * 37 + index * 17) % 19 / 19
+    const published = contents.filter(item => item.accountId === account.id && item.published === day).length
+    const views = Math.round((4860 + 6500 * wave + 4000 * beat + i * 71 + published * 4300) * account.weight)
+    return {
+      day,
+      accountId: account.id,
+      values: {
+        views,
+        impressions: Math.round(views * (2.1 + wave * 0.5)),
+        engagement: Math.round(views * (0.043 + beat * 0.041)),
+        netFollowers: Math.round(views * (0.004 + 0.003 * wave)),
+        published,
+      },
+    }
   }))
-  return {kind:'sample',date:end,end,accounts:accountList,daily,summaries:[],contents}
+  return { kind: 'sample', date: safeEnd, end: safeEnd, accounts: accountList, daily, summaries: [], contents }
 }
