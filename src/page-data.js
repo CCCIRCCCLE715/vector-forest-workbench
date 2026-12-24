@@ -47,6 +47,7 @@ export function pageResult(key, data) {
       overdueAlert: data?.overdueAlert || null,
       workerOfflineAlert: data?.workerOfflineAlert || null,
       xhsAccountsAlert: data?.xhsAccountsAlert || null,
+      douyinAccountAlert: data?.douyinAccountAlert || null,
       worker: data?.worker || null,
       queue: data?.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
       config: data?.config || null,

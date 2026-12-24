@@ -15,6 +15,7 @@ import os
 import random
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -42,6 +43,97 @@ def load_xhs_accounts_slots() -> dict:
         return slots if isinstance(slots, dict) else {}
     except Exception:
         return {}
+
+
+def load_platform_accounts_state() -> dict:
+    p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
+    if not p_file.is_file():
+        return {}
+    try:
+        raw = json.loads(p_file.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _check_chromium_cookie_presence(app_dir: Path) -> dict[str, bool]:
+    """只读检查 Ego Lite 本地 Cookies 元数据表是否存在未过期登录会话名（不读取任何 cookie 值，不触发网络请求）。"""
+    res = {"douyin": False, "xiaohongshu": False, "bilibili": False}
+    if not app_dir.is_dir():
+        return res
+    now_chrome = int((time.time() + 11644473600) * 1_000_000)
+    for db_path in sorted(app_dir.glob("*/Cookies")):
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=1.5)
+            rows = con.execute(
+                "SELECT host_key, name, expires_utc FROM cookies "
+                "WHERE host_key LIKE '%douyin.com' OR host_key LIKE '%xiaohongshu.com' OR host_key LIKE '%bilibili.com'"
+            ).fetchall()
+            con.close()
+        except Exception:
+            continue
+        active = [(h or "", n or "") for h, n, exp in rows if not exp or exp > now_chrome]
+        dy_names = {n for h, n in active if "douyin.com" in h}
+        xhs_names = {n for h, n in active if "xiaohongshu.com" in h}
+        bili_names = {n for h, n in active if "bilibili.com" in h}
+        if dy_names & {"sessionid", "sessionid_ss", "sid_tt", "uid_tt"}:
+            res["douyin"] = True
+        if "web_session" in xhs_names:
+            res["xiaohongshu"] = True
+        if bili_names & {"SESSDATA", "DedeUserID"}:
+            res["bilibili"] = True
+    return res
+
+
+def probe_all_accounts_health() -> dict:
+    """汇总三平台（小红书双小号、抖音小号、B站采集通道）实时在线状态随心跳上报。"""
+    now_iso = datetime.now(SH_TZ).isoformat()
+    citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
+    default_presence = _check_chromium_cookie_presence(citro_base / "ego lite")
+    backup_presence = _check_chromium_cookie_presence(citro_base / "ego-lite-backup")
+
+    saved_xhs = load_xhs_accounts_slots()
+    xhs_out: dict = {}
+    for slot, pres in [("default", default_presence), ("xhs-backup", backup_presence)]:
+        prev = saved_xhs.get(slot) if isinstance(saved_xhs.get(slot), dict) else {}
+        if prev.get("status") == "blocked":
+            xhs_out[slot] = prev
+        elif pres.get("xiaohongshu"):
+            xhs_out[slot] = {
+                "status": "ok",
+                "lastSuccessAt": prev.get("lastSuccessAt") or now_iso,
+            }
+        elif prev:
+            xhs_out[slot] = prev
+
+    plat_state = load_platform_accounts_state()
+    dy_prev = plat_state.get("douyin") if isinstance(plat_state.get("douyin"), dict) else {}
+    if dy_prev.get("status") == "blocked":
+        douyin_account = dy_prev
+    elif default_presence.get("douyin"):
+        douyin_account = {"status": "ok", "slot": "default", "checkedAt": now_iso}
+    elif backup_presence.get("douyin"):
+        douyin_account = {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
+    elif (citro_base / "ego lite").is_dir() or (citro_base / "ego-lite-backup").is_dir():
+        douyin_account = {"status": "offline", "slot": "default", "checkedAt": now_iso, "reason": "未检测到有效抖音登录态"}
+    else:
+        douyin_account = {}
+
+    bili_py = Path("/Users/huangbai/orca/projects/Home/topic-assistant-public/backend/.venv/bin/python")
+    bili_prev = plat_state.get("bilibili") if isinstance(plat_state.get("bilibili"), dict) else {}
+    if bili_prev.get("status") == "blocked":
+        bilibili_account = bili_prev
+    elif default_presence.get("bilibili") or backup_presence.get("bilibili") or bili_py.is_file():
+        bilibili_account = {"status": "ok", "checkedAt": now_iso}
+    else:
+        bilibili_account = {}
+
+    out: dict = {"xhsAccounts": xhs_out}
+    if douyin_account:
+        out["douyinAccount"] = douyin_account
+    if bilibili_account:
+        out["bilibiliAccount"] = bilibili_account
+    return out
 
 
 def load_state(path: Path) -> dict:
@@ -211,7 +303,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                 "status": "succeeded",
                 "resultSummary": summary_line[0][:200],
                 "progressPercent": 100,
-                "xhsAccounts": load_xhs_accounts_slots(),
+                **probe_all_accounts_health(),
                 "claimNext": True,
             })
             log(f"队列任务 {task_id} 执行成功: {summary_line[0][:120]}")
@@ -222,7 +314,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             "taskId": task_id,
             "status": "failed",
             "error": f"抓取脚本异常退出：{err_tail[:220]}",
-            "xhsAccounts": load_xhs_accounts_slots(),
+            **probe_all_accounts_health(),
             "claimNext": True,
         })
         log(f"队列任务 {task_id} 执行失败: {err_tail[:160]}")
@@ -270,7 +362,7 @@ def main() -> int:
                 "state": "idle",
                 "nextHeartbeatInSeconds": hb_delay,
                 "nextScheduledRunAt": next_sched_dt.isoformat() if next_sched_dt else "",
-                "xhsAccounts": load_xhs_accounts_slots(),
+                **probe_all_accounts_health(),
                 "claimNext": True,
             })
             cached_config = hb_resp.get("config") or cached_config

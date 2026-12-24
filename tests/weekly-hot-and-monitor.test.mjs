@@ -1029,4 +1029,63 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   assert.equal(resetRes.json.warningCount, 0)
   assert.equal(resetRes.json.xhsAccountsAlert.lamp, 'green')
   assert.equal(resetRes.json.xhsAccountsAlert.summary, '1号正常 / 2号正常')
+
+  // 5. 验证抖音心跳在线状态：心跳上报 douyinAccount=ok 时，抖音状态灯直接亮绿灯；掉线时亮红灯并触发红点告警
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        douyinAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T12:00:00Z' },
+        bilibiliAccount: { status: 'ok', checkedAt: '2026-12-24T12:00:00Z' },
+      },
+    },
+  })
+  const dyOnlineView = await call('/api/workbench?opsMonitor=1')
+  assert.equal(dyOnlineView.json.douyinAccountAlert.lamp, 'green')
+  assert.equal(dyOnlineView.json.douyinAccountAlert.summary, '在线正常')
+
+  // 模拟抖音登录态失效或需验证 -> 红灯 + unresolvedErrorCount 增加
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        douyinAccount: { status: 'offline', slot: 'default', checkedAt: '2026-12-24T12:30:00Z', reason: '登录会话过期' },
+      },
+    },
+  })
+  const dyOffView = await call('/api/workbench?opsMonitor=1')
+  assert.equal(dyOffView.json.douyinAccountAlert.lamp, 'red')
+  assert.equal(dyOffView.json.platforms.find(p => p.platform === 'douyin').lamp, 'red')
+  assert.equal(dyOffView.json.unresolvedErrorCount, 1)
+
+  // 重新检测到抖音在线心跳后自动恢复绿灯并灭红点
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        douyinAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T12:35:00Z' },
+      },
+    },
+  })
+  const dyRecView = await call('/api/workbench?opsMonitor=1')
+  assert.equal(dyRecView.json.douyinAccountAlert.lamp, 'green')
+  assert.equal(dyRecView.json.unresolvedErrorCount, 0)
 })

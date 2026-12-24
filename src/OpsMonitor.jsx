@@ -56,7 +56,7 @@ function workerStatusMeta(worker) {
   const lamp = worker?.lamp || 'idle'
   if (st === 'online_busy') return { label: '在线 · 正在执行', lamp: 'is-blue' }
   if (st === 'online_idle') {
-    if (lamp === 'red') return { label: '在线 · 双号需验证', lamp: 'is-red' }
+    if (lamp === 'red') return { label: '在线 · 账号需验证', lamp: 'is-red' }
     if (lamp === 'yellow') return { label: '在线 · 单号需验证', lamp: 'is-yellow' }
     return { label: '在线空闲', lamp: 'is-green' }
   }
@@ -89,6 +89,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     overdueAlert: null,
     workerOfflineAlert: null,
     xhsAccountsAlert: null,
+    douyinAccountAlert: null,
     worker: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
     config: null,
@@ -257,6 +258,8 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
   const workerOffline = data.workerOfflineAlert
   const xhsAlert = data.xhsAccountsAlert || data.worker?.xhsAccounts || null
   const xhsSlots = Array.isArray(xhsAlert?.slots) ? xhsAlert.slots : []
+  const douyinAlert = data.douyinAccountAlert || data.worker?.douyinAccount || null
+  const bilibiliAlert = data.worker?.bilibiliAccount || null
   const worker = data.worker || {}
   const workerMeta = workerStatusMeta(worker)
   const queue = data.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, tasks: [] }
@@ -332,8 +335,10 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
                   : plat.error
                     ? (plat.acknowledged ? `已确认：${plat.error}` : plat.error)
                     : plat.xhsSummary
-                      ? `小号状态：${plat.xhsSummary} · 最近达标 ${plat.aboveThreshold || 0} 条`
-                      : `最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条`}
+                      ? `小号状态：${plat.xhsSummary}${plat.found || plat.aboveThreshold ? ` · 最近达标 ${plat.aboveThreshold || 0} 条` : ''}`
+                      : plat.accountSummary
+                        ? `${plat.accountSummary}${plat.found || plat.aboveThreshold ? ` · 最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条` : ''}`
+                        : `最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条`}
               </small>
             </div>
           })}
@@ -360,6 +365,35 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
             <Check size={13}/>{ackingId === workerOffline.runId ? '处理中…' : '标为已处理'}
           </Button>
         )}
+      </div>
+    )}
+
+    {douyinAlert?.level === 'error' && (
+      <div className={'ops-overdue-banner' + (douyinAlert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
+        <div className="ops-overdue-main">
+          <AlertTriangle size={17}/>
+          <div>
+            <strong>{douyinAlert.message}</strong>
+            <small>
+              抖音心跳状态：{douyinAlert.summary}
+              {douyinAlert.acknowledgedAt && ` · 已由 ${douyinAlert.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(douyinAlert.acknowledgedAt)} 确认`}
+            </small>
+          </div>
+        </div>
+        <div className="ops-banner-btns">
+          <Button type="button" size="xs" variant="outline"
+            disabled={Boolean(queueBusyKey)}
+            onClick={() => manageQueue('resetDouyinAccount')}>
+            已登录恢复抖音
+          </Button>
+          {douyinAlert.unresolved && (
+            <Button type="button" size="xs" variant="outline"
+              disabled={Boolean(ackingId)}
+              onClick={() => acknowledge({ runId: douyinAlert.runId }, douyinAlert.runId)}>
+              <Check size={13}/>{ackingId === douyinAlert.runId ? '处理中…' : '标为已处理'}
+            </Button>
+          )}
+        </div>
       </div>
     )}
 
@@ -471,9 +505,9 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
           {xhsSlots.length > 0 && (
             <div className="ops-xhs-accounts-box">
               <div className="ops-xhs-accounts-head">
-                <span>小红书双小号轮换池</span>
+                <span>三平台账号心跳池</span>
                 <strong className={'ops-xhs-summary-tag is-' + (xhsAlert?.lamp || 'idle')}>
-                  {xhsAlert?.summary || '1号待命 / 2号待命'}
+                  小红书 {xhsAlert?.summary || '1号待命 / 2号待命'}
                 </strong>
               </div>
               <div className="ops-xhs-slots-grid">
@@ -483,7 +517,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
                     <div key={slot.slot} className={'ops-xhs-slot-pill ' + slotLamp}>
                       <div className="ops-xhs-slot-top">
                         <i className={'ops-lamp-dot ' + slotLamp} aria-hidden="true"/>
-                        <strong>{slot.label}</strong>
+                        <strong>小红书{slot.shortLabel}</strong>
                         <span>{slot.statusText}</span>
                       </div>
                       {slot.status === 'blocked' ? (
@@ -496,13 +530,46 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
                           </button>
                         </div>
                       ) : slot.lastSuccessAt ? (
-                        <small className="ops-xhs-slot-time numeric">最近正常：{formatMonitorTime(slot.lastSuccessAt)}</small>
+                        <small className="ops-xhs-slot-time numeric">心跳正常：{formatMonitorTime(slot.lastSuccessAt)}</small>
                       ) : (
                         <small className="ops-xhs-slot-time">独立 Ego Lite 实例待命</small>
                       )}
                     </div>
                   )
                 })}
+
+                <div className={'ops-xhs-slot-pill ' + (douyinAlert?.lamp === 'red' ? 'is-red' : douyinAlert?.lamp === 'green' ? 'is-green' : 'is-idle')}>
+                  <div className="ops-xhs-slot-top">
+                    <i className={'ops-lamp-dot ' + (douyinAlert?.lamp === 'red' ? 'is-red' : douyinAlert?.lamp === 'green' ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+                    <strong>抖音小号</strong>
+                    <span>{douyinAlert?.summary || '待检测'}</span>
+                  </div>
+                  {douyinAlert?.status === 'blocked' ? (
+                    <div className="ops-xhs-slot-sub">
+                      <small>{douyinAlert.reason || '需确认登录态'}</small>
+                      <button type="button" className="ops-xhs-recover-link"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={() => manageQueue('resetDouyinAccount')}>
+                        已恢复
+                      </button>
+                    </div>
+                  ) : (
+                    <small className="ops-xhs-slot-time numeric">
+                      {douyinAlert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随 1 小时心跳检测'}
+                    </small>
+                  )}
+                </div>
+
+                <div className={'ops-xhs-slot-pill ' + (bilibiliAlert?.lamp === 'red' ? 'is-red' : bilibiliAlert?.lamp === 'green' ? 'is-green' : 'is-idle')}>
+                  <div className="ops-xhs-slot-top">
+                    <i className={'ops-lamp-dot ' + (bilibiliAlert?.lamp === 'red' ? 'is-red' : bilibiliAlert?.lamp === 'green' ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+                    <strong>B站通道</strong>
+                    <span>{bilibiliAlert?.summary || '正常'}</span>
+                  </div>
+                  <small className="ops-xhs-slot-time numeric">
+                    {bilibiliAlert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '采集环境就绪'}
+                  </small>
+                </div>
               </div>
             </div>
           )}
