@@ -359,8 +359,11 @@ def _check_slot_cookie_presence(slot: str) -> dict[str, bool]:
     db_paths: list[Path] = []
     for app_dir in app_dirs:
         db_paths.extend(sorted(app_dir.glob("*/Cookies")))
+        db_paths.extend(sorted(app_dir.glob("*/Network/Cookies")))
         if (app_dir / "Cookies").is_file():
             db_paths.append(app_dir / "Cookies")
+        if (app_dir / "Network" / "Cookies").is_file():
+            db_paths.append(app_dir / "Network" / "Cookies")
     for db_path in db_paths:
         ok_read, rows = _query_cookie_db_rows(db_path)
         if ok_read:
@@ -394,6 +397,17 @@ def probe_all_accounts_health() -> dict:
             xhs_out[slot] = {
                 "status": "ok",
                 "lastSuccessAt": prev.get("lastSuccessAt") or now_iso,
+            }
+        elif pres.get("read_ok"):
+            prev_blocked_at = (
+                prev.get("blockedAt")
+                if prev.get("status") == "blocked" and prev.get("blockedAt")
+                else now_iso
+            )
+            xhs_out[slot] = {
+                "status": "blocked",
+                "blockedAt": prev_blocked_at,
+                "keyword": "未检测到登录态",
             }
         elif has_ego_dir:
             xhs_out[slot] = {"status": "idle"}
@@ -472,10 +486,18 @@ def _probe_nas_disk_with_timeout(timeout_s: float = 2.5) -> dict:
     ]
     probe_code = (
         "import json, os, shutil, sys\n"
-        "cands = json.loads(sys.argv[1])\n"
+        "cands = list(json.loads(sys.argv[1]))\n"
+        "try:\n"
+        "    for entry in sorted(os.listdir('/Volumes')):\n"
+        "        if 'sandisk' in entry.lower():\n"
+        "            full = os.path.join('/Volumes', entry)\n"
+        "            if full not in cands:\n"
+        "                cands.append(full)\n"
+        "except Exception:\n"
+        "    pass\n"
         "out = {'nasMounted': False, 'nasStatus': 'unmounted', 'nasName': 'SANDISK ELE', 'nasFreeGb': None, 'nasTotalGb': None}\n"
         "for raw in cands:\n"
-        "    if os.path.exists(raw) and os.path.ismount(raw):\n"
+        "    if os.path.exists(raw) and (os.path.ismount(raw) or os.path.isdir(os.path.join(raw, '黄白存储'))):\n"
         "        out['nasName'] = os.path.basename(raw) or 'SANDISK ELE'\n"
         "        try:\n"
         "            du = shutil.disk_usage(raw)\n"
@@ -802,13 +824,22 @@ def _extract_marker_json(stdout: str, prefix: str) -> dict:
     raise RuntimeError("浏览器脚本未返回有效执行回执")
 
 
+def _resolve_platform_login_url(platform: str, clean_slot: str) -> str:
+    url = PLATFORM_LOGIN_URLS[platform]
+    if platform == "xiaohongshu":
+        slot_state = load_xhs_accounts_slots().get(clean_slot)
+        if isinstance(slot_state, dict) and slot_state.get("status") in ("blocked", "pending_verify"):
+            return "https://www.xiaohongshu.com/search_result?keyword=AI&type=51"
+    return url
+
+
 def open_platform_on_macmini(platform: str, slot: str) -> str:
     """使用本地固定白名单网址在对应隔离槽位打开目标平台并校验落地站点，绝不覆盖用户自开标签页。"""
     if platform not in PLATFORM_LOGIN_URLS:
         raise RuntimeError(f"不支持的目标平台: {platform}")
-    url = PLATFORM_LOGIN_URLS[platform]
-    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    url = _resolve_platform_login_url(platform, clean_slot)
+    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
     cmd = _prepare_ego_slot_cmd(clean_slot)
     space_name = f"vf-login-{platform}-{clean_slot}"
 
@@ -851,9 +882,9 @@ def capture_platform_login_qr(platform: str, slot: str) -> dict:
     """全程纯内存 CDP 截图（0 临时文件落盘），自动识别已登录/登录按钮/二维码区域，并在超限时自动二次降质压缩。"""
     if platform not in PLATFORM_LOGIN_URLS:
         raise RuntimeError(f"不支持的目标平台: {platform}")
-    url = PLATFORM_LOGIN_URLS[platform]
-    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    url = _resolve_platform_login_url(platform, clean_slot)
+    expected_hosts = PLATFORM_EXPECTED_HOSTS.get(platform, ())
     cmd = _prepare_ego_slot_cmd(clean_slot)
     space_name = f"vf-login-{platform}-{clean_slot}"
 
@@ -878,9 +909,20 @@ const page = ownedTab ? task.page(ownedTab.label) : (tabs.length === 0 ? task.pa
 const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
 
 await page.goto(URL_TARGET);
+await new Promise((r) => setTimeout(r, 1200));
 const finalUrl = await page.url();
 
-// 1. 通过 CDP 直接检查浏览器实时内存 Cookie 是否已经处于登录态
+const gateCheck = await page.evaluate(() => {{
+  const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
+  const onGate =
+    /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
+    /安全验证/.test(document.title || "") ||
+    !!document.querySelector(".login-container, .captcha-container") ||
+    /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
+  return {{ onGate }};
+}});
+
+// 1. 通过 CDP 直接检查浏览器实时内存 Cookie 是否已经处于登录态（若当前落在安全验证/扫码验证页，严禁仅凭旧 Cookie 误判已恢复）
 const ckRes = await page.cdp("Network.getCookies");
 const nowSec = Date.now() / 1000;
 const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
@@ -909,7 +951,7 @@ else if (PLAT === "douyin") {{
   cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
 }}
 
-if (cookieLoggedIn) {{
+if (cookieLoggedIn && !(gateCheck && gateCheck.onGate)) {{
   await task.finish({{ keep: [] }});
   console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl, alreadyLoggedIn: true }}));
 }} else {{
@@ -1060,6 +1102,7 @@ def verify_platform_login(platform: str, slot: str) -> tuple[str, bool]:
     space_name = f"vf-login-{platform}-{clean_slot}"
 
     cdp_verified = False
+    cdp_on_gate = False
     closed_temp_tab = False
     ego_bin = resolve_ego_browser_bin()
     cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
@@ -1082,6 +1125,15 @@ if (!entry) {{
     console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk: false }}));
   }} else {{
     const page = task.page(ownedTab.label);
+    const pageGate = await page.evaluate(() => {{
+      const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
+      return (
+        /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
+        /安全验证/.test(document.title || "") ||
+        !!document.querySelector(".login-container, .captcha-container") ||
+        /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead)
+      );
+    }}).catch(() => false);
     const ckRes = await page.cdp("Network.getCookies");
     const nowSec = Date.now() / 1000;
     const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
@@ -1092,29 +1144,31 @@ if (!entry) {{
     }};
     const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
     let cookieOk = false;
-    if (PLAT === "xiaohongshu") cookieOk = namesFor("xiaohongshu.com").has("web_session");
-    else if (PLAT === "douyin") {{
-      const s = namesFor("douyin.com");
-      cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
-    }} else if (PLAT === "bilibili") {{
-      const s = namesFor("bilibili.com");
-      cookieOk = s.has("SESSDATA") || s.has("DedeUserID");
-    }} else if (PLAT === "x") {{
-      const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
-      cookieOk = s.has("auth_token") && s.has("ct0");
-    }} else if (PLAT === "tiktok") {{
-      const s = namesFor("tiktok.com");
-      cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
-    }} else if (PLAT === "instagram") {{
-      const s = namesFor("instagram.com");
-      cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+    if (!pageGate) {{
+      if (PLAT === "xiaohongshu") cookieOk = namesFor("xiaohongshu.com").has("web_session");
+      else if (PLAT === "douyin") {{
+        const s = namesFor("douyin.com");
+        cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
+      }} else if (PLAT === "bilibili") {{
+        const s = namesFor("bilibili.com");
+        cookieOk = s.has("SESSDATA") || s.has("DedeUserID");
+      }} else if (PLAT === "x") {{
+        const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
+        cookieOk = s.has("auth_token") && s.has("ct0");
+      }} else if (PLAT === "tiktok") {{
+        const s = namesFor("tiktok.com");
+        cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
+      }} else if (PLAT === "instagram") {{
+        const s = namesFor("instagram.com");
+        cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+      }}
     }}
     if (cookieOk) {{
       await task.finish({{ keep: [] }});
     }} else {{
       await task.finish({{ keep: [ownedTab.label] }});
     }}
-    console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk, closedTab: cookieOk }}));
+    console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk, onGate: Boolean(pageGate), closedTab: cookieOk }}));
   }}
 }}
 """
@@ -1123,9 +1177,13 @@ if (!entry) {{
         if proc.returncode == 0:
             v_res = _extract_marker_json(proc.stdout, "VF_VERIFY_RESULT:")
             cdp_verified = bool(v_res.get("cookieOk"))
+            cdp_on_gate = bool(v_res.get("onGate"))
             closed_temp_tab = bool(v_res.get("closedTab"))
     except Exception:
         pass
+
+    if cdp_on_gate:
+        return f"当前 {platform}（{clean_slot}）页面仍处于扫码或安全验证状态，请先在手机端完成验证确认后再点击核验", False
 
     sqlite_verified = _check_slot_cookie_presence(clean_slot).get(platform, False)
     if not cdp_verified and not sqlite_verified:

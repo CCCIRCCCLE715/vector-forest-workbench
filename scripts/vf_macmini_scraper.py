@@ -925,8 +925,9 @@ def main() -> int:
                                 continue
                             break
 
-                        slots_meta[chosen_slot] = {"status": "ok", "lastSuccessAt": datetime.now(SH_TZ).isoformat()}
-                        save_xhs_slot_state(xhs_state)
+                        if not cand_res.get("filter_failed"):
+                            slots_meta[chosen_slot] = {"status": "ok", "lastSuccessAt": datetime.now(SH_TZ).isoformat()}
+                            save_xhs_slot_state(xhs_state)
                         ego_res = cand_res
                         break
 

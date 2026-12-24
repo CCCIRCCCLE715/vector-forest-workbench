@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1804,4 +1805,56 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   assert.equal(pollWhileBusy.json.commands.length, 0)
   const checkCanceled = await call(`/api/workbench?opsCommand=${idleRecycle.json.command.id}`)
   assert.equal(checkCanceled.json.command.status, 'canceled')
+})
+
+test('Mac mini worker actively probes dual Xiaohongshu sub-accounts (Cookies + Network/Cookies) and external SanDisk volume', () => {
+  const pyOut = execFileSync('python3', ['-c', `
+import importlib.util, json, os, pathlib, sqlite3, tempfile
+
+spec = importlib.util.spec_from_file_location("vf_worker", "scripts/vf-macmini-worker.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+def init_cookie_db(db_path: pathlib.Path, with_xhs: bool):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    con.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, expires_utc INTEGER)")
+    if with_xhs:
+        con.execute("INSERT INTO cookies VALUES ('.xiaohongshu.com', 'web_session', 99999999999999999)")
+    con.commit()
+    con.close()
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    os.environ["HOME"] = str(root)
+    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(root / ".vf-xhs-accounts-state.json")
+    os.environ["VF_PLATFORM_STATE_FILE"] = str(root / ".vf-platform-accounts-state.json")
+
+    citro = root / "Library" / "Application Support" / "Citro Labs"
+    init_cookie_db(citro / "ego lite" / "Profile 1" / "Cookies", True)
+    init_cookie_db(citro / "ego-lite-backup" / "Profile 1" / "Network" / "Cookies", True)
+
+    both_ok = mod.probe_all_accounts_health()
+    assert both_ok["xhsAccounts"]["default"]["status"] == "ok", both_ok
+    assert both_ok["xhsAccounts"]["xhs-backup"]["status"] == "ok", both_ok
+
+    # 当备用槽目录存在但无有效 web_session 时，主动标为 blocked 提醒而非灰灯 idle
+    con2 = sqlite3.connect(str(citro / "ego-lite-backup" / "Profile 1" / "Network" / "Cookies"))
+    con2.execute("DELETE FROM cookies")
+    con2.commit()
+    con2.close()
+    one_offline = mod.probe_all_accounts_health()
+    assert one_offline["xhsAccounts"]["default"]["status"] == "ok", one_offline
+    assert one_offline["xhsAccounts"]["xhs-backup"]["status"] == "blocked", one_offline
+
+    fake_sandisk = root / "SANDISK ELE 1"
+    (fake_sandisk / "黄白存储").mkdir(parents=True)
+    os.environ["VF_NAS_MOUNT_PATH"] = str(fake_sandisk)
+    nas = mod._probe_nas_disk_with_timeout(2.5)
+    assert nas["nasMounted"] is True and nas["nasStatus"] == "mounted", nas
+    print(json.dumps({"ok": True, "nasName": nas["nasName"]}))
+`], { cwd: process.cwd(), encoding: 'utf8' })
+  const parsed = JSON.parse(pyOut.trim().split('\n').pop())
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.nasName, 'SANDISK ELE 1')
 })
