@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import {
   adaptHorizontalCovers, cleanupExpiredCoverHistory, finalizeCover, generateCover,
   getCoverCapabilities, listCoverHistory, normalizeDocKey, prepareCoverPrompt,
@@ -37,7 +38,7 @@ import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import {
   cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic, addTopicComment, enrichTopic,
   findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex, markTopicPromoted,
-  readTopics, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
+  readTopics, readTopicsRevision, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
   acknowledgeOpsErrors, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
@@ -419,8 +420,22 @@ function changeData(data, { action, id, input, revision }, actor, source) {
 }
 
 function json(response, status, value) {
+  const raw = JSON.stringify(value)
+  const acceptEnc = String(response?._req?.headers?.['accept-encoding'] || '')
+  if (raw.length >= 2048 && /\bgzip\b/i.test(acceptEnc)) {
+    const compressed = gzipSync(Buffer.from(raw, 'utf8'), { level: 5 })
+    response.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Content-Length': compressed.length,
+      Vary: 'Accept-Encoding',
+      'Cache-Control': 'no-store',
+    })
+    response.end(response?._req?.method === 'HEAD' ? undefined : compressed)
+    return
+  }
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-  response.end(JSON.stringify(value))
+  response.end(raw)
 }
 
 async function authenticateTopicsAgentRequest(request) {
@@ -443,6 +458,7 @@ async function authenticateTopicsAgentRequest(request) {
 
 export async function api(request, response) {
   try {
+    response._req = request
     const url = new URL(request.url,'http://localhost')
     const computeOrigin = () => process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
     if (request.method === 'GET' && url.pathname === '/api/app-release') {
@@ -521,6 +537,19 @@ export async function api(request, response) {
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) {
+        const sinceRevRaw = query.get('sinceRevision')
+        if (sinceRevRaw !== null && sinceRevRaw !== '') {
+          const [curRev, weeklyHotConfig] = await Promise.all([readTopicsRevision(), readWeeklyHotConfig()])
+          const sinceCfgRaw = query.get('sinceConfigRevision')
+          const cfgUnchanged = sinceCfgRaw === null || sinceCfgRaw === '' || Number(sinceCfgRaw) === Number(weeklyHotConfig?.revision || 0)
+          if (Number(sinceRevRaw) === curRev && cfgUnchanged) {
+            return json(response, 200, {
+              unchanged: true,
+              revision: curRev,
+              configRevision: Number(weeklyHotConfig?.revision || 0),
+            })
+          }
+        }
         const [topics, weeklyHotConfig] = await Promise.all([readTopics(), readWeeklyHotConfig()])
         return json(response, 200, { ...topics, weeklyHotConfig })
       }

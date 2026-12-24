@@ -103,17 +103,30 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
           runId: 'ui-run-01',
           triggerSource: 'schedule',
           platforms: ['xiaohongshu', 'douyin', 'bilibili'],
-          items: [{
-            platform: 'bilibili',
-            url: 'https://www.bilibili.com/video/BV1ui411c7mK',
-            sourcePostId: 'BV1ui411c7mK',
-            title: '真机UI验证每周高赞视频标题',
-            author: '动画导演小林',
-            likes: 28500,
-            publishedAt: '2天前',
-            keyword: 'AI动画分镜',
-            filterVerifyAttempts: 1,
-          }],
+          items: [
+            {
+              platform: 'bilibili',
+              url: 'https://www.bilibili.com/video/BV1ui411c7mK',
+              sourcePostId: 'BV1ui411c7mK',
+              title: '真机UI验证每周高赞视频标题',
+              author: '动画导演小林',
+              likes: 28500,
+              publishedAt: '2天前',
+              keyword: 'AI动画分镜',
+              filterVerifyAttempts: 1,
+            },
+            {
+              platform: 'xiaohongshu',
+              url: 'https://www.xiaohongshu.com/explore/6b23d4610000000013008a93',
+              sourcePostId: '6b23d4610000000013008a93',
+              title: '小红书竖屏封面比例与文字对齐校验',
+              author: '视觉设计师小陈',
+              likes: 15200,
+              publishedAt: '1天前',
+              keyword: 'AI动画分镜',
+              filterVerifyAttempts: 1,
+            },
+          ],
           platformResults: [
             { platform: 'bilibili', keyword: 'AI动画分镜', status: 'ok', found: 10, aboveThreshold: 1, filterVerifyAttempts: 1 },
             { platform: 'xiaohongshu', keyword: 'AI动画分镜', status: 'failed', found: 0, aboveThreshold: 0, filterVerifyAttempts: 10, error: '小红书筛选校验失败（已重试 10 次）' },
@@ -159,18 +172,49 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     else {
       weeklyBtn.click()
       await frame()
-      const cardText = find('.topic-row')?.innerText || ''
-      if (!cardText.includes('每周高赞') || !cardText.includes('关键词：AI动画分镜') || !cardText.includes('2.9万')) {
-        issues.push('weekly card content mismatch: ' + cardText)
+      const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\n')
+      if (!allCardsText.includes('每周高赞') || !allCardsText.includes('关键词：AI动画分镜') || !allCardsText.includes('2.9万')) {
+        issues.push('weekly card content mismatch: ' + allCardsText)
       }
     }
 
-    // 3.5 在选题中台展开「配置抓取规则」面板，修改频率、新关键词与小红书门槛并保存
-    const cfgToggleBtn = Array.from(document.querySelectorAll('.weekly-hot-config-card button')).find(b => b.textContent.includes('配置抓取规则'))
+    // 3.5 核验 B 站 4:3 横封面与小红书 3:4 竖封面的比例类及右侧文字信息严格左对齐
+    const landscapeThumb = find('.topic-row-thumb.is-landscape')
+    const portraitThumb = find('.topic-row-thumb.is-portrait')
+    if (!landscapeThumb || !portraitThumb) {
+      issues.push('missing adaptive aspect classes (is-landscape / is-portrait)')
+    } else {
+      const lr = landscapeThumb.getBoundingClientRect()
+      const pr = portraitThumb.getBoundingClientRect()
+      if (Math.abs((lr.width / lr.height) - (4 / 3)) > 0.08) {
+        issues.push('landscape thumb aspect not ~4:3: ' + lr.width + 'x' + lr.height)
+      }
+      if (Math.abs((pr.width / pr.height) - (3 / 4)) > 0.08) {
+        issues.push('portrait thumb aspect not ~3:4: ' + pr.width + 'x' + pr.height)
+      }
+      const mains = Array.from(document.querySelectorAll('.topic-row .topic-row-main'))
+      if (mains.length >= 2) {
+        const left0 = mains[0].getBoundingClientRect().left
+        const left1 = mains[1].getBoundingClientRect().left
+        if (Math.abs(left0 - left1) > 0.5) {
+          issues.push('text left edge misaligned across different cover ratios: ' + left0 + ' vs ' + left1)
+        }
+      }
+    }
+
+    // 3.6 在选题中台验证外层精简栏不外露全部抓取条件，点击「配置抓取规则」以弹窗打开、修改并保存
+    if (find('.topic-thumb-play') || find('.topic-thumb-duration')) {
+      issues.push('topic thumb should not render misleading video play button or duration badge')
+    }
+    const outerBarText = find('.weekly-hot-compact-bar')?.innerText || ''
+    if (outerBarText.includes('小红书 ≥') || outerBarText.includes('±30分浮动')) {
+      issues.push('outer compact bar should not expose detailed thresholds/jitter: ' + outerBarText)
+    }
+    const cfgToggleBtn = Array.from(document.querySelectorAll('.weekly-hot-config-bar button')).find(b => b.textContent.includes('配置抓取规则'))
     if (!cfgToggleBtn) issues.push('missing weekly hot config button')
     else {
       cfgToggleBtn.click()
-      await until(() => find('.weekly-hot-config-form'), 'weekly hot config form open')
+      await until(() => find('.weekly-hot-dialog .weekly-hot-config-form'), 'weekly hot config dialog open')
       const twiceBtn = Array.from(document.querySelectorAll('.weekly-hot-freq-btn')).find(b => b.textContent.includes('每周多次'))
       twiceBtn?.click()
       await frame()
@@ -191,11 +235,17 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
 
       const saveBtn = Array.from(document.querySelectorAll('.weekly-hot-config-form button')).find(b => b.textContent.includes('保存抓取规则'))
       saveBtn?.click()
-      await until(() => find('.weekly-hot-config-card')?.innerText.includes('抓取规则已保存'), 'config saved notice')
-      const summaryText = find('.weekly-hot-config-bar')?.innerText || ''
-      if (!summaryText.includes('小红书 ≥2,500赞') || !summaryText.includes('±30分浮动')) {
-        issues.push('updated threshold or jitter not reflected in summary bar: ' + summaryText)
+      await until(() => find('.weekly-hot-dialog')?.innerText.includes('抓取规则已保存'), 'config saved notice')
+      const dialogDescText = find('.weekly-hot-dialog .dialog-head')?.innerText || ''
+      if (!dialogDescText.includes('小红书 ≥2,500赞')) {
+        issues.push('updated threshold not reflected in dialog header: ' + dialogDescText)
       }
+      if (find('.weekly-hot-advanced-body')) {
+        issues.push('advanced options should stay collapsed by default (progressive disclosure)')
+      }
+      const closeBtn = find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')
+      closeBtn?.click()
+      await until(() => !find('.weekly-hot-dialog'), 'weekly hot config dialog closed')
     }
 
     // 3.8 模拟 Mac mini 上报 1 小时浮动心跳，并在选题中台点「派发到队列」

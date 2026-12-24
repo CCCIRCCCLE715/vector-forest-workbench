@@ -37,11 +37,19 @@ function hmacSha256(key, data, encoding) {
   return encoding ? h.digest(encoding) : h.digest()
 }
 
+const signingKeyCache = new Map()
+
 function deriveSigningKey(secretAccessKey, dateStamp, region, service = 's3') {
+  const cacheKey = `${dateStamp}:${region}:${service}:${sha256Hex(secretAccessKey).slice(0, 16)}`
+  const hit = signingKeyCache.get(cacheKey)
+  if (hit) return hit
   const kDate = hmacSha256(`AWS4${secretAccessKey}`, dateStamp)
   const kRegion = hmacSha256(kDate, region)
   const kService = hmacSha256(kRegion, service)
-  return hmacSha256(kService, 'aws4_request')
+  const derived = hmacSha256(kService, 'aws4_request')
+  if (signingKeyCache.size >= 32) signingKeyCache.clear()
+  signingKeyCache.set(cacheKey, derived)
+  return derived
 }
 
 export function formatAmzDate(date = new Date()) {
@@ -239,16 +247,40 @@ export function presignUploadPartUrl(key, { uploadId, partNumber, expiresIn = 36
   })
 }
 
+const dailyThumbUrlCache = new Map()
+let dailyThumbCacheStamp = ''
+
 export function presignGetUrl(key, {
   expiresIn = 3600,
   responseContentType = '',
   responseContentDisposition = '',
   useInternal = false,
+  now,
 } = {}) {
   const query = []
   if (responseContentType) query.push(['response-content-type', responseContentType])
   if (responseContentDisposition) query.push(['response-content-disposition', responseContentDisposition])
-  return presignS3V4Url({ method: 'GET', key, expiresIn, query, useInternal })
+  return presignS3V4Url({ method: 'GET', key, expiresIn, query, useInternal, ...(now ? { now } : {}) })
+}
+
+export function presignDailyCachedThumbUrl(key) {
+  const cfg = tosConfig()
+  if (!cfg || !key) return ''
+  const now = new Date()
+  const utcMidnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0))
+  const stamp = `${utcMidnight.toISOString().slice(0, 10)}:${cfg.publicEndpoint.origin}:${cfg.bucket}`
+  if (dailyThumbCacheStamp !== stamp) {
+    dailyThumbUrlCache.clear()
+    dailyThumbCacheStamp = stamp
+  }
+  const hit = dailyThumbUrlCache.get(key)
+  if (hit) return hit
+  const url = presignGetUrl(key, {
+    expiresIn: 172800, // 48 小时有效期，确保当天任意时刻访问均有效且 URL 整天恒定可命中浏览器缓存
+    now: utcMidnight,
+  })
+  if (dailyThumbUrlCache.size < 10000) dailyThumbUrlCache.set(key, url)
+  return url
 }
 
 function decodeXmlEntities(str) {

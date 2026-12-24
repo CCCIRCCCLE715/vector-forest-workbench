@@ -474,6 +474,15 @@ function hasDatabaseOrLegacyJson(dataDir) {
   return collectLegacyJsonFiles(dataDir).length > 0
 }
 
+export function kvReadRevision(key, customDir) {
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) return { exists: false, revision: 0 }
+  const db = getDb(dataDir)
+  const row = db.prepare('SELECT revision FROM kv_documents WHERE key = ?').get(key)
+  if (!row) return { exists: false, revision: 0 }
+  return { exists: true, revision: Number(row.revision) || 0 }
+}
+
 export function kvRead(key, { forWrite = false, customDir } = {}) {
   const dataDir = resolveDataDirectory(customDir)
   if (!hasDatabaseOrLegacyJson(dataDir)) {

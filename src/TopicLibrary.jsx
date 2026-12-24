@@ -193,16 +193,75 @@ function linkedPromotedProjects(item, projects = []) {
   )
 }
 
-function TopicThumbImage({ item }) {
-  const [failed, setFailed] = useState(false)
-  const src = '/api/workbench?topicThumb=1&id=' + encodeURIComponent(item.id) + (item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : '')
-  useEffect(() => { setFailed(false) }, [src])
-  if (failed) {
-    return <span className="topic-thumb-placeholder">
-      {item.mediaType === 'image' ? <ImageIcon size={22}/> : item.category === '选题' && !item.url ? <Lightbulb size={22}/> : <Film size={22}/>}
-    </span>
+const thumbAspectCache = new Map()
+
+function inferDefaultCoverAspect(item) {
+  if (!item) return 'portrait'
+  const cached = item.id ? thumbAspectCache.get(item.id) : ''
+  if (cached) return cached
+  const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
+  const u = String(item.url || '').toLowerCase()
+  if (sp.startsWith('bilibili') || sp.startsWith('youtube') || u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com') || u.includes('youtu.be')) {
+    return 'landscape'
   }
-  return <img src={src} alt={item.title || '封面'} loading="lazy" onError={() => setFailed(true)}/>
+  return 'portrait'
+}
+
+function classifyNaturalAspect(width, height) {
+  if (!width || !height) return 'portrait'
+  const ratio = width / height
+  if (ratio >= 1.14) return 'landscape' // 4:3、16:9 等横屏封面
+  if (ratio >= 0.88) return 'square'    // 1:1 方形封面
+  return 'portrait'                     // 3:4、9:16 等竖屏封面
+}
+
+function TopicThumbBox({ item, isTopic, isImageNote, hasPreview }) {
+  const [aspect, setAspect] = useState(() => inferDefaultCoverAspect(item))
+  const fallbackSrc = '/api/workbench?topicThumb=1&id=' + encodeURIComponent(item.id) + (item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : '')
+  const directSrc = item.thumbUrl && !item.thumbUpdatedAt ? item.thumbUrl : ''
+  const [useFallback, setUseFallback] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const activeSrc = (!useFallback && directSrc) ? directSrc : fallbackSrc
+
+  useEffect(() => {
+    setUseFallback(false)
+    setFailed(false)
+    setAspect(inferDefaultCoverAspect(item))
+  }, [item.id, directSrc, fallbackSrc])
+
+  return (
+    <div className={`topic-row-thumb is-${aspect}`} aria-hidden="true">
+      {hasPreview && !failed ? (
+        <img
+          src={activeSrc}
+          alt={item.title || '封面'}
+          loading="lazy"
+          decoding="async"
+          onLoad={e => {
+            const w = e.currentTarget.naturalWidth
+            const h = e.currentTarget.naturalHeight
+            if (w > 0 && h > 0) {
+              const detected = classifyNaturalAspect(w, h)
+              if (item.id) thumbAspectCache.set(item.id, detected)
+              if (detected !== aspect) setAspect(detected)
+            }
+          }}
+          onError={() => {
+            if (!useFallback && directSrc) setUseFallback(true)
+            else setFailed(true)
+          }}
+        />
+      ) : (
+        <span className="topic-thumb-placeholder">
+          {item.parseStatus === 'parsing' ? <RefreshCw size={18} className="spin"/>
+            : isImageNote ? <ImageIcon size={20}/>
+            : isTopic && !item.url ? <Lightbulb size={20}/>
+            : <Film size={20}/>}
+        </span>
+      )}
+      {isImageNote && <span className="topic-thumb-kind">图文</span>}
+    </div>
+  )
 }
 
 function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
@@ -397,7 +456,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [hideAutoSynced, setHideAutoSynced] = usePageState('topics.hideAuto', false)
   const [sortBy, setSortBy] = usePageState('topics.sort', 'recent')
   const [query, setQuery] = usePageState('topics.query', '')
-  const [expandedLongIds, setExpandedLongIds] = useState(() => new Set())
 
   const [visibleLimit, setVisibleLimit] = useState(PAGE_BATCH_SIZE)
   const [selectedId, setSelectedId] = useState(null)
@@ -459,6 +517,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [mobilePeriodOpen, setMobilePeriodOpen] = useState(false)
   const [agentResult, setAgentResult] = useState(null)
   const resultHeader = useRef(null)
+  const revTrackerRef = useRef({ hasItems: false, revision: -1, cfgRevision: -1 })
+  useEffect(() => {
+    if (library && Array.isArray(library.items)) {
+      revTrackerRef.current = {
+        hasItems: true,
+        revision: Number(library.revision) || 0,
+        cfgRevision: Number(library.weeklyHotConfig?.revision) || 0,
+      }
+    }
+  }, [library])
 
   // D2：工作台跨过周四零点时自动切入新的一周
   useEffect(() => {
@@ -475,10 +543,18 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   async function refresh(signal) {
     try {
-      const response = await fetch(endpoint, { signal })
+      const tracker = revTrackerRef.current
+      const pollQuery = tracker.hasItems && pendingOwnWatchRef.current.size === 0
+        ? `${endpoint}&sinceRevision=${tracker.revision}&sinceConfigRevision=${tracker.cfgRevision}`
+        : endpoint
+      const response = await fetch(pollQuery, { signal })
       if (response.status === 401) { await refreshAuth(); return }
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || '暂时无法读取选题')
+      if (result.unchanged) {
+        setLoadProblem('')
+        return
+      }
       // D1：短链异步解析后若发现是黄白本人作品被自动剔除，向用户发出明确友好提示
       if (pendingOwnWatchRef.current.size > 0 && Array.isArray(result.items)) {
         for (const watchedId of [...pendingOwnWatchRef.current]) {
@@ -1156,16 +1232,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
   }
 
-  function toggleExpandLong(id, event) {
-    event?.stopPropagation()
-    setExpandedLongIds(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
   function renderPromotedProjectsBox(targetItem, dark = false) {
     if (targetItem.deletedAt) return null
     return <div className={'topic-promoted-box' + (dark ? ' is-dark' : '')}>
@@ -1504,57 +1570,36 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             const isImageNote = item.mediaType === 'image'
             const isWeeklyHot = isWeeklyHotTopic(item)
             const weeklyKeywords = topicWeeklyKeywords(item)
-            const canPlay = isPlayableTopicMedia(item)
             const isFav = isTopicFavorited(item, user)
             const owner = primaryOwner(item)
             const manualRecEntry = (selectedMember !== 'all' && selectedMember !== 'team' && item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType) && entry.author === selectedMember))
               || item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType))
             const matchedRec = manualRecEntry || item.recommendations?.[0]
             const likesText = item.likesLabel || formatLikes(item.likes)
-            const commentsCountText = formatLikes(item.sourceComments)
-            const viewsCountText = formatLikes(item.sourceViews)
-            const publishedText = item.publishedAt || item.publishedLabel || ''
             const contributorsList = Array.isArray(item.contributors) && item.contributors.length > 0
               ? item.contributors
               : []
-            const manualRecCount = Math.max(
-              contributorsList.length,
-              (item.recommendations || []).filter(r => !isSystemTopicSourceType(r.sourceType)).length,
-            )
-            const hasPreview = Boolean(item.hasThumb || item.thumbnail)
-            const durationText = item.duration ? `${Math.floor(item.duration / 60)}:${String(item.duration % 60).padStart(2, '0')}` : ''
+            const hasPreview = Boolean(item.hasThumb || item.thumbnail || item.thumbUrl)
             const promotedList = linkedPromotedProjects(item, projects)
-            const isLongExpanded = expandedLongIds.has(item.id)
-            const displayTags = [...new Set([
-              ...(item.tags || []),
-              ...((item.hashtags || []).map(h => String(h).replace(/^#+/, '')).filter(Boolean).slice(0, 4)),
-            ])].slice(0, 8)
+            const recText = isWeeklyHot ? (manualRecEntry?.text || '') : (matchedRec?.text || '')
+            const isGenericAutoText = /^(收藏夹自动收录|每周高赞自动收录)/.test(recText)
+            const briefSummary = isTopic
+              ? ''
+              : (
+                (!isGenericAutoText && recText) ||
+                item.whyItsGood ||
+                item.whatItDoes ||
+                item.longDescription ||
+                recText ||
+                ''
+              )
 
             return <Card key={item.id} id={'topic-' + item.id} className="topic-row panel"
               onClick={() => {
                 if (hasActiveTextSelection()) return
                 setSelectedId(item.id)
               }}>
-              <button type="button" className="topic-row-thumb"
-                aria-label={canPlay ? `播放「${item.title || sourceLabel(item.url, item)}」` : `查看「${item.title || sourceLabel(item.url, item)}」详情`}
-                title={canPlay ? '点击播放视频（同屏查看理由与评论）' : '点击查看选题详情'}
-                onClick={event => {
-                  event.stopPropagation()
-                  if (canPlay) setPlayingId(item.id)
-                  else setSelectedId(item.id)
-                }}>
-                {hasPreview
-                  ? <TopicThumbImage item={item}/>
-                  : <span className="topic-thumb-placeholder">
-                    {item.parseStatus === 'parsing' ? <RefreshCw size={18} className="spin"/>
-                      : isImageNote ? <ImageIcon size={22}/>
-                      : isTopic && !item.url ? <Lightbulb size={22}/>
-                      : <Film size={22}/>}
-                  </span>}
-                {canPlay && <span className="topic-thumb-play"><Play size={14} fill="currentColor"/></span>}
-                {isImageNote && <span className="topic-thumb-kind">图文</span>}
-                {durationText && !isImageNote && <span className="topic-thumb-duration">{durationText}</span>}
-              </button>
+              <TopicThumbBox item={item} isTopic={isTopic} isImageNote={isImageNote} hasPreview={hasPreview}/>
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
@@ -1562,104 +1607,58 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                     ? <span className="topic-weekly-hot-chip"><Flame size={11}/>每周高赞</span>
                     : <span className="topic-owner-chip" title={contributorsList.length > 1 ? `推荐人：${contributorsList.join('、')}` : owner}>
                       <span className="topic-avatar">{owner.slice(-2)}</span>
-                      {contributorsList.length > 1 ? contributorsList.join('、') : (owner.length > 2 && owner)}
+                      {contributorsList.length > 1 ? contributorsList.slice(0, 2).join('、') : (owner.length > 2 && owner)}
                     </span>}
                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
-                  {(item.typeTags || []).map(t => (
+                  {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
+                  {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}><Heart size={11}/>{likesText}</span>}
+                  {(item.typeTags || []).slice(0, 2).map(t => (
                     <button key={t} type="button"
                       className={'topic-type-chip is-clickable' + (typeTagFilter === t ? ' is-selected' : '')}
                       onClick={e => { e.stopPropagation(); handleTagClick(t, 'typeTag') }}>
                       {t}
                     </button>
                   ))}
-                  {weeklyKeywords.map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
-                  {item.favoriteTheme && !item.longDescription && <span className="topic-sync-chip">收藏同步 · {item.favoriteTheme}</span>}
+                  {weeklyKeywords.slice(0, 1).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                   {item.meetingDecision && <span className={'topic-decision-chip' + (item.meetingDecision === '已定题' ? ' is-approved' : '')}>会议：{item.meetingDecision}</span>}
-                  {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
-                  {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}><Heart size={12}/>{likesText}</span>}
-                  {commentsCountText && <span className="topic-stat-chip" title="原帖评论量"><MessageCircle size={11}/>{commentsCountText}</span>}
-                  {viewsCountText && <span className="topic-stat-chip" title="原帖播放量"><Eye size={11}/>{viewsCountText}</span>}
-                  {publishedText && <span className="topic-stat-chip">发布 {publishedText}</span>}
-                  {item.analysisStatus === 'unavailable' && <span className="topic-sync-chip">原帖待定位</span>}
-                  {item.parseStatus === 'parsing' || enrichingId === item.id
-                    ? <span className="topic-parsing-chip"><RefreshCw size={11} className="spin"/>读取原帖中…</span>
-                    : instagramCode(item.url) && !item.publishedAt && !item.sourceAuthor && <span className="topic-stat-chip">
-                      {window.webkit?.messageHandlers?.instagramPost ? '未读到原帖，请检查 ego lite 登录后点刷新' : '可在 Mac 工作台读取 IG 原帖'}
-                    </span>}
-                  {manualRecCount > 1 && contributorsList.length <= 1 && <span className="topic-multi-chip">{manualRecCount} 人推荐</span>}
+                  {(item.parseStatus === 'parsing' || enrichingId === item.id) && (
+                    <span className="topic-parsing-chip"><RefreshCw size={11} className="spin"/>读取中…</span>
+                  )}
                 </div>
 
                 {item.title && <h3 className="topic-row-title">{item.title}</h3>}
 
-                {isTopic && item.description && (
-                  <p className="topic-row-description"><strong>选题描述：</strong>{item.description}</p>
-                )}
-                {item.angle && <p className="topic-row-angle">切入角度：{item.angle}</p>}
-
-                {item.longDescription ? (
-                  <div className="topic-row-breakdown">
-                    <p className={isLongExpanded ? 'topic-row-long' : 'topic-row-long is-clamped'}>
-                      {item.longDescription}
-                    </p>
-                    {item.longDescription.length > 140 && (
-                      <button type="button" className="topic-expand-btn" onClick={e => toggleExpandLong(item.id, e)}>
-                        {isLongExpanded ? '收起拆解' : '展开完整拆解'}
-                      </button>
-                    )}
-                    {isLongExpanded && item.whyItsGood && (
-                      <p className="topic-row-highlight"><strong>借鉴亮点：</strong>{item.whyItsGood}</p>
-                    )}
-                  </div>
-                ) : item.whyItsGood ? (
-                  <p className="topic-row-highlight"><strong>借鉴亮点：</strong>{item.whyItsGood}</p>
+                {isTopic && item.description ? (
+                  <p className="topic-row-description is-clamped-2"><strong>选题描述：</strong>{item.description}</p>
+                ) : briefSummary ? (
+                  <p className="topic-row-summary">{briefSummary}</p>
                 ) : null}
 
-                {(() => {
-                  const recText = isWeeklyHot ? (manualRecEntry?.text || '') : (matchedRec?.text || '')
-                  const isGenericAutoText = /^(收藏夹自动收录|每周高赞自动收录)/.test(recText)
-                  if (item.longDescription && (!recText || isGenericAutoText || recText === item.description || recText === item.longDescription)) {
-                    return item.teamTopicSuggestion && item.teamTopicSuggestion !== item.description
-                      ? <p className="topic-row-angle">选题建议：{item.teamTopicSuggestion}</p>
-                      : null
-                  }
-                  if (!isTopic || (recText && !isSystemTopicSourceType(matchedRec?.sourceType) && recText !== item.description)) {
-                    return <p className="topic-row-reason">{recText || (isTopic ? '' : '暂无推荐理由')}</p>
-                  }
-                  return null
-                })()}
-
-                {(item.toolsMentioned?.length > 0 || displayTags.length > 0) && (
-                  <div className="topic-tags-row" onClick={e => e.stopPropagation()}>
-                    {(item.toolsMentioned || []).map(tool => (
-                      <button key={'tool-' + tool} type="button" className="topic-tool-chip"
-                        title={`按工具「${tool}」筛选`} onClick={() => handleTagClick(tool, 'query')}>
-                        <Wrench size={10}/>{tool}
-                      </button>
-                    ))}
-                    {displayTags.map(tag => (
-                      <button key={tag} type="button" className="topic-tag-btn" onClick={() => handleTagClick(tag, 'query')}>#{tag}</button>
+                {promotedList.length > 0 && (
+                  <div className="topic-card-projects" onClick={e => e.stopPropagation()}>
+                    <span>已立项：</span>
+                    {promotedList.map(proj => (
+                      <a key={proj.id} href={'#studio/' + proj.id} className="topic-card-project-link">
+                        {proj.name}<ArrowUpRight size={11}/>
+                      </a>
                     ))}
                   </div>
                 )}
 
-                <div className="topic-row-foot">
-                  <div className="topic-row-link-group">
+                <div className="topic-row-foot" onClick={e => e.stopPropagation()}>
+                  {item.url ? (
                     <OriginalTopicLink className="topic-row-link" item={item}>
-                      <Link2 size={13}/><span>{(item.url || '').split('?xsec_token=')[0]}</span><ArrowUpRight size={13}/>
+                      <Link2 size={12}/><span>打开原帖</span><ArrowUpRight size={12}/>
                     </OriginalTopicLink>
-                    <TopicPermanentLinks item={item} compact/>
-                  </div>
-                  <div className="topic-row-actions" onClick={e => e.stopPropagation()}>
+                  ) : <span className="topic-row-link">原创选题</span>}
+                  <div className="topic-row-actions">
                     {!item.deletedAt && <>
-                      <button type="button" className="topic-icon-btn" aria-label="详情、推荐理由与评论" onClick={() => setSelectedId(item.id)}>
-                        <MessageSquare size={13}/><span>详情 · {item.comments?.length || 0}</span>
+                      <button type="button" className="topic-icon-btn" aria-label="查看完整拆解详情与评论" onClick={() => setSelectedId(item.id)}>
+                        <MessageSquare size={12}/>
+                        <span>详情{item.comments?.length ? ` · ${item.comments.length}` : ''}</span>
                       </button>
-                      {item.url && <button type="button" className="topic-icon-btn" title="重新读取封面、点赞、视频地址与发布时间"
-                        disabled={enrichingId === item.id} onClick={() => void enrichItem(item)}>
-                        <RefreshCw size={12} className={enrichingId === item.id ? 'spin' : ''}/>
-                      </button>}
                       <button type="button" className="topic-icon-btn" onClick={() => { setEditError(''); setEditItem(topicEditDraft(item, user)) }}>
-                        <Pencil size={13}/><span>编辑</span>
+                        <Pencil size={12}/><span>编辑</span>
                       </button>
                     </>}
                   </div>
@@ -1833,9 +1832,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <OriginalTopicLink className="topic-detail-source" item={selected}>
                 <Link2 size={15}/><span>{(selected.url || '无外链原创选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={15}/>}
               </OriginalTopicLink>
-              {(isPlayableTopicMedia(selected) || selected.mediaStatus === 'ready' || Boolean(selected.mediaKey)) && (
+              {(selected.mediaStatus === 'ready' || Boolean(selected.mediaKey)) && (
                 <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; setSelectedId(null); setPlayingId(id) }}>
-                  <Play size={13}/>播放视频
+                  <Play size={13}/>播放已存视频
                 </Button>
               )}
               {!selected.deletedAt && selected.mediaType !== 'image' && (

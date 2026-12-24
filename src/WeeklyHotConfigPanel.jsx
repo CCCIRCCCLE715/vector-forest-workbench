@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
 import {
-  CalendarClock, Check, ChevronDown, Flame, Heart, Play, Plus, RotateCcw, SlidersHorizontal, Sparkles, X,
+  Check, ChevronRight, Flame, Play, Plus, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
-import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 
 export const DEFAULT_WEEKLY_HOT_CONFIG = {
@@ -31,31 +31,31 @@ export const DEFAULT_WEEKLY_HOT_CONFIG = {
   updatedBy: null,
 }
 
-const FREQUENCY_OPTIONS = [
+const CORE_FREQUENCY_OPTIONS = [
   { value: 'weekly', label: '每周一次' },
   { value: 'twice_weekly', label: '每周多次' },
-  { value: 'every_3_days', label: '每 3 天一次' },
-  { value: 'daily', label: '每天一次' },
+  { value: 'daily', label: '每天' },
 ]
 
+const ALL_FREQUENCY_VALUES = ['weekly', 'twice_weekly', 'every_3_days', 'daily']
+
 const WEEKDAY_OPTIONS = [
-  { value: 1, short: '周一' },
-  { value: 2, short: '周二' },
-  { value: 3, short: '周三' },
-  { value: 4, short: '周四' },
-  { value: 5, short: '周五' },
-  { value: 6, short: '周六' },
-  { value: 7, short: '周日' },
+  { value: 1, short: '一', full: '周一' },
+  { value: 2, short: '二', full: '周二' },
+  { value: 3, short: '三', full: '周三' },
+  { value: 4, short: '四', full: '周四' },
+  { value: 5, short: '五', full: '周五' },
+  { value: 6, short: '六', full: '周六' },
+  { value: 7, short: '日', full: '周日' },
 ]
 
 const PLATFORM_OPTIONS = [
-  { key: 'xiaohongshu', label: '小红书', hint: '图文 / 短视频高赞笔记', placeholder: '1000' },
-  { key: 'douyin', label: '抖音', hint: '高赞短视频参考', placeholder: '5000' },
-  { key: 'bilibili', label: 'B站', hint: '中长视频 / 深度评测', placeholder: '2000' },
+  { key: 'xiaohongshu', label: '小红书', placeholder: '1000' },
+  { key: 'douyin', label: '抖音', placeholder: '5000' },
+  { key: 'bilibili', label: 'B站', placeholder: '2000' },
 ]
 
-const WINDOW_PRESETS = [7, 14, 30, 90]
-const JITTER_PRESETS = [0, 15, 30, 60]
+const WINDOW_PRESETS = [7, 14, 30]
 
 function mergeWithDefaults(raw) {
   const base = DEFAULT_WEEKLY_HOT_CONFIG
@@ -65,7 +65,7 @@ function mergeWithDefaults(raw) {
   return {
     revision: Number(raw.revision) || 0,
     enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : base.enabled,
-    frequency: FREQUENCY_OPTIONS.some(o => o.value === raw.frequency) ? raw.frequency : base.frequency,
+    frequency: ALL_FREQUENCY_VALUES.includes(raw.frequency) ? raw.frequency : base.frequency,
     weekdays: Array.isArray(raw.weekdays) && raw.weekdays.length > 0
       ? [...new Set(raw.weekdays.map(Number).filter(n => n >= 1 && n <= 7))].sort((a, b) => a - b)
       : base.weekdays,
@@ -95,37 +95,21 @@ export function formatWeeklyHotSchedule(cfg) {
   const normalized = mergeWithDefaults(cfg)
   if (!normalized.enabled) return '已暂停自动抓取'
   const time = normalized.runTime || '09:00'
-  const jitter = Number(normalized.scheduleJitterMinutes) || 0
-  const jitterSuffix = jitter > 0 ? ` (±${jitter}分浮动)` : ''
-  if (normalized.frequency === 'daily') return `每天 ${time}${jitterSuffix}`
-  if (normalized.frequency === 'every_3_days') return `每 3 天 ${time}${jitterSuffix}`
+  if (normalized.frequency === 'daily') return `每天 ${time}`
+  if (normalized.frequency === 'every_3_days') return `每 3 天 ${time}`
   const dayNames = (normalized.weekdays || [3])
-    .map(d => WEEKDAY_OPTIONS.find(w => w.value === d)?.short)
+    .map(d => WEEKDAY_OPTIONS.find(w => w.value === d)?.full)
     .filter(Boolean)
   if (normalized.frequency === 'weekly') {
-    return `每${dayNames[0] || '周三'} ${time}${jitterSuffix}`
+    return `每${dayNames[0] || '周三'} ${time}`
   }
-  return `每${dayNames.join('、') || '周三'} ${time}${jitterSuffix}`
+  return `每${dayNames.join('、') || '周三'} ${time}`
 }
 
 function formatCompactCount(num) {
   const n = Number(num) || 0
   if (n >= 10000 && n % 1000 === 0) return `${(n / 10000).toFixed(n % 10000 === 0 ? 0 : 1)}w`
   return n.toLocaleString('zh-CN')
-}
-
-function formatUpdatedTime(iso) {
-  if (!iso) return ''
-  const ms = Date.parse(iso)
-  if (!Number.isFinite(ms)) return ''
-  return new Intl.DateTimeFormat('sv-SE', {
-    timeZone: 'Asia/Shanghai',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(new Date(ms))
 }
 
 function parseInputKeywords(raw) {
@@ -138,6 +122,7 @@ function parseInputKeywords(raw) {
 export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
   const savedConfig = useMemo(() => mergeWithDefaults(config), [config])
   const [open, setOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [draft, setDraft] = useState(savedConfig)
   const [keywordInput, setKeywordInput] = useState('')
   const [saving, setSaving] = useState(false)
@@ -149,6 +134,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
   useEffect(() => {
     if (!open) {
       setDraft(savedConfig)
+      setAdvancedOpen(false)
       setError('')
     }
   }, [savedConfig, open])
@@ -263,13 +249,6 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
     }))
   }
 
-  function resetDraft() {
-    setDraft(savedConfig)
-    setKeywordInput('')
-    setError('')
-    setSavedNotice('')
-  }
-
   async function quickEnqueue() {
     if (enqueueing) return
     setEnqueueing(true)
@@ -364,7 +343,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       setDraft(next)
       setKeywordInput('')
       onSaved?.(next)
-      setSavedNotice('抓取规则已保存，Mac mini 下次心跳领单时自动更新')
+      setSavedNotice('抓取规则已保存')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -373,10 +352,13 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
   }
 
   const showWeekdays = draft.frequency === 'weekly' || draft.frequency === 'twice_weekly'
+  const freqChoices = draft.frequency === 'every_3_days'
+    ? [...CORE_FREQUENCY_OPTIONS, { value: 'every_3_days', label: '每3天' }]
+    : CORE_FREQUENCY_OPTIONS
 
   return (
-    <Card className={'panel weekly-hot-config-card' + (open ? ' is-open' : '')}>
-      <div className="weekly-hot-config-bar">
+    <>
+      <div className="weekly-hot-compact-bar weekly-hot-config-bar">
         <div className="weekly-hot-config-summary">
           <span className="weekly-hot-config-badge">
             <Flame size={14}/>
@@ -385,22 +367,6 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
           <span className={'weekly-hot-status-pill' + (savedConfig.enabled ? ' is-on' : ' is-off')}>
             {savedConfig.enabled ? '已启用' : '已暂停'}
           </span>
-          <span className="weekly-hot-meta-chip">
-            <CalendarClock size={12}/>
-            {formatWeeklyHotSchedule(savedConfig)}
-          </span>
-          {activePlatformSummaries.length > 0 && (
-            <span className="weekly-hot-meta-chip">
-              <Heart size={12}/>
-              {activePlatformSummaries.join(' · ')}
-            </span>
-          )}
-          <span className="weekly-hot-meta-chip">
-            近 {savedConfig.thresholds.publishWindowDays} 天内 · {savedConfig.keywords.length} 个关键词
-            {savedConfig.keywords.length > 0 && (
-              <small>（{savedConfig.keywords.slice(0, 3).join('、')}{savedConfig.keywords.length > 3 ? '…' : ''}）</small>
-            )}
-          </span>
           {queueFeedback && (
             <a href="#monitor" className="weekly-hot-saved-inline">
               <Check size={13}/>{queueFeedback} · 查看队列 →
@@ -408,7 +374,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
           )}
           {savedNotice && !open && !queueFeedback && (
             <span className="weekly-hot-saved-inline" role="status">
-              <Check size={13}/>已保存
+              <Check size={13}/>规则已更新
             </span>
           )}
         </div>
@@ -416,295 +382,227 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
         <div className="weekly-hot-config-bar-actions">
           <Button type="button" size="sm" variant="ghost"
             disabled={enqueueing || savedConfig.platforms.length === 0 || savedConfig.keywords.length === 0}
-            title="向 Mac mini 任务队列派发一次高赞抓取任务（按序排队不撞车）"
+            title="向 Mac mini 任务队列派发一次高赞抓取任务"
             onClick={quickEnqueue}>
             <Play size={13}/>
             <span>{enqueueing ? '入队中…' : '派发到队列'}</span>
           </Button>
-          <Button type="button" size="sm" variant={open ? 'ghost' : 'outline'}
-            aria-expanded={open}
+          <Button type="button" size="sm" variant="outline"
             onClick={() => {
-              if (!open) setDraft(savedConfig)
-              setOpen(v => !v)
+              setDraft(savedConfig)
               setError('')
+              setOpen(true)
             }}>
             <SlidersHorizontal size={13}/>
-            <span>{open ? '收起配置' : '配置抓取规则'}</span>
-            <ChevronDown size={13} className={'weekly-hot-chevron' + (open ? ' is-open' : '')}/>
+            <span>配置抓取规则</span>
           </Button>
         </div>
       </div>
 
-      {open && (
-        <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="高赞自动抓取规则设置">
-          <div className="weekly-hot-grid-two">
-            <div className="weekly-hot-section">
-              <div className="weekly-hot-section-head">
-                <div>
-                  <h3>抓取频率、随机浮动与心跳</h3>
-                  <p>定时触发与心跳均带随机时间浮动，避免整点机械请求触发平台风控。</p>
-                </div>
-                <label className="weekly-hot-enable-toggle">
-                  <input type="checkbox" checked={draft.enabled}
-                    onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, enabled: e.target.checked })) }}/>
-                  <span>{draft.enabled ? '定时抓取开启中' : '已暂停定时抓取'}</span>
-                </label>
+      <Dialog.Root open={open} onOpenChange={nextOpen => { if (!saving) setOpen(nextOpen) }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Content className="dialog-content weekly-hot-dialog">
+            <div className="weekly-hot-dialog-top">
+              <div className="dialog-head">
+                <Dialog.Title>高赞自动抓取规则</Dialog.Title>
+                <Dialog.Description>
+                  {formatWeeklyHotSchedule(savedConfig)}
+                  {activePlatformSummaries.length > 0 ? ` · ${activePlatformSummaries.join(' · ')}` : ''}
+                </Dialog.Description>
               </div>
-
-              <div className="weekly-hot-freq-tabs" role="radiogroup" aria-label="抓取频率">
-                {FREQUENCY_OPTIONS.map(opt => (
-                  <button key={opt.value} type="button"
-                    className={'weekly-hot-freq-btn' + (draft.frequency === opt.value ? ' is-active' : '')}
-                    aria-pressed={draft.frequency === opt.value}
-                    onClick={() => handleFrequencyChange(opt.value)}>
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="weekly-hot-schedule-row">
-                {showWeekdays && (
-                  <div className="weekly-hot-weekdays" role="group" aria-label="执行星期">
-                    {WEEKDAY_OPTIONS.map(day => {
-                      const active = draft.weekdays.includes(day.value)
-                      return (
-                        <button key={day.value} type="button"
-                          className={'weekly-hot-day-pill' + (active ? ' is-active' : '')}
-                          aria-pressed={active}
-                          onClick={() => toggleWeekday(day.value)}>
-                          {day.short}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-                <label className="weekly-hot-time-field">
-                  <span>基准时间</span>
-                  <input type="time" aria-label="执行时间" value={draft.runTime}
-                    onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, runTime: e.target.value || '09:00' })) }}/>
-                </label>
-              </div>
-
-              <div className="weekly-hot-field">
-                <span>定时随机浮动范围（在基准时间前后随机偏移触发）</span>
-                <div className="weekly-hot-window-row">
-                  {JITTER_PRESETS.map(mins => (
-                    <button key={mins} type="button"
-                      className={'weekly-hot-preset-btn' + (Number(draft.scheduleJitterMinutes) === mins ? ' is-active' : '')}
-                      onClick={() => updateTopInt('scheduleJitterMinutes', mins, 0, 240)}>
-                      {mins === 0 ? '不浮动' : `±${mins} 分钟`}
-                    </button>
-                  ))}
-                  <label className="weekly-hot-num-inline">
-                    <small>±</small>
-                    <input type="number" min={0} max={240} aria-label="定时随机浮动分钟数"
-                      value={draft.scheduleJitterMinutes}
-                      onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value, 0, 240)}/>
-                    <small>分钟</small>
-                  </label>
-                </div>
-              </div>
-
-              <div className="weekly-hot-limits-pair">
-                <label className="weekly-hot-field">
-                  <span>Mac mini 心跳间隔</span>
-                  <div className="weekly-hot-num-box">
-                    <input type="number" min={5} max={360} aria-label="心跳间隔分钟数"
-                      value={draft.heartbeatIntervalMinutes}
-                      onChange={e => updateTopInt('heartbeatIntervalMinutes', e.target.value, 5, 360)}/>
-                    <small>分钟 / 次</small>
-                  </div>
-                </label>
-                <label className="weekly-hot-field">
-                  <span>心跳随机浮动</span>
-                  <div className="weekly-hot-num-box">
-                    <input type="number" min={0} max={60} aria-label="心跳浮动分钟数"
-                      value={draft.heartbeatJitterMinutes}
-                      onChange={e => updateTopInt('heartbeatJitterMinutes', e.target.value, 0, 60)}/>
-                    <small>± 分钟</small>
-                  </div>
-                </label>
-              </div>
+              <label className={'weekly-hot-switch' + (draft.enabled ? ' is-on' : '')}>
+                <input type="checkbox" checked={draft.enabled}
+                  onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, enabled: e.target.checked })) }}/>
+                <span>{draft.enabled ? '自动抓取已开启' : '已暂停'}</span>
+              </label>
             </div>
+            <Dialog.Close className="icon-button dialog-close" aria-label="关闭抓取规则弹窗"><X size={18}/></Dialog.Close>
 
-            <div className="weekly-hot-section">
-              <div className="weekly-hot-section-head">
-                <div>
-                  <h3>选入范围与数量上限</h3>
-                  <p>控制只收录近期发布的高热作品，并限制单次入库体量避免刷屏。</p>
-                </div>
-              </div>
-
-              <div className="weekly-hot-limits-grid">
-                <div className="weekly-hot-field">
-                  <span>原帖发布时间范围</span>
-                  <div className="weekly-hot-window-row">
-                    {WINDOW_PRESETS.map(days => (
-                      <button key={days} type="button"
-                        className={'weekly-hot-preset-btn' + (Number(draft.thresholds.publishWindowDays) === days ? ' is-active' : '')}
-                        onClick={() => updateThresholdField('publishWindowDays', days, 365)}>
-                        近 {days} 天
+            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="高赞自动抓取规则设置">
+              {/* 1. 抓取时间（极简内联一行） */}
+              <div className={'weekly-hot-clean-group' + (!draft.enabled ? ' is-muted' : '')}>
+                <div className="weekly-hot-group-title">抓取时间</div>
+                <div className="weekly-hot-inline-schedule">
+                  <div className="weekly-hot-seg" role="radiogroup" aria-label="抓取频率">
+                    {freqChoices.map(opt => (
+                      <button key={opt.value} type="button"
+                        className={'weekly-hot-freq-btn' + (draft.frequency === opt.value ? ' is-active' : '')}
+                        aria-pressed={draft.frequency === opt.value}
+                        onClick={() => handleFrequencyChange(opt.value)}>
+                        {opt.label}
                       </button>
                     ))}
-                    <label className="weekly-hot-num-inline">
-                      <input type="number" min={1} max={365} aria-label="发布时间范围天数"
-                        value={draft.thresholds.publishWindowDays}
-                        onChange={e => updateThresholdField('publishWindowDays', e.target.value, 365)}/>
-                      <small>天内</small>
-                    </label>
                   </div>
-                </div>
-
-                <div className="weekly-hot-limits-pair">
-                  <label className="weekly-hot-field">
-                    <span>每词单平台上限</span>
-                    <div className="weekly-hot-num-box">
-                      <input type="number" min={1} max={100} aria-label="单关键词抓取上限"
-                        value={draft.thresholds.maxItemsPerKeyword}
-                        onChange={e => updateThresholdField('maxItemsPerKeyword', e.target.value, 100)}/>
-                      <small>条 / 词</small>
+                  {showWeekdays && (
+                    <div className="weekly-hot-weekdays" role="group" aria-label="执行星期">
+                      {WEEKDAY_OPTIONS.map(day => {
+                        const active = draft.weekdays.includes(day.value)
+                        return (
+                          <button key={day.value} type="button"
+                            className={'weekly-hot-day-chip' + (active ? ' is-active' : '')}
+                            aria-pressed={active}
+                            title={day.full}
+                            onClick={() => toggleWeekday(day.value)}>
+                            {day.short}
+                          </button>
+                        )
+                      })}
                     </div>
-                  </label>
-                  <label className="weekly-hot-field">
-                    <span>单次总入库上限</span>
-                    <div className="weekly-hot-num-box">
-                      <input type="number" min={1} max={500} aria-label="单次总入库上限"
-                        value={draft.thresholds.maxItemsPerRun}
-                        onChange={e => updateThresholdField('maxItemsPerRun', e.target.value, 500)}/>
-                      <small>条 / 次</small>
-                    </div>
-                  </label>
+                  )}
+                  <input type="time" className="weekly-hot-time-input" aria-label="执行时间" value={draft.runTime}
+                    onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, runTime: e.target.value || '09:00' })) }}/>
                 </div>
-
-                <label className="weekly-hot-check-row">
-                  <input type="checkbox" checked={draft.thresholds.enforceMinLikes}
-                    onChange={e => {
-                      setSavedNotice('')
-                      setDraft(cur => ({
-                        ...cur,
-                        thresholds: { ...cur.thresholds, enforceMinLikes: e.target.checked },
-                      }))
-                    }}/>
-                  <span>服务端入库二次校验：自动跳过低于下方对应平台点赞门槛的内容</span>
-                </label>
               </div>
-            </div>
-          </div>
 
-          <div className="weekly-hot-section">
-            <div className="weekly-hot-section-head">
-              <div>
-                <h3>抓取平台与最低点赞门槛</h3>
-                <p>按各平台日常互动体量分别设定选入门槛，取消勾选即可暂停对应平台。</p>
-              </div>
-            </div>
-            <div className="weekly-hot-platforms-grid">
-              {PLATFORM_OPTIONS.map(plat => {
-                const enabled = draft.platforms.includes(plat.key)
-                return (
-                  <div key={plat.key} className={'weekly-hot-plat-card' + (enabled ? ' is-enabled' : ' is-disabled')}>
-                    <label className="weekly-hot-plat-toggle">
-                      <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
-                      <strong>{plat.label}</strong>
-                      <small>{plat.hint}</small>
-                    </label>
-                    <label className="weekly-hot-plat-likes">
-                      <span>最低点赞</span>
-                      <div className="weekly-hot-num-box">
-                        <input type="number" min={0} max={10000000} step={100}
-                          aria-label={`${plat.label}最低点赞门槛`}
-                          disabled={!enabled}
-                          placeholder={plat.placeholder}
-                          value={draft.thresholds.minLikes[plat.key]}
-                          onChange={e => updateMinLikes(plat.key, e.target.value)}/>
-                        <small>赞</small>
+              {/* 2. 平台与点赞门槛（紧凑三行，勾选后渐进显示门槛输入框） */}
+              <div className="weekly-hot-clean-group">
+                <div className="weekly-hot-group-title">平台与点赞门槛</div>
+                <div className="weekly-hot-plat-rows">
+                  {PLATFORM_OPTIONS.map(plat => {
+                    const enabled = draft.platforms.includes(plat.key)
+                    return (
+                      <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
+                        <label className="weekly-hot-plat-check">
+                          <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
+                          <strong>{plat.label}</strong>
+                        </label>
+                        {enabled ? (
+                          <label className="weekly-hot-plat-threshold">
+                            <span>最低</span>
+                            <input type="number" min={0} max={10000000} step={100}
+                              aria-label={`${plat.label}最低点赞门槛`}
+                              placeholder={plat.placeholder}
+                              value={draft.thresholds.minLikes[plat.key]}
+                              onChange={e => updateMinLikes(plat.key, e.target.value)}/>
+                            <span>赞</span>
+                          </label>
+                        ) : (
+                          <span className="weekly-hot-plat-off-hint">未启用</span>
+                        )}
                       </div>
-                    </label>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-
-          <div className="weekly-hot-section">
-            <div className="weekly-hot-section-head">
-              <div>
-                <h3>搜索关键词（{draft.keywords.length} / 40）</h3>
-                <p>抓取任务会依次在已启用平台按关键词搜索并校验高赞筛选条件。</p>
+                    )
+                  })}
+                </div>
               </div>
-              {draft.keywords.length === 0 && (
-                <button type="button" className="weekly-hot-text-btn"
-                  onClick={() => setDraft(cur => ({ ...cur, keywords: DEFAULT_WEEKLY_HOT_CONFIG.keywords }))}>
-                  <Sparkles size={12}/>填入默认关键词
+
+              {/* 3. 搜索关键词 */}
+              <div className="weekly-hot-clean-group">
+                <div className="weekly-hot-group-head">
+                  <div className="weekly-hot-group-title">搜索关键词（{draft.keywords.length}）</div>
+                  {draft.keywords.length === 0 && (
+                    <button type="button" className="weekly-hot-text-btn"
+                      onClick={() => setDraft(cur => ({ ...cur, keywords: DEFAULT_WEEKLY_HOT_CONFIG.keywords }))}>
+                      <Sparkles size={12}/>恢复默认词
+                    </button>
+                  )}
+                </div>
+                <div className="weekly-hot-kw-list">
+                  {draft.keywords.map(kw => (
+                    <span key={kw} className="weekly-hot-kw-tag">
+                      <span>{kw}</span>
+                      <button type="button" aria-label={`移除关键词 ${kw}`} onClick={() => removeKeyword(kw)}>
+                        <X size={11}/>
+                      </button>
+                    </span>
+                  ))}
+                  <div className="weekly-hot-kw-inline-add">
+                    <input type="text" maxLength={300}
+                      aria-label="新增搜索关键词"
+                      placeholder="输入新词回车添加…"
+                      value={keywordInput}
+                      onChange={e => setKeywordInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                          e.preventDefault()
+                          appendKeywords(keywordInput)
+                        }
+                      }}/>
+                    {keywordInput.trim() && (
+                      <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendKeywords(keywordInput)}>
+                        <Plus size={12}/>添加
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. 渐进式披露：次要低频参数默认折叠隐藏 */}
+              <div className="weekly-hot-advanced-box">
+                <button type="button" className="weekly-hot-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen(v => !v)}>
+                  <ChevronRight size={14} className={'weekly-hot-adv-arrow' + (advancedOpen ? ' is-open' : '')}/>
+                  <span>高级选项</span>
+                  <small>
+                    近 {draft.thresholds.publishWindowDays} 天新帖 · 单次最多 {draft.thresholds.maxItemsPerRun} 条
+                    {Number(draft.scheduleJitterMinutes) > 0 ? ` · ±${draft.scheduleJitterMinutes}分防风控浮动` : ''}
+                  </small>
                 </button>
-              )}
-            </div>
 
-            <div className="weekly-hot-kw-list">
-              {draft.keywords.length === 0 ? (
-                <span className="weekly-hot-kw-empty">暂未添加关键词，请在下方输入并回车添加</span>
-              ) : draft.keywords.map(kw => (
-                <span key={kw} className="weekly-hot-kw-tag">
-                  <span>#{kw}</span>
-                  <button type="button" aria-label={`移除关键词 ${kw}`} onClick={() => removeKeyword(kw)}>
-                    <X size={12}/>
-                  </button>
-                </span>
-              ))}
-            </div>
+                {advancedOpen && (
+                  <div className="weekly-hot-advanced-body">
+                    <div className="weekly-hot-adv-row">
+                      <span>原帖发布时间</span>
+                      <div className="weekly-hot-seg">
+                        {WINDOW_PRESETS.map(days => (
+                          <button key={days} type="button"
+                            className={'weekly-hot-freq-btn' + (Number(draft.thresholds.publishWindowDays) === days ? ' is-active' : '')}
+                            onClick={() => updateThresholdField('publishWindowDays', days, 365)}>
+                            近 {days} 天
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="weekly-hot-adv-row">
+                      <span>单次最多入库</span>
+                      <label className="weekly-hot-plat-threshold">
+                        <input type="number" min={1} max={500} aria-label="单次总入库上限"
+                          value={draft.thresholds.maxItemsPerRun}
+                          onChange={e => updateThresholdField('maxItemsPerRun', e.target.value, 500)}/>
+                        <span>条</span>
+                      </label>
+                    </div>
+                    <div className="weekly-hot-adv-row">
+                      <span>时间随机浮动</span>
+                      <label className="weekly-hot-plat-threshold">
+                        <span>±</span>
+                        <input type="number" min={0} max={240} aria-label="定时随机浮动分钟数"
+                          value={draft.scheduleJitterMinutes}
+                          onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value, 0, 240)}/>
+                        <span>分钟</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
 
-            <div className="weekly-hot-kw-add">
-              <input type="text" maxLength={300}
-                aria-label="新增搜索关键词"
-                placeholder="输入关键词，回车添加（支持用逗号、顿号一次粘贴多个词）"
-                value={keywordInput}
-                onChange={e => setKeywordInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                    e.preventDefault()
-                    appendKeywords(keywordInput)
-                  }
-                }}/>
-              <Button type="button" size="sm" variant="outline"
-                disabled={!keywordInput.trim() || draft.keywords.length >= 40}
-                onClick={() => appendKeywords(keywordInput)}>
-                <Plus size={14}/>添加关键词
-              </Button>
-            </div>
-          </div>
+              {error && <p className="form-error" role="alert">{error}</p>}
 
-          {error && <p className="form-error" role="alert">{error}</p>}
+              <div className="weekly-hot-config-foot">
+                <div className="weekly-hot-foot-meta">
+                  {savedNotice ? (
+                    <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
+                  ) : (
+                    <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
+                      查看抓取机状态与队列 →
+                    </a>
+                  )}
+                </div>
 
-          <div className="weekly-hot-config-foot">
-            <div className="weekly-hot-foot-meta">
-              {savedNotice ? (
-                <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
-              ) : savedConfig.updatedAt ? (
-                <span>
-                  上次更新：{savedConfig.updatedBy?.name || '团队成员'} · {formatUpdatedTime(savedConfig.updatedAt)}
-                </span>
-              ) : (
-                <span>当前使用默认抓取配置 · Mac mini 每 {savedConfig.heartbeatIntervalMinutes} 分钟（±{savedConfig.heartbeatJitterMinutes}分浮动）同步一次</span>
-              )}
-              <a href="#monitor" className="weekly-hot-monitor-link">查看 Mac mini 状态与任务队列 →</a>
-            </div>
-
-            <div className="weekly-hot-foot-actions">
-              {isDirty && (
-                <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={resetDraft}>
-                  <RotateCcw size={13}/>放弃未保存修改
-                </Button>
-              )}
-              <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
-                收起
-              </Button>
-              <Button type="submit" size="sm" disabled={saving || !isDirty}>
-                <Check size={14}/>{saving ? '保存中…' : '保存抓取规则'}
-              </Button>
-            </div>
-          </div>
-        </form>
-      )}
-    </Card>
+                <div className="weekly-hot-foot-actions">
+                  <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
+                    关闭
+                  </Button>
+                  <Button type="submit" size="sm" disabled={saving || !isDirty}>
+                    <Check size={14}/>{saving ? '保存中…' : '保存抓取规则'}
+                  </Button>
+                </div>
+              </div>
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </>
   )
 }

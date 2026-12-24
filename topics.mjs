@@ -7,8 +7,8 @@ import { join } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { inferTopicPlatform, queryTopicsIndex } from './db.mjs'
-import { isTosEnabled } from './volc-tos.mjs'
+import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
+import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
   extractVideoShare, isPlaceholderShareTitle, matchesAccount, normalizeTopicTags,
   normalizeTopicTypeTags, shanghaiDate, topicDescriptionIssue, topicReasonIssue,
@@ -166,10 +166,21 @@ function sanitizeStaleParsing(items = []) {
   return { items: healed ? next : items, healed }
 }
 
+function attachDirectThumbUrls(items = []) {
+  if (cloud || !isTosEnabled() || !Array.isArray(items) || !items.length) return items
+  return items.map(item => {
+    if (!item || typeof item.thumbKey !== 'string' || !item.thumbKey.startsWith('topic-media/thumbs/')) {
+      return item
+    }
+    const url = presignDailyCachedThumbUrl(item.thumbKey)
+    return url ? { ...item, thumbUrl: url } : item
+  })
+}
+
 // 被排除的卡片只在服务端保留，供原帖去重和回退使用。
 const libraryView = ({ revision, items }) => ({
   revision,
-  items: sanitizeStaleParsing(items).items,
+  items: attachDirectThumbUrls(sanitizeStaleParsing(items).items),
 })
 const ownMessage = '黄白本人发布的作品不收录到选题库'
 
@@ -196,6 +207,15 @@ function hasValidXsecToken(rawUrl) {
   }
 }
 
+export async function readTopicsRevision() {
+  if (!cloud) {
+    const rev = kvReadRevision(path)
+    return rev.exists ? rev.revision : 0
+  }
+  const { data } = await readJson(path, empty)
+  return Number(data.revision) || 0
+}
+
 export async function readTopics() {
   const { data } = await readJson(path, empty)
   const check = sanitizeStaleParsing(data.items)
@@ -208,7 +228,7 @@ export async function readTopics() {
       await writeJson(path, latest.data, latest.etag)
     }).catch(() => {})
   }
-  return { revision: data.revision, items: check.items }
+  return { revision: data.revision, items: attachDirectThumbUrls(check.items) }
 }
 
 async function projectSourceIds() {
