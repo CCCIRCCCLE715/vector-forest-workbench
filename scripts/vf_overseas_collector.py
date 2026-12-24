@@ -1033,19 +1033,25 @@ if (cfg.platform === "x") {
 
     const cur = await page.evaluate(() => {
       const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
+      const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+      const hasMultiPostsInside = el => {
+        if (!el) return true;
+        if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
+        if (el.querySelectorAll("video").length > 1) return true;
+        if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
+        if ([...el.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length > 1) return true;
+        return false;
+      };
       const resolveBoundedCard = saveEl => {
         if (!saveEl) return null;
-        const article = saveEl.closest("article");
-        if (article) {
-          const innerSaves = [...article.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
-          if (innerSaves.length !== 1) return null;
-          return article;
+        const container = saveEl.closest("article, section");
+        if (container && container.querySelector("video, img")) {
+          return hasMultiPostsInside(container) ? null : container;
         }
         let curEl = saveEl.parentElement;
         let bestCard = null;
         for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
-          const innerSaves = [...curEl.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
-          if (innerSaves.length > 1) break;
+          if (hasMultiPostsInside(curEl)) break;
           if (curEl.querySelector("video, img")) {
             bestCard = curEl;
             if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
@@ -1088,8 +1094,13 @@ if (cfg.platform === "x") {
       if (cardCode && urlCode && cardCode !== urlCode) {
         return { code: "", misaligned: true };
       }
-      // 多候选卡片时严禁使用全页 URL 短码兜底；且原站收藏点击必须具备同卡边界内可验证短码
-      const code = cardCode || (saveSvgs.length === 1 ? urlCode : "");
+      // 多作品/多视频页面（即使其他卡片的收藏图标缺失或仍在加载）严禁使用全页 URL 短码兜底
+      const isTrueSinglePostPage =
+        saveSvgs.length === 1 &&
+        document.querySelectorAll("video").length <= 1 &&
+        [...document.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length <= 1 &&
+        [...document.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length <= 1;
+      const code = cardCode || (isTrueSinglePostPage ? urlCode : "");
       if (!code) return { code: "", noCard: true };
 
       const saveAria = bestSave.getAttribute("aria-label") || "";
@@ -1168,18 +1179,25 @@ if (cfg.platform === "x") {
 
             const clickRes = await page.evaluate(expectedCode => {
               const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
+              const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+              const hasMultiPostsInside = el => {
+                if (!el) return true;
+                if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
+                if (el.querySelectorAll("video").length > 1) return true;
+                if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
+                if ([...el.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length > 1) return true;
+                return false;
+              };
               const resolveBoundedCard = saveEl => {
                 if (!saveEl) return null;
-                const article = saveEl.closest("article");
-                if (article) {
-                  const innerSaves = [...article.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
-                  return innerSaves.length === 1 ? article : null;
+                const container = saveEl.closest("article, section");
+                if (container && container.querySelector("video, img")) {
+                  return hasMultiPostsInside(container) ? null : container;
                 }
                 let curEl = saveEl.parentElement;
                 let bestCard = null;
                 for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
-                  const innerSaves = [...curEl.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
-                  if (innerSaves.length > 1) break;
+                  if (hasMultiPostsInside(curEl)) break;
                   if (curEl.querySelector("video, img")) {
                     bestCard = curEl;
                     if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
@@ -1245,18 +1263,25 @@ if (cfg.platform === "x") {
               }
               const verified = await page.evaluate(expectedCode => {
                 const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
+                const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+                const hasMultiPostsInside = el => {
+                  if (!el) return true;
+                  if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
+                  if (el.querySelectorAll("video").length > 1) return true;
+                  if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
+                  if ([...el.querySelectorAll("article, section")].filter(c => c.querySelector("video, img")).length > 1) return true;
+                  return false;
+                };
                 const resolveBoundedCard = saveEl => {
                   if (!saveEl) return null;
-                  const article = saveEl.closest("article");
-                  if (article) {
-                    const innerSaves = [...article.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
-                    return innerSaves.length === 1 ? article : null;
+                  const container = saveEl.closest("article, section");
+                  if (container && container.querySelector("video, img")) {
+                    return hasMultiPostsInside(container) ? null : container;
                   }
                   let curEl = saveEl.parentElement;
                   let bestCard = null;
                   for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
-                    const innerSaves = [...curEl.querySelectorAll("svg[aria-label]")].filter(isSaveSvg);
-                    if (innerSaves.length > 1) break;
+                    if (hasMultiPostsInside(curEl)) break;
                     if (curEl.querySelector("video, img")) {
                       bestCard = curEl;
                       if ((curEl.innerText || "").length > 25 || curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
@@ -1399,7 +1424,7 @@ def build_x_weekly_queries(
 ) -> list[tuple[str, str]]:
     """构造 X 原生高赞搜索语法：
     - 若用户显式将 xSearchKeywords 清空为 `[]`，返回空列表（只跑 For You 推荐流，不强跑默认搜索词）；
-    - 若配置超过 3 个搜索词，按 `rotation_offset` 轮换选取本轮 3 个词，兼顾全词表覆盖与单轮防风控限频；
+    - 若配置 2 个及以上搜索词，按 `rotation_offset` 轮换选取本轮最多 3 个词，兼顾全词表覆盖与单轮防风控限频；
     - `min_likes` 支持 0（为 0 时不加 `min_faves:` 限制），`days` 支持 1 ~ 365 天。
     """
     if keywords is not None and len(keywords) == 0:

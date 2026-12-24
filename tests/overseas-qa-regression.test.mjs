@@ -531,6 +531,73 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal(idemConflict.status, 409)
   assert.equal(idemConflict.data.code, 'BATCH_CONTENT_CONFLICT')
   assert.equal((await req('?topics=1')).data.items.some(t => t.url.endsWith('1966666666666666002')), false)
+  // 仅修改收藏标记也属于异内容，严禁误判为原样幂等重放
+  const idemBookmarkChanged = await req('topics.importWeeklyHot', {
+    runId: 'qa-batch-idem-01',
+    batchId: 'qa-batch-idem-01:b0',
+    platformLogs: [{ platform: 'x', status: 'ok', found: 2, aboveThreshold: 2 }],
+    items: [{ platform: 'x', url: 'https://x.com/creator/status/1966666666666666001', title: 'Idem 1', author: 'creator', likes: 2200, bookmarked: true, newlyBookmarked: true }],
+  }, true)
+  assert.equal(idemBookmarkChanged.status, 409)
+  assert.equal(idemBookmarkChanged.data.code, 'BATCH_CONTENT_CONFLICT')
+
+  // Round 5 P0 #5 & P2 #10: 带 100KB Base64 封面的并发同批号异内容请求必须严格单笔写库、另一笔 409 零写库；无平台日志多批明细自动累加
+  const smallCover = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from('ffd8ff', 'hex'), Buffer.alloc(100_000)]).toString('base64')
+  const raceRes = await Promise.all([1, 2].map(k => req('topics.importWeeklyHot', {
+    runId: 'qa-race-cover-01',
+    batchId: 'b0',
+    items: [{ platform: 'x', url: `https://x.com/creator/status/195555555555555500${k}`, title: `Race ${k}`, author: 'creator', likes: 3000, thumbnail: smallCover }],
+  }, true)))
+  assert.deepEqual(raceRes.map(r => r.status).sort(), [200, 409])
+  assert.equal((await req('?topics=1')).data.items.filter(t => t.weeklyHotRunId === 'qa-race-cover-01').length, 1)
+  await req('topics.importWeeklyHot', {
+    runId: 'qa-race-cover-01',
+    batchId: 'b1',
+    accumulateBatch: true,
+    items: [{ platform: 'x', url: 'https://x.com/creator/status/1955555555555555003', title: 'Race Follow', author: 'creator', likes: 3100 }],
+  }, true)
+  const raceRun = (await req('?opsMonitor=1')).data.runs.find(r => r.runId === 'qa-race-cover-01')
+  assert.equal(raceRun.stats.added, 2)
+  assert.equal(raceRun.platformResults[0].found, 2)
+  assert.equal(raceRun.platformResults[0].aboveThreshold, 2)
+
+  // Round 5 P0 #1: 自动收录参考卡经人工编辑（updateTopic）或被其他选题 referenceTopicIds 引用后，短链补号合并必须保护原 ID 与全部人工编辑字段
+  await req('topics.importWeeklyHot', {
+    runId: 'qa-edited-short-01',
+    items: [{ platform: 'tiktok', url: 'https://vm.tiktok.com/ZMEditedRef01/', title: '初始短链', author: 'creator', likes: 9000 }],
+  }, true)
+  const autoShortCard = (await req('?topics=1')).data.items.find(t => t.url === 'https://vm.tiktok.com/ZMEditedRef01/')
+  await req('topics.update', {
+    id: autoShortCard.id,
+    title: '人工精修标题',
+    longDescription: '人工补充的镜头拆解长描述',
+    tags: ['节奏', '反差'],
+    meetingNote: '周会重点参考',
+  })
+  const refHolder = await req('topics.add', {
+    url: 'https://x.com/creator/status/1944444444444444001',
+    category: '选题',
+    title: '引用其他参考的选题',
+    description: '测试选题间 referenceTopicIds 反向引用完整性保护',
+  })
+  await req('topics.update', { id: refHolder.data.collectedId, referenceTopicIds: [autoShortCard.id] })
+  await req('topics.importWeeklyHot', {
+    runId: 'qa-edited-long-02',
+    items: [{ platform: 'tiktok', url: 'https://www.tiktok.com/@creator/video/7344444444444444001', postId: '7344444444444444001', title: '长链自动卡', author: 'creator', likes: 9000 }],
+  }, true)
+  await req('topics.importWeeklyHot', {
+    runId: 'qa-edited-join-03',
+    items: [{ platform: 'tiktok', url: 'https://vm.tiktok.com/ZMEditedRef01/', postId: '7344444444444444001', title: '短链补号', author: 'creator', likes: 9000 }],
+  }, true)
+  const afterEditedTopics = (await req('?topics=1')).data.items
+  const keptEdited = afterEditedTopics.find(t => t.id === autoShortCard.id)
+  assert.ok(keptEdited, '人工编辑并被引用过的自动参考卡原始 ID 必须保留')
+  assert.equal(keptEdited.title, '人工精修标题')
+  assert.equal(keptEdited.longDescription, '人工补充的镜头拆解长描述')
+  assert.deepEqual(keptEdited.tags, ['节奏', '反差'])
+  assert.equal(keptEdited.meetingNote, '周会重点参考')
+  const keptHolder = afterEditedTopics.find(t => t.id === refHolder.data.collectedId)
+  assert.ok(keptHolder.referenceTopicIds.every(rid => afterEditedTopics.some(t => t.id === rid)))
 
   await req('topics.importWeeklyHot', {
     runId: 'qa-dup-lowlike-05',

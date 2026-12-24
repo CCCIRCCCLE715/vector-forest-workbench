@@ -609,6 +609,9 @@ def main() -> int:
     total_steps = max(1, domestic_count * max(1, len(keywords or [])) + overseas_count)
     step_done = 0
 
+    def Boolean_status_terminated(st: str) -> bool:
+        return bool(st and st != "running")
+
     def report_progress_and_check_cancel(progress_text: str, pct_val: int) -> bool:
         """上报进度（携带 attemptId）并严格校验工作台回执：
         - 明确取消 / 已被新尝试接替 / 404 不存在：标记 canceled_by_user 并返回 True；
@@ -643,26 +646,27 @@ def main() -> int:
                         last_reason = f"回执任务编号不匹配 ({t_id} != {task_id})"
                         break
                     if (
-                        resp.get("canceled")
-                        or resp.get("staleAttempt")
-                        or resp.get("notFound")
-                        or resp.get("ignoredTerminalUpdate")
-                        or (isinstance(t_obj, dict) and (not t_id or t_id == task_id) and (
-                            (t_status and t_status != "running")
-                            or (attempt_id and t_att and t_att != attempt_id)
-                        ))
+                        resp.get("canceled") is True
+                        or resp.get("staleAttempt") is True
+                        or resp.get("notFound") is True
+                        or resp.get("ignoredTerminalUpdate") is True
+                        or (isinstance(t_obj, dict) and (not t_id or t_id == task_id) and Boolean_status_terminated(t_status))
                     ):
                         log(f"收到工作台取消或终止信号 ({task_id})，立即中止后续操作并清理空间")
                         return True
                     if is_qtask:
-                        if (
-                            isinstance(t_obj, dict)
-                            and t_id == task_id
-                            and t_status == "running"
-                            and (not attempt_id or t_att == attempt_id)
-                        ):
-                            return False
-                        last_reason = "回执缺少有效活跃 task 或 attemptId 确认字段"
+                        if resp.get("ok") is not True:
+                            last_reason = f"回执缺少明确 ok=true 布尔确认 ({resp.get('ok')!r})"
+                            break
+                        if not isinstance(t_obj, dict) or t_id != task_id or t_status != "running":
+                            last_reason = "回执缺少有效活跃 task 确认字段"
+                            break
+                        if attempt_id and (not t_att or t_att != attempt_id):
+                            last_reason = f"回执执行尝试编号不匹配 ({t_att or '空'} != {attempt_id})"
+                            break
+                        return False
+                    if resp.get("ok") is not True and resp != {}:
+                        last_reason = f"回执 ok 非布尔 true ({resp.get('ok')!r})"
                         break
                     return False
             except Exception as exc:
@@ -1239,14 +1243,16 @@ def main() -> int:
         for ov_srv in list(open_overseas_spaces):
             _safe_close_overseas_once(ov_srv)
 
+    raw_collected_count = len(collected_by_id)
     if not canceled_by_user and not comm_aborted and report_progress_and_check_cancel("准备提交本轮入库数据", 94):
-        canceled_by_user = True
+        if not comm_aborted:
+            canceled_by_user = True
         collected_by_id.clear()
     if comm_aborted:
         canceled_by_user = False
         collected_by_id.clear()
 
-    items_list = [] if canceled_by_user else list(collected_by_id.values())
+    items_list = [] if (canceled_by_user or comm_aborted) else list(collected_by_id.values())
     has_exec_failure = bool(exec_errors)
     effective_platform_logs = list(platform_logs)
     if has_exec_failure and not any(r.get("status") not in ("ok", None) for r in effective_platform_logs):
@@ -1260,22 +1266,29 @@ def main() -> int:
 
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     run_file = RUNS_DIR / f"{datetime.now(SH_TZ).strftime('%Y%m%d_%H%M%S')}_{task_id}.json"
-    run_payload = {
-        "taskId": task_id,
-        "attemptId": attempt_id,
-        "triggerSource": trigger_source,
-        "canceled": canceled_by_user,
-        "finishedAt": datetime.now(SH_TZ).isoformat(),
-        "platforms": platforms,
-        "keywords": keywords,
-        "count": len(items_list),
-        "riskErrors": risk_errors,
-        "execErrors": exec_errors,
-        "platformLogs": effective_platform_logs,
-        "items": items_list,
-    }
-    run_file.write_text(json.dumps(run_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    log(f"本轮抓取记录已落盘: {run_file} (共 {len(items_list)} 条)")
+
+    def _persist_local_run_file(ingested_cnt: int = 0) -> None:
+        effective_items = [] if (canceled_by_user or comm_aborted) else items_list
+        run_payload = {
+            "taskId": task_id,
+            "attemptId": attempt_id,
+            "triggerSource": trigger_source,
+            "canceled": canceled_by_user,
+            "finishedAt": datetime.now(SH_TZ).isoformat(),
+            "platforms": platforms,
+            "keywords": keywords,
+            "collectedCount": raw_collected_count,
+            "ingestedCount": 0 if (canceled_by_user or comm_aborted) else ingested_cnt,
+            "count": len(effective_items),
+            "riskErrors": risk_errors,
+            "execErrors": exec_errors,
+            "platformLogs": effective_platform_logs,
+            "items": effective_items,
+        }
+        run_file.write_text(json.dumps(run_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    _persist_local_run_file(0)
+    log(f"本轮抓取记录已落盘: {run_file} (采集 {raw_collected_count} 条，待入库 {len(items_list)} 条)")
 
     slots_meta_now = xhs_state.get("slots") or {}
     all_xhs_blocked = "xiaohongshu" in platforms and bool(XHS_ACCOUNT_SLOTS) and all(
@@ -1374,6 +1387,7 @@ def main() -> int:
             batches = [[]]
 
         batch_prefix = attempt_id or task_id
+        total_ingested_added = 0
         try:
             for b_idx, batch_items in enumerate(batches):
                 ing_res = post_workbench(
@@ -1394,8 +1408,11 @@ def main() -> int:
                         "source": "macmini_worker",
                     },
                 )
+                if isinstance(ing_res, dict):
+                    total_ingested_added += int(ing_res.get("added") or 0)
                 log(f"中台入库 ({args.ingest_action} 批次 {b_idx + 1}/{len(batches)}) 响应: {json.dumps(ing_res, ensure_ascii=False)[:240]}")
             ingested_run_recorded = True
+            _persist_local_run_file(total_ingested_added)
         except Exception as exc:
             err_s = str(exc)
             is_inactive_reject = "BATCH_CONTENT_CONFLICT" not in err_s and (
@@ -1405,8 +1422,12 @@ def main() -> int:
                 or ("HTTP 409" in err_s and any(tok in err_s for tok in ("已拦截", "已取消", "已结束", "非活跃", "不存在", "待领单", "尝试")))
             )
             if is_inactive_reject:
-                log(f"入库前任务已取消或切入新尝试 ({err_s[:160]})，转为取消收尾路径")
+                canceled_by_user = True
+                items_list = []
+                _persist_local_run_file(0)
+                log(f"入库前任务已取消或切入新尝试 ({err_s[:160]})，已更新本地终态并转为取消收尾路径")
                 return _emit_canceled_exit()
+            _persist_local_run_file(total_ingested_added)
             ingest_failed_err = f"中台入库接口 ({args.ingest_action}) 调用失败: {err_s[:180]}"
             log("❌ " + ingest_failed_err)
 

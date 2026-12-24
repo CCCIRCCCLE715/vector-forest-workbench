@@ -115,7 +115,9 @@ function commitTopicVideo(target, { actor, expectedDir } = {}) {
       if (actor) {
         if (item.mediaType === 'image') delete item.mediaType
         item.mediaUploadedBy = { id: actor.id, name: actor.name }
-        item.itemRevision = (item.itemRevision || 1) + 1
+        item.manuallyEditedAt = new Date().toISOString()
+    if (actor?.id) item.manuallyEditedBy = { id: actor.id, name: actor.name }
+    item.itemRevision = (item.itemRevision || 1) + 1
       }
       if (stored.duration && !item.duration) item.duration = stored.duration
       if (stored.hasThumb) {
@@ -470,25 +472,41 @@ export async function importWeeklyHot(input = {}) {
     : (rawBatchTag.startsWith(`${runId}:`) ? rawBatchTag : `${runId}:${rawBatchTag}`)
   const batchDigest = createHash('sha256')
     .update(JSON.stringify({
-      items: rows.map(r => [r?.url || '', r?.sourcePostId || '', r?.postId || r?.post_id || '', r?.likes ?? null]),
+      items: rows.map(r => {
+        if (!r || typeof r !== 'object') return null
+        const rawCover = String(r.cover || r.thumbnail || r.coverUrl || r.cover_url || '')
+        const coverSig = rawCover.length > 96
+          ? createHash('sha256').update(rawCover).digest('hex').slice(0, 16)
+          : rawCover
+        return [
+          r.platform || '',
+          r.url || '',
+          r.sourcePostId || '',
+          r.postId || r.post_id || '',
+          r.title || '',
+          r.author || r.sourceAuthor || '',
+          r.authorId || '',
+          r.likes ?? r.likesLabel ?? null,
+          r.publishedAt || '',
+          r.publishedLabel || '',
+          r.keyword || '',
+          r.sourceDescription || r.description || '',
+          r.longDescription || r.long_description || '',
+          Array.isArray(r.typeTags || r.type_tags) ? (r.typeTags || r.type_tags) : [],
+          Boolean(parseStrictBoolean(r.bookmarked, false, false, '')),
+          Boolean(parseStrictBoolean(r.alreadyBookmarked ?? r.already_bookmarked, false, false, '')),
+          Boolean(parseStrictBoolean(r.newlyBookmarked ?? r.newly_bookmarked, false, false, '')),
+          r.captureMode || r.capture_mode || '',
+          r.appDeeplink || r.app_deeplink || '',
+          r.permanentSearchUrl || r.permanent_search_url || '',
+          r.filterVerifyAttempts ?? null,
+          coverSig,
+        ]
+      }),
       logs: Array.isArray(input?.platformLogs) ? input.platformLogs : (Array.isArray(input?.platformResults) ? input.platformResults : []),
     }))
     .digest('hex')
     .slice(0, 24)
-
-  // 写库前先校验批次幂等与同批号异内容冲突，防止重复批次误增重复数或同编号换内容先写卡后丢统计
-  const preBatchCheck = await inspectBatchBeforeWrite(runId, cleanAttemptId, effectiveBatchId, batchDigest)
-  if (preBatchCheck.duplicate) {
-    return {
-      ok: true,
-      runId,
-      duplicateBatch: true,
-      added: 0,
-      duplicates: 0,
-      skipped: 0,
-      hasError: Boolean(preBatchCheck.prevRun?.hasError),
-    }
-  }
 
   const hotConfig = await readWeeklyHotConfig()
   const enforceMinLikes = Boolean(hotConfig?.thresholds?.enforceMinLikes)
@@ -502,18 +520,45 @@ export async function importWeeklyHot(input = {}) {
   const addedVideoIds = []
   const acceptedRowsForAutoStats = []
 
-  const counts = await runWrite(async () => {
+  const txResult = await runWrite(async () => {
+    // P0 #5：在同一串行写锁内完成任务活跃校验、批次幂等/冲突查重、选题写盘与批次凭据登记，彻底阻断并发同批号竞态双写
+    await assertTaskAttemptActive(runId, input?.attemptId)
+    const preBatchCheck = await inspectBatchBeforeWrite(runId, cleanAttemptId, effectiveBatchId, batchDigest)
+    if (preBatchCheck.duplicate) {
+      return {
+        duplicateBatch: true,
+        added: 0,
+        duplicates: 0,
+        skipped: 0,
+        runRecord: preBatchCheck.prevRun,
+      }
+    }
+
     const linkedProjectTopicIds = await projectSourceIds()
+    const { data, etag } = await readJson(path, empty, true)
+    const linkedReferenceTopicIds = new Set()
+    for (const it of data.items) {
+      if (!it || it.deletedAt || !Array.isArray(it.referenceTopicIds)) continue
+      for (const refId of it.referenceTopicIds) {
+        if (refId) linkedReferenceTopicIds.add(refId)
+      }
+    }
     const isProtectedOrManualCard = item => Boolean(
       isTopicProjectProtected(item) ||
       linkedProjectTopicIds.has(item?.id) ||
+      linkedReferenceTopicIds.has(item?.id) ||
       item?.category === '选题' ||
+      item?.manuallyEditedAt ||
+      (Number(item?.itemRevision) || 0) > 1 ||
       (item?.topicSource !== 'weekly_hot' && item?.owner?.id && item.owner.id !== 'weekly-hot') ||
+      Boolean(item?.description || item?.angle || item?.meetingDecision || item?.meetingNote) ||
+      (Array.isArray(item?.tags) && item.tags.length > 0) ||
+      (Array.isArray(item?.referenceTopicIds) && item.referenceTopicIds.length > 0) ||
+      (Array.isArray(item?.recommendations) && item.recommendations.some(r => r && r.sourceType !== 'weekly-hot' && r.accountId !== 'weekly-hot')) ||
       (Array.isArray(item?.comments) && item.comments.length > 0) ||
       (Array.isArray(item?.favorites) && item.favorites.length > 0) ||
       item?.mediaKey
     )
-    const { data, etag } = await readJson(path, empty, true)
     const knownByKey = new Map()
     const knownByUrl = new Map()
     for (const item of data.items) {
@@ -685,6 +730,21 @@ export async function importWeeklyHot(input = {}) {
           if ((winner.likes === null || winner.likes === undefined) && donor.likes != null) winner.likes = donor.likes
           if (!winner.publishedAt && donor.publishedAt) winner.publishedAt = donor.publishedAt
           if (!winner.sourceAuthor && donor.sourceAuthor) winner.sourceAuthor = donor.sourceAuthor
+          if (!winner.description && donor.description) winner.description = donor.description
+          if (!winner.longDescription && donor.longDescription) winner.longDescription = donor.longDescription
+          if (!winner.sourceDescription && donor.sourceDescription) winner.sourceDescription = donor.sourceDescription
+          if (!winner.angle && donor.angle) winner.angle = donor.angle
+          if (!winner.meetingDecision && donor.meetingDecision) winner.meetingDecision = donor.meetingDecision
+          if (!winner.meetingNote && donor.meetingNote) winner.meetingNote = donor.meetingNote
+          if (Array.isArray(donor.tags) && donor.tags.length > 0) {
+            winner.tags = [...new Set([...(winner.tags || []), ...donor.tags])].slice(0, 12)
+          }
+          if (Array.isArray(donor.typeTags) && donor.typeTags.length > 0) {
+            winner.typeTags = normalizeTopicTypeTags([...(winner.typeTags || []), ...donor.typeTags])
+          }
+          if (Array.isArray(donor.referenceTopicIds) && donor.referenceTopicIds.length > 0) {
+            winner.referenceTopicIds = [...new Set([...(winner.referenceTopicIds || []), ...donor.referenceTopicIds].filter(id => id && id !== winner.id))].slice(0, 20)
+          }
           if (Array.isArray(donor.recommendations) && donor.recommendations.length > 0) {
             const winRecs = Array.isArray(winner.recommendations) ? [...winner.recommendations] : []
             for (const dRec of donor.recommendations) {
@@ -709,6 +769,16 @@ export async function importWeeklyHot(input = {}) {
             donor.weeklyHotKeyword,
           ].filter(Boolean))].slice(0, 12)
           if (mergedKws.length > 0) winner.weeklyHotKeywords = mergedKws
+          for (const refOwner of data.items) {
+            if (!refOwner || refOwner === donor || !Array.isArray(refOwner.referenceTopicIds)) continue
+            if (refOwner.referenceTopicIds.includes(donor.id)) {
+              refOwner.referenceTopicIds = [...new Set(
+                refOwner.referenceTopicIds
+                  .map(rid => (rid === donor.id ? winner.id : rid))
+                  .filter(rid => rid && rid !== refOwner.id)
+              )]
+            }
+          }
           const idxInData = data.items.indexOf(donor)
           if (idxInData >= 0) data.items.splice(idxInData, 1)
           const idxInAdded = addedItems.indexOf(donor)
@@ -958,8 +1028,72 @@ export async function importWeeklyHot(input = {}) {
       data.revision++
       await writeJson(path, data, etag)
     }
-    return { added: addedItems.length, duplicates, skipped }
+
+    const derivedTrigger = input?.triggerSource === 'manual'
+      ? 'manual'
+      : input?.triggerSource === 'schedule'
+        ? 'schedule'
+        : (runId.startsWith('sched-') ? 'schedule' : (input?.source === 'macmini_worker' ? 'manual' : 'schedule'))
+    let platformResults = Array.isArray(input?.platformResults) && input.platformResults.length > 0
+      ? input.platformResults
+      : null
+    const hasCallerPlatformLogs = Boolean(
+      platformResults ||
+      (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0)
+    )
+    if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
+      platformResults = input.platformLogs.map(logRow => ({
+        platform: logRow?.platform,
+        keyword: logRow?.keyword,
+        status: logRow?.status || 'ok',
+        found: logRow?.found ?? logRow?.kept ?? 0,
+        aboveThreshold: logRow?.aboveThreshold ?? logRow?.kept ?? 0,
+        filterVerifyAttempts: logRow?.filterVerifyAttempts ?? 1,
+        ...(logRow?.error ? { error: logRow.error } : {}),
+      }))
+    }
+    if (!platformResults && rows.length > 0) {
+      const grouped = new Map()
+      for (const stRow of acceptedRowsForAutoStats) {
+        const p = stRow.platform || 'unknown'
+        const kw = stRow.keyword || ''
+        const gKey = `${p}::${kw}`
+        const cur = grouped.get(gKey) || { platform: p, keyword: kw, status: 'ok', found: 0, aboveThreshold: 0, filterVerifyAttempts: 1 }
+        cur.found += 1
+        if (stRow.passed) cur.aboveThreshold += 1
+        grouped.set(gKey, cur)
+      }
+      platformResults = [...grouped.values()]
+    }
+    const normalizedRunInput = {
+      ...input,
+      runId,
+      attemptId: cleanAttemptId,
+      batchId: effectiveBatchId,
+      batchDigest,
+      hasCallerPlatformLogs,
+      triggerSource: derivedTrigger,
+      ...(platformResults ? { platformResults } : {}),
+    }
+    const counts = { added: addedItems.length, duplicates, skipped }
+    const runRecord = await recordJobRun(normalizedRunInput, counts)
+    return { duplicateBatch: false, ...counts, runRecord }
   })
+
+  if (txResult.duplicateBatch) {
+    return {
+      ok: true,
+      runId,
+      duplicateBatch: true,
+      added: 0,
+      duplicates: 0,
+      skipped: 0,
+      hasError: Boolean(txResult.runRecord?.hasError),
+    }
+  }
+
+  const counts = { added: txResult.added, duplicates: txResult.duplicates, skipped: txResult.skipped }
+  const runRecord = txResult.runRecord
 
   if (!cloud && pendingBase64Covers.length > 0) {
     const savedCoverIds = []
@@ -999,57 +1133,6 @@ export async function importWeeklyHot(input = {}) {
       })
     }
   }
-
-  const normalizedRunInput = (() => {
-    const derivedTrigger = input?.triggerSource === 'manual'
-      ? 'manual'
-      : input?.triggerSource === 'schedule'
-        ? 'schedule'
-        : (runId.startsWith('sched-') ? 'schedule' : (input?.source === 'macmini_worker' ? 'manual' : 'schedule'))
-    let platformResults = Array.isArray(input?.platformResults) && input.platformResults.length > 0
-      ? input.platformResults
-      : null
-    const hasCallerPlatformLogs = Boolean(
-      platformResults ||
-      (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0)
-    )
-    if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
-      platformResults = input.platformLogs.map(logRow => ({
-        platform: logRow?.platform,
-        keyword: logRow?.keyword,
-        status: logRow?.status || 'ok',
-        found: logRow?.found ?? logRow?.kept ?? 0,
-        aboveThreshold: logRow?.aboveThreshold ?? logRow?.kept ?? 0,
-        filterVerifyAttempts: logRow?.filterVerifyAttempts ?? 1,
-        ...(logRow?.error ? { error: logRow.error } : {}),
-      }))
-    }
-    if (!platformResults && rows.length > 0) {
-      const grouped = new Map()
-      for (const stRow of acceptedRowsForAutoStats) {
-        const p = stRow.platform || 'unknown'
-        const kw = stRow.keyword || ''
-        const gKey = `${p}::${kw}`
-        const cur = grouped.get(gKey) || { platform: p, keyword: kw, status: 'ok', found: 0, aboveThreshold: 0, filterVerifyAttempts: 1 }
-        cur.found += 1
-        if (stRow.passed) cur.aboveThreshold += 1
-        grouped.set(gKey, cur)
-      }
-      platformResults = [...grouped.values()]
-    }
-    return {
-      ...input,
-      runId,
-      attemptId: cleanAttemptId,
-      batchId: effectiveBatchId,
-      batchDigest,
-      hasCallerPlatformLogs,
-      triggerSource: derivedTrigger,
-      ...(platformResults ? { platformResults } : {}),
-    }
-  })()
-
-  const runRecord = await recordJobRun(normalizedRunInput, counts)
 
   const allowAsyncCoverFetch =
     process.env.VF_DISABLE_ASYNC_ENRICH !== '1' ||
@@ -1791,6 +1874,8 @@ export function updateTopic(input, actor) {
       const cid = cleanText(input.deleteCommentId, 80)
       item.comments = (item.comments || []).filter(c => c.id !== cid)
     }
+    item.manuallyEditedAt = new Date().toISOString()
+    if (actor?.id) item.manuallyEditedBy = { id: actor.id, name: actor.name }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await saveWithProtection(data, etag, isTopicProjectProtected(item) ? [item] : [])
@@ -1826,6 +1911,8 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
     }
     item.decidedAt = new Date().toISOString()
     if (actor) item.decidedBy = { id: actor.id, name: actor.name }
+    item.manuallyEditedAt = new Date().toISOString()
+    if (actor?.id) item.manuallyEditedBy = { id: actor.id, name: actor.name }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await saveWithProtection(data, etag, [item])

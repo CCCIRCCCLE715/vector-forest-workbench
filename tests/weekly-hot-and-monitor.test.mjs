@@ -1770,6 +1770,9 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
         commandId: verifyOkCmd.json.command.id,
         status: 'succeeded',
         verified: true,
+        verifiedPlatform: 'xiaohongshu',
+        verifiedSlot: 'xhs-backup',
+        captureCommandId: qrCmd3.json.command.id,
         resultSummary: '扫码核验通过',
         xhsAccounts: {
           default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },

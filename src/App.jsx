@@ -960,9 +960,9 @@ function App() {
           <WorkspacePage active={page === 'attendance'}>
             <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
           </WorkspacePage>
-          <WorkspacePage active={page === 'monitor'}>
+          {page === 'monitor' && (
             <OpsMonitorWorkspace
-              active={page === 'monitor'}
+              active={true}
               refreshAuth={refresh}
               onAlertCountChange={setOpsAlertCount}
               onWarningStateChange={(count, summary) => {
@@ -970,7 +970,7 @@ function App() {
                 setOpsWarningSummary(summary || '')
               }}
             />
-          </WorkspacePage>
+          )}
           {['overview', 'timeline', 'tasks'].includes(page) && (
             <CollabToolbar
               month={month}

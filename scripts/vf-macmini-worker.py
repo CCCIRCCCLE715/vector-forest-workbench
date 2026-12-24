@@ -1938,6 +1938,24 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
     keywords = task.get("keywords") or []
     log(f"开始串行执行队列任务 {task_id} (attempt={attempt_id or '1'}): {title} | 平台={platforms} | 关键词数={len(keywords)}")
 
+    def _fail_unconfirmed_startup(reason: str) -> dict | None:
+        log(f"⚠️ 队列任务 {task_id} 启动前向工作台确认失败 ({reason})，安全中止并按本次执行编号补报失败")
+        try:
+            fail_res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
+                "taskId": task_id,
+                **attempt_payload,
+                "linkedRunId": task_id,
+                "status": "failed",
+                "error": f"任务启动前向工作台确认活跃运行态失败：{reason}",
+                **safe_collect_metrics_and_health(),
+                "claimNext": True,
+            })
+            if isinstance(fail_res, dict) and not fail_res.get("ignoredTerminalUpdate"):
+                return fail_res.get("nextTask")
+        except Exception:
+            pass
+        return None
+
     try:
         start_res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
             "taskId": task_id,
@@ -1947,23 +1965,35 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             "progressPercent": 15,
         })
     except Exception as exc:
-        log(f"⚠️ 队列任务 {task_id} 启动前向工作台确认失败 ({sanitize_log_text(exc, 120)})，安全跳过执行")
-        return None
-    start_t = start_res.get("task") if isinstance(start_res, dict) else None
+        err_s = str(exc)
+        if any(tok in err_s for tok in ("HTTP 404", "HTTP 409", "TASK_ATTEMPT_INACTIVE", "找不到该队列任务", "已取消", "已结束")):
+            log(f"队列任务 {task_id} 启动前已取消或结束 ({sanitize_log_text(exc, 120)})，跳过执行")
+            return None
+        return _fail_unconfirmed_startup(sanitize_log_text(exc, 140))
+
+    if not isinstance(start_res, dict):
+        return _fail_unconfirmed_startup("响应格式非对象")
+    start_t = start_res.get("task")
+    start_tid = str(start_t.get("id") or "") if isinstance(start_t, dict) else ""
+    start_tstatus = str(start_t.get("status") or "") if isinstance(start_t, dict) else ""
+    start_tatt = str(start_t.get("attemptId") or "") if isinstance(start_t, dict) else ""
     if (
-        not isinstance(start_res, dict)
-        or start_res.get("ok") is False
-        or start_res.get("canceled")
-        or start_res.get("staleAttempt")
-        or start_res.get("notFound")
-        or start_res.get("ignoredTerminalUpdate")
-        or not isinstance(start_t, dict)
-        or start_t.get("id") != task_id
-        or start_t.get("status") != "running"
-        or (attempt_id and start_t.get("attemptId") != attempt_id)
+        start_res.get("canceled") is True
+        or start_res.get("staleAttempt") is True
+        or start_res.get("notFound") is True
+        or start_res.get("ignoredTerminalUpdate") is True
+        or (isinstance(start_t, dict) and (not start_tid or start_tid == task_id) and bool(start_tstatus) and start_tstatus != "running")
     ):
-        log(f"队列任务 {task_id} 启动确认未通过或已被工作台取消/接替，安全跳过执行")
-        return start_res.get("nextTask") if isinstance(start_res, dict) else None
+        log(f"队列任务 {task_id} 在启动前已被工作台取消或接替，安全跳过执行")
+        return start_res.get("nextTask")
+    if (
+        start_res.get("ok") is not True
+        or not isinstance(start_t, dict)
+        or start_tid != task_id
+        or start_tstatus != "running"
+        or (attempt_id and (not start_tatt or start_tatt != attempt_id))
+    ):
+        return _fail_unconfirmed_startup("启动回执缺少明确 ok=true 或活跃 task/attemptId 确认")
 
     if not scraper_cmd:
         time.sleep(1.0)
@@ -2078,12 +2108,38 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             return res.get("nextTask")
 
 
-def _is_platform_missing_from_server_worker(platform: str, server_worker: dict | None) -> bool:
+def _is_platform_confirmed_on_server_worker(platform: str, server_worker: dict | None) -> bool:
     if not isinstance(server_worker, dict):
-        return True
+        return False
     if platform == "xiaohongshu":
-        return not isinstance(server_worker.get("xhsAccounts"), dict)
-    return not isinstance(server_worker.get(f"{platform}Account"), dict)
+        srv_xhs = server_worker.get("xhsAccounts")
+        if not isinstance(srv_xhs, dict) or not srv_xhs:
+            return False
+        if srv_xhs.get("level") in ("ok", "warning", "idle"):
+            return srv_xhs.get("level") != "error"
+        slots = srv_xhs.get("slots")
+        if isinstance(slots, list) and slots:
+            return any(
+                isinstance(ent, dict)
+                and ent.get("status") in ("ok", "idle")
+                and not ent.get("pendingVerification")
+                for ent in slots
+            )
+        return any(
+            isinstance(ent, dict)
+            and ent.get("status") in ("ok", "idle")
+            and not ent.get("pendingVerification")
+            for ent in srv_xhs.values()
+        )
+    srv_acc = server_worker.get(f"{platform}Account")
+    if not isinstance(srv_acc, dict) or not srv_acc:
+        return False
+    st = srv_acc.get("status")
+    if not isinstance(st, str) or st not in ("ok", "online", "healthy", "normal", "idle"):
+        return False
+    if srv_acc.get("pendingVerification") or srv_acc.get("level") == "error":
+        return False
+    return True
 
 
 def run_scheduled_scrape_job(
@@ -2095,7 +2151,7 @@ def run_scheduled_scrape_job(
     scraper_cmd: str,
     server_worker: dict | None = None,
 ) -> bool:
-    """执行到点的浮动定时抓取任务，返回是否成功（强制以当轮实时完整预检结果为准，绝不沿用历史在线缓存；未上报记录时关联同一 run_id 补报）。"""
+    """执行到点的浮动定时抓取任务，返回是否成功（预检与忙碌两次回执均须明确 ok=True 且含目标平台完整非空确认状态，否则安全停止）。"""
     run_id = f"sched-{int(time.time())}"
     if not scraper_cmd:
         log(f"定时点 {slot_key} 已触发（当前未配置 --scraper-cmd，跳过实际执行）")
@@ -2122,7 +2178,7 @@ def run_scheduled_scrape_job(
             pass
         return False
 
-    # 2) 实时向工作台执行预检心跳（严禁在超时、报错、空响应或缺失平台字段时沿用旧 server_worker 在线缓存）
+    # 2) 实时向工作台执行预检心跳（必须收到明确 ok=True 且含有效 worker 快照及目标平台状态）
     try:
         probe_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
             "workerId": "macmini",
@@ -2134,26 +2190,15 @@ def run_scheduled_scrape_job(
         log(f"⚠️ 定时抓取 ({slot_key}) 预检连接工作台失败（{sanitize_log_text(exc, 120)}），状态不确定，已安全跳过本轮执行")
         return False
 
-    if not isinstance(probe_resp, dict) or not probe_resp or probe_resp.get("ok") is False:
-        log(f"⚠️ 定时抓取 ({slot_key}) 预检响应为空或无效，状态不确定，已安全跳过本轮执行")
+    if not isinstance(probe_resp, dict) or probe_resp.get("ok") is not True or not isinstance(probe_resp.get("worker"), dict):
+        log(f"⚠️ 定时抓取 ({slot_key}) 预检回执未确认有效（缺少 ok=true 或 worker 快照），已安全跳过本轮执行")
         return False
 
-    has_worker_snapshot = "worker" in probe_resp
-    latest_srv_worker = probe_resp.get("worker") if has_worker_snapshot else None
-    if has_worker_snapshot and not isinstance(latest_srv_worker, dict):
-        log(f"⚠️ 定时抓取 ({slot_key}) 预检缺少有效 worker 快照，已安全跳过本轮执行")
-        return False
-
-    if has_worker_snapshot:
-        unverified_fields = [p for p in cfg_platforms if _is_platform_missing_from_server_worker(p, latest_srv_worker)]
-        if unverified_fields and len(unverified_fields) >= len(cfg_platforms):
-            log(f"⚠️ 定时抓取 ({slot_key}) 预检缺少目标平台状态字段 ({', '.join(unverified_fields)})，已安全跳过本轮执行")
-            return False
-
+    latest_srv_worker = probe_resp["worker"]
     runnable_platforms = [
         p for p in cfg_platforms
-        if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
-        and not (has_worker_snapshot and _is_platform_missing_from_server_worker(p, latest_srv_worker))
+        if _is_platform_confirmed_on_server_worker(p, latest_srv_worker)
+        and not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
     ]
     blocked_platforms = [
         p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
@@ -2174,6 +2219,7 @@ def run_scheduled_scrape_job(
                 pass
         return False
 
+    # 3) 启动前上报忙碌状态并二次复核回执（忙碌回执同样必须 ok=True 且含目标平台明确可执行状态）
     try:
         busy_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
             "workerId": "macmini",
@@ -2187,19 +2233,19 @@ def run_scheduled_scrape_job(
         log(f"⚠️ 定时抓取 ({slot_key}) 启动前上报忙碌状态失败（{sanitize_log_text(exc, 120)}），已安全取消启动")
         return False
 
-    if isinstance(busy_resp, dict) and "worker" in busy_resp:
-        busy_worker = busy_resp.get("worker")
-        if not isinstance(busy_worker, dict):
-            log(f"⚠️ 定时抓取 ({slot_key}) 启动前快照无效，已安全取消启动")
-            return False
-        runnable_platforms = [
-            p for p in runnable_platforms
-            if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, busy_worker)
-            and not _is_platform_missing_from_server_worker(p, busy_worker)
-        ]
-        if cfg_platforms and not runnable_platforms:
-            log(f"⚠️ 定时抓取 ({slot_key}) 启动前复核检测到目标平台已进入风控或待核验状态，已拦截启动")
-            return False
+    if not isinstance(busy_resp, dict) or busy_resp.get("ok") is not True or not isinstance(busy_resp.get("worker"), dict):
+        log(f"⚠️ 定时抓取 ({slot_key}) 忙碌回执未确认有效（缺少 ok=true 或 worker 快照），已安全取消启动")
+        return False
+
+    busy_worker = busy_resp["worker"]
+    runnable_platforms = [
+        p for p in runnable_platforms
+        if _is_platform_confirmed_on_server_worker(p, busy_worker)
+        and not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, busy_worker)
+    ]
+    if cfg_platforms and not runnable_platforms:
+        log(f"⚠️ 定时抓取 ({slot_key}) 启动前复核检测到目标平台已进入风控、待核验或状态缺失，已拦截启动")
+        return False
 
     synthetic_task = {
         "id": run_id,
