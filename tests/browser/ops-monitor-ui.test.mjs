@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,7 +17,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
   process.env.WORKBENCH_DATA = join(dir, 'data')
   process.env.VF_AUTOMATION_API_KEY = 'vf-ui-e2e-secret'
   process.env.VF_DISABLE_ASYNC_ENRICH = '1'
-  let server = null
+  let server
   t.after(async () => {
     delete process.env.VF_AUTOMATION_API_KEY
     delete process.env.VF_DISABLE_ASYNC_ENRICH
@@ -25,15 +25,21 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       server.closeAllConnections?.()
       await new Promise(resolve => server.close(resolve))
     }
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
   })
 
   const { api } = await import('../../server.mjs')
   const runner = join(dir, 'runner')
+  const runnerSrc = join(dir, 'WebKitRunner.m')
   const scriptFile = join(dir, 'verify-ui.js')
+  const webkitSrc = (await readFile('tests/browser/WebKit.m', 'utf8')).replace(
+    '[window orderBack:nil];',
+    'window.alphaValue = 0.01; window.ignoresMouseEvents = YES; [window orderFront:nil];'
+  )
+  await writeFile(runnerSrc, webkitSrc, 'utf8')
   const toolsSDK = '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'
   const sdk = process.env.SDKROOT || (existsSync(toolsSDK) ? toolsSDK : (await run('xcrun', ['--show-sdk-path'])).stdout.trim())
-  await run('clang', ['-isysroot', sdk, '-fobjc-arc', '-framework', 'Cocoa', '-framework', 'WebKit', 'tests/browser/WebKit.m', '-o', runner])
+  await run('clang', ['-isysroot', sdk, '-fobjc-arc', '-framework', 'Cocoa', '-framework', 'WebKit', runnerSrc, '-o', runner])
 
   const { output } = await build({ logLevel: 'error', publicDir: false, build: { write: false } })
   const files = new Map(output.map(file => [file.fileName, file]))
@@ -156,6 +162,39 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       const cardText = find('.topic-row')?.innerText || ''
       if (!cardText.includes('每周高赞') || !cardText.includes('关键词：AI动画分镜') || !cardText.includes('2.9万')) {
         issues.push('weekly card content mismatch: ' + cardText)
+      }
+    }
+
+    // 3.5 在选题中台展开「配置抓取规则」面板，修改频率、新关键词与小红书门槛并保存
+    const cfgToggleBtn = Array.from(document.querySelectorAll('.weekly-hot-config-card button')).find(b => b.textContent.includes('配置抓取规则'))
+    if (!cfgToggleBtn) issues.push('missing weekly hot config button')
+    else {
+      cfgToggleBtn.click()
+      await until(() => find('.weekly-hot-config-form'), 'weekly hot config form open')
+      const twiceBtn = Array.from(document.querySelectorAll('.weekly-hot-freq-btn')).find(b => b.textContent.includes('每周多次'))
+      twiceBtn?.click()
+      await frame()
+
+      const kwInput = find('input[aria-label="新增搜索关键词"]')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(kwInput, '电影感提示词')
+      kwInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await frame()
+
+      const xhsLikesInput = find('input[aria-label="小红书最低点赞门槛"]')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(xhsLikesInput, '2500')
+      xhsLikesInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await frame()
+
+      if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+        issues.push('config panel horizontal overflow: ' + document.documentElement.scrollWidth)
+      }
+
+      const saveBtn = Array.from(document.querySelectorAll('.weekly-hot-config-form button')).find(b => b.textContent.includes('保存抓取规则'))
+      saveBtn?.click()
+      await until(() => find('.weekly-hot-config-card')?.innerText.includes('抓取规则已保存'), 'config saved notice')
+      const summaryText = find('.weekly-hot-config-bar')?.innerText || ''
+      if (!summaryText.includes('小红书 ≥2,500赞')) {
+        issues.push('updated threshold not reflected in summary bar: ' + summaryText)
       }
     }
 

@@ -10,6 +10,7 @@ import { Card } from './components/ui/card.jsx'
 import './topics.css'
 import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
+import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
 import { instagramCode } from './favorite-rules.js'
 import { useAccount, usePageState } from './Account.jsx'
 import { watchRefresh } from './background-refresh.js'
@@ -346,7 +347,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           }
         }
       }
-      setLibrary(current => current && current.revision >= result.revision ? current : result)
+      setLibrary(current => {
+        if (!current) return result
+        if (current.revision < result.revision) return result
+        if (result.weeklyHotConfig && result.weeklyHotConfig.revision !== current.weeklyHotConfig?.revision) {
+          return { ...current, weeklyHotConfig: result.weeklyHotConfig }
+        }
+        return current
+      })
       setLoadProblem('')
     } catch (error) {
       if (error.name !== 'AbortError') setLoadProblem(error.message)
@@ -387,7 +395,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     if (response.status === 401) await refreshAuth()
     if (!response.ok) throw Object.assign(new Error(result.error || '操作失败，请稍后重试'), { status: response.status })
     if (result.items && Number.isFinite(result.revision)) {
-      setLibrary(current => current && current.revision > result.revision ? current : { revision: result.revision, items: result.items })
+      setLibrary(current => current && current.revision > result.revision
+        ? current
+        : {
+          revision: result.revision,
+          items: result.items,
+          weeklyHotConfig: result.weeklyHotConfig || current?.weeklyHotConfig,
+        })
     }
     return result
   }
@@ -890,7 +904,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       }
       if (!response.ok) throw new Error(res.error || '定题立项失败')
       if (res.topics) {
-        setLibrary(cur => cur && cur.revision > res.topics.revision ? cur : { revision: res.topics.revision, items: res.topics.items })
+        setLibrary(cur => cur && cur.revision > res.topics.revision
+          ? cur
+          : {
+            revision: res.topics.revision,
+            items: res.topics.items,
+            weeklyHotConfig: res.topics.weeklyHotConfig || cur?.weeklyHotConfig,
+          })
       }
       if (res.workspace) onWorkspaceUpdated?.(res.workspace)
       setPromoteDraft(null)
@@ -1088,6 +1108,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         </div>}
       </form>
     </Card>
+
+    <WeeklyHotConfigPanel
+      config={library?.weeklyHotConfig}
+      refreshAuth={refreshAuth}
+      onSaved={nextConfig => {
+        setLibrary(cur => cur ? { ...cur, weeklyHotConfig: nextConfig } : { revision: 0, items: [], weeklyHotConfig: nextConfig })
+      }}
+    />
 
     {loadProblem && <div className="topic-error" role="alert">{loadProblem}<Button size="sm" variant="outline" onClick={() => void refresh()}>重新读取</Button></div>}
 

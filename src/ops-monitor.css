@@ -64,6 +64,28 @@
   line-height: 1.45;
 }
 
+.ops-monitor-card-rule {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.ops-monitor-card-rule a {
+  color: var(--primary);
+  font-weight: 560;
+}
+
+.ops-monitor-card-rule a:hover {
+  text-decoration: underline;
+}
+
 .ops-monitor-summary-card.is-alert .ops-monitor-card-sub {
   color: var(--vf-danger, #991b1b);
 }

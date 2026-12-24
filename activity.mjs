@@ -18,6 +18,7 @@ const labels = {
   'workflow.work': '关联看板作品', 'workflow.copyDraft': '同步标题和文案候选',
   'workflow.step': '保存项目工作稿', 'workflow.cover': '保存项目封面', 'workflow.sync': '同步项目方案',
   'topics.importFavorites': '同步收藏夹', 'topics.importWeeklyHot': '同步每周高赞',
+  'topics.saveWeeklyHotConfig': '更新每周高赞抓取规则',
   'topics.add': '收集选题', 'topics.update': '更新选题', 'topics.favorite': '收藏选题',
   'topics.comment': '评论选题', 'topics.delete': '删除选题', 'topics.enrich': '解析参考视频',
   'video.begin': '开始上传视频', 'video.upload': '上传视频文件', 'video.commit': '保存视频版本', 'video.delete': '删除视频版本',

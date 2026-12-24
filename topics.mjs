@@ -20,7 +20,7 @@ import {
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
-import { normalizePlatformKey, recordJobRun } from './ops-monitor.mjs'
+import { normalizePlatformKey, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -404,6 +404,11 @@ export async function importWeeklyHot(input = {}) {
   const rows = Array.isArray(input.items) ? input.items : []
   if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
 
+  const hotConfig = await readWeeklyHotConfig()
+  const enforceMinLikes = Boolean(hotConfig?.thresholds?.enforceMinLikes)
+  const minLikesByPlatform = hotConfig?.thresholds?.minLikes || {}
+  const maxItemsPerRun = Number(hotConfig?.thresholds?.maxItemsPerRun) || 500
+
   const pendingBase64Covers = []
   const pendingUrlCovers = []
   const pendingEnrichIds = []
@@ -534,6 +539,15 @@ export async function importWeeklyHot(input = {}) {
             }
           }
         }
+        continue
+      }
+
+      if (addedItems.length >= maxItemsPerRun) {
+        skipped++
+        continue
+      }
+      if (enforceMinLikes && likes !== null && platform && Number.isFinite(minLikesByPlatform[platform]) && likes < minLikesByPlatform[platform]) {
+        skipped++
         continue
       }
 
