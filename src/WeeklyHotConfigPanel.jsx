@@ -768,7 +768,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                       </label>
                     </div>
                     <div className="weekly-hot-adv-row">
-                      <span>海外单平台刷流上限</span>
+                      <span>海外单平台滚动步数</span>
                       <label className="weekly-hot-plat-threshold">
                         <input type="number" min={3} max={60} aria-label="海外单平台刷流条数"
                           value={draft.overseas?.feedStepsPerPlatform ?? 16}
@@ -789,8 +789,11 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                               },
                             }))
                           }}/>
-                        <span>条 / 轮</span>
+                        <span>步 / 轮</span>
                       </label>
+                      <small style={{ width: '100%', fontSize: 11.5, color: 'var(--muted-foreground)', lineHeight: 1.45 }}>
+                        TikTok / IG 按该步数逐条下滑；X 单词检索约按 1/4 步（1~12 步）、推荐流约按 1/3 步（1~15 步）缩放；入库条数受上方总上限控制。
+                      </small>
                     </div>
                     <div className="weekly-hot-adv-row">
                       <span>时间随机浮动</span>

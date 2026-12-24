@@ -121,7 +121,7 @@ def post_workbench(base_url: str, api_key: str, action: str, payload: dict[str, 
         raise ValueError(f"不支持的工作台协议: {parsed.scheme}")
     host_lower = (parsed.hostname or "").strip().lower()
     is_loopback = host_lower in ("127.0.0.1", "localhost", "::1")
-    if parsed.scheme != "https" and not is_loopback and os.environ.get("VF_ALLOW_INSECURE_HTTP") != "1":
+    if parsed.scheme != "https" and not is_loopback:
         raise RuntimeError(f"安全策略拦截：非本机回环地址必须使用 HTTPS 加密传输 ({parsed.scheme}://{host_lower})")
 
     body_bytes = json.dumps({"action": action, "input": payload}, ensure_ascii=False).encode("utf-8")
@@ -427,7 +427,8 @@ def main() -> int:
     attempt_id = str(os.environ.get("VF_TASK_ATTEMPT_ID", "") or task.get("attemptId") or "").strip()
     trigger_source = "schedule" if (task.get("triggerSource") == "schedule" or task_id.startswith("sched-")) else "manual"
 
-    platforms = args.platform or task.get("platforms") or ["xiaohongshu", "douyin", "bilibili"]
+    raw_platforms = args.platform or task.get("platforms") or ["xiaohongshu", "douyin", "bilibili"]
+    platforms = list(dict.fromkeys(str(p).strip().lower() for p in raw_platforms if str(p).strip()))
     keywords = args.keyword if args.keyword is not None else (task.get("keywords") if "keywords" in task else ["Seedance"])
     thresholds = task.get("thresholds") or {}
     min_likes_map = {
@@ -456,11 +457,8 @@ def main() -> int:
         x_search_keywords = ["AI video", "Vibe Coding", "ComfyUI"]
 
     xhs_state = load_xhs_slot_state()
-    plat_state_init = load_platform_state()
     open_domestic_spaces: set[str] = set()
     open_overseas_spaces: set[str] = set()
-    closed_domestic_once: set[str] = set()
-    closed_overseas_once: set[str] = set()
 
     collected_by_id: dict[str, dict[str, Any]] = {}
     platform_logs: list[dict[str, Any]] = []
@@ -469,9 +467,8 @@ def main() -> int:
     canceled_by_user = False
 
     def _safe_close_domestic_once(srv: str) -> None:
-        if srv in closed_domestic_once:
+        if srv not in open_domestic_spaces:
             return
-        closed_domestic_once.add(srv)
         open_domestic_spaces.discard(srv)
         try:
             ok = bool(close_ego_space(srv))
@@ -486,9 +483,8 @@ def main() -> int:
             log("❌ " + msg)
 
     def _safe_close_overseas_once(srv: str) -> None:
-        if srv in closed_overseas_once:
+        if srv not in open_overseas_spaces:
             return
-        closed_overseas_once.add(srv)
         open_overseas_spaces.discard(srv)
         try:
             ok = bool(close_overseas_space(srv))
@@ -509,37 +505,50 @@ def main() -> int:
     step_done = 0
 
     def report_progress_and_check_cancel(progress_text: str, pct_val: int) -> bool:
-        """上报进度（携带 attemptId）并检查队列任务是否已被用户在工作台取消。"""
+        """上报进度（携带 attemptId）并检查队列任务是否已被工作台取消、清理或接替；无法确认有效运行态时安全停步。"""
         if args.dry_run or not base_url or not api_key or not task_id or task_id.startswith(("local-", "sched-")):
             return False
-        try:
-            resp = post_workbench(
-                base_url,
-                api_key,
-                "ops.updateWorkerTask",
-                {
-                    "taskId": task_id,
-                    **({"attemptId": attempt_id} if attempt_id else {}),
-                    "status": "running",
-                    "progress": progress_text,
-                    "progressPercent": pct_val,
-                },
-            )
-            if resp.get("canceled") or resp.get("staleAttempt") or (isinstance(resp.get("task"), dict) and resp["task"].get("status") != "running"):
-                log(f"收到工作台取消或终止信号 ({task_id})，立即中止后续操作并清理空间")
-                return True
-        except Exception:
-            pass
-        return False
+        payload = {
+            "taskId": task_id,
+            **({"attemptId": attempt_id} if attempt_id else {}),
+            "status": "running",
+            "progress": progress_text,
+            "progressPercent": pct_val,
+        }
+        last_exc: Exception | None = None
+        for try_idx in range(2):
+            try:
+                resp = post_workbench(base_url, api_key, "ops.updateWorkerTask", payload)
+                if (
+                    resp.get("canceled")
+                    or resp.get("staleAttempt")
+                    or resp.get("notFound")
+                    or resp.get("ignoredTerminalUpdate")
+                    or (isinstance(resp.get("task"), dict) and resp["task"].get("status") != "running")
+                ):
+                    log(f"收到工作台取消或终止信号 ({task_id})，立即中止后续操作并清理空间")
+                    return True
+                return False
+            except Exception as exc:
+                last_exc = exc
+                err_s = str(exc)
+                if any(tok in err_s for tok in ("HTTP 404", "HTTP 409", "HTTP 400", "找不到", "已取消", "已结束")):
+                    log(f"队列任务 {task_id} 已不存在或非活跃态 ({err_s[:100]})，立即停止访问")
+                    return True
+                if try_idx == 0:
+                    time.sleep(0.5)
+        log(f"队列任务 {task_id} 无法向工作台确认活跃运行态 ({str(last_exc)[:100]})，安全停步防误操作")
+        return True
 
     try:
         for p_idx, plat in enumerate(platforms):
             if canceled_by_user or len(collected_by_id) >= max_per_run:
                 break
 
-            # P0-1: 前置拦截锁——若该单账号平台处于 blocked / pending_verify / offline，验证通过前拒绝继续访问原站
+            # P0-1 & P2-13: 每次读取实时最新平台状态——若处于 blocked / pending_verify / offline，验证通过前拒绝访问原站
             if plat != "xiaohongshu":
-                prev_p = plat_state_init.get(plat) if isinstance(plat_state_init.get(plat), dict) else {}
+                cur_plat_state = load_platform_state()
+                prev_p = cur_plat_state.get(plat) if isinstance(cur_plat_state.get(plat), dict) else {}
                 if prev_p.get("status") in ("blocked", "pending_verify", "offline"):
                     msg = f"[{plat}] 账号当前处于需验证挂起状态（{prev_p.get('reason') or '待人工验证恢复'}），已跳过访问保护账号"
                     risk_errors.append(msg)
@@ -586,19 +595,19 @@ def main() -> int:
                     return kept
 
                 if plat == "x":
-                    meta_obj = plat_state_init.get("_meta") if isinstance(plat_state_init.get("_meta"), dict) else {}
+                    cur_plat_meta = load_platform_state()
+                    meta_obj = cur_plat_meta.get("_meta") if isinstance(cur_plat_meta.get("_meta"), dict) else {}
                     x_rot_offset = int(meta_obj.get("xKwOffset", 0) or 0)
                     try:
                         x_queries = build_x_weekly_queries(x_search_keywords, plat_min, days, x_rot_offset)
                     except TypeError:
                         x_queries = build_x_weekly_queries(x_search_keywords, plat_min, days)
                     cleaned_x_kws = [k for k in (x_search_keywords or []) if str(k or "").strip()]
-                    if len(cleaned_x_kws) > 3:
-                        update_platform_state("_meta", {"status": "meta", "xKwOffset": (x_rot_offset + 3) % len(cleaned_x_kws)})
 
                     x_blocked = False
                     x_failed = False
                     x_valid_cards = 0
+                    x_queries_executed = 0
 
                     for q_idx, (kw_label, full_query) in enumerate(x_queries):
                         rem_run = max_per_run - len(collected_by_id)
@@ -633,30 +642,27 @@ def main() -> int:
                                 },
                             )
                         except Exception as exc:
-                            if report_progress_and_check_cancel(f"[x] 检索阶段已检查取消状态", pct):
-                                canceled_by_user = True
-                                break
                             err_msg = f"[x] 浏览器巡航调用异常: {str(exc)[:160]}"
                             exec_errors.append(err_msg)
                             platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "failed", "error": err_msg})
                             log("❌ " + err_msg)
                             x_failed = True
+                            if report_progress_and_check_cancel("[x] 检索阶段已检查取消状态", pct):
+                                canceled_by_user = True
                             break
 
-                        if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
-                            canceled_by_user = True
-                            break
-
+                        x_queries_executed += 1
                         used_bm = max(int(x_res.get("bookmarkAttempts") or 0), int(x_res.get("bookmarkedCount") or 0))
                         plat_bookmark_remaining = max(0, plat_bookmark_remaining - used_bm)
-                        x_valid_cards += int(x_res["validCards"]) if "validCards" in x_res else len(x_res.get("items") or [])
-                        kept_pre = ingest_overseas_batch(x_res.get("items") or [], f"周高赞:{kw_label}", call_max)
 
+                        # P0-6: 先独立落盘风控/导航报错并关闭空间，再检查取消（取消时绝不漏锁，且绝不把数据入库）
                         if x_res.get("nav_failed"):
                             err_msg = f"[x] {x_res.get('reason') or '导航失败'}"
                             exec_errors.append(err_msg)
-                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "failed", "found": int(x_res.get("scanned") or kept_pre), "kept": kept_pre, "error": err_msg})
+                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "failed", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                             x_failed = True
+                            if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
+                                canceled_by_user = True
                             break
 
                         if x_res.get("blocked"):
@@ -669,12 +675,23 @@ def main() -> int:
                                 "reason": b_reason,
                             })
                             risk_errors.append(msg)
-                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or kept_pre), "kept": kept_pre, "error": msg})
-                            log("⚠️ " + msg)
                             _safe_close_overseas_once(ov_srv)
                             x_blocked = True
+                            if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
+                                canceled_by_user = True
+                                platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": msg})
+                                break
+                            kept_pre = ingest_overseas_batch(x_res.get("items") or [], f"周高赞:{kw_label}", call_max)
+                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or kept_pre), "kept": kept_pre, "error": msg})
+                            log("⚠️ " + msg)
                             break
 
+                        if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
+                            canceled_by_user = True
+                            break
+
+                        x_valid_cards += int(x_res["validCards"]) if "validCards" in x_res else len(x_res.get("items") or [])
+                        kept_pre = ingest_overseas_batch(x_res.get("items") or [], f"周高赞:{kw_label}", call_max)
                         platform_logs.append({
                             "platform": "x",
                             "keyword": f"周高赞:{kw_label}",
@@ -683,6 +700,9 @@ def main() -> int:
                             "kept": kept_pre,
                         })
                         log(f"✅ [x]「{kw_label}」扫描 {x_res.get('scanned', 0)} 条，达标收录 {kept_pre} 条（新增书签 {x_res.get('bookmarkedCount', 0)} 条）")
+
+                    if len(cleaned_x_kws) > 3 and x_queries_executed > 0 and not canceled_by_user:
+                        update_platform_state("_meta", {"status": "meta", "xKwOffset": (x_rot_offset + x_queries_executed) % len(cleaned_x_kws)})
 
                     rem_for_feed = max_per_run - len(collected_by_id)
                     if not x_blocked and not x_failed and not canceled_by_user and rem_for_feed > 0:
@@ -711,20 +731,17 @@ def main() -> int:
                                     "autoBookmark": auto_bookmark and plat_bookmark_remaining > 0,
                                 },
                             )
-                            if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
-                                canceled_by_user = True
-                                break
-
                             used_bm_f = max(int(xf_res.get("bookmarkAttempts") or 0), int(xf_res.get("bookmarkedCount") or 0))
                             plat_bookmark_remaining = max(0, plat_bookmark_remaining - used_bm_f)
-                            x_valid_cards += int(xf_res["validCards"]) if "validCards" in xf_res else len(xf_res.get("items") or [])
-                            kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
 
                             if xf_res.get("nav_failed"):
                                 err_msg = f"[x] 首页刷流导航失败: {xf_res.get('reason') or ''}"
                                 exec_errors.append(err_msg)
-                                platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "failed", "found": int(xf_res.get("scanned") or kept_xf), "kept": kept_xf, "error": err_msg})
+                                platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "failed", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                                 x_failed = True
+                                if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
+                                    canceled_by_user = True
+                                    break
                             elif xf_res.get("blocked"):
                                 b_reason = xf_res.get("reason") or "触发安全验证"
                                 msg = f"[x] 首页刷流拦截: {b_reason}，已 0 重试停机"
@@ -735,10 +752,20 @@ def main() -> int:
                                     "reason": b_reason,
                                 })
                                 risk_errors.append(msg)
-                                platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or kept_xf), "kept": kept_xf, "error": msg})
                                 _safe_close_overseas_once(ov_srv)
                                 x_blocked = True
+                                if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
+                                    canceled_by_user = True
+                                    platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": msg})
+                                    break
+                                kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
+                                platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or kept_xf), "kept": kept_xf, "error": msg})
                             else:
+                                if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
+                                    canceled_by_user = True
+                                    break
+                                x_valid_cards += int(xf_res["validCards"]) if "validCards" in xf_res else len(xf_res.get("items") or [])
+                                kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
                                 platform_logs.append({
                                     "platform": "x",
                                     "keyword": "刷流推荐",
@@ -748,14 +775,14 @@ def main() -> int:
                                 })
                                 log(f"✅ [x] For You 刷流扫描 {xf_res.get('scanned', 0)} 条，达标收录 {kept_xf} 条")
                         except Exception as exc:
-                            if report_progress_and_check_cancel("[x] 推荐流异常后检查取消状态", pct):
-                                canceled_by_user = True
-                                break
                             err_msg = f"[x] For You 刷流异常: {str(exc)[:160]}"
                             exec_errors.append(err_msg)
                             platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "failed", "error": err_msg})
                             log("❌ " + err_msg)
                             x_failed = True
+                            if report_progress_and_check_cancel("[x] 推荐流异常后检查取消状态", pct):
+                                canceled_by_user = True
+                                break
 
                     if not canceled_by_user and not x_blocked and not x_failed and x_valid_cards > 0:
                         update_platform_state("x", {
@@ -785,27 +812,23 @@ def main() -> int:
                         },
                     )
                 except Exception as exc:
-                    if report_progress_and_check_cancel(f"[{plat}] 异常后检查取消状态", pct):
-                        canceled_by_user = True
-                        break
                     err_msg = f"[{plat}] 刷流浏览器调用异常: {str(exc)[:160]}"
                     exec_errors.append(err_msg)
                     platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "error": err_msg})
                     log("❌ " + err_msg)
+                    if report_progress_and_check_cancel(f"[{plat}] 异常后检查取消状态", pct):
+                        canceled_by_user = True
+                        break
                     continue
-
-                if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
-                    canceled_by_user = True
-                    break
-
-                kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
-                valid_ov = int(ov_res["validCards"]) if "validCards" in ov_res else len(ov_res.get("items") or [])
 
                 if ov_res.get("nav_failed"):
                     err_msg = f"[{plat}] {ov_res.get('reason') or '页面导航失败'}"
                     exec_errors.append(err_msg)
-                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "found": int(ov_res.get("scanned") or kept_ov), "kept": kept_ov, "error": err_msg})
+                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                     log("❌ " + err_msg)
+                    if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
+                        canceled_by_user = True
+                        break
                     continue
 
                 if ov_res.get("blocked"):
@@ -818,10 +841,22 @@ def main() -> int:
                         "reason": b_reason,
                     })
                     risk_errors.append(msg)
-                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or kept_ov), "kept": kept_ov, "error": msg})
-                    log("⚠️ " + msg)
                     _safe_close_overseas_once(ov_srv)
+                    log("⚠️ " + msg)
+                    if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
+                        canceled_by_user = True
+                        platform_logs.append({"platform": plat, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": msg})
+                        break
+                    kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
+                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or kept_ov), "kept": kept_ov, "error": msg})
                     continue
+
+                if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
+                    canceled_by_user = True
+                    break
+
+                kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
+                valid_ov = int(ov_res["validCards"]) if "validCards" in ov_res else len(ov_res.get("items") or [])
 
                 scanned_ov = int(ov_res.get("scanned") or kept_ov)
                 if valid_ov > 0:
@@ -899,10 +934,6 @@ def main() -> int:
                             log(err_msg)
                             continue
 
-                        if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
-                            canceled_by_user = True
-                            break
-
                         if cand_res.get("blocked"):
                             bmsg = f"[xiaohongshu:{chosen_slot}] 触发登录或安全验证，已0重试挂起该小号并关闭其任务空间"
                             prev_slot_info = slots_meta.get(chosen_slot) or {}
@@ -915,6 +946,9 @@ def main() -> int:
                             risk_errors.append(bmsg)
                             _safe_close_domestic_once(srv_name)
                             log("⚠️ " + bmsg)
+                            if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
+                                canceled_by_user = True
+                                break
                             still_ok = [
                                 sl for sl in XHS_ACCOUNT_SLOTS if (slots_meta.get(sl) or {}).get("status") not in ("blocked", "pending_verify")
                             ]
@@ -923,6 +957,10 @@ def main() -> int:
                                 log(f"检测到另一小红书小号 {still_ok} 可用，冷却 {sw_cool:.1f}s 后切换继续...")
                                 time.sleep(sw_cool)
                                 continue
+                            break
+
+                        if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
+                            canceled_by_user = True
                             break
 
                         if not cand_res.get("filter_failed"):
@@ -973,10 +1011,6 @@ def main() -> int:
                         log(err_msg)
                         break
 
-                    if report_progress_and_check_cancel(f"已完成 [douyin] 检索「{kw}」", pct):
-                        canceled_by_user = True
-                        break
-
                     if ego_res.get("blocked"):
                         msg = f"[{plat}] 搜索「{kw}」时检测到登录墙或安全验证码，已 0 重试立即停机保护小号"
                         update_platform_state("douyin", {
@@ -989,6 +1023,12 @@ def main() -> int:
                         platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked", "error": msg})
                         log("⚠️ " + msg)
                         _safe_close_domestic_once(dy_srv)
+                        if report_progress_and_check_cancel(f"已完成 [douyin] 检索「{kw}」", pct):
+                            canceled_by_user = True
+                        break
+
+                    if report_progress_and_check_cancel(f"已完成 [douyin] 检索「{kw}」", pct):
+                        canceled_by_user = True
                         break
 
                     if ego_res.get("items"):
@@ -1020,9 +1060,6 @@ def main() -> int:
 
                 elif plat == "bilibili":
                     bres = scrape_bilibili_keyword(kw, min_likes=plat_min, max_items=call_max, days=days)
-                    if report_progress_and_check_cancel(f"已完成 [bilibili] 检索「{kw}」", pct):
-                        canceled_by_user = True
-                        break
                     if bres["status"] == "blocked":
                         msg = f"[bilibili] 搜索「{kw}」触发验证拦截，立即停止该平台"
                         update_platform_state("bilibili", {
@@ -1034,6 +1071,11 @@ def main() -> int:
                         risk_errors.append(msg)
                         platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked", "error": msg})
                         log("⚠️ " + msg)
+                        if report_progress_and_check_cancel(f"已完成 [bilibili] 检索「{kw}」", pct):
+                            canceled_by_user = True
+                        break
+                    if report_progress_and_check_cancel(f"已完成 [bilibili] 检索「{kw}」", pct):
+                        canceled_by_user = True
                         break
                     if bres["status"] != "ok":
                         err_b = bres.get("error", "B站采集失败")
@@ -1094,10 +1136,6 @@ def main() -> int:
     run_file.write_text(json.dumps(run_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"本轮抓取记录已落盘: {run_file} (共 {len(items_list)} 条)")
 
-    if canceled_by_user:
-        print(f"任务 {task_id} 已响应用户取消并安全关闭空间")
-        return 0
-
     slots_meta_now = xhs_state.get("slots") or {}
     all_xhs_blocked = "xiaohongshu" in platforms and bool(XHS_ACCOUNT_SLOTS) and all(
         (slots_meta_now.get(sl) or {}).get("status") in ("blocked", "pending_verify") for sl in XHS_ACCOUNT_SLOTS
@@ -1105,6 +1143,69 @@ def main() -> int:
     non_xhs_blocked = [e for e in risk_errors if not e.startswith("[xiaohongshu:")]
     fatal_risk = all_xhs_blocked or bool(non_xhs_blocked)
     ingest_failed_err = ""
+
+    # P0-6 & P1-8: 若用户取消时同时发生了风控拦截或空间关闭失败，禁止任何内容入库，但必须独立同步账号锁定状态与收尾告警，绝不静默返回 0
+    if canceled_by_user:
+        cancel_problems = [*risk_errors, *exec_errors]
+        if cancel_problems:
+            if not args.dry_run and base_url and api_key:
+                try:
+                    plat_st = load_platform_state()
+                    post_workbench(
+                        base_url,
+                        api_key,
+                        "ops.workerHeartbeat",
+                        {
+                            "workerId": "macmini",
+                            "workerName": os.environ.get("VF_WORKER_NAME", "Mac mini 抓取机"),
+                            "state": "error",
+                            "alert": "；".join(cancel_problems)[:280],
+                            "lastError": "；".join(cancel_problems)[:280],
+                            "xhsAccounts": slots_meta_now,
+                            **({"douyinAccount": plat_st["douyin"]} if "douyin" in plat_st else {}),
+                            **({"bilibiliAccount": plat_st["bilibili"]} if "bilibili" in plat_st else {}),
+                            **({"xAccount": plat_st["x"]} if "x" in plat_st else {}),
+                            **({"tiktokAccount": plat_st["tiktok"]} if "tiktok" in plat_st else {}),
+                            **({"instagramAccount": plat_st["instagram"]} if "instagram" in plat_st else {}),
+                            "claimNext": False,
+                        },
+                    )
+                except Exception:
+                    pass
+                try:
+                    post_workbench(
+                        base_url,
+                        api_key,
+                        "ops.reportJobRun",
+                        {
+                            "runId": f"risk-{task_id}",
+                            "triggerSource": trigger_source,
+                            "platforms": platforms,
+                            "status": "blocked" if fatal_risk else "failed",
+                            "platformResults": [
+                                {
+                                    "platform": r.get("platform"),
+                                    "keyword": r.get("keyword", ""),
+                                    "status": r.get("status", "failed"),
+                                    "found": r.get("found", 0),
+                                    "aboveThreshold": 0,
+                                    **({"error": r["error"]} if r.get("error") else {}),
+                                }
+                                for r in effective_platform_logs
+                            ],
+                            "error": f"任务取消期间伴随风控或收尾异常：{'；'.join(cancel_problems)[:240]}",
+                        },
+                    )
+                    log("VF_RUN_REPORTED:1")
+                except Exception:
+                    pass
+            print("；".join(cancel_problems), file=sys.stderr)
+            if fatal_risk:
+                return 42
+            if has_exec_failure:
+                return 1
+        print(f"任务 {task_id} 已响应用户取消并安全关闭空间")
+        return 0
 
     # 1) 按 UTF-8 序列化字节数（<=750KB/批）分批入库保全数据，多张内嵌封面不触发请求体超限
     ingested_run_recorded = False
@@ -1138,11 +1239,11 @@ def main() -> int:
                         "runId": task_id,
                         "taskId": task_id,
                         **({"attemptId": attempt_id} if attempt_id else {}),
-                        **({"accumulateBatch": True} if b_idx > 0 else {}),
+                        **({"accumulateBatch": True, "batchId": f"{task_id}:b{b_idx}"} if b_idx > 0 else {}),
                         "triggerSource": trigger_source,
                         "platforms": platforms,
                         "items": batch_items,
-                        "platformLogs": effective_platform_logs,
+                        "platformLogs": effective_platform_logs if b_idx == 0 else [],
                         "xhsAccounts": slots_meta_now,
                         "source": "macmini_worker",
                     },

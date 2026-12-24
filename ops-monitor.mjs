@@ -960,29 +960,61 @@ function buildRunRecord(input = {}, extraStats = {}) {
 }
 
 export async function recordJobRun(input = {}, extraStats = {}) {
-  const record = buildRunRecord(input, extraStats)
+  const hasExplicitPlatformLogs = Boolean(
+    (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) ||
+    (Array.isArray(input?.platformResults) && input.platformResults.length > 0)
+  )
+  const batchId = cleanIdentifier(input?.batchId, 120, '')
+  const record = {
+    ...buildRunRecord(input, extraStats),
+    hasExplicitPlatformLogs,
+    ...(batchId ? { appliedBatchIds: [batchId] } : {}),
+  }
   await queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
     data.runs = Array.isArray(data.runs) ? data.runs : []
     const existingIdx = data.runs.findIndex(r => r.runId === record.runId)
     if (existingIdx >= 0) {
       const prev = data.runs[existingIdx]
-      // 若本次上报没有新增错误且之前没有错误，保留原状态；若有错误则确保亮红点（除非只是补充统计）
       const isAccumulate = Boolean(input?.accumulateBatch)
+      const prevBatchIds = Array.isArray(prev.appliedBatchIds) ? prev.appliedBatchIds : []
+      if (isAccumulate && batchId && prevBatchIds.includes(batchId)) {
+        return
+      }
+      const prevHadExplicitLogs = Boolean(prev.hasExplicitPlatformLogs)
+      const mergedFound = isAccumulate
+        ? (prevHadExplicitLogs && !hasExplicitPlatformLogs
+          ? (prev.stats?.found || 0)
+          : ((prev.stats?.found || 0) + (record.stats.found || 0)))
+        : (record.stats.found || prev.stats?.found || 0)
+      const mergedAbove = isAccumulate
+        ? (prevHadExplicitLogs && !hasExplicitPlatformLogs
+          ? (prev.stats?.aboveThreshold || 0)
+          : ((prev.stats?.aboveThreshold || 0) + (record.stats.aboveThreshold || 0)))
+        : (record.stats.aboveThreshold || prev.stats?.aboveThreshold || 0)
       const mergedStats = {
-        found: isAccumulate ? ((prev.stats?.found || 0) + (record.stats.found || 0)) : (record.stats.found || prev.stats?.found || 0),
-        aboveThreshold: isAccumulate ? ((prev.stats?.aboveThreshold || 0) + (record.stats.aboveThreshold || 0)) : (record.stats.aboveThreshold || prev.stats?.aboveThreshold || 0),
+        found: mergedFound,
+        aboveThreshold: mergedAbove,
         added: isAccumulate ? ((prev.stats?.added || 0) + record.stats.added) : Math.max(record.stats.added, prev.stats?.added || 0),
         duplicates: isAccumulate ? ((prev.stats?.duplicates || 0) + record.stats.duplicates) : Math.max(record.stats.duplicates, prev.stats?.duplicates || 0),
         skipped: isAccumulate ? ((prev.stats?.skipped || 0) + record.stats.skipped) : Math.max(record.stats.skipped, prev.stats?.skipped || 0),
         maxFilterVerifyAttempts: Math.max(record.stats.maxFilterVerifyAttempts, prev.stats?.maxFilterVerifyAttempts || 0),
       }
+      const keepPrevLogs = isAccumulate && prevHadExplicitLogs && !hasExplicitPlatformLogs
+      const mergedHasError = keepPrevLogs ? Boolean(prev.hasError || record.hasError) : record.hasError
       data.runs[existingIdx] = {
         ...prev,
         ...record,
+        hasExplicitPlatformLogs: prevHadExplicitLogs || hasExplicitPlatformLogs,
+        appliedBatchIds: batchId ? [...new Set([...prevBatchIds, batchId])].slice(-64) : prevBatchIds,
+        status: keepPrevLogs && prev.hasError && !record.hasError ? prev.status : record.status,
+        hasError: mergedHasError,
+        platformResults: keepPrevLogs ? prev.platformResults : record.platformResults,
+        errorReasons: keepPrevLogs && !record.errorReasons.length ? (prev.errorReasons || []) : record.errorReasons,
+        errorSummary: keepPrevLogs && !record.errorSummary ? (prev.errorSummary || '') : record.errorSummary,
         stats: mergedStats,
-        acknowledgedAt: record.hasError ? null : prev.acknowledgedAt,
-        acknowledgedBy: record.hasError ? null : prev.acknowledgedBy,
+        acknowledgedAt: mergedHasError ? null : prev.acknowledgedAt,
+        acknowledgedBy: mergedHasError ? null : prev.acknowledgedBy,
       }
     } else {
       data.runs.unshift(record)
@@ -1378,7 +1410,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
         ? prevSlot.blockedAt
         : safeIsoTime(src.blockedAt || src.checkedAt, ''))
       : ''
-    // 若管理员刚点击过恢复（status=idle 且带 resetRequestedAt），拦截节点尚未同步前发回的旧 blockedAt 状态防覆盖；若核验失败（带更新的 verifyFailedAt）则立即恢复 blocked
+    // 若管理员刚点击过恢复（status=idle 且带 pendingVerification + resetRequestedAt），仅认可晚于 resetRequestedAt 的本轮核验结果，拦截旧 blocked/ok 覆盖
     const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
     const isFreshVerifyFailure = Boolean(
       verifyFailedIso &&
@@ -1395,6 +1427,24 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     ) {
       status = 'idle'
     }
+    const okIso = safeIsoTime(src.verifiedAt || src.lastSuccessAt || src.checkedAt, '')
+    if (
+      status === 'ok' &&
+      prevSlot?.pendingVerification &&
+      prevSlot?.resetRequestedAt &&
+      (!okIso || Date.parse(okIso) < Date.parse(prevSlot.resetRequestedAt))
+    ) {
+      status = 'idle'
+    }
+    if (
+      status === 'ok' &&
+      prevSlot?.status === 'blocked' &&
+      prevSlot?.blockedAt &&
+      okIso &&
+      Date.parse(okIso) < Date.parse(prevSlot.blockedAt)
+    ) {
+      status = 'blocked'
+    }
     let pendingVerification = Boolean(src.pendingVerification ?? prevSlot?.pendingVerification)
     if (status === 'ok' || status === 'blocked') {
       pendingVerification = false
@@ -1408,10 +1458,12 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       ...(src.lastSuccessAt ? { lastSuccessAt: safeIsoTime(src.lastSuccessAt, '') || undefined } : {}),
       ...(status === 'blocked'
         ? {
-          blockedAt: incomingBlockedAt || new Date().toISOString(),
+          blockedAt: (prevSlot?.status === 'blocked' && prevSlot?.blockedAt) ? prevSlot.blockedAt : (incomingBlockedAt || new Date().toISOString()),
         }
         : {}),
-      ...(status === 'blocked' && src.keyword ? { keyword: sanitizeOpsText(String(src.keyword), 60) } : {}),
+      ...(status === 'blocked' && (src.keyword || prevSlot?.keyword)
+        ? { keyword: sanitizeOpsText(String(src.keyword || prevSlot?.keyword), 60) }
+        : {}),
     }
   }
 
@@ -1456,6 +1508,7 @@ function evaluateXhsAccounts(rawSlotsMap, data = null) {
       label,
       status,
       statusText,
+      ...(entry.pendingVerification ? { pendingVerification: true, resetRequestedAt: entry.resetRequestedAt || null } : {}),
       lamp: status === 'blocked' ? 'red' : status === 'ok' ? 'green' : 'idle',
       lastSuccessAt: entry.lastSuccessAt || null,
       blockedAt: entry.blockedAt || null,
@@ -1569,6 +1622,24 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
   ) {
     status = 'idle'
   }
+  const okIso = safeIsoTime(src.verifiedAt || src.checkedAt || src.lastSuccessAt, '')
+  if (
+    status === 'ok' &&
+    prevObj?.pendingVerification &&
+    prevObj?.resetRequestedAt &&
+    (!okIso || Date.parse(okIso) < Date.parse(prevObj.resetRequestedAt))
+  ) {
+    status = 'idle'
+  }
+  if (
+    status === 'ok' &&
+    prevObj?.status === 'blocked' &&
+    prevObj?.blockedAt &&
+    okIso &&
+    Date.parse(okIso) < Date.parse(prevObj.blockedAt)
+  ) {
+    status = 'blocked'
+  }
   // 同一连续掉线事件保持首次 blockedAt 不变，避免每次心跳 checkedAt 更新改变确认指纹导致已消红告警反复重亮
   const preservedBlockedAt = (status === 'blocked' && prevObj?.status === 'blocked' && prevObj?.blockedAt)
     ? prevObj.blockedAt
@@ -1609,6 +1680,8 @@ const SINGLE_ACCOUNT_META = {
 function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
   const meta = SINGLE_ACCOUNT_META[platKey] || SINGLE_ACCOUNT_META.douyin
   if (!rawAcc || !rawAcc.status || rawAcc.status === 'idle') {
+    const isPending = Boolean(rawAcc?.pendingVerification)
+    const slot = rawAcc?.slot === 'xhs-backup' ? 'xhs-backup' : 'default'
     return {
       platform: platKey,
       label: meta.label,
@@ -1616,11 +1689,12 @@ function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
       level: 'idle',
       lamp: 'idle',
       status: 'idle',
-      slot: 'default',
-      slotLabel: '默认槽',
-      summary: '待心跳检测',
+      slot,
+      slotLabel: slot === 'xhs-backup' ? '备用槽' : '默认槽',
+      ...(isPending ? { pendingVerification: true, resetRequestedAt: rawAcc?.resetRequestedAt || null } : {}),
+      summary: isPending ? '待核验恢复' : '待心跳检测',
       unresolved: false,
-      lastCheckedAt: null,
+      lastCheckedAt: rawAcc?.lastCheckedAt || null,
     }
   }
   const slotLabel = rawAcc.slot === 'xhs-backup' ? '备用槽' : '默认槽'
@@ -2031,18 +2105,40 @@ function claimFirstQueuedTask(queue, worker, nowIso, data = null) {
 
 export async function assertTaskAttemptActive(runId, attemptId = '') {
   if (!runId || typeof runId !== 'string' || !runId.startsWith('qtask-')) return
+  const cleanAttempt = cleanIdentifier(attemptId, 120, '')
   const { data } = await readJson(monitorPath, emptyMonitor)
   const task = (data?.queue?.tasks || []).find(t => t && t.id === runId)
-  if (!task) return
+  if (!task) {
+    fail('该队列任务不存在或已结束清理，已拦截迟到写入', 409)
+  }
   if (task.status === 'canceled') {
     fail('该队列任务已取消，已拦截迟到写入', 409)
   }
-  if (attemptId && task.attemptId && attemptId !== task.attemptId) {
-    fail('该任务已进入新一轮重试尝试，已拦截旧执行器迟到写入', 409)
-  }
-  if (task.status === 'queued' && (Number(task.attempt) || 0) > 0) {
+  if (task.status === 'queued') {
     fail('该任务处于重试待领单状态，已拦截上一轮迟到写入', 409)
   }
+  if (task.status !== 'running') {
+    fail('该队列任务已结束，已拦截重复或迟到写入', 409)
+  }
+  if (!cleanAttempt || !task.attemptId || cleanAttempt !== task.attemptId) {
+    fail('缺少有效执行尝试编号或该任务已进入新一轮重试尝试，已拦截写入', 409)
+  }
+}
+
+function recordTerminatedTaskTombstones(queue, removedTasks, nowIso = new Date().toISOString()) {
+  if (!Array.isArray(removedTasks) || removedTasks.length === 0) return
+  const prev = Array.isArray(queue.terminatedTasks) ? queue.terminatedTasks : []
+  const byId = new Map(prev.filter(x => x && x.id).map(x => [x.id, x]))
+  for (const t of removedTasks) {
+    if (!t || !t.id) continue
+    byId.set(t.id, {
+      id: t.id,
+      status: t.status || 'canceled',
+      attemptId: t.attemptId || '',
+      terminatedAt: t.finishedAt || nowIso,
+    })
+  }
+  queue.terminatedTasks = [...byId.values()].slice(-200)
 }
 
 function trimQueueTasks(queue) {
@@ -2051,7 +2147,29 @@ function trimQueueTasks(queue) {
     .filter(t => t && t.status !== 'running' && t.status !== 'queued')
     .sort((a, b) => (b.finishedAt || b.updatedAt || b.createdAt || '').localeCompare(a.finishedAt || a.updatedAt || a.createdAt || ''))
   const maxDone = Math.max(10, MAX_STORED_QUEUE_TASKS - active.length)
+  const overflowDone = done.slice(maxDone)
+  if (overflowDone.length > 0) {
+    recordTerminatedTaskTombstones(queue, overflowDone)
+  }
   queue.tasks = [...active, ...done.slice(0, maxDone)]
+}
+
+function pruneResolvedAccountResets(data) {
+  if (!Array.isArray(data?.pendingAccountResets) || data.pendingAccountResets.length === 0) {
+    return []
+  }
+  data.pendingAccountResets = data.pendingAccountResets.filter(item => {
+    if (!item || !item.platform) return false
+    if (item.platform === 'xiaohongshu') {
+      const sl = item.slot || 'default'
+      const entry = data.worker?.xhsAccounts?.[sl]
+      return Boolean(entry?.pendingVerification)
+    }
+    const meta = SINGLE_ACCOUNT_META[item.platform]
+    if (!meta) return false
+    return Boolean(data.worker?.[meta.workerField]?.pendingVerification)
+  })
+  return [...data.pendingAccountResets]
 }
 
 export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
@@ -2147,12 +2265,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       claimedTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
     }
 
-    const accountResets = Array.isArray(data.pendingAccountResets) && data.pendingAccountResets.length > 0
-      ? [...data.pendingAccountResets]
-      : []
-    if (accountResets.length > 0) {
-      data.pendingAccountResets = []
-    }
+    const accountResets = pruneResolvedAccountResets(data)
 
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
@@ -2182,9 +2295,42 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     data.runs = Array.isArray(data.runs) ? data.runs : []
     const queue = ensureQueueStruct(data)
     const task = queue.tasks.find(t => t && t.id === taskId)
-    if (!task) fail('找不到对应的队列任务', 404)
+    if (!task) {
+      const tombstone = (Array.isArray(queue.terminatedTasks) ? queue.terminatedTasks : []).find(x => x && x.id === taskId)
+      return {
+        ok: true,
+        ignoredTerminalUpdate: true,
+        canceled: true,
+        staleAttempt: true,
+        notFound: true,
+        task: tombstone ? { id: tombstone.id, status: tombstone.status } : null,
+        nextTask: null,
+        queuePaused: queue.paused,
+      }
+    }
 
-    // 任何任务进度上报同时刷新节点活跃心跳时间与小红书小号状态（若附带）
+    const rawStatus = typeof input.status === 'string' ? input.status.trim().toLowerCase() : task.status
+    if (!['running', 'succeeded', 'failed'].includes(rawStatus)) {
+      fail('任务状态无效')
+    }
+
+    const incomingAttemptId = cleanIdentifier(input.attemptId, 120, '')
+    const missingOrMismatchAttempt = Boolean(task.attemptId && (!incomingAttemptId || incomingAttemptId !== task.attemptId))
+
+    // 严格先验任务运行态与本次 attemptId：任何已取消、已结单、重试排队中、缺少或过期 attemptId 的回报均立即无副作用拒绝（绝不修改心跳、平台状态、确认缓存，也不派发下一单）
+    if (task.status !== 'running' || missingOrMismatchAttempt) {
+      return {
+        ok: true,
+        ignoredTerminalUpdate: true,
+        canceled: task.status === 'canceled' || task.status === 'queued',
+        staleAttempt: missingOrMismatchAttempt,
+        task,
+        nextTask: null,
+        queuePaused: queue.paused,
+      }
+    }
+
+    // 确认属于当前有效活跃尝试后，再刷新节点活跃心跳时间与附带的健康指标
     if (data.worker) {
       data.worker.lastHeartbeatAt = nowIso
       data.workerOfflineAck = null
@@ -2215,39 +2361,7 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
           }
         }
       }
-    }
-
-    const rawStatus = typeof input.status === 'string' ? input.status.trim().toLowerCase() : task.status
-    if (!['running', 'succeeded', 'failed'].includes(rawStatus)) {
-      fail('任务状态无效')
-    }
-
-    const incomingAttemptId = cleanIdentifier(input.attemptId, 120, '')
-    const attemptMismatch = Boolean(incomingAttemptId && task.attemptId && incomingAttemptId !== task.attemptId)
-
-    // 严格运行态与执行尝试锁：任务未处于 running（含已取消 canceled、重试后尚未领单的 queued、或已结单 succeeded/failed）或 attemptId 不匹配时，拒绝迟到旧回报覆盖新状态
-    if (task.status !== 'running' || attemptMismatch) {
-      let nextTask = null
-      if (input.claimNext === true && data.worker) {
-        if (data.worker.currentTaskId === task.id && task.status !== 'running') {
-          data.worker.currentTaskId = null
-          data.worker.state = 'idle'
-          data.worker.currentStep = ''
-        }
-        if (!queue.tasks.some(t => t && t.status === 'running')) {
-          nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
-        }
-      }
-      data.revision = (data.revision || 0) + 1
-      await writeJson(monitorPath, data, etag)
-      return {
-        ok: true,
-        ignoredTerminalUpdate: true,
-        canceled: task.status === 'canceled' || task.status === 'queued' || attemptMismatch,
-        task,
-        nextTask,
-        queuePaused: queue.paused,
-      }
+      pruneResolvedAccountResets(data)
     }
 
     const progress = sanitizeOpsText(input.progress || '', 220)
@@ -2468,6 +2582,8 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       queue.paused = false
       if (queue.tasks.some(t => t && t.status === 'queued')) shouldWakeWaiters = true
     } else if (op === 'clearFinished') {
+      const removed = queue.tasks.filter(t => t && t.status !== 'running' && t.status !== 'queued')
+      recordTerminatedTaskTombstones(queue, removed, nowIso)
       queue.tasks = queue.tasks.filter(t => t && (t.status === 'running' || t.status === 'queued'))
     } else if (op === 'resetDouyinAccount' || op === 'resetPlatformAccount') {
       const targetPlat = op === 'resetDouyinAccount' ? 'douyin' : normalizePlatformKey(input.platform)
@@ -2549,6 +2665,9 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       } else if (op === 'retry') {
         if (!['failed', 'canceled'].includes(task.status)) {
           fail('只能重试失败或已取消的任务')
+        }
+        if (Array.isArray(queue.terminatedTasks)) {
+          queue.terminatedTasks = queue.terminatedTasks.filter(x => x && x.id !== task.id)
         }
         task.status = 'queued'
         task.attemptId = null
@@ -2829,14 +2948,16 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
     const queue = ensureQueueStruct(data)
     const { list, expiredChanged } = ensureControlCommands(data, nowMs)
     const hasQueuedTask = hasClaimableQueuedScrapingTask(data)
-    const accountResets = Array.isArray(data.pendingAccountResets) && data.pendingAccountResets.length > 0
-      ? [...data.pendingAccountResets]
-      : []
+    const accountResets = pruneResolvedAccountResets(data)
     const nowIso = new Date(nowMs).toISOString()
     let mutated = expiredChanged
-    if (accountResets.length > 0) {
-      data.pendingAccountResets = []
-      mutated = true
+    let hasUnnotifiedReset = false
+    for (const r of (data.pendingAccountResets || [])) {
+      if (r && !r.notifiedPollAt) {
+        r.notifiedPollAt = nowIso
+        hasUnnotifiedReset = true
+        mutated = true
+      }
     }
 
     // 按创建先后顺序逐条检查，单次最多认领 1 条，确保串行节点确认一条再领下一条且断线不会卷走整批指令
@@ -2865,7 +2986,7 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
         data.revision = (data.revision || 0) + 1
         await writeJson(monitorPath, data, etag)
       }
-      return { commands: [], hasQueuedTask, accountResets }
+      return { commands: [], hasQueuedTask, accountResets, hasUnnotifiedReset }
     }
 
     chosen.status = 'executing'
@@ -2874,7 +2995,7 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
     chosen.attempts = (chosen.attempts || 0) + 1
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
-    return { commands: [{ ...chosen }], hasQueuedTask, accountResets }
+    return { commands: [{ ...chosen }], hasQueuedTask, accountResets, hasUnnotifiedReset }
   })
 }
 
@@ -2908,7 +3029,7 @@ export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Da
     return { ok: true, commands: [], hasQueuedTask: false, accountResets: [] }
   }
   const firstClaim = await claimPendingControlCommands(nowMs, signal)
-  if (firstClaim.commands.length > 0 || firstClaim.hasQueuedTask || firstClaim.accountResets.length > 0) {
+  if (firstClaim.commands.length > 0 || firstClaim.hasQueuedTask || firstClaim.hasUnnotifiedReset) {
     return {
       ok: true,
       commands: firstClaim.commands,

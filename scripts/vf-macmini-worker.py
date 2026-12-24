@@ -257,7 +257,7 @@ def clear_local_blocked_account_state(platform: str, slot: str) -> None:
 
         def _update_xhs(cur: dict) -> dict:
             slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
-            slots[clean_slot] = {"status": "ok", "lastSuccessAt": now_iso}
+            slots[clean_slot] = {"status": "ok", "lastSuccessAt": now_iso, "verifiedAt": now_iso}
             cur["slots"] = slots
             return cur
 
@@ -267,7 +267,7 @@ def clear_local_blocked_account_state(platform: str, slot: str) -> None:
     p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
 
     def _update_plat(cur: dict) -> dict:
-        cur[platform] = {"status": "ok", "slot": clean_slot, "checkedAt": now_iso}
+        cur[platform] = {"status": "ok", "slot": clean_slot, "checkedAt": now_iso, "verifiedAt": now_iso}
         return cur
 
     _locked_update_json_file(p_file, _update_plat)
@@ -747,7 +747,7 @@ def _http_post_json(endpoint: str, api_key: str, body_bytes: bytes, timeout_s: i
         raise RuntimeError(f"不支持的工作台协议: {parsed.scheme}")
     host_lower = (parsed.hostname or "").strip().lower()
     is_loopback = host_lower in ("127.0.0.1", "localhost", "::1")
-    if parsed.scheme != "https" and not is_loopback and os.environ.get("VF_ALLOW_INSECURE_HTTP") != "1":
+    if parsed.scheme != "https" and not is_loopback:
         raise RuntimeError(f"安全策略拦截：非本机回环地址必须使用 HTTPS 加密传输 ({parsed.scheme}://{host_lower})")
 
     req = urllib.request.Request(
@@ -1378,21 +1378,37 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
     _report_command_with_retry(base_url, api_key, report_payload)
 
 
+_PROCESSED_RESET_KEYS: OrderedDict[str, bool] = OrderedDict()
+MAX_PROCESSED_RESET_KEYS = 96
+
+
 def process_account_resets(base_url: str, api_key: str, host: str, resets: list) -> None:
     if not isinstance(resets, list) or not resets:
         return
+    handled_any = False
     for item in resets:
         if not isinstance(item, dict):
             continue
         plat = str(item.get("platform") or "").strip()
         sl = str(item.get("slot") or "default").strip()
+        req_at = str(item.get("requestedAt") or "").strip()
         if not plat:
+            continue
+        dedup_key = f"{plat}:{sl}:{req_at}" if req_at else ""
+        if dedup_key and dedup_key in _PROCESSED_RESET_KEYS:
             continue
         mark_local_pending_account_verify(plat, sl)
         msg, ok_verified = verify_platform_login(plat, sl)
         if not ok_verified:
             restore_local_blocked_account_state(plat, sl, msg)
+        if dedup_key:
+            _PROCESSED_RESET_KEYS[dedup_key] = True
+            while len(_PROCESSED_RESET_KEYS) > MAX_PROCESSED_RESET_KEYS:
+                _PROCESSED_RESET_KEYS.popitem(last=False)
+        handled_any = True
         log(f"响应后台状态重置核验 ({plat}:{sl}) -> verified={ok_verified} | {msg}")
+    if not handled_any:
+        return
     try:
         post_workbench(base_url, api_key, "ops.workerHeartbeat", {
             "workerId": "macmini",
@@ -1507,8 +1523,15 @@ def is_platform_locally_blocked(platform: str, xhs_slots: dict, plat_state: dict
             return True
         if isinstance(server_worker, dict):
             srv_xhs = server_worker.get("xhsAccounts")
-            if isinstance(srv_xhs, dict) and srv_xhs.get("level") == "error":
-                return True
+            if isinstance(srv_xhs, dict):
+                if srv_xhs.get("level") == "error":
+                    return True
+                srv_slots = srv_xhs.get("slots")
+                if isinstance(srv_slots, list) and srv_slots and all(
+                    isinstance(ent, dict) and (ent.get("status") == "blocked" or ent.get("pendingVerification"))
+                    for ent in srv_slots
+                ):
+                    return True
         return False
     info = plat_state.get(platform) if isinstance(plat_state.get(platform), dict) else {}
     if info.get("status") in ("blocked", "pending_verify", "offline"):
@@ -1584,10 +1607,19 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                     **safe_collect_metrics_and_health(),
                     "claimNext": True,
                 })
-                if res.get("canceled") or res.get("staleAttempt"):
-                    log(f"队列任务 {task_id} 已由用户取消或重试，保留终态")
-                else:
-                    log(f"队列任务 {task_id} 执行成功: {safe_summary}")
+                if res.get("canceled") or res.get("staleAttempt") or res.get("ignoredTerminalUpdate"):
+                    log(f"队列任务 {task_id} 已由用户取消或接替，保留终态")
+                    try:
+                        fresh_hb = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+                            "workerId": "macmini",
+                            "state": "idle",
+                            **safe_collect_metrics_and_health(),
+                            "claimNext": True,
+                        })
+                        return fresh_hb.get("claimedTask")
+                    except Exception:
+                        return None
+                log(f"队列任务 {task_id} 执行成功: {safe_summary}")
                 return res.get("nextTask")
 
             err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"退出码 {proc.returncode}"])[0]
@@ -1602,6 +1634,17 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                 "claimNext": True,
             })
             log(f"队列任务 {task_id} 执行失败: {safe_err}")
+            if res.get("ignoredTerminalUpdate"):
+                try:
+                    fresh_hb = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+                        "workerId": "macmini",
+                        "state": "idle",
+                        **safe_collect_metrics_and_health(),
+                        "claimNext": True,
+                    })
+                    return fresh_hb.get("claimedTask")
+                except Exception:
+                    return None
             return res.get("nextTask")
         except Exception as exc:
             safe_exc = sanitize_log_text(exc, 220)
@@ -1643,8 +1686,10 @@ def run_scheduled_scrape_job(
         })
         if isinstance(probe_resp, dict) and isinstance(probe_resp.get("worker"), dict):
             latest_srv_worker = probe_resp["worker"]
-    except Exception:
-        pass
+    except Exception as exc:
+        if latest_srv_worker is None:
+            log(f"⚠️ 定时抓取 ({slot_key}) 预检连接工作台失败（{sanitize_log_text(exc, 120)}），状态不确定，已安全跳过本轮执行")
+            return False
 
     cfg_platforms = cached_config.get("platforms") or []
     xhs_slots_now = load_xhs_accounts_slots()

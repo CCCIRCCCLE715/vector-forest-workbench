@@ -72,8 +72,11 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
     db_files: list[Path] = []
     for app_dir in cand_dirs:
         db_files.extend(sorted(app_dir.glob("*/Cookies")))
+        db_files.extend(sorted(app_dir.glob("*/Network/Cookies")))
         if (app_dir / "Cookies").is_file():
             db_files.append(app_dir / "Cookies")
+        if (app_dir / "Network" / "Cookies").is_file():
+            db_files.append(app_dir / "Network" / "Cookies")
 
     for db_path in db_files:
         with tempfile.TemporaryDirectory(prefix="vf_ck_") as tmp_dir:
@@ -287,13 +290,16 @@ if (cfg.platform === "x") {
   }
   await sleep(rand(5200, 7600));
 
-  const checkXRisk = () => page.evaluate(() => {
+  const checkXRisk = () => page.evaluate(expectedMode => {
     const href = String(location.href || "");
     if (href && !/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\//i.test(href) && !href.includes("offline.invalid")) {
       return { blocked: true, reason: "X 页面未停留在预期域名: " + href.slice(0, 80) };
     }
     if (/\/i\/flow\/login|\/login|\/account\/access|\/i\/challenges/i.test(href)) {
       return { blocked: true, reason: "X 跳转到登录或账号验证页" };
+    }
+    if (expectedMode === "search" && href && !href.includes("offline.invalid") && !/\/search\b|\/hashtag\//i.test(href)) {
+      return { blocked: true, reason: "X 搜索页被重定向至非预期页面: " + href.slice(0, 80) };
     }
     const dialogs = [...document.querySelectorAll('[role="dialog"], [data-testid="sheetDialog"], #arkoseFrame, iframe[src*="arkose"], iframe[src*="challenge"]')];
     for (const d of dialogs) {
@@ -311,7 +317,7 @@ if (cfg.platform === "x") {
       return { blocked: true, reason: "X 登录态失效或出现登录墙" };
     }
     return { blocked: false };
-  });
+  }, cfg.mode || "feed");
 
   const initialRisk = await checkXRisk();
   if (initialRisk.blocked) {
@@ -387,8 +393,9 @@ if (cfg.platform === "x") {
 
         const bmBtn = art.querySelector('[data-testid="bookmark"], [data-testid="removeBookmark"]');
         const bmTestId = bmBtn?.getAttribute("data-testid") || "";
-        const alreadyBookmarked = bmTestId === "removeBookmark";
-        const canBookmark = bmTestId === "bookmark";
+        const bmPressed = bmBtn ? bmBtn.getAttribute("aria-pressed") : null;
+        const alreadyBookmarked = bmTestId === "removeBookmark" && bmPressed !== "false";
+        const canBookmark = bmTestId === "bookmark" && (bmPressed === null || bmPressed === "false");
         const poster =
           art.querySelector("video")?.getAttribute("poster") ||
           [...art.querySelectorAll('img[src*="twimg.com/media"], img[src*="twimg.com/ext_tw_video_thumb"]')].map(i => i.src || i.getAttribute("src"))[0] ||
@@ -419,7 +426,7 @@ if (cfg.platform === "x") {
       scannedCount++;
       validCards++;
       if (isOwnHandle(row.handle)) continue;
-      if (minLikes > 0 && (row.likes === null || row.likes < minLikes)) continue;
+      if (row.likes === null || row.likes < minLikes) continue;
 
       const dtMs = row.datetime ? Date.parse(row.datetime) : NaN;
       if (!Number.isFinite(dtMs) || dtMs < cutoffMs) continue;
@@ -461,8 +468,12 @@ if (cfg.platform === "x") {
           if (!target) return { ok: false, reason: "card_gone" };
           const btn = target.querySelector('[data-testid="bookmark"], [data-testid="removeBookmark"]');
           if (!btn) return { ok: false, reason: "no_btn" };
-          if (btn.getAttribute("data-testid") === "removeBookmark") return { ok: true, already: true };
-          if (btn.getAttribute("data-testid") !== "bookmark") return { ok: false, reason: "unknown_state" };
+          const tid = btn.getAttribute("data-testid") || "";
+          const pressed = btn.getAttribute("aria-pressed");
+          if (tid === "removeBookmark" && pressed !== "false") return { ok: true, already: true };
+          if (tid !== "bookmark" || (pressed !== null && pressed !== "false")) {
+            return { ok: false, reason: "conflicting_or_unknown_state" };
+          }
           btn.click();
           return { ok: true, clicked: true };
         }, row.statusId);
@@ -497,7 +508,7 @@ if (cfg.platform === "x") {
             const arts = [...document.querySelectorAll('article[data-testid="tweet"]')];
             const target = arts.find(a => getPrimarySid(a) === sid);
             const btn = target?.querySelector('[data-testid="removeBookmark"], [data-testid="bookmark"]');
-            return btn?.getAttribute("data-testid") === "removeBookmark" || btn?.getAttribute("aria-pressed") === "true";
+            return Boolean(btn && btn.getAttribute("data-testid") === "removeBookmark" && btn.getAttribute("aria-pressed") !== "false");
           }, row.statusId);
           if (verified) {
             newlyBm = true;
@@ -629,15 +640,24 @@ if (cfg.platform === "x") {
     }
 
     const cur = await page.evaluate(() => {
-      const extractLiveVid = c => {
-        if (!c) return "";
-        for (const el of c.querySelectorAll("[id]")) {
-          const m = (el.id || "").match(/(\d{16,22})$/);
-          if (m) return m[1];
+      const extractCardVideoInfo = c => {
+        if (!c) return { id: "", conflict: false };
+        const linkIds = new Set();
+        for (const a of c.querySelectorAll('a[href*="/video/"]')) {
+          const m = (a.getAttribute("href") || "").match(/\/video\/(\d{16,22})/);
+          if (m) linkIds.add(m[1]);
         }
-        const vidLink = c.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
-        const lm = vidLink.match(/\/video\/(\d{16,22})/);
-        return lm ? lm[1] : "";
+        const playerIds = new Set();
+        for (const el of c.querySelectorAll("[id]")) {
+          const rawId = String(el.id || "");
+          const m = rawId.match(/^(?:xgwrapper|player|tiktok-web-player|video)[-_].*?(\d{16,22})$/i);
+          if (m) playerIds.add(m[1]);
+        }
+        if (linkIds.size > 1 || playerIds.size > 1) return { id: "", conflict: true };
+        const linkId = [...linkIds][0] || "";
+        const playerId = [...playerIds][0] || "";
+        if (linkId && playerId && linkId !== playerId) return { id: "", conflict: true };
+        return { id: linkId || playerId || "", conflict: false };
       };
 
       const containers = [...document.querySelectorAll('[data-e2e="recommend-list-item-container"]')];
@@ -654,9 +674,22 @@ if (cfg.platform === "x") {
         }
       }
 
+      const bestInfo = extractCardVideoInfo(best);
+      if (bestInfo.conflict) return { videoId: "" };
+      let videoId = bestInfo.id;
+      if (!videoId && containers.length === 0) {
+        const m = String(location.href || "").match(/\/video\/(\d{16,22})/);
+        if (m) videoId = m[1];
+      }
+
       const globalHost = document.querySelector('[data-e2e="anchoring-chrome-host"]');
       const globalOwner = globalHost ? globalHost.closest('[data-e2e="recommend-list-item-container"]') : null;
-      const canUseGlobal = Boolean(globalHost && (!globalOwner || globalOwner === best));
+      const globalInfo = extractCardVideoInfo(globalHost);
+      const canUseGlobal = Boolean(
+        globalHost &&
+        !globalInfo.conflict &&
+        (globalOwner === best || (!globalOwner && videoId && globalInfo.id === videoId))
+      );
       const bestHasOwnFields = Boolean(
         best && (best.querySelector('[data-e2e="video-desc"]') || best.querySelector('[data-e2e="like-count"]') || best.querySelector('a[href^="/@"]'))
       );
@@ -664,14 +697,9 @@ if (cfg.platform === "x") {
 
       if (!best && !fieldRoot) return { videoId: "" };
 
-      let videoId = extractLiveVid(best);
       const poster = best
         ? (best.querySelector("video")?.getAttribute("poster") || best.querySelector("img")?.getAttribute("src") || "")
         : "";
-      if (!videoId && containers.length === 0) {
-        const m = String(location.href || "").match(/\/video\/(\d{16,22})/);
-        if (m) videoId = m[1];
-      }
 
       const authorHref = fieldRoot?.querySelector('[data-e2e="cinema-creator-identity"] a[href^="/@"], a[href^="/@"]')?.getAttribute("href") || "";
       const handle = authorHref.replace(/^\/@/, "").split(/[/?#]/)[0];
@@ -699,7 +727,7 @@ if (cfg.platform === "x") {
       validCards++;
       if (!isOwnHandle(cur.handle)) {
         const likes = parseMetricCount(cur.likeRaw);
-        const likesPass = minLikes <= 0 ? true : (likes !== null && likes >= minLikes);
+        const likesPass = likes !== null && likes >= minLikes;
         const signalMatched = hasTopicSignal(cur.desc);
 
         if (likesPass && signalMatched) {
@@ -723,15 +751,24 @@ if (cfg.platform === "x") {
             }
 
             const clickRes = await page.evaluate(expectedVid => {
-              const extractLiveVid = c => {
-                if (!c) return "";
-                for (const el of c.querySelectorAll("[id]")) {
-                  const m = (el.id || "").match(/(\d{16,22})$/);
-                  if (m) return m[1];
+              const extractCardVideoInfo = c => {
+                if (!c) return { id: "", conflict: false };
+                const linkIds = new Set();
+                for (const a of c.querySelectorAll('a[href*="/video/"]')) {
+                  const m = (a.getAttribute("href") || "").match(/\/video\/(\d{16,22})/);
+                  if (m) linkIds.add(m[1]);
                 }
-                const vidLink = c.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
-                const lm = vidLink.match(/\/video\/(\d{16,22})/);
-                return lm ? lm[1] : "";
+                const playerIds = new Set();
+                for (const el of c.querySelectorAll("[id]")) {
+                  const rawId = String(el.id || "");
+                  const m = rawId.match(/^(?:xgwrapper|player|tiktok-web-player|video)[-_].*?(\d{16,22})$/i);
+                  if (m) playerIds.add(m[1]);
+                }
+                if (linkIds.size > 1 || playerIds.size > 1) return { id: "", conflict: true };
+                const linkId = [...linkIds][0] || "";
+                const playerId = [...playerIds][0] || "";
+                if (linkId && playerId && linkId !== playerId) return { id: "", conflict: true };
+                return { id: linkId || playerId || "", conflict: false };
               };
               const containers = [...document.querySelectorAll('[data-e2e="recommend-list-item-container"]')];
               const vh = window.innerHeight || 900;
@@ -742,7 +779,9 @@ if (cfg.platform === "x") {
                 const d = Math.abs((r.top + h / 2) - vh / 2);
                 if (h > 120 && d < bestDist) { bestDist = d; best = c; }
               }
-              let currentVid = extractLiveVid(best);
+              const bestInfo = extractCardVideoInfo(best);
+              if (bestInfo.conflict) return { ok: false, reason: "id_conflict" };
+              let currentVid = bestInfo.id;
               if (!currentVid && containers.length === 0) {
                 const m = String(location.href || "").match(/\/video\/(\d{16,22})/);
                 if (m) currentVid = m[1];
@@ -751,7 +790,12 @@ if (cfg.platform === "x") {
 
               const globalHost = document.querySelector('[data-e2e="anchoring-chrome-host"]');
               const globalOwner = globalHost ? globalHost.closest('[data-e2e="recommend-list-item-container"]') : null;
-              const canUseGlobal = Boolean(globalHost && (!globalOwner || globalOwner === best));
+              const globalInfo = extractCardVideoInfo(globalHost);
+              const canUseGlobal = Boolean(
+                globalHost &&
+                !globalInfo.conflict &&
+                (globalOwner === best || (!globalOwner && globalInfo.id === expectedVid))
+              );
               const fieldRoot = (best && best.querySelector('[data-e2e="favorite-icon"]'))
                 ? best
                 : (canUseGlobal ? globalHost : best);
@@ -784,22 +828,39 @@ if (cfg.platform === "x") {
                 return;
               }
               const verified = await page.evaluate(expectedVid => {
-                const extractLiveVid = c => {
-                  if (!c) return "";
-                  for (const el of c.querySelectorAll("[id]")) {
-                    const m = (el.id || "").match(/(\d{16,22})$/);
-                    if (m) return m[1];
+                const extractCardVideoInfo = c => {
+                  if (!c) return { id: "", conflict: false };
+                  const linkIds = new Set();
+                  for (const a of c.querySelectorAll('a[href*="/video/"]')) {
+                    const m = (a.getAttribute("href") || "").match(/\/video\/(\d{16,22})/);
+                    if (m) linkIds.add(m[1]);
                   }
-                  const vidLink = c.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
-                  const lm = vidLink.match(/\/video\/(\d{16,22})/);
-                  return lm ? lm[1] : "";
+                  const playerIds = new Set();
+                  for (const el of c.querySelectorAll("[id]")) {
+                    const rawId = String(el.id || "");
+                    const m = rawId.match(/^(?:xgwrapper|player|tiktok-web-player|video)[-_].*?(\d{16,22})$/i);
+                    if (m) playerIds.add(m[1]);
+                  }
+                  if (linkIds.size > 1 || playerIds.size > 1) return { id: "", conflict: true };
+                  const linkId = [...linkIds][0] || "";
+                  const playerId = [...playerIds][0] || "";
+                  if (linkId && playerId && linkId !== playerId) return { id: "", conflict: true };
+                  return { id: linkId || playerId || "", conflict: false };
                 };
                 const containers = [...document.querySelectorAll('[data-e2e="recommend-list-item-container"]')];
-                const targetCard = containers.find(c => extractLiveVid(c) === expectedVid) || null;
+                const targetCard = containers.find(c => {
+                  const info = extractCardVideoInfo(c);
+                  return !info.conflict && info.id === expectedVid;
+                }) || null;
                 if (!targetCard && containers.length > 0) return false;
                 const globalHost = document.querySelector('[data-e2e="anchoring-chrome-host"]');
                 const globalOwner = globalHost ? globalHost.closest('[data-e2e="recommend-list-item-container"]') : null;
-                const canUseGlobal = Boolean(globalHost && (!globalOwner || globalOwner === targetCard));
+                const globalInfo = extractCardVideoInfo(globalHost);
+                const canUseGlobal = Boolean(
+                  globalHost &&
+                  !globalInfo.conflict &&
+                  (globalOwner === targetCard || (!globalOwner && globalInfo.id === expectedVid))
+                );
                 const fieldRoot = (targetCard && targetCard.querySelector('[data-e2e="favorite-icon"]'))
                   ? targetCard
                   : (canUseGlobal ? globalHost : targetCard);
@@ -981,19 +1042,23 @@ if (cfg.platform === "x") {
       }
 
       let cardCode = "";
+      const cardCodes = new Set();
       for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
         const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
-        if (m) { cardCode = m[1]; break; }
+        if (m) cardCodes.add(m[1]);
       }
+      if (cardCodes.size > 1) return { code: "", misaligned: true };
+      cardCode = [...cardCodes][0] || "";
       if (cardCode && urlCode && cardCode !== urlCode) {
         return { code: "", misaligned: true };
       }
-      const code = cardCode || urlCode;
+      // 多候选卡片时严禁使用全页 URL 短码兜底；且原站收藏点击必须具备同卡可验证短码
+      const code = cardCode || (saveSvgs.length === 1 ? urlCode : "");
       if (!code) return { code: "", noCard: true };
 
       const saveAria = bestSave.getAttribute("aria-label") || "";
       const alreadySaved = /^(已收藏|Remove)$/i.test(saveAria);
-      const canSafelySave = /^(收藏|Save)$/i.test(saveAria);
+      const canSafelySave = Boolean(cardCode) && /^(收藏|Save)$/i.test(saveAria);
 
       const likeSvg = [...card.querySelectorAll("svg[aria-label]")].find(s =>
         /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "")
@@ -1042,7 +1107,7 @@ if (cfg.platform === "x") {
       validCards++;
       if (!isOwnHandle(cur.author)) {
         const likes = parseMetricCount(cur.likeRaw);
-        const likesPass = minLikes <= 0 ? true : (likes !== null && likes >= minLikes);
+        const likesPass = likes !== null && likes >= minLikes;
         const signalMatched = hasTopicSignal(cur.caption);
 
         if (likesPass && signalMatched) {
@@ -1089,13 +1154,14 @@ if (cfg.platform === "x") {
               }
               if (!bestSave || !card || !card.querySelector("video, img")) return { ok: false, reason: "card_missing" };
 
-              let cardCode = "";
+              const cardCodes = new Set();
               for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
                 const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
-                if (m) { cardCode = m[1]; break; }
+                if (m) cardCodes.add(m[1]);
               }
-              if (cardCode && cardCode !== expectedCode) return { ok: false, reason: "card_recycled" };
-              if (!cardCode && urlCode !== expectedCode) return { ok: false, reason: "code_unverified" };
+              if (cardCodes.size !== 1) return { ok: false, reason: "code_unverified" };
+              const cardCode = [...cardCodes][0];
+              if (cardCode !== expectedCode) return { ok: false, reason: "card_recycled" };
 
               const aria = bestSave.getAttribute("aria-label") || "";
               if (/^(已收藏|Remove)$/i.test(aria)) return { ok: true, already: true };
@@ -1146,13 +1212,12 @@ if (cfg.platform === "x") {
                   card = card.parentElement;
                 }
                 if (!bestSave || !card) return false;
-                let cardCode = "";
+                const cardCodes = new Set();
                 for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
                   const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
-                  if (m) { cardCode = m[1]; break; }
+                  if (m) cardCodes.add(m[1]);
                 }
-                if (cardCode && cardCode !== expectedCode) return false;
-                if (!cardCode && urlCode !== expectedCode) return false;
+                if (cardCodes.size !== 1 || [...cardCodes][0] !== expectedCode) return false;
                 return /^(已收藏|Remove)$/i.test(bestSave.getAttribute("aria-label") || "");
               }, cur.code);
               if (verified) {

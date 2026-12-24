@@ -844,6 +844,7 @@ test('Mac mini 1小时浮动心跳、掉线亮红点与恢复自动消红点、�
       action: 'ops.updateWorkerTask',
       input: {
         taskId: q2.json.task.id,
+        attemptId: claimHb.json.claimedTask.attemptId,
         status: 'running',
         progress: '正在抓取 B站（1/1 关键词） Cookie: SESSDATA=should_never_leak',
         progressPercent: 60,
@@ -862,6 +863,7 @@ test('Mac mini 1小时浮动心跳、掉线亮红点与恢复自动消红点、�
       action: 'ops.updateWorkerTask',
       input: {
         taskId: q2.json.task.id,
+        attemptId: claimHb.json.claimedTask.attemptId,
         status: 'succeeded',
         resultSummary: '新增 2 条高赞参考',
         claimNext: true,
@@ -921,7 +923,25 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
   const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
 
-  // 1. 严格模拟 vf_macmini_scraper.py 的入库 payload（仅传 taskId + items，含 thumbnail/postId/appDeeplink/permanentSearchUrl）
+  // 1. 严格模拟 vf_macmini_scraper.py 的入库 payload（真实入队并领单分配 attemptId 后提交 taskId + attemptId + items）
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'resume' } },
+  })
+  const enqScraperTask = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.enqueueTask', input: { kind: 'weekly_hot', platforms: ['xiaohongshu'], keywords: ['Seedance'], prioritize: true } },
+  })
+  assert.equal(enqScraperTask.status, 200)
+  const claimScraperTask = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.workerHeartbeat', input: { workerId: 'macmini', state: 'idle', claimNext: true } },
+  })
+  const activeClaimed = claimScraperTask.json.claimedTask
+  assert.equal(activeClaimed.id, enqScraperTask.json.task.id)
+
   const scraperIngest = await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -929,7 +949,8 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
     body: {
       action: 'topics.importWeeklyHot',
       input: {
-        taskId: 'qtask-macmini-01',
+        taskId: activeClaimed.id,
+        attemptId: activeClaimed.attemptId,
         source: 'macmini_worker',
         items: [{
           sourcePostId: 'xiaohongshu:67b1c2d3e4f5012345678901',
@@ -954,7 +975,13 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   })
   assert.equal(scraperIngest.status, 200)
   assert.equal(scraperIngest.json.added, 1)
-  assert.equal(scraperIngest.json.runId, 'qtask-macmini-01')
+  assert.equal(scraperIngest.json.runId, activeClaimed.id)
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.updateWorkerTask', input: { taskId: activeClaimed.id, attemptId: activeClaimed.attemptId, status: 'succeeded' } },
+  })
 
   const topicsRes = await call('/api/workbench?topics=1')
   const savedCard = topicsRes.json.items.find(i => i.postId === '67b1c2d3e4f5012345678901')

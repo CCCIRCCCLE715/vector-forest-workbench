@@ -201,8 +201,8 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal((await req('?opsMonitor=1')).data.unresolvedErrorCount, beforeCrashAlerts + 1)
   await req('ops.acknowledgeErrors', { all: true })
 
-  // 解除 X 挂起（核验 ok）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
-  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(t0 + 5000).toISOString() }, claimNext: false }, true)
+  // 解除 X 挂起（核验 ok，时间戳晚于 resetRequestedAt）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
+  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
   const claimed1 = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   assert.equal(claimed1.id, enqX.data.task.id)
   await req('ops.workerHeartbeat', { state: 'idle', claimNext: false }, true)
@@ -211,19 +211,20 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   const fin1 = await req('ops.updateWorkerTask', { taskId: claimed1.id, attemptId: claimed1.attemptId, status: 'succeeded' }, true)
   assert.equal(fin1.data.task.status, 'succeeded')
 
-  // 运行中取消后，迟到的 succeeded 回报不得覆盖 canceled 终态
+  // 运行中取消后，迟到的 succeeded 回报（无论带原 attemptId 还是省略 attemptId）均不得覆盖 canceled 终态
   const enqCancel = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['tiktok'] })).data.task
-  await req('ops.workerHeartbeat', { claimNext: true }, true)
+  const claimedCancel = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   await req('ops.manageQueue', { operation: 'cancel', taskId: enqCancel.id })
-  const lateDone = await req('ops.updateWorkerTask', { taskId: enqCancel.id, status: 'succeeded' }, true)
+  const lateDone = await req('ops.updateWorkerTask', { taskId: enqCancel.id, attemptId: claimedCancel.attemptId, status: 'succeeded' }, true)
   assert.equal(lateDone.data.task.status, 'canceled')
   assert.equal(lateDone.data.canceled, true)
 
   // 小红书单号切换与 Instagram 拦截混报时绝不降级为 succeeded，且同一 taskId 不重复生成 qfail-* 记录
   const enqMix = (await req('ops.enqueueTask', { kind: 'weekly_hot', platforms: ['xiaohongshu', 'instagram'], keywords: ['AI'] })).data.task
-  await req('ops.workerHeartbeat', { claimNext: true }, true)
+  const claimedMix = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   await req('ops.reportJobRun', {
     runId: enqMix.id,
+    attemptId: claimedMix.attemptId,
     triggerSource: 'manual',
     platforms: ['xiaohongshu', 'instagram'],
     status: 'blocked',
@@ -231,6 +232,7 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   }, true)
   const mixFail = await req('ops.updateWorkerTask', {
     taskId: enqMix.id,
+    attemptId: claimedMix.attemptId,
     linkedRunId: enqMix.id,
     status: 'failed',
     error: '[xiaohongshu:default] 验证；[instagram] 登录验证',
@@ -335,17 +337,96 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal(edgeImp.data.added, 1, 'only unrelated Bilibili UP should be added')
   assert.equal(edgeImp.data.skipped, 7)
 
-  // 同批短链无号 -> 同链补号 -> 同号长链必须合并为 1 张卡；已收录 X 再传 1 赞时 aboveThreshold 必须为 0
+  // 同批任意顺序（短链无号->长链->短链补号）与跨批再发原短链均必须合并为 1 张卡并持久化短链别名；已收录 X 再传 1 赞时 aboveThreshold 必须为 0
   const shortBatch = await req('topics.importWeeklyHot', {
     runId: 'qa-short-merge-04',
     items: [
       { platform: 'tiktok', url: 'https://vm.tiktok.com/ZMshort99/', title: 'Short 1', author: 'u', likes: 8000 },
-      { platform: 'tiktok', url: 'https://vm.tiktok.com/ZMshort99/', postId: '7488888888888888111', title: 'Short 2', author: 'u', likes: 8100 },
-      { platform: 'tiktok', url: 'https://www.tiktok.com/@u/video/7488888888888888111', title: 'Long 3', author: 'u', likes: 8200 },
+      { platform: 'tiktok', url: 'https://www.tiktok.com/@u/video/7488888888888888111', title: 'Long 2', author: 'u', likes: 8200 },
+      { platform: 'tiktok', url: 'https://vm.tiktok.com/ZMshort99/', postId: '7488888888888888111', title: 'Short Filled 3', author: 'u', likes: 8100 },
     ],
   }, true)
   assert.equal(shortBatch.data.added, 1)
   assert.equal(shortBatch.data.duplicates, 2)
+  const shortLater = await req('topics.importWeeklyHot', {
+    runId: 'qa-short-later-04b',
+    items: [{ platform: 'tiktok', url: 'https://vm.tiktok.com/ZMshort99/', title: 'Short Again', author: 'u', likes: 8300 }],
+  }, true)
+  assert.equal(shortLater.data.added, 0)
+  assert.equal(shortLater.data.duplicates, 1)
+
+  // Round 3 P0 #1/#2/#3 & P1 #9: 取消并清理后拒写、缺 attemptId 拒写、已结单后拒重复写、旧回报零副作用不解锁不续领、旧时间戳 ok 不解锁待核验、分批入库统计不倍增
+  const r3Task = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).data.task
+  const r3Claim = (await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 8000).toISOString() }, claimNext: true }, true)).data.claimedTask
+  assert.equal(r3Claim.id, r3Task.id)
+  // 缺少 attemptId 时拒绝写库与结单
+  const noAttWrite = await req('topics.importWeeklyHot', {
+    runId: r3Task.id,
+    items: [{ platform: 'x', url: 'https://x.com/u/status/1977777777777777001', title: 'No Attempt', author: 'u', likes: 1500 }],
+  }, true)
+  assert.equal(noAttWrite.status, 409)
+  const noAttUpd = await req('ops.updateWorkerTask', { taskId: r3Task.id, status: 'succeeded' }, true)
+  assert.equal(noAttUpd.data.ignoredTerminalUpdate, true)
+  assert.equal(noAttUpd.data.task.status, 'running')
+  // 分批提交（首批发 platformLogs 10，后续发 accumulateBatch + 空 platformLogs）统计必须精确为 10 而非倍增
+  await req('topics.importWeeklyHot', {
+    runId: r3Task.id,
+    attemptId: r3Claim.attemptId,
+    platformLogs: [{ platform: 'x', keyword: '刷流推荐', status: 'ok', found: 10, kept: 10 }],
+    items: [{ platform: 'x', url: 'https://x.com/u/status/1977777777777777002', title: 'Batch 1', author: 'u', likes: 1500 }],
+  }, true)
+  await req('topics.importWeeklyHot', {
+    runId: r3Task.id,
+    attemptId: r3Claim.attemptId,
+    accumulateBatch: true,
+    batchId: `${r3Task.id}:b1`,
+    platformLogs: [],
+    items: [{ platform: 'x', url: 'https://x.com/u/status/1977777777777777003', title: 'Batch 2', author: 'u', likes: 1600 }],
+  }, true)
+  const r3RunStats = (await req('?opsMonitor=1')).data.runs.find(r => r.runId === r3Task.id).stats
+  assert.equal(r3RunStats.found, 10)
+  assert.equal(r3RunStats.aboveThreshold, 10)
+  assert.equal(r3RunStats.added, 2)
+  // 合法结单后，同 attemptId 再次写库必须被拒绝
+  const okFin = await req('ops.updateWorkerTask', { taskId: r3Task.id, attemptId: r3Claim.attemptId, status: 'succeeded' }, true)
+  assert.equal(okFin.data.task.status, 'succeeded')
+  const afterSuccessWrite = await req('topics.importWeeklyHot', {
+    runId: r3Task.id,
+    attemptId: r3Claim.attemptId,
+    items: [{ platform: 'x', url: 'https://x.com/u/status/1977777777777777004', title: 'After Success', author: 'u', likes: 1700 }],
+  }, true)
+  assert.equal(afterSuccessWrite.status, 409)
+  // 清理已结束后（clearFinished），被清理的 qtask-* 仍必须拒绝迟到写入，且迟到 updateWorkerTask 不得污染平台状态或续领新单
+  await req('ops.manageQueue', { operation: 'clearFinished' })
+  const afterClearWrite = await req('topics.importWeeklyHot', {
+    runId: r3Task.id,
+    attemptId: r3Claim.attemptId,
+    items: [{ platform: 'x', url: 'https://x.com/u/status/1977777777777777005', title: 'After Clear', author: 'u', likes: 1800 }],
+  }, true)
+  assert.equal(afterClearWrite.status, 409)
+  const blockIso = new Date(Date.now() - 2000).toISOString()
+  await req('ops.workerHeartbeat', { xAccount: { status: 'blocked', blockedAt: blockIso }, claimNext: false }, true)
+  const queuedWhileBlocked = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).data.task
+  const staleTerminal = await req('ops.updateWorkerTask', {
+    taskId: r3Task.id,
+    attemptId: r3Claim.attemptId,
+    status: 'succeeded',
+    claimNext: true,
+    xAccount: { status: 'ok', checkedAt: new Date(Date.now() - 60_000).toISOString() },
+  }, true)
+  assert.equal(staleTerminal.data.ignoredTerminalUpdate, true)
+  assert.equal(staleTerminal.data.nextTask, null)
+  assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.status, 'blocked')
+  // 点恢复进入待核验后，带早于 resetRequestedAt 的旧 ok 时间戳绝不能解锁派单
+  await req('ops.manageQueue', { operation: 'resetPlatformAccount', platform: 'x' })
+  const staleOkHb = await req('ops.workerHeartbeat', {
+    claimNext: true,
+    xAccount: { status: 'ok', checkedAt: blockIso },
+  }, true)
+  assert.equal(staleOkHb.data.worker.xAccount.pendingVerification, true)
+  assert.equal(staleOkHb.data.claimedTask, null)
+  await req('ops.manageQueue', { operation: 'cancel', taskId: queuedWhileBlocked.id })
+  await req('ops.acknowledgeErrors', { all: true })
 
   await req('topics.importWeeklyHot', {
     runId: 'qa-dup-lowlike-05',

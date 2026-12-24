@@ -67,7 +67,7 @@ if [[ -z "$FINAL_KEY" ]]; then
   exit 2
 fi
 
-if [[ ! "$FINAL_URL" =~ ^https:// ]] && [[ ! "$FINAL_URL" =~ ^http://(127\.0\.0\.1|localhost)(:|/|$) ]] && [[ "${VF_ALLOW_INSECURE_HTTP:-0}" != "1" ]]; then
+if [[ ! "$FINAL_URL" =~ ^https:// ]] && [[ ! "$FINAL_URL" =~ ^http://(127\.0\.0\.1|localhost)(:|/|$) ]]; then
   echo "错误：生产环境工作台地址必须使用 https:// 加密传输（当前: ${FINAL_URL}）" >&2
   exit 2
 fi

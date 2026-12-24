@@ -485,6 +485,9 @@ export async function importWeeklyHot(input = {}) {
       if (k) knownByKey.set(k, item)
       if (item.url) knownByUrl.set(item.url, item)
       if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+      if (Array.isArray(item.aliasUrls)) {
+        for (const au of item.aliasUrls) if (au) knownByUrl.set(au, item)
+      }
     }
     for (const item of data.items) {
       if (!item || item.deletedAt) continue
@@ -492,6 +495,26 @@ export async function importWeeklyHot(input = {}) {
       if (k) knownByKey.set(k, item)
       if (item.url) knownByUrl.set(item.url, item)
       if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+      if (Array.isArray(item.aliasUrls)) {
+        for (const au of item.aliasUrls) if (au) knownByUrl.set(au, item)
+      }
+    }
+
+    // 预建同批短链 -> 规范作品主键映射，确保「无号短链 -> 长链 -> 短链补号」等任意顺序均合并为单卡
+    const batchUrlToKey = new Map()
+    for (const preRow of rows) {
+      if (!preRow || typeof preRow !== 'object') continue
+      const preDeclPlat = normalizePlatformKey(preRow.platform)
+      const preUrl = resolveWeeklyHotUrl(preRow, preDeclPlat)
+      if (!preUrl) continue
+      const preHostPlat = inferPlatformFromUrlHost(preUrl)
+      const preKey = canonicalPostKey({
+        platform: preHostPlat || preDeclPlat,
+        sourcePostId: preRow.sourcePostId,
+        postId: preRow.postId || preRow.post_id,
+        url: preUrl,
+      })
+      if (preKey) batchUrlToKey.set(preUrl, preKey)
     }
 
     const now = new Date().toISOString()
@@ -511,12 +534,13 @@ export async function importWeeklyHot(input = {}) {
 
       const hostPlat = inferPlatformFromUrlHost(url)
       const effectivePlatHint = hostPlat || declaredPlat
-      const key = canonicalPostKey({
+      const directKey = canonicalPostKey({
         platform: effectivePlatHint,
         sourcePostId: row.sourcePostId,
         postId: row.postId || row.post_id,
         url,
       })
+      const key = directKey || batchUrlToKey.get(url) || ''
       const keyPlat = key ? key.split(':')[0] : ''
       const platform = hostPlat || keyPlat || declaredPlat
       const rawTitle = cleanText(row.title, 300)
@@ -580,11 +604,42 @@ export async function importWeeklyHot(input = {}) {
       }
       const rowQualifiesThreshold = passesLikesThreshold && passesPublishWindow
 
-      const existing = (key && knownByKey.get(key)) || knownByUrl.get(url)
+      const byKey = key ? knownByKey.get(key) : null
+      const byUrl = knownByUrl.get(url) || null
+      let existing = byKey || byUrl
+      if (byKey && byUrl && byKey !== byUrl && !byKey.deletedAt && !byUrl.deletedAt) {
+        const mergedAliases = [...new Set([
+          ...(byKey.aliasUrls || []),
+          ...(byUrl.aliasUrls || []),
+          byUrl.url,
+          byUrl.resolvedUrl,
+          url,
+        ].filter(u => u && u !== byKey.url))].slice(0, 12)
+        if (mergedAliases.length > 0) byKey.aliasUrls = mergedAliases
+        if (byUrl.sourceBookmarked && !byKey.sourceBookmarked) byKey.sourceBookmarked = true
+        if (byUrl.sourceBookmarkType && !byKey.sourceBookmarkType) byKey.sourceBookmarkType = byUrl.sourceBookmarkType
+        const mergedKws = [...new Set([
+          ...(byKey.weeklyHotKeywords || []),
+          byKey.weeklyHotKeyword,
+          ...(byUrl.weeklyHotKeywords || []),
+          byUrl.weeklyHotKeyword,
+        ].filter(Boolean))].slice(0, 12)
+        if (mergedKws.length > 0) byKey.weeklyHotKeywords = mergedKws
+        const idxInData = data.items.indexOf(byUrl)
+        if (idxInData >= 0) data.items.splice(idxInData, 1)
+        const idxInAdded = addedItems.indexOf(byUrl)
+        if (idxInAdded >= 0) addedItems.splice(idxInAdded, 1)
+        for (const [uKey, target] of knownByUrl.entries()) {
+          if (target === byUrl) knownByUrl.set(uKey, byKey)
+        }
+        mutatedExisting = true
+        existing = byKey
+      }
       if (existing) {
         duplicates++
         acceptedRowsForAutoStats.push({ platform, keyword, passed: rowQualifiesThreshold })
         if (!existing.deletedAt) {
+          const prevPrimaryUrl = existing.url
           if (key) {
             if (!existing.sourcePostId) {
               existing.sourcePostId = key
@@ -592,7 +647,6 @@ export async function importWeeklyHot(input = {}) {
             }
             knownByKey.set(key, existing)
           }
-          knownByUrl.set(url, existing)
           if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && hasValidXsecToken(url)) {
             const parsedUrl = new URL(url)
             existing.resolvedUrl = redNoteUrl(key.split(':')[1], parsedUrl.searchParams.get('xsec_token'), parsedUrl.searchParams.get('xsec_source') || '')
@@ -606,9 +660,19 @@ export async function importWeeklyHot(input = {}) {
             /\/@[\w.-]+\/video\//.test(url)
           ) {
             existing.url = url
-            knownByUrl.set(url, existing)
             mutatedExisting = true
           }
+          const nextAliases = [...new Set([
+            ...(existing.aliasUrls || []),
+            prevPrimaryUrl,
+            url,
+          ].filter(u => u && u !== existing.url))].slice(0, 12)
+          if (nextAliases.length !== (existing.aliasUrls?.length || 0)) {
+            existing.aliasUrls = nextAliases
+            mutatedExisting = true
+          }
+          for (const au of nextAliases) knownByUrl.set(au, existing)
+          if (existing.url) knownByUrl.set(existing.url, existing)
           if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) {
             existing.title = title
             mutatedExisting = true
@@ -866,7 +930,12 @@ export async function importWeeklyHot(input = {}) {
         ...(logRow?.error ? { error: logRow.error } : {}),
       }))
     }
-    if (!platformResults && rows.length > 0) {
+    const isFollowUpAccumulateWithoutLogs = Boolean(
+      input?.accumulateBatch &&
+      !Array.isArray(input?.platformResults) &&
+      (!Array.isArray(input?.platformLogs) || input.platformLogs.length === 0)
+    )
+    if (!platformResults && !isFollowUpAccumulateWithoutLogs && rows.length > 0) {
       const grouped = new Map()
       for (const stRow of acceptedRowsForAutoStats) {
         const p = stRow.platform || 'unknown'
