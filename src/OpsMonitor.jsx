@@ -185,12 +185,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const qrDialogRef = useRef(null)
   const lastFocusElRef = useRef(null)
   const loadAbortRef = useRef(null)
+  const latestWorkerBusyRef = useRef(false)
   const [qrWaitStage, setQrWaitStage] = useState('capturing')
 
   isVisibleRef.current = active
   qrModalRef.current = qrModal
   qrSnapshotRef.current = qrSnapshot
   qrCaptureErrorRef.current = qrCaptureError
+  latestWorkerBusyRef.current = (data.worker?.status === 'online_busy') || ((data.queue?.runningCount || 0) > 0)
 
   function abortActiveQrRequests() {
     if (qrAbortRef.current) {
@@ -392,7 +394,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       })
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) {
-        await refreshAuth?.()
+        await safeRefreshAuthBounded()
         return
       }
       if (!res.ok) throw new Error(json.error || '更新报错状态失败')
@@ -427,7 +429,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       })
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) {
-        await refreshAuth?.()
+        await safeRefreshAuthBounded()
         return
       }
       if (!res.ok) throw new Error(json.error || '派发任务失败')
@@ -462,7 +464,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       })
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) {
-        await refreshAuth?.()
+        await safeRefreshAuthBounded()
         return
       }
       if (!res.ok) throw new Error(json.error || '队列操作失败')
@@ -517,8 +519,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       )
       const json = parsedJson || {}
       if (res.status === 401) {
-        await refreshAuth?.()
-        return null
+        const authMsg = '登录会话已失效，请重新登录工作台后再试'
+        if (isVisibleRef.current && !silentNotice) setError(authMsg)
+        await safeRefreshAuthBounded()
+        return { __dispatchError: authMsg, __unauthorized: true }
       }
       if (!res.ok) throw new Error(json.error || '发送远程控制指令失败')
       if (json.monitor && isVisibleRef.current) applySnapshot(json.monitor)
@@ -532,7 +536,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (signal?.aborted) return null
       const msg = err?.message === 'DEADLINE_EXCEEDED' ? '发送远程控制指令超时，请检查网络连接后重试' : (err?.message || '发送指令失败')
       if (isVisibleRef.current && !silentNotice) setError(msg)
-      return { __dispatchError: msg }
+      return { __dispatchError: msg, __status: err?.status || 0 }
     } finally {
       setCmdBusyKey(cur => (cur === busyKey ? '' : cur))
     }
@@ -565,7 +569,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         if (res.ok) return
         if (res.status === 401) {
           setQrCleanupNotice('登录会话已失效，服务端将在 3 分钟到期后自动销毁临时扫码截图')
-          void refreshAuth?.()
+          void safeRefreshAuthBounded()
           return
         }
       } catch {}
@@ -635,16 +639,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       { silentNotice: true, deadlineMs: captureDeadline, signal: sessionAbort.signal }
     )
 
-    // 若在请求返回前用户已关闭弹窗或又发起了下一次刷新，立即将迟到指令作废销毁
+    // 若在请求返回前用户已关闭弹窗或又发起了下一次刷新，立即按会话编号与指令编号作废销毁
     if (qrSessionSeqRef.current !== mySeq) {
-      if (sent?.command?.id) {
-        void burnServerQrWithRetry({
-          platform: target.platform,
-          slot: target.slot,
-          commandId: sent.command.id,
-          qrSessionId,
-        }, true)
-      }
+      void burnServerQrWithRetry({
+        platform: target.platform,
+        slot: target.slot,
+        ...(sent?.command?.id ? { commandId: sent.command.id } : {}),
+        qrSessionId,
+      }, true)
       return
     }
 
@@ -652,6 +654,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const errMsg = sent?.__dispatchError || '发送远程截图指令失败，请检查连接后点击「刷新二维码截图」重试'
       qrCaptureErrorRef.current = errMsg
       setQrCaptureError(errMsg)
+      // P2-22：派发响应超时或丢失时，服务端可能已入队该 qrSessionId，立即按 qrSessionId 请求撤销并安排关页，杜绝节点后续仍领取执行
+      if (!sent?.__unauthorized) {
+        void burnServerQrWithRetry({
+          platform: target.platform,
+          slot: target.slot,
+          qrSessionId,
+        }, true)
+      }
       return
     }
 
@@ -953,7 +963,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             execDeadline = Date.now() + 32_000
             setQrWaitStage('capturing')
           } else if (cmdState?.status === 'pending') {
-            const liveBusy = data.worker?.status === 'online_busy' || (data.queue?.runningCount || 0) > 0
+            const liveBusy = Boolean(cmdJson?.workerBusy) || latestWorkerBusyRef.current
             if (liveBusy) {
               stayQueuedForBusyWorker = true
               setQrWaitStage('queued_busy')

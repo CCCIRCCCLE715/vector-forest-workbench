@@ -2373,6 +2373,94 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   }
   assert.equal(sawDeferredCloseForX, true, 'deferred close_login_tab must materialize once full queue drains')
 
+  // P0-05：截图指令若回报 alreadyLoggedIn=true 但落地地址为 /website-login/captcha（或缺少权威非被动摘要），服务端必须判失败且保持挂起
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        xhsAccounts: { 'xhs-backup': { status: 'blocked', blockedAt: new Date(Date.now() + 120_000).toISOString() } },
+      },
+    },
+  })
+  const capAutoGate = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: 'qrs-auto-gate' } },
+  })
+  const pollAutoGate = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { workerId: 'macmini', waitMs: 0 } },
+  })
+  const repAutoGate = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: capAutoGate.json.command.id,
+        claimId: pollAutoGate.json.commands[0].claimId,
+        status: 'succeeded',
+        alreadyLoggedIn: true,
+        finalUrl: 'https://www.xiaohongshu.com/website-login/captcha',
+        xhsAccounts: { 'xhs-backup': { status: 'ok', slot: 'xhs-backup', verifiedAt: new Date(Date.now() + 130_000).toISOString() } },
+      },
+    },
+  })
+  assert.equal(repAutoGate.json.command.status, 'failed', 'alreadyLoggedIn on captcha URL must be rejected')
+  const monAfterAutoGate = await call('/api/workbench?opsMonitor=1')
+  const xhsBackupSlotView = monAfterAutoGate.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
+  assert.equal(xhsBackupSlotView.status, 'blocked', 'slot must stay blocked when alreadyLoggedIn lands on captcha')
+
+  // P1-13 残余 1 & 2：
+  // 1) A 已出图后刷新 B，在 B 尚未被认领时立即关窗 -> 关页指令必须指向最后被认领的 A（使节点能够关闭 A）
+  const capHoldA = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'bilibili', slot: 'default', qrSessionId: 'qrs-hold-A' } },
+  })
+  const pollHoldA = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { workerId: 'macmini', waitMs: 0 } },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: capHoldA.json.command.id, claimId: pollHoldA.json.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA } },
+  })
+  await new Promise(r => setTimeout(r, 20))
+  const capUnclaimedB = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'bilibili', slot: 'default', qrSessionId: 'qrs-unclaimed-B' } },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'bilibili', slot: 'default', commandId: capUnclaimedB.json.command.id, qrSessionId: 'qrs-unclaimed-B', closeRemoteTab: true } },
+  })
+  const pollCloseHoldA = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { workerId: 'macmini', waitMs: 0 } },
+  })
+  assert.equal(pollCloseHoldA.json.commands[0]?.command, 'close_login_tab')
+  assert.equal(pollCloseHoldA.json.commands[0]?.qrSessionId, 'qrs-hold-A', 'close_login_tab must target last claimed session A when B was never claimed')
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: pollCloseHoldA.json.commands[0].id, claimId: pollCloseHoldA.json.commands[0].claimId, status: 'succeeded' } },
+  })
+
   // 3. Python 侧全量沙箱校验（双小号 Cookies+Network/Cookies + 空目录告警 + WAL 在线 backup 快照 + 跨进程单槽锁 + 三态浏览器释压保护 + 内嵌 JSON 脱敏 + 搜索结构化防复发）
   const pyOut = execFileSync('python3', ['-c', `
 import importlib.util, json, os, pathlib, sqlite3, tempfile
@@ -2435,6 +2523,8 @@ with tempfile.TemporaryDirectory() as td:
     assert "123" not in redacted and "abc" not in redacted and "xhs_short_a1" not in redacted and "[已脱敏凭据]" in redacted, redacted
     plain_a1 = mod.sanitize_log_text("cookie header a1=short_a1_val; sha1=keep_hash", 260)
     assert "short_a1_val" not in plain_a1 and "keep_hash" in plain_a1, plain_a1
+    zh_adj = mod.sanitize_log_text("请求a1=zh_short_a1,返回token=zh_tok,密码password:zh_pw,校验sha1=ok_sha", 260)
+    assert "zh_short_a1" not in zh_adj and "zh_tok" not in zh_adj and "zh_pw" not in zh_adj and "ok_sha" in zh_adj, zh_adj
     deep_obj = {"a1": "deep_secret_a1"}
     for _ in range(16):
         deep_obj = {"wrap": deep_obj}
@@ -2482,6 +2572,55 @@ with tempfile.TemporaryDirectory() as td:
         return _E()
     mod.subprocess.run = _mock_conflicting_spaces
     assert mod._inspect_slot_active_user_work("default")["state"] == "unknown"
+    # P0-04 & P0-05 & P1-13 Python 侧深度校验：
+    # 1) P0-05：截图回执若返回 /website-login/captcha 且 alreadyLoggedIn=true，节点必须拒绝解除挂起并抛错
+    mod.restore_local_blocked_account_state("xiaohongshu", "xhs-backup", "安全验证", "req-x")
+    orig_prep = mod._prepare_ego_slot_cmd
+    mod._prepare_ego_slot_cmd = lambda sl: ["mock-ego"]
+    def _mock_qr_captcha_jump(cmd_args, *a, **kw):
+        class _R:
+            returncode = 0
+            stdout = 'VF_QR_RESULT:{"finalUrl":"https://www.xiaohongshu.com/website-login/captcha","alreadyLoggedIn":true}\\n'
+            stderr = ""
+        return _R()
+    mod.subprocess.run = _mock_qr_captcha_jump
+    threw_captcha_login = False
+    try:
+        mod.capture_platform_login_qr("xiaohongshu", "xhs-backup", qr_session_id="qrs-cap-jump", capture_cmd_id="cmd-cap-jump")
+    except RuntimeError:
+        threw_captcha_login = True
+    assert threw_captcha_login is True
+    assert mod.load_xhs_accounts_slots()["xhs-backup"]["status"] == "blocked"
+    mod._prepare_ego_slot_cmd = orig_prep
+
+    # 2) P0-04：关页必须双确认 closedSpace===true 且二次列表不存在；若返回 {}（无 closedSpace）即使列表为空也必须报错并保留绑定
+    mod._record_active_qr_session("douyin:default", "qrs-close-strict", "cmd-close-strict")
+    def _mock_close_incomplete(cmd_args, *a, **kw):
+        class _R:
+            returncode = 0
+            stdout = 'VF_CLOSE_RESULT:{"closed":false,"existed":true}\\n'
+            stderr = ""
+        return _R()
+    mod.subprocess.run = _mock_close_incomplete
+    threw_incomplete_close = False
+    try:
+        mod.close_platform_login_tab("douyin", "default", qr_session_id="qrs-close-strict", capture_cmd_id="cmd-close-strict")
+    except RuntimeError:
+        threw_incomplete_close = True
+    assert threw_incomplete_close is True and "douyin:default" in mod._ACTIVE_LOGIN_SESSION_BY_SLOT
+
+    # 3) P1-13：节点持有已打开的 A，收到从未在本机打开过的 B 的关页指令时，不得误判“已被新会话接管”，必须执行关闭 A
+    closed_calls = []
+    def _mock_close_ok(cmd_args, *a, **kw):
+        closed_calls.append(1)
+        class _R:
+            returncode = 0
+            stdout = 'VF_CLOSE_RESULT:{"closed":true,"existed":true}\\n'
+            stderr = ""
+        return _R()
+    mod.subprocess.run = _mock_close_ok
+    mod.close_platform_login_tab("douyin", "default", qr_session_id="qrs-never-opened-B", capture_cmd_id="cmd-never-opened-B")
+    assert len(closed_calls) == 1 and "douyin:default" not in mod._ACTIVE_LOGIN_SESSION_BY_SLOT
     mod.subprocess.run = orig_sub_run
 
     os.environ["VF_BROWSER_LOCK_FILE"] = str(root / ".browser.lock")

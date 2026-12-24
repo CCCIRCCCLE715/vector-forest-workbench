@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 
@@ -267,17 +267,47 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
   const pidPath = join(resolvedDir, '.ops-monitor-instance.pid')
   const reclaimMutexDir = pidPath + '.reclaim.lck'
 
-  const registerHeldFd = fd => {
-    writeSync(fd, `${process.pid}\n`)
+  const publishAtomicPidFile = () => {
+    const stagingPath = `${pidPath}.init.${process.pid}.${randomUUID().slice(0, 8)}`
+    let fd = null
+    try {
+      writeFileSync(stagingPath, `${process.pid}\n`, { mode: 0o600 })
+      fd = openSync(stagingPath, 'r')
+      linkSync(stagingPath, pidPath)
+    } catch (err) {
+      if (fd !== null) {
+        try { closeSync(fd) } catch {}
+      }
+      throw err
+    } finally {
+      try { rmSync(stagingPath, { force: true }) } catch {}
+    }
+    try {
+      const fdIno = fstatSync(fd).ino
+      const pathIno = statSync(pidPath).ino
+      const diskPid = Number(readFileSync(pidPath, 'utf8').trim())
+      if (fdIno !== pathIno || diskPid !== process.pid) {
+        try { closeSync(fd) } catch {}
+        throw new Error('单实例锁发布校验未通过（检测到并发覆盖）')
+      }
+    } catch (verifyErr) {
+      try { closeSync(fd) } catch {}
+      throw verifyErr
+    }
     heldSingleInstanceLocks.set(resolvedDir, { fd, pid: process.pid, pidPath })
     const cleanup = () => {
       const cur = heldSingleInstanceLocks.get(resolvedDir)
       if (cur && cur.fd === fd) {
         heldSingleInstanceLocks.delete(resolvedDir)
+        let heldIno = null
+        try { heldIno = fstatSync(fd).ino } catch {}
         try { closeSync(fd) } catch {}
         try {
+          const curStat = statSync(pidPath)
           const onDisk = Number(readFileSync(pidPath, 'utf8').trim())
-          if (onDisk === process.pid) rmSync(pidPath, { force: true })
+          if (onDisk === process.pid && (heldIno === null || curStat.ino === heldIno)) {
+            rmSync(pidPath, { force: true })
+          }
         } catch {}
       }
     }
@@ -286,13 +316,13 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
   }
 
   try {
-    const fd = openSync(pidPath, 'wx', 0o600)
-    return registerHeldFd(fd)
+    return publishAtomicPidFile()
   } catch (err) {
     if (err?.code !== 'EEXIST') throw err
   }
 
-  // P2-23：存在历史锁文件时，先获取原子目录互斥锁再校验与接管；若互斥目录由异常崩溃进程遗留（持有者已不存在或超 3 秒未完成），核实后安全恢复
+  // P2-23：通过先写完整 PID 再原子 linkSync 发布，锁文件在正常启动全过程（即使慢于数秒）绝不出现空文件窗口；
+  // 存在历史锁文件时，先获取原子目录互斥锁再校验与接管，空/损坏的接管记录超 3 秒后经原子重命名互斥清理
   const isPidAlive = pidNum => {
     if (!Number.isInteger(pidNum) || pidNum <= 0) return false
     if (pidNum === process.pid) return true
@@ -310,25 +340,42 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
     try {
       mkdirSync(reclaimMutexDir)
       gotReclaimMutex = true
-      try { writeFileSync(reclaimOwnerPath, `${process.pid}\n`, { mode: 0o600 }) } catch {}
+      const ownerTmp = join(reclaimMutexDir, `owner.${process.pid}.${randomUUID().slice(0, 6)}.tmp`)
+      try {
+        writeFileSync(ownerTmp, `${process.pid}\n`, { mode: 0o600 })
+        renameSync(ownerTmp, reclaimOwnerPath)
+      } catch {
+        try { rmSync(ownerTmp, { force: true }) } catch {}
+      }
       break
     } catch {
       if (attempt === 0) {
         let reclaimDead = false
+        let ownerPid = 0
         try {
-          const ownerPid = Number(readFileSync(reclaimOwnerPath, 'utf8').trim())
-          if (Number.isInteger(ownerPid) && ownerPid > 0 && !isPidAlive(ownerPid)) {
-            reclaimDead = true
-          }
+          ownerPid = Number(readFileSync(reclaimOwnerPath, 'utf8').trim())
         } catch {
+          ownerPid = 0
+        }
+        if (Number.isInteger(ownerPid) && ownerPid > 0) {
+          if (!isPidAlive(ownerPid)) reclaimDead = true
+        } else {
           try {
-            const st = statSync(reclaimMutexDir)
-            if (Date.now() - st.mtimeMs >= 3000) reclaimDead = true
+            const dirAge = Date.now() - statSync(reclaimMutexDir).mtimeMs
+            let ownerAge = dirAge
+            try {
+              ownerAge = Math.min(dirAge, Date.now() - statSync(reclaimOwnerPath).mtimeMs)
+            } catch {}
+            if (dirAge >= 3000 && ownerAge >= 3000) reclaimDead = true
           } catch {}
         }
         if (reclaimDead) {
-          try { rmSync(reclaimMutexDir, { recursive: true, force: true }) } catch {}
-          continue
+          const retiredDir = `${reclaimMutexDir}.stale.${process.pid}.${randomUUID().slice(0, 6)}`
+          try {
+            renameSync(reclaimMutexDir, retiredDir)
+            rmSync(retiredDir, { recursive: true, force: true })
+            continue
+          } catch {}
         }
       }
       throw new Error('运维远控与内存扫码模块仅支持单实例运行（检测到并发实例正在启动或接管锁）')
@@ -337,15 +384,12 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
 
   try {
     let existingPid = 0
-    let rawPidText = ''
     try {
-      rawPidText = readFileSync(pidPath, 'utf8').trim()
-      existingPid = Number(rawPidText)
+      existingPid = Number(readFileSync(pidPath, 'utf8').trim())
     } catch {
       existingPid = 0
     }
     if (!Number.isInteger(existingPid) || existingPid <= 0) {
-      // 若文件刚在 2 秒内创建尚未写完 PID，视为并发进程正在初始化，立即拒绝；若超过 2 秒仍为空/损坏，视为崩溃遗留空文件允许安全接管
       let ageMs = 0
       try {
         ageMs = Date.now() - statSync(pidPath).mtimeMs
@@ -359,8 +403,7 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
       throw new Error(`运维远控与内存扫码模块仅支持单实例运行（检测到同数据目录已有存活进程 PID ${existingPid}）`)
     }
     rmSync(pidPath, { force: true })
-    const fd2 = openSync(pidPath, 'wx', 0o600)
-    return registerHeldFd(fd2)
+    return publishAtomicPidFile()
   } finally {
     if (gotReclaimMutex) {
       try { rmSync(reclaimMutexDir, { recursive: true, force: true }) } catch {}
@@ -518,6 +561,7 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
       let mutated = expiredChanged
       let sawForeignCommand = false
 
+      let targetWasClaimed = existed
       for (const cmd of list) {
         if (!cmd || (cmd.command !== 'capture_login_qr' && cmd.command !== 'verify_login')) continue
         const matched = cmd.command === 'capture_login_qr'
@@ -535,6 +579,9 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         if (cmd.createdBy?.id && cmd.createdBy.id !== actor.id) {
           sawForeignCommand = true
           continue
+        }
+        if (cmd.command === 'capture_login_qr' && (cmd.claimedAt || cmd.status === 'executing' || cmd.status === 'succeeded')) {
+          targetWasClaimed = true
         }
         if (cmd.command === 'capture_login_qr') recordBurnedQrId(cmd.id, nowMs)
         if (cmd.captureCommandId) recordBurnedQrId(cmd.captureCommandId, nowMs)
@@ -591,6 +638,20 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
           c && ['pending', 'executing'].includes(c.status) && c.command === 'close_login_tab' && c.platform === platform && c.slot === slot
         )
         if (!hasNewerSessionSnap && !newerUncanceledPendingOnSlot && !alreadyClosing) {
+          // P1-13：若本次被取消的新刷新请求 B 尚未被节点认领（!targetWasClaimed），关页指令应指向该槽位最后一次被节点实际认领的会话（或无过滤关闭当前槽位扫码页），防止节点因仍持有旧 A 而误跳过关页
+          const lastClaimedOnSlot = !targetWasClaimed
+            ? list.find(c =>
+              c &&
+              c.command === 'capture_login_qr' &&
+              c.platform === platform &&
+              c.slot === slot &&
+              Boolean(c.claimedAt) &&
+              (!c.createdBy?.id || c.createdBy.id === actor.id)
+            )
+            : null
+          const effCloseSessionId = targetWasClaimed ? targetSessionId : (lastClaimedOnSlot?.qrSessionId || '')
+          const effCloseCaptureCmdId = targetWasClaimed ? targetCmdId : (lastClaimedOnSlot?.id || '')
+
           // P1-13：若同槽仍有正在设备执行中的旧截图/旧核验，或 12 条活动队列已满，一律登记到 pendingCloseLoginTabs 待旧操作结算或腾出容量后自动补投
           const activeNow = list.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
           if (!anyExecutingOnSlot && activeNow < MAX_ACTIVE_CONTROL_COMMANDS) {
@@ -603,8 +664,8 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
               platform,
               slot,
               targetUrl: '',
-              ...(targetSessionId ? { qrSessionId: targetSessionId } : {}),
-              ...(targetCmdId ? { captureCommandId: targetCmdId } : {}),
+              ...(effCloseSessionId ? { qrSessionId: effCloseSessionId } : {}),
+              ...(effCloseCaptureCmdId ? { captureCommandId: effCloseCaptureCmdId } : {}),
               title: `关闭 ${platformDisplayName(platform)}（${slot}）临时扫码标签页`,
               status: 'pending',
               attempts: 0,
@@ -625,8 +686,8 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
               {
                 platform,
                 slot,
-                ...(targetSessionId ? { qrSessionId: targetSessionId } : {}),
-                ...(targetCmdId ? { captureCommandId: targetCmdId } : {}),
+                ...(effCloseSessionId ? { qrSessionId: effCloseSessionId } : {}),
+                ...(effCloseCaptureCmdId ? { captureCommandId: effCloseCaptureCmdId } : {}),
                 createdAt: nowIso,
                 createdBy: { id: actor.id, name: actor.name },
               },
@@ -3376,7 +3437,11 @@ export async function readControlCommand(commandId, actor, nowMs = Date.now()) {
   const rawList = Array.isArray(data?.controlCommands) ? data.controlCommands : []
   const found = rawList.find(c => c && c.id === cleanId)
   if (!found) fail('找不到对应的远程控制指令', 404)
-  return { ok: true, command: projectControlCommand(found, nowMs) }
+  const workerBusy = Boolean(
+    data?.worker?.state === 'busy' ||
+    (Array.isArray(data?.queue?.tasks) && data.queue.tasks.some(t => t && t.status === 'running'))
+  )
+  return { ok: true, command: projectControlCommand(found, nowMs), workerBusy }
 }
 
 export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
@@ -3485,9 +3550,8 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       }
     }
 
-    // 刷新二维码时：仅销毁当前发起人在该槽位的旧截图，防止旧图复现或乱序覆盖
-    if (rawCmd === 'capture_login_qr') {
-      burnSlotQrSnapshots(platform, slot, nowMs, { ownerAccountId: actor.id })
+    if (rawCmd === 'capture_login_qr' && isQrIdBurned(qrSessionId)) {
+      fail('该扫码会话已关闭或超时撤销，请重新点击刷新获取新二维码', 409)
     }
 
     const duplicate = list.find(c => {
@@ -3517,7 +3581,23 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       }
     }
 
+    // P1-13：先校验队列容量，只有确认本次新请求能够成功入队后，才销毁同槽旧截图与旧请求，避免 429 拒绝入队却已提前删掉旧图
+    const preActiveCount = list.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
+    const replaceablePendingCount = rawCmd === 'capture_login_qr'
+      ? list.filter(prev =>
+        prev &&
+        prev.status === 'pending' &&
+        (prev.command === 'capture_login_qr' || prev.command === 'verify_login') &&
+        prev.platform === platform &&
+        prev.slot === slot
+      ).length
+      : 0
+    if (preActiveCount - replaceablePendingCount >= MAX_ACTIVE_CONTROL_COMMANDS) {
+      fail('当前排队中的远程控制指令较多，请等待节点响应后再试', 429)
+    }
+
     if (rawCmd === 'capture_login_qr') {
+      burnSlotQrSnapshots(platform, slot, nowMs, { ownerAccountId: actor.id })
       if (Array.isArray(data.pendingCloseLoginTabs)) {
         data.pendingCloseLoginTabs = data.pendingCloseLoginTabs.filter(item => !(item && item.platform === platform && item.slot === slot))
       }
@@ -3939,6 +4019,36 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       ? sanitizeOpsText(input.error || input.message || 'Mac mini 执行远程指令失败', 240)
       : ''
 
+    const targetSummaryExplicitOk = (() => {
+      if (!qrPlat || !qrSlot) return false
+      if (qrPlat === 'xiaohongshu') {
+        if (!input.xhsAccounts || typeof input.xhsAccounts !== 'object' || Array.isArray(input.xhsAccounts)) return false
+        const slotObj = input.xhsAccounts[qrSlot]
+        if (!slotObj || typeof slotObj !== 'object' || Array.isArray(slotObj)) return false
+        if (String(slotObj.status || '').trim().toLowerCase() !== 'ok') return false
+        if (slotObj.passiveProbe === true || slotObj.pendingVerification === true) return false
+        if (slotObj.blockedAt || slotObj.verifyFailedAt) return false
+        if (slotObj.slot !== undefined && cleanIdentifier(slotObj.slot, 40, '') !== qrSlot) return false
+        if (slotObj.platform !== undefined && normalizePlatformKey(slotObj.platform) !== qrPlat) return false
+        for (const [otherKey, otherVal] of Object.entries(input.xhsAccounts)) {
+          if (otherKey === qrSlot || !otherVal || typeof otherVal !== 'object') continue
+          if (otherVal.slot !== undefined && cleanIdentifier(otherVal.slot, 40, '') === qrSlot) return false
+        }
+        return true
+      }
+      const field = SINGLE_ACCOUNT_META[qrPlat]?.workerField
+      const accObj = (field && input[field] && typeof input[field] === 'object' && !Array.isArray(input[field])) ? input[field] : null
+      if (!accObj) return false
+      if (String(accObj.status || '').trim().toLowerCase() !== 'ok') return false
+      if (accObj.passiveProbe === true || accObj.pendingVerification === true) return false
+      if (accObj.blockedAt || accObj.verifyFailedAt) return false
+      if (accObj.platform !== undefined && normalizePlatformKey(accObj.platform) !== qrPlat) return false
+      const reportedAccSlot = accObj.slot !== undefined ? cleanIdentifier(accObj.slot, 40, '') : (qrSlot === 'default' ? 'default' : '')
+      return reportedAccSlot === qrSlot
+    })()
+    const reportedFinalUrl = typeof input.finalUrl === 'string' ? input.finalUrl.trim() : ''
+    const finalUrlIsGateOrCaptcha = /\/website-login\/|\/captcha|\/login\b|\/i\/flow\/login|\/account\/access|\/i\/challenges/i.test(reportedFinalUrl)
+
     if (cmd.command === 'capture_login_qr') {
       const wasBurned = Boolean(cmd.cancelRequestedAt) || isQrIdBurned(cmd.id) || (cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId))
       if (wasBurned) {
@@ -3947,11 +4057,14 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         errorText = '扫码窗口已关闭或已刷新，迟到截图已直接丢弃'
       } else if (effectiveStatus === 'succeeded') {
         if (!rawQr) {
-          if (input.alreadyLoggedIn === true) {
+          // P0-05 & P0-02：截图阶段自报 alreadyLoggedIn=true 同样必须满足非验证页落地地址与无矛盾权威 ok 账号摘要，否则一律拒绝解除挂起
+          if (input.alreadyLoggedIn === true && !finalUrlIsGateOrCaptcha && targetSummaryExplicitOk) {
             cmd.alreadyLoggedIn = true
           } else {
             effectiveStatus = 'failed'
-            errorText = resultSummary || '未获取到有效的二维码截图画面'
+            errorText = finalUrlIsGateOrCaptcha
+              ? '检测到页面跳入安全验证或登录页，未确认有效登录态，请点击刷新获取二维码'
+              : (resultSummary || '未获取到有效的二维码截图画面或登录态复核未通过')
           }
         } else if (rawQr.length > MAX_QR_IMAGE_CHARS) {
           effectiveStatus = 'failed'
@@ -3976,7 +4089,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       }
     }
 
-    // P0-01 & P0-02：核验回执到达时，原二维码必须仍处于未过期、未被销毁且未被新会话取代的有效存活状态；同时显式校验全部 6 项证据及槽位内部一致性，拒绝被动探针、待核验或矛盾摘要
+    // P0-01 & P0-02：核验回执到达时，原二维码必须仍处于未过期、未被销毁且未被新会话取代的有效存活状态；同时显式校验全部 6 项证据及槽位内部一致性
     const liveVerifySnapOk = cmd.command === 'verify_login'
       ? validateLiveQrSnapshotForVerify({
         captureCommandId: cmd.captureCommandId,
@@ -3997,39 +4110,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     const explicitVerifyPlat = typeof input.verifiedPlatform === 'string' ? normalizePlatformKey(input.verifiedPlatform) : ''
     const explicitVerifySlot = typeof input.verifiedSlot === 'string' ? cleanIdentifier(input.verifiedSlot, 40, '') : ''
     const explicitCapId = typeof input.captureCommandId === 'string' ? cleanIdentifier(input.captureCommandId, 80, '') : ''
-    const targetSummaryExplicitOk = (() => {
-      if (!qrPlat || !qrSlot) return false
-      if (qrPlat === 'xiaohongshu') {
-        if (!input.xhsAccounts || typeof input.xhsAccounts !== 'object' || Array.isArray(input.xhsAccounts)) return false
-        const slotObj = input.xhsAccounts[qrSlot]
-        if (!slotObj || typeof slotObj !== 'object' || Array.isArray(slotObj)) return false
-        if (String(slotObj.status || '').trim().toLowerCase() !== 'ok') return false
-        if (slotObj.passiveProbe === true || slotObj.pendingVerification === true) return false
-        if (slotObj.blockedAt || slotObj.verifyFailedAt) return false
-        if (slotObj.slot !== undefined && cleanIdentifier(slotObj.slot, 40, '') !== qrSlot) return false
-        if (slotObj.platform !== undefined && normalizePlatformKey(slotObj.platform) !== qrPlat) return false
-        // 拒绝另一槽条目内部显式声称自己是当前目标槽且处于非 ok 状态的矛盾报文
-        for (const [otherKey, otherVal] of Object.entries(input.xhsAccounts)) {
-          if (otherKey === qrSlot || !otherVal || typeof otherVal !== 'object') continue
-          if (otherVal.slot !== undefined && cleanIdentifier(otherVal.slot, 40, '') === qrSlot) return false
-        }
-        return true
-      }
-      const field = SINGLE_ACCOUNT_META[qrPlat]?.workerField
-      const accObj = (field && input[field] && typeof input[field] === 'object' && !Array.isArray(input[field])) ? input[field] : null
-      if (!accObj) return false
-      if (String(accObj.status || '').trim().toLowerCase() !== 'ok') return false
-      if (accObj.passiveProbe === true || accObj.pendingVerification === true) return false
-      if (accObj.blockedAt || accObj.verifyFailedAt) return false
-      if (accObj.platform !== undefined && normalizePlatformKey(accObj.platform) !== qrPlat) return false
-      const reportedAccSlot = accObj.slot !== undefined ? cleanIdentifier(accObj.slot, 40, '') : (qrSlot === 'default' ? 'default' : '')
-      return reportedAccSlot === qrSlot
-    })()
 
     const isVerifiedLogin = cmd.command === 'verify_login'
       ? Boolean(
         !isSupersededVerify &&
         liveVerifySnapOk &&
+        !finalUrlIsGateOrCaptcha &&
         effectiveStatus === 'succeeded' &&
         input.verified === true &&
         Boolean(qrPlat) &&
@@ -4075,14 +4161,17 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       if (input.systemMetrics) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
       }
+      const isConfirmedCaptureAutoLogin = cmd.command === 'capture_login_qr' && effectiveStatus === 'succeeded' && cmd.alreadyLoggedIn === true && targetSummaryExplicitOk
+      const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') ||
+        (cmd.command === 'verify_login' && isVerifiedLogin !== true) ||
+        (cmd.command === 'capture_login_qr' && !isConfirmedCaptureAutoLogin)
       if (input.xhsAccounts) {
         const prevSlotObj = data.worker.xhsAccounts?.[qrSlot]
         const nextXhs = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
-        // P0-02：任何失败的控制回执、或未明确通过的 verify_login，均严禁把原本处于 blocked / pendingVerification 的目标槽刷成 ok
-        const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') || (cmd.command === 'verify_login' && isVerifiedLogin !== true)
+        // P0-02 & P0-05：任何失败的控制回执、普通截图回执或未明确通过的核验/自动已登录，均严禁把原本处于 blocked / pendingVerification 的目标槽刷成 ok
         if (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && prevSlotObj && (prevSlotObj.status === 'blocked' || prevSlotObj.pendingVerification)) {
           nextXhs[qrSlot] = prevSlotObj
-        } else if (cmd.command === 'verify_login' && isVerifiedLogin === true && qrPlat === 'xiaohongshu') {
+        } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === 'xiaohongshu') {
           nextXhs[qrSlot] = {
             status: 'ok',
             lastSuccessAt: nowIso,
@@ -4097,10 +4186,9 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         if (input[meta.workerField]) {
           const prevAcc = data.worker[meta.workerField]
           const nextAcc = normalizeSinglePlatformAccount(input[meta.workerField], prevAcc)
-          const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') || (cmd.command === 'verify_login' && isVerifiedLogin !== true)
           if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
             data.worker[meta.workerField] = prevAcc
-          } else if (cmd.command === 'verify_login' && isVerifiedLogin === true && qrPlat === pKey) {
+          } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
             data.worker[meta.workerField] = {
               status: 'ok',
               slot: qrSlot,

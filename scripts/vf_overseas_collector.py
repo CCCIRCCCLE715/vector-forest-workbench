@@ -51,18 +51,19 @@ def _host_matches_domain(host_key: str, domain: str) -> bool:
 
 
 _OV_COOKIE_BACKUP_GUARD = threading.Lock()
-_OV_COOKIE_BACKUP_INFLIGHT: dict[str, threading.Thread] = {}
+_OV_COOKIE_BACKUP_INFLIGHT: dict[str, object] = {}
 
 
 def _read_cookie_db_online_backup(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool, list[tuple[str, str, int]]]:
-    """P1-15：单路径单飞保护 + 短 busy_timeout + 进度回调截止检查，彻底杜绝持续锁争用下后台备份线程与连接累积。"""
+    """P1-15：原子占用令牌（登记即视为占用，消除登记与 Thread.start 之间的并发窗口）+ 短 busy_timeout + 进度回调截止检查。"""
     if not db_path.is_file():
         return False, []
     resolved_key = str(db_path.resolve())
+    flight_token = object()
     with _OV_COOKIE_BACKUP_GUARD:
-        prev_th = _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key)
-        if prev_th is not None and prev_th.is_alive():
+        if resolved_key in _OV_COOKIE_BACKUP_INFLIGHT:
             return False, []
+        _OV_COOKIE_BACKUP_INFLIGHT[resolved_key] = flight_token
 
     effective_wait = max(0.15, float(max_wait_s))
     busy_ms = max(40, min(250, int(effective_wait * 400)))
@@ -104,16 +105,17 @@ def _read_cookie_db_online_backup(db_path: Path, max_wait_s: float = 1.2) -> tup
                 except Exception:
                     pass
             with _OV_COOKIE_BACKUP_GUARD:
-                if _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key) is threading.current_thread():
+                if _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key) is flight_token:
                     _OV_COOKIE_BACKUP_INFLIGHT.pop(resolved_key, None)
 
     th = threading.Thread(target=_worker, name=f"vf-ov-ck-backup-{os.path.basename(resolved_key)}", daemon=True)
-    with _OV_COOKIE_BACKUP_GUARD:
-        prev_th = _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key)
-        if prev_th is not None and prev_th.is_alive():
-            return False, []
-        _OV_COOKIE_BACKUP_INFLIGHT[resolved_key] = th
-    th.start()
+    try:
+        th.start()
+    except Exception:
+        with _OV_COOKIE_BACKUP_GUARD:
+            if _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key) is flight_token:
+                _OV_COOKIE_BACKUP_INFLIGHT.pop(resolved_key, None)
+        return False, []
     th.join(timeout=effective_wait)
     if th.is_alive():
         cancel_evt.set()

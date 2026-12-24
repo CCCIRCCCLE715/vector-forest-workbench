@@ -73,7 +73,7 @@ _SENSITIVE_KEY_BODY_PATTERN = (
 _SENSITIVE_KEY_EXACT_RE = re.compile(rf"^{_SENSITIVE_KEY_BODY_PATTERN}$", re.IGNORECASE)
 
 _SENSITIVE_LOG_RE = re.compile(
-    rf"(?i)((?:(?<=[\"''])|(?<=\b))(?:\\?[\"''])?{_SENSITIVE_KEY_BODY_PATTERN}(?:\\?[\"''])?\s*[:=]\s*)"
+    rf"(?i)((?:(?<=[\"''])|(?<![A-Za-z0-9_-]))(?:\\?[\"''])?{_SENSITIVE_KEY_BODY_PATTERN}(?:\\?[\"''])?\s*[:=]\s*)"
     r"(?:(?:\\+\"(?:[^\"\\]|\\.)*(?:\\+\"|$))|\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\s,;&\"')}\]]+)"
 )
 
@@ -406,7 +406,7 @@ def _evaluate_cookie_names_by_host(rows: list[tuple[str, str, int]], now_chrome:
 
 
 _COOKIE_BACKUP_GUARD = threading.Lock()
-_COOKIE_BACKUP_INFLIGHT: dict[str, threading.Thread] = {}
+_COOKIE_BACKUP_INFLIGHT: dict[str, object] = {}
 
 
 def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool, list[tuple[str, str, int]]]:
@@ -416,14 +416,15 @@ def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool,
         "OR host_key LIKE '%bilibili.com' OR host_key LIKE '%x.com' OR host_key LIKE '%twitter.com' "
         "OR host_key LIKE '%tiktok.com' OR host_key LIKE '%instagram.com'"
     )
-    # P1-15：单路径单飞保护 + 短 busy_timeout + 进度回调截止检查：同一数据库上一次读取尚未退出时绝不新开后台线程或叠加连接
+    # P1-15：原子占用令牌（登记即视为占用，消除登记与 Thread.start 之间的并发窗口）+ 短 busy_timeout + 进度回调截止检查
     if not db_path.is_file():
         return False, []
     resolved_key = str(db_path.resolve())
+    flight_token = object()
     with _COOKIE_BACKUP_GUARD:
-        prev_th = _COOKIE_BACKUP_INFLIGHT.get(resolved_key)
-        if prev_th is not None and prev_th.is_alive():
+        if resolved_key in _COOKIE_BACKUP_INFLIGHT:
             return False, []
+        _COOKIE_BACKUP_INFLIGHT[resolved_key] = flight_token
 
     effective_wait = max(0.15, float(max_wait_s))
     busy_ms = max(40, min(250, int(effective_wait * 400)))
@@ -465,16 +466,17 @@ def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool,
                 except Exception:
                     pass
             with _COOKIE_BACKUP_GUARD:
-                if _COOKIE_BACKUP_INFLIGHT.get(resolved_key) is threading.current_thread():
+                if _COOKIE_BACKUP_INFLIGHT.get(resolved_key) is flight_token:
                     _COOKIE_BACKUP_INFLIGHT.pop(resolved_key, None)
 
     worker = threading.Thread(target=_backup_worker, name=f"vf-ck-backup-{os.path.basename(resolved_key)}", daemon=True)
-    with _COOKIE_BACKUP_GUARD:
-        prev_th = _COOKIE_BACKUP_INFLIGHT.get(resolved_key)
-        if prev_th is not None and prev_th.is_alive():
-            return False, []
-        _COOKIE_BACKUP_INFLIGHT[resolved_key] = worker
-    worker.start()
+    try:
+        worker.start()
+    except Exception:
+        with _COOKIE_BACKUP_GUARD:
+            if _COOKIE_BACKUP_INFLIGHT.get(resolved_key) is flight_token:
+                _COOKIE_BACKUP_INFLIGHT.pop(resolved_key, None)
+        return False, []
     worker.join(timeout=effective_wait)
     if worker.is_alive():
         cancel_evt.set()
@@ -1064,6 +1066,27 @@ def _resolve_platform_login_url(platform: str, clean_slot: str) -> str:
 
 
 _ACTIVE_LOGIN_SESSION_BY_SLOT: dict[str, dict[str, str]] = {}
+_SEEN_QR_SESSIONS_BY_SLOT: dict[str, OrderedDict[str, bool]] = {}
+_SEEN_CAPTURE_CMDS_BY_SLOT: dict[str, OrderedDict[str, bool]] = {}
+
+
+def _record_active_qr_session(slot_key: str, qr_session_id: str = "", capture_cmd_id: str = "") -> None:
+    if not qr_session_id and not capture_cmd_id:
+        return
+    _ACTIVE_LOGIN_SESSION_BY_SLOT[slot_key] = {
+        "qrSessionId": qr_session_id,
+        "captureCommandId": capture_cmd_id,
+    }
+    if qr_session_id:
+        s_map = _SEEN_QR_SESSIONS_BY_SLOT.setdefault(slot_key, OrderedDict())
+        s_map[qr_session_id] = True
+        while len(s_map) > 64:
+            s_map.popitem(last=False)
+    if capture_cmd_id:
+        c_map = _SEEN_CAPTURE_CMDS_BY_SLOT.setdefault(slot_key, OrderedDict())
+        c_map[capture_cmd_id] = True
+        while len(c_map) > 64:
+            c_map.popitem(last=False)
 
 
 def _matches_active_qr_session(slot_key: str, qr_session_id: str = "", capture_cmd_id: str = "") -> bool:
@@ -1175,11 +1198,7 @@ def capture_platform_login_qr(platform: str, slot: str, qr_session_id: str = "",
     with browser_operation_lock(blocking=False) as locked:
         if not locked:
             raise RuntimeError("当前 Mac mini 正在执行抓取或浏览器维护操作，请稍后再试")
-        if qr_session_id or capture_cmd_id:
-            _ACTIVE_LOGIN_SESSION_BY_SLOT[slot_key] = {
-                "qrSessionId": qr_session_id,
-                "captureCommandId": capture_cmd_id,
-            }
+        _record_active_qr_session(slot_key, qr_session_id, capture_cmd_id)
         cmd = _prepare_ego_slot_cmd(clean_slot)
         space_name = f"vf-login-{platform}-{clean_slot}"
 
@@ -1222,53 +1241,98 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
   await task.finish({{ keep: [] }});
   console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initialUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
 }} else {{
-  let gateCheck = {{ onGate: true, evalError: false }};
+  // P0-05：从首次页面探测起即写入一次性文档标识，并在首次读取会话前后复核同源受信任地址、同一文档标识与非验证页状态
+  const initToken = "vf_init_" + Math.random().toString(36).slice(2) + "_" + Date.now();
+  let gateCheck = {{ href: initialUrl, onGate: true, evalError: false }};
   try {{
-    gateCheck = await page.evaluate(() => {{
+    gateCheck = await page.evaluate((tok) => {{
+      window.__vfInitGuardToken = tok;
       const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
       const onGate =
         /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
         /安全验证/.test(document.title || "") ||
         !!document.querySelector(".login-container, .captcha-container") ||
         /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
-      return {{ onGate, evalError: false }};
-    }});
+      return {{ href: String(location.href || ""), onGate, evalError: false }};
+    }}, initToken);
   }} catch (e) {{
-    gateCheck = {{ onGate: true, evalError: true }};
+    gateCheck = {{ href: await page.url(), onGate: true, evalError: true }};
   }}
 
-  const ckRes = await page.cdp("Network.getCookies");
-  const nowSec = Date.now() / 1000;
-  const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
-    .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
-  const hostMatches = (rawDom, target) => {{
-    const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
-    return clean === target || clean.endsWith("." + target);
-  }};
-  const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
+  const preInitHref = String((gateCheck && gateCheck.href) || initialUrl);
   let cookieLoggedIn = false;
-  if (PLAT === "xiaohongshu") cookieLoggedIn = namesFor("xiaohongshu.com").has("web_session");
-  else if (PLAT === "douyin") {{
-    const s = namesFor("douyin.com");
-    cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
-  }} else if (PLAT === "bilibili") {{
-    const s = namesFor("bilibili.com");
-    cookieLoggedIn = s.has("SESSDATA") || s.has("DedeUserID");
-  }} else if (PLAT === "x") {{
-    const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
-    cookieLoggedIn = s.has("auth_token") && s.has("ct0");
-  }} else if (PLAT === "tiktok") {{
-    const s = namesFor("tiktok.com");
-    cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
-  }} else if (PLAT === "instagram") {{
-    const s = namesFor("instagram.com");
-    cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+  let initUntrustedAbort = !isAllowedHttpsUrl(preInitHref);
+  let initFinalUrl = preInitHref;
+
+  if (!initUntrustedAbort && !gateCheck.evalError && !gateCheck.onGate && preInitHref === initialUrl) {{
+    const preCkUrl = await page.url();
+    if (!isAllowedHttpsUrl(preCkUrl)) {{
+      initUntrustedAbort = true;
+      initFinalUrl = preCkUrl;
+    }} else if (preCkUrl === initialUrl) {{
+      const ckRes = await page.cdp("Network.getCookies");
+      const postCkUrl = await page.url();
+      let postGate = {{ href: postCkUrl, same: false, onGate: true }};
+      if (isAllowedHttpsUrl(postCkUrl)) {{
+        try {{
+          postGate = await page.evaluate((tok) => {{
+            const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
+            const onGate =
+              /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
+              /安全验证/.test(document.title || "") ||
+              !!document.querySelector(".login-container, .captcha-container") ||
+              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
+            return {{
+              href: String(location.href || ""),
+              same: window.__vfInitGuardToken === tok,
+              onGate,
+            }};
+          }}, initToken);
+        }} catch {{
+          postGate = {{ href: await page.url(), same: false, onGate: true }};
+        }}
+      }}
+      const postHref = String((postGate && postGate.href) || postCkUrl);
+      initFinalUrl = postHref;
+      if (!isAllowedHttpsUrl(postCkUrl) || !isAllowedHttpsUrl(postHref)) {{
+        initUntrustedAbort = true;
+      }} else if (postCkUrl === initialUrl && postHref === preInitHref && postGate.same && !postGate.onGate) {{
+        const nowSec = Date.now() / 1000;
+        const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
+          .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
+        const hostMatches = (rawDom, target) => {{
+          const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
+          return clean === target || clean.endsWith("." + target);
+        }};
+        const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
+        if (PLAT === "xiaohongshu") cookieLoggedIn = namesFor("xiaohongshu.com").has("web_session");
+        else if (PLAT === "douyin") {{
+          const s = namesFor("douyin.com");
+          cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
+        }} else if (PLAT === "bilibili") {{
+          const s = namesFor("bilibili.com");
+          cookieLoggedIn = s.has("SESSDATA") || s.has("DedeUserID");
+        }} else if (PLAT === "x") {{
+          const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
+          cookieLoggedIn = s.has("auth_token") && s.has("ct0");
+        }} else if (PLAT === "tiktok") {{
+          const s = namesFor("tiktok.com");
+          cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
+        }} else if (PLAT === "instagram") {{
+          const s = namesFor("instagram.com");
+          cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+        }}
+      }}
+    }}
   }}
 
-  if (cookieLoggedIn && !gateCheck.evalError && !gateCheck.onGate) {{
-    const finalUrl = await page.url();
+  const preBranchUrl = initUntrustedAbort ? initFinalUrl : await page.url();
+  if (initUntrustedAbort || !isAllowedHttpsUrl(preBranchUrl)) {{
     await task.finish({{ keep: [] }});
-    console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl, alreadyLoggedIn: true }}));
+    console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: preBranchUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
+  }} else if (cookieLoggedIn && preBranchUrl === initialUrl) {{
+    await task.finish({{ keep: [] }});
+    console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initFinalUrl, alreadyLoggedIn: true }}));
   }} else {{
     await page.evaluate(() => {{
       const triggers = [...document.querySelectorAll("button, a, div[role='button'], span")];
@@ -1321,19 +1385,54 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           }};
         }}
         const hasQrHint = /扫码|二维码|扫描|QR\\s*Code/i.test(bodyText) || /\\/website-login\\/captcha/i.test(pathStr) || /安全验证/.test(titleStr);
-        // P1-09：只接受明确具有二维码语义的元素，或二维码容器/安全验证页内的近正方形画布；绝不接受对话框里的普通图片
+        const QR_ERR_TEXT_RE = /加载失败|获取失败|二维码已失效|二维码过期|已失效|请刷新|点击刷新|点击重试|正在加载|加载中|loading|expired|failed/i;
+        const hasCanvasQrPattern = (cv) => {{
+          const cw = Number(cv.width || 0);
+          const ch = Number(cv.height || 0);
+          if (cw < 40 || ch < 40) return false;
+          try {{
+            const ctx = cv.getContext("2d", {{ willReadFrequently: true }});
+            if (!ctx) return false;
+            const sx = Math.max(0, Math.floor(cw * 0.15));
+            const sy = Math.max(0, Math.floor(ch * 0.15));
+            const sw = Math.max(16, Math.floor(cw * 0.7));
+            const sh = Math.max(16, Math.floor(ch * 0.7));
+            const imgData = ctx.getImageData(sx, sy, sw, sh).data;
+            let dark = 0;
+            let light = 0;
+            let minLum = 255;
+            let maxLum = 0;
+            const stepX = Math.max(1, Math.floor(sw / 14));
+            const stepY = Math.max(1, Math.floor(sh / 14));
+            for (let py = 0; py < sh; py += stepY) {{
+              for (let px = 0; px < sw; px += stepX) {{
+                const off = (py * sw + px) * 4;
+                const alpha = imgData[off + 3];
+                const lum = alpha < 32 ? 255 : Math.round(0.299 * imgData[off] + 0.587 * imgData[off + 1] + 0.114 * imgData[off + 2]);
+                if (lum < minLum) minLum = lum;
+                if (lum > maxLum) maxLum = lum;
+                if (alpha >= 64 && lum < 110) dark++;
+                else if (lum > 175) light++;
+              }}
+            }}
+            return dark >= 6 && light >= 6 && (maxLum - minLum) >= 50;
+          }} catch (err) {{
+            return Boolean(err && err.name === "SecurityError");
+          }}
+        }};
+
         const explicitSelectors = [
-          "[class*='qrcode' i]",
-          "[class*='qr-code' i]",
-          "[class*='qr_code' i]",
-          "[id*='qrcode' i]",
-          "[id*='qr-code' i]",
           "img[src*='qrcode' i]",
           "img[src*='qr_code' i]",
           "img[src*='qr-code' i]",
           "img[alt*='二维码' i]",
           "img[alt*='扫码' i]",
           "img[alt*='QR' i]",
+          "[class*='qrcode' i]",
+          "[class*='qr-code' i]",
+          "[class*='qr_code' i]",
+          "[id*='qrcode' i]",
+          "[id*='qr-code' i]",
         ];
         const scopedCanvasSelectors = [
           "[class*='qrcode' i] canvas",
@@ -1344,17 +1443,41 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           "[class*='login-container' i] canvas",
           "[role='dialog'] canvas",
         ];
-        const candidates = [
+        const rawNodes = [
           ...document.querySelectorAll(explicitSelectors.join(", ")),
           ...(hasQrHint ? document.querySelectorAll(scopedCanvasSelectors.join(", ")) : []),
         ];
+        const leafCandidates = [];
+        for (const node of rawNodes) {{
+          const tag = (node.tagName || "").toUpperCase();
+          if (tag === "CANVAS" || tag === "IMG" || tag === "SVG") {{
+            leafCandidates.push({{ leaf: node, box: node.parentElement || node }});
+          }} else {{
+            const innerLeaves = [...node.querySelectorAll("canvas, img, svg")];
+            if (innerLeaves.length > 0) {{
+              for (const lf of innerLeaves) leafCandidates.push({{ leaf: lf, box: node }});
+            }} else {{
+              const bg = window.getComputedStyle(node).backgroundImage || "";
+              if (bg && bg !== "none" && /url\\(/i.test(bg)) {{
+                leafCandidates.push({{ leaf: node, box: node }});
+              }}
+            }}
+          }}
+        }}
+
         let bestRect = null;
-        for (const el of candidates) {{
+        for (const {{ leaf: el, box }} of leafCandidates) {{
           if (!isVis(el)) continue;
+          const boxText = ((box && box.innerText) || (el.innerText) || "").trim();
+          if (boxText && QR_ERR_TEXT_RE.test(boxText)) continue;
+          const tag = (el.tagName || "").toUpperCase();
+          if (tag === "CANVAS" && !hasCanvasQrPattern(el)) continue;
+          if (tag === "IMG" && (!el.complete || Number(el.naturalWidth || 0) < 64 || Number(el.naturalHeight || 0) < 64)) continue;
+          if (tag === "SVG" && el.querySelectorAll("path, rect, polygon, use").length < 4) continue;
           const r = el.getBoundingClientRect();
           if (r.width < 80 || r.height < 80 || r.width > 640 || r.height > 640) continue;
           const ratio = r.width / Math.max(1, r.height);
-          if (el.tagName === "CANVAS" && (ratio < 0.75 || ratio > 1.33)) continue;
+          if (ratio < 0.75 || ratio > 1.33) continue;
           const visLeft = Math.max(0, r.left);
           const visTop = Math.max(0, r.top);
           const visRight = Math.min(vw, r.right);
@@ -1362,12 +1485,12 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           const visW = visRight - visLeft;
           const visH = visBottom - visTop;
           if (visW < 80 || visH < 80 || visW < r.width * 0.75 || visH < r.height * 0.75) continue;
-          // 确认二维码中心未被上层遮罩或挑战弹窗覆盖
+          // P1-09：以实际承载二维码的叶子节点检查中心命中，容器内任何「加载失败/请刷新」子层遮罩都会使 topEl !== el 而被剔除
           if (typeof document.elementFromPoint === "function") {{
             const cx = Math.floor(visLeft + visW / 2);
             const cy = Math.floor(visTop + visH / 2);
             const topEl = document.elementFromPoint(cx, cy);
-            if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {{
+            if (topEl && topEl !== el && !el.contains(topEl)) {{
               continue;
             }}
           }}
@@ -1518,10 +1641,13 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
     if receipt.get("alreadyLoggedIn") is True:
+        if re.search(r"/website-login/|/captcha|/login\b|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE):
+            raise RuntimeError(f"检测到 {platform} 页面跳转到安全验证或登录页（{sanitize_log_text(final_url, 80)}），拒绝自动解除挂起，请刷新二维码重试")
         _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
         clear_local_blocked_account_state(platform, clean_slot)
         return {
             "alreadyLoggedIn": True,
+            "finalUrl": final_url,
             "summary": f"检测到 {slot_label} {platform} 当前已处于有效登录状态，已自动解除告警并关闭临时标签页",
             "qrImageDataUrl": "",
         }
@@ -1545,14 +1671,17 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
 
 
 def _is_superseded_by_newer_qr_session(slot_key: str, qr_session_id: str = "", capture_cmd_id: str = "") -> bool:
+    """P1-13：仅当传入的会话/指令编号曾在本机打开过且早于本机当前活跃会话（即本机已被更新的扫码会话接管）时才跳过关页；若传入的是尚未被本机认领就已取消的新刷新会话 B，而本机仍持有旧 A，则必须执行关闭旧 A。"""
     active_sess = _ACTIVE_LOGIN_SESSION_BY_SLOT.get(slot_key)
     if not isinstance(active_sess, dict):
         return False
     act_qrs = str(active_sess.get("qrSessionId") or "")
     act_cid = str(active_sess.get("captureCommandId") or "")
-    if qr_session_id and act_qrs and act_qrs != qr_session_id:
+    seen_qrs = _SEEN_QR_SESSIONS_BY_SLOT.get(slot_key) or {}
+    seen_cids = _SEEN_CAPTURE_CMDS_BY_SLOT.get(slot_key) or {}
+    if qr_session_id and act_qrs and qr_session_id != act_qrs and qr_session_id in seen_qrs:
         return True
-    if capture_cmd_id and act_cid and act_cid != capture_cmd_id:
+    if capture_cmd_id and act_cid and capture_cmd_id != act_cid and capture_cmd_id in seen_cids:
         return True
     return False
 
@@ -1583,8 +1712,12 @@ if (!Array.isArray(beforeList)) {{
         : await useTaskSpace(NAME);
     const fin = await task.finish({{ keep: [] }});
     const afterList = await listTaskSpaces();
-    const confirmedGone = Array.isArray(afterList) && !afterList.some((s) => s && s.name === NAME);
-    const strictlyClosed = Boolean((fin && fin.closedSpace === true) || confirmedGone) && (!Array.isArray(afterList) || confirmedGone);
+    const strictlyClosed = Boolean(
+      fin &&
+      fin.closedSpace === true &&
+      Array.isArray(afterList) &&
+      !afterList.some((s) => s && s.name === NAME)
+    );
     console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: strictlyClosed, existed: true }}));
   }}
 }}
@@ -1728,8 +1861,8 @@ if (!entry && !ALLOW_OPEN) {{
       }}
 
       const preCkUrl = await page.url();
-      let preCkDocOk = isAllowedHttpsUrl(preCkUrl) && isAllowedHttpsUrl(evalHref) && preCkUrl === initialUrl;
-      if (preCkDocOk && !evalError) {{
+      let preCkDocOk = !evalError && !pageGate && isAllowedHttpsUrl(preCkUrl) && isAllowedHttpsUrl(evalHref) && preCkUrl === initialUrl;
+      if (preCkDocOk) {{
         try {{
           const preDoc = await page.evaluate((tok) => ({{
             href: String(location.href || ""),
@@ -1741,7 +1874,7 @@ if (!entry && !ALLOW_OPEN) {{
         }}
       }}
 
-      if (!preCkDocOk) {{
+      if (evalError || pageGate || !preCkDocOk) {{
         const curUrl = await page.url();
         if (ALLOW_OPEN) {{
           await task.finish({{ keep: [] }});
@@ -1752,7 +1885,7 @@ if (!entry && !ALLOW_OPEN) {{
           spaceFound: true,
           finalUrl: curUrl,
           untrustedUrl: !isAllowedHttpsUrl(curUrl),
-          midNavigationAborted: true,
+          midNavigationAborted: Boolean(!evalError && !pageGate && !preCkDocOk),
           evalError,
           onGate: true,
           cookieOk: false,
@@ -1844,7 +1977,7 @@ if (!entry && !ALLOW_OPEN) {{
     if not v_res.get("cookieOk"):
         return f"暂未检测到 {platform}（{clean_slot}）有效登录会话，请确认手机端已点确认登录，或点刷新二维码重试", False
 
-    if allow_probe_open or _matches_active_qr_session(slot_key, qr_session_id, capture_cmd_id):
+    if not allow_probe_open and _matches_active_qr_session(slot_key, qr_session_id, capture_cmd_id):
         _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
     clear_local_blocked_account_state(platform, clean_slot, request_id)
     return f"扫码核验通过：{platform}（{clean_slot}）目标槽位有效登录会话已实时确认，临时扫码页已清理", True
@@ -1911,18 +2044,29 @@ if (!Array.isArray(spaces)) {
     const sid = typeof sp.id === "string" ? sp.id.trim() : "";
     const ownership = typeof sp.ownership === "string" ? sp.ownership.trim() : "";
     const state = typeof sp.state === "string" ? sp.state.trim() : "";
-    const rawTabCnt = sp.tabCount !== undefined ? sp.tabCount : (Array.isArray(sp.tabs) ? sp.tabs.length : undefined);
-    const rawUnmanaged = sp.unmanagedTabCount !== undefined ? sp.unmanagedTabCount : (sp.preservedUnmanagedCount !== undefined ? sp.preservedUnmanagedCount : 0);
 
-    if ((!name && !sid) || !KNOWN_OWNERS.has(ownership) || !state || !isNonNegInt(rawTabCnt) || !isNonNegInt(rawUnmanaged)) {
-      invalidEntries.push("incomplete_space_entry:" + (name || sid || idx));
+    const hasExplicitTabCount = sp.tabCount !== undefined;
+    const hasTabsList = sp.tabs !== undefined;
+    const tabCountValid = (!hasExplicitTabCount || isNonNegInt(sp.tabCount)) && (!hasTabsList || Array.isArray(sp.tabs)) && (hasExplicitTabCount || hasTabsList);
+    const tabCountConflict = hasExplicitTabCount && Array.isArray(sp.tabs) && sp.tabCount !== sp.tabs.length;
+
+    const hasUnmanagedA = sp.unmanagedTabCount !== undefined;
+    const hasUnmanagedB = sp.preservedUnmanagedCount !== undefined;
+    const unmanagedValid = (hasUnmanagedA || hasUnmanagedB) && (!hasUnmanagedA || isNonNegInt(sp.unmanagedTabCount)) && (!hasUnmanagedB || isNonNegInt(sp.preservedUnmanagedCount));
+    const unmanagedConflict = hasUnmanagedA && hasUnmanagedB && sp.unmanagedTabCount !== sp.preservedUnmanagedCount;
+
+    if ((!name && !sid) || !KNOWN_OWNERS.has(ownership) || !state || !tabCountValid || tabCountConflict || !unmanagedValid || unmanagedConflict) {
+      invalidEntries.push("incomplete_or_conflicting_space:" + (name || sid || idx));
       continue;
     }
+    const effTabCnt = Math.max(hasExplicitTabCount ? sp.tabCount : 0, Array.isArray(sp.tabs) ? sp.tabs.length : 0);
+    const effUnmanaged = Math.max(hasUnmanagedA ? sp.unmanagedTabCount : 0, hasUnmanagedB ? sp.preservedUnmanagedCount : 0);
+
     if (name.startsWith("vf-login-")) {
       busyReasons.push("login_space:" + name);
     } else if (ownership === "user" || ownership === "agentDelegatedToUser" || state === "user_control") {
       busyReasons.push("user_space:" + (name || sid));
-    } else if (!IDLE_STATES.has(state) || rawUnmanaged > 0 || rawTabCnt > 0) {
+    } else if (!IDLE_STATES.has(state) || effUnmanaged > 0 || effTabCnt > 0) {
       busyReasons.push("active_space:" + (name || sid));
     }
   }
@@ -2140,6 +2284,9 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
             qr_data_url = qr_res.get("qrImageDataUrl") or ""
             if qr_res.get("alreadyLoggedIn"):
                 extra_fields["alreadyLoggedIn"] = True
+                extra_fields["verifiedAt"] = datetime.now(SH_TZ).isoformat()
+                if qr_res.get("finalUrl"):
+                    extra_fields["finalUrl"] = qr_res["finalUrl"]
         elif cmd_type == "verify_login":
             summary, verified_ok = verify_platform_login(
                 platform,
@@ -2168,13 +2315,16 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
             summary = f"已忽略未知指令 {cmd_type}"
 
         health_snapshot = safe_collect_metrics_and_health()
-        # P0-02：当 CDP 实时核验已确认在线时，显式写入本次权威 ok 账号摘要，避免浏览器尚未将内存 Cookie 落盘至 SQLite 导致回执摘要滞后
-        if cmd_type == "verify_login" and extra_fields.get("verified") is True:
+        # P0-02 & P0-05：当 CDP 实时核验（verify_login 或经过前后同源非验证页双确认的 capture_login_qr alreadyLoggedIn）已确认在线时，显式写入本次权威 ok 账号摘要
+        if (cmd_type == "verify_login" and extra_fields.get("verified") is True) or (
+            cmd_type == "capture_login_qr" and extra_fields.get("alreadyLoggedIn") is True
+        ):
             ver_ts = str(extra_fields.get("verifiedAt") or datetime.now(SH_TZ).isoformat())
             if platform == "xiaohongshu":
                 xhs_map = dict(health_snapshot.get("xhsAccounts") or {})
                 xhs_map[clean_slot] = {
                     "status": "ok",
+                    "slot": clean_slot,
                     "lastSuccessAt": ver_ts,
                     "verifiedAt": ver_ts,
                 }
