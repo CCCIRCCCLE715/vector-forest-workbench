@@ -1702,11 +1702,21 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   const persistedMonitor = await readJson('ops-monitor.json', () => ({}))
   assert.ok(!JSON.stringify(persistedMonitor.data).includes('iVBORw0KGgo'), 'QR image must never be persisted to disk')
 
-  const verifyFailCmd = await call('/api/workbench', {
+  // P0-01：缺少 qrSessionId 的 verify_login 必须直接返回 400
+  const verifyNoSessionCmd = await call('/api/workbench', {
     method: 'POST',
     body: {
       action: 'ops.sendWorkerCommand',
       input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id },
+    },
+  })
+  assert.equal(verifyNoSessionCmd.status, 400)
+
+  const verifyFailCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id, qrSessionId: 'qrs-test-3' },
     },
   })
   await call('/api/workbench', {
@@ -1745,13 +1755,13 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   })
   assert.equal(recycleDuringQr.status, 409)
 
-  // P0-02 缺项回归：缺 status、缺目标字段或缺少目标槽 ok 摘要一律拒绝通过核验，保留二维码与原挂起状态
+  // P0-02 缺项与矛盾摘要回归：缺 status、缺目标字段、缺少目标槽 ok 摘要、槽位内外矛盾或 passiveProbe=true 摘要一律拒绝通过核验
   await new Promise(r => setTimeout(r, 20))
   const verifyMissingFieldsCmd = await call('/api/workbench', {
     method: 'POST',
     body: {
       action: 'ops.sendWorkerCommand',
-      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id },
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id, qrSessionId: 'qrs-test-3' },
     },
   })
   const pollMissingFields = await call('/api/workbench', {
@@ -1800,13 +1810,88 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   const stillQrAfterNoSummary = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd3.json.command.id}`)
   assert.equal(stillQrAfterNoSummary.json.available, true)
 
-  // 真正扫码成功（verified: true + 完整 6 项证据）后：自动销毁内存二维码并把目标槽恢复为 ok
+  // P0-02 矛盾槽位摘要与 passiveProbe=true 摘要回归：不得删图也不得将挂起槽转绿
+  await new Promise(r => setTimeout(r, 4100))
+  const verifyConflictSlotCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id, qrSessionId: 'qrs-test-3' },
+    },
+  })
+  const pollConflictSlot = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  const repConflictSlot = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verifyConflictSlotCmd.json.command.id,
+        claimId: pollConflictSlot.json.commands[0].claimId,
+        status: 'succeeded',
+        verified: true,
+        verifiedPlatform: 'xiaohongshu',
+        verifiedSlot: 'xhs-backup',
+        captureCommandId: qrCmd3.json.command.id,
+        xhsAccounts: {
+          'xhs-backup': { slot: 'default', status: 'ok' },
+        },
+      },
+    },
+  })
+  assert.equal(repConflictSlot.json.command.verified, false, 'contradictory inner slot summary must be rejected')
+  const stillQrAfterConflict = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd3.json.command.id}`)
+  assert.equal(stillQrAfterConflict.json.available, true)
+
+  await new Promise(r => setTimeout(r, 4100))
+  const verifyPassiveSummaryCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id, qrSessionId: 'qrs-test-3' },
+    },
+  })
+  const pollPassiveSummary = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  const repPassiveSummary = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verifyPassiveSummaryCmd.json.command.id,
+        claimId: pollPassiveSummary.json.commands[0].claimId,
+        status: 'succeeded',
+        verified: true,
+        verifiedPlatform: 'xiaohongshu',
+        verifiedSlot: 'xhs-backup',
+        captureCommandId: qrCmd3.json.command.id,
+        xhsAccounts: {
+          'xhs-backup': { status: 'ok', passiveProbe: true },
+        },
+      },
+    },
+  })
+  assert.equal(repPassiveSummary.json.command.verified, false, 'passiveProbe summary must be rejected for verify_login')
+
+  // 真正扫码成功（verified: true + 完整 6 项无冲突证据）后：自动销毁内存二维码并把目标槽恢复为 ok
   await new Promise(r => setTimeout(r, 4100))
   const verifyOkCmd = await call('/api/workbench', {
     method: 'POST',
     body: {
       action: 'ops.sendWorkerCommand',
-      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id },
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id, qrSessionId: 'qrs-test-3' },
     },
   })
   const pollVerifyOk = await call('/api/workbench', {
@@ -1899,18 +1984,33 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   const tinyPngA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
   const tinyPngB = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv8WvAAAADklEQVR42mNk+M/AQAIAAfsB/ch269YAAAAASUVORK5CYII='
 
-  // 1. P0-01 & P0-05 HTTP 回归：旧核验绝不删新会话二维码；跨账号清理绝不污染全局销毁表或删他人截图
+  // 1. P0-01 & P0-05 & P1-13 HTTP 回归：图片产出前拒绝派发核验；未认领核验拒绝回执；执行中核验被刷新取代时先标记取消、阻塞同槽并发领新截图，待其结算后再领新截图且绝不删新图
   const capA = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-cross-A' } },
   })
+  // 图片尚未回传发布前派发核验 -> 409
+  const preImageVer = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'douyin', slot: 'default', captureCommandId: capA.json.command.id, qrSessionId: 'qrs-cross-A' } },
+  })
+  assert.equal(preImageVer.status, 409, 'verify_login before QR snapshot exists must return 409')
+
   const pollA = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
   assert.equal(pollA.json.commands[0].id, capA.json.command.id)
-  // P1-12：未认领指令拒绝直接回执
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: capA.json.command.id, claimId: pollA.json.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA } },
+  })
+
+  // P1-12：已发布二维码后派发核验，但在未认领前直接回执必须返回 409
   const verA = await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'douyin', slot: 'default', captureCommandId: capA.json.command.id } },
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'douyin', slot: 'default', captureCommandId: capA.json.command.id, qrSessionId: 'qrs-cross-A' } },
   })
+  assert.equal(verA.status, 200)
   const unclaimedRep = await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -1919,12 +2019,6 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   })
   assert.equal(unclaimedRep.status, 409)
 
-  await call('/api/workbench', {
-    method: 'POST',
-    useCookie: false,
-    headers: authHeaders,
-    body: { action: 'ops.reportWorkerCommand', input: { commandId: capA.json.command.id, claimId: pollA.json.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA } },
-  })
   const pollVerA = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
   assert.equal(pollVerA.json.commands[0].id, verA.json.command.id)
 
@@ -1961,7 +2055,8 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   })
   assert.equal(peerConflictOpen.status, 409)
 
-  // 同一发起人刷新进入新会话 B 出新图后，再次派发旧会话 A 的核验请求必须被 409 拦截，且旧核验迟到回执绝不能删掉新会话 B 的图 (P0-01)
+  // P0-01 & P1-13：verA 正在设备执行中时，发起人刷新进入新会话 B：
+  // 1) 旧核验再次派发立即 409；2) verA 尚未回报前轮询不得提前并领 capB；3) verA 回报结算为 canceled 后，capB 正常领取并出图；4) 重投 verA 回执亦绝不删 capB 新图
   const capB = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-cross-B' } },
@@ -1971,13 +2066,39 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
     body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'douyin', slot: 'default', captureCommandId: capA.json.command.id, qrSessionId: 'qrs-cross-A' } },
   })
   assert.equal(lateSendVerA.status, 409, 'superseded QR session verify dispatch must be rejected')
+
+  const pollWhileVerAInFlight = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  assert.equal(pollWhileVerAInFlight.json.commands.length, 0, 'must not claim new capture_login_qr while in-flight verify_login has not settled')
+
+  const settledVerA = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verA.json.command.id,
+        claimId: pollVerA.json.commands[0].claimId,
+        status: 'succeeded',
+        verified: true,
+        verifiedPlatform: 'douyin',
+        verifiedSlot: 'default',
+        captureCommandId: capA.json.command.id,
+        douyinAccount: { status: 'ok', slot: 'default' },
+      },
+    },
+  })
+  assert.equal(settledVerA.json.command.status, 'canceled')
+
   const pollB = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  assert.equal(pollB.json.commands[0].id, capB.json.command.id)
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
     headers: authHeaders,
     body: { action: 'ops.reportWorkerCommand', input: { commandId: capB.json.command.id, claimId: pollB.json.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngB } },
   })
+  // 重投旧会话 A 的核验回执，绝不能删掉新会话 B 的图
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -1992,15 +2113,101 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
         verifiedPlatform: 'douyin',
         verifiedSlot: 'default',
         captureCommandId: capA.json.command.id,
+        douyinAccount: { status: 'ok', slot: 'default' },
       },
     },
   })
   const bStillAliveAfterOldVerify = await call(`/api/workbench?opsQrSnapshot=1&platform=douyin&slot=default&commandId=${capB.json.command.id}`)
   assert.equal(bStillAliveAfterOldVerify.json.available, true, 'Old session verify must never burn newer session QR snapshot')
+
+  // P1-13：当核验正在执行时用户关闭弹窗并请求远端关页 -> 截图立即销毁，且待执行中核验结算后自动补投 close_login_tab
+  const verBInFlight = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'douyin', slot: 'default', captureCommandId: capB.json.command.id, qrSessionId: 'qrs-cross-B' } },
+  })
+  const pollVerB = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  assert.equal(pollVerB.json.commands[0].id, verBInFlight.json.command.id)
   await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.clearQrSnapshot', input: { platform: 'douyin', slot: 'default', commandId: capB.json.command.id, qrSessionId: 'qrs-cross-B', closeRemoteTab: false } },
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'douyin', slot: 'default', commandId: capB.json.command.id, qrSessionId: 'qrs-cross-B', closeRemoteTab: true } },
   })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: { commandId: verBInFlight.json.command.id, claimId: pollVerB.json.commands[0].claimId, status: 'failed', error: '用户已关窗' },
+    },
+  })
+  const pollDeferredCloseAfterVer = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
+  assert.equal(pollDeferredCloseAfterVer.json.commands[0]?.command, 'close_login_tab')
+  assert.equal(pollDeferredCloseAfterVer.json.commands[0]?.platform, 'douyin')
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: pollDeferredCloseAfterVer.json.commands[0].id, claimId: pollDeferredCloseAfterVer.json.commands[0].claimId, status: 'succeeded' } },
+  })
+
+  // P0-01 自然过期三种时序（181s 后派发 / 图有效时入队 181s 后领取 / 176s 领取 181s 回报）+ P1-13 已取消指令 75s 租约到期直接终态不重领（直接调用 ops-monitor 模块测试时钟）
+  const opsMod = await import('../ops-monitor.mjs')
+  const actorDirect = { id: 'usr-exp-test', name: '测试员', username: 'exp@test.local' }
+  const tBase = Date.now() + 300_000
+  // 时序 1：出图后第 181s 派发核验 -> 409
+  const expCap1 = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'tiktok', slot: 'default', qrSessionId: 'qrs-exp-1' }, actorDirect, tBase)
+  const expClaim1 = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase + 100 })
+  await opsMod.reportWorkerCommand({ commandId: expCap1.command.id, claimId: expClaim1.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA }, tBase + 200)
+  let threw181Dispatch = false
+  try {
+    await opsMod.sendWorkerCommand({ command: 'verify_login', platform: 'tiktok', slot: 'default', captureCommandId: expCap1.command.id, qrSessionId: 'qrs-exp-1' }, actorDirect, tBase + 181_000)
+  } catch (err) {
+    threw181Dispatch = err?.status === 409
+  }
+  assert.equal(threw181Dispatch, true, '181s expired QR must reject verify_login dispatch with 409')
+
+  // 时序 2：图有效时先排核验，第 181s 再领 -> 自动转为 canceled 不得被领取
+  const tBase2 = tBase + 200_000
+  const expCap2 = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'tiktok', slot: 'default', qrSessionId: 'qrs-exp-2' }, actorDirect, tBase2)
+  const expClaim2 = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase2 + 100 })
+  await opsMod.reportWorkerCommand({ commandId: expCap2.command.id, claimId: expClaim2.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA }, tBase2 + 200)
+  const expVer2 = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: 'tiktok', slot: 'default', captureCommandId: expCap2.command.id, qrSessionId: 'qrs-exp-2' }, actorDirect, tBase2 + 5000)
+  const pollAt181 = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase2 + 181_500 })
+  assert.equal(pollAt181.commands.length, 0, 'expired QR verify_login must not be claimed after 181s')
+  const ver2State = await opsMod.readControlCommand(expVer2.command.id, actorDirect, tBase2 + 181_600)
+  assert.equal(ver2State.command.status, 'canceled')
+
+  // 时序 3：第 176s 领取核验，第 181s 回报完整证据 -> 因图已过期，必须判 canceled 且不得通过核验
+  const tBase3 = tBase2 + 200_000
+  const expCap3 = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'tiktok', slot: 'default', qrSessionId: 'qrs-exp-3' }, actorDirect, tBase3)
+  const expClaim3 = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase3 + 100 })
+  await opsMod.reportWorkerCommand({ commandId: expCap3.command.id, claimId: expClaim3.commands[0].claimId, status: 'succeeded', qrImageDataUrl: tinyPngA }, tBase3 + 200)
+  const expVer3 = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: 'tiktok', slot: 'default', captureCommandId: expCap3.command.id, qrSessionId: 'qrs-exp-3' }, actorDirect, tBase3 + 175_000)
+  const claimVer3At176 = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase3 + 176_000 })
+  assert.equal(claimVer3At176.commands[0].id, expVer3.command.id)
+  const repVer3At181 = await opsMod.reportWorkerCommand({
+    commandId: expVer3.command.id,
+    claimId: claimVer3At176.commands[0].claimId,
+    status: 'succeeded',
+    verified: true,
+    verifiedPlatform: 'tiktok',
+    verifiedSlot: 'default',
+    captureCommandId: expCap3.command.id,
+    tiktokAccount: { status: 'ok', slot: 'default' },
+  }, tBase3 + 181_500)
+  assert.notEqual(repVer3At181.command.verified, true)
+  assert.equal(repVer3At181.command.status, 'canceled')
+
+  // P1-13：已领取截图 A 后刷新 B，若 A 超过 75 秒未回执，第 76 秒必须将旧 A 直接判 canceled 并领到新 B，绝不重领旧 A
+  const tBase4 = tBase3 + 200_000
+  const leaseCapA = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'instagram', slot: 'default', qrSessionId: 'qrs-lease-A' }, actorDirect, tBase4)
+  const claimLeaseA = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase4 + 100 })
+  assert.equal(claimLeaseA.commands[0].id, leaseCapA.command.id)
+  const leaseCapB = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'instagram', slot: 'default', qrSessionId: 'qrs-lease-B' }, actorDirect, tBase4 + 5000)
+  const claimAt76s = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tBase4 + 76_500 })
+  assert.equal(claimAt76s.commands[0].id, leaseCapB.command.id, 'must claim new B rather than requeuing canceled A after 75s lease expiry')
+  await opsMod.clearQrSnapshot({ platform: 'instagram', slot: 'default', commandId: leaseCapB.command.id, qrSessionId: 'qrs-lease-B', closeRemoteTab: false }, actorDirect, tBase4 + 77_000)
+  await opsMod.reportWorkerCommand({ commandId: leaseCapB.command.id, claimId: claimAt76s.commands[0].claimId, status: 'failed', error: 'done' }, tBase4 + 77_100)
 
   // 2. P2-19：拒绝布尔值/空白字符串被转成 0%，不一致的显式百分比按可靠总量重算
   await call('/api/workbench', {
@@ -2217,23 +2424,37 @@ with tempfile.TemporaryDirectory() as td:
     assert merged_slots["default"]["status"] == "pending_verify", merged_slots
     assert merged_slots["xhs-backup"]["status"] == "ok", merged_slots
 
-    # P1-18：外层对象带中文前缀且内部 message 字段再嵌套序列化 JSON 的短密码与令牌字段也必须递归脱敏
+    # P1-18：外层对象带中文前缀、两层序列化、普通文本 a1 赋值及超过递归深度子树均必须严格脱敏
     nested_log = "普通中文日志前缀 " + json.dumps({
         "level": "error",
-        "message": "请求失败: " + json.dumps({"user": "hb", "password": "123", "nested": {"token": "abc"}}),
+        "message": "请求失败: " + json.dumps({
+            "inner": json.dumps({"user": "hb", "a1": "xhs_short_a1", "password": "123", "nested": {"token": "abc"}})
+        }),
     }, ensure_ascii=False)
     redacted = mod.sanitize_log_text(nested_log, 420)
-    assert "123" not in redacted and "abc" not in redacted and "[已脱敏凭据]" in redacted, redacted
+    assert "123" not in redacted and "abc" not in redacted and "xhs_short_a1" not in redacted and "[已脱敏凭据]" in redacted, redacted
+    plain_a1 = mod.sanitize_log_text("cookie header a1=short_a1_val; sha1=keep_hash", 260)
+    assert "short_a1_val" not in plain_a1 and "keep_hash" in plain_a1, plain_a1
+    deep_obj = {"a1": "deep_secret_a1"}
+    for _ in range(16):
+        deep_obj = {"wrap": deep_obj}
+    redacted_deep = mod.sanitize_log_text(deep_obj, 420)
+    assert "deep_secret_a1" not in redacted_deep and "[已省略深层嵌套内容]" in redacted_deep, redacted_deep
 
-    # P0-01：节点侧跨会话旧核验不得触碰已被新会话接管的扫码空间，也不得清除新会话记录
+    # P0-01：节点侧跨会话或无本地匹配记录的旧核验一律拒绝触碰浏览器与账号状态
     mod._ACTIVE_LOGIN_SESSION_BY_SLOT["douyin:default"] = {"qrSessionId": "qrs-new", "captureCommandId": "cmd-new"}
     stale_msg, stale_ok = mod.verify_platform_login(
         "douyin", "default", allow_probe_open=False, qr_session_id="qrs-old", capture_cmd_id="cmd-old"
     )
-    assert stale_ok is False and "替换" in stale_msg, (stale_msg, stale_ok)
+    assert stale_ok is False and ("未找到" in stale_msg or "替换" in stale_msg), (stale_msg, stale_ok)
     assert mod._ACTIVE_LOGIN_SESSION_BY_SLOT.get("douyin:default", {}).get("qrSessionId") == "qrs-new"
+    mod._ACTIVE_LOGIN_SESSION_BY_SLOT.clear()
+    missing_bind_msg, missing_bind_ok = mod.verify_platform_login(
+        "douyin", "default", allow_probe_open=False, qr_session_id="qrs-orphan", capture_cmd_id="cmd-orphan"
+    )
+    assert missing_bind_ok is False and "未找到" in missing_bind_msg
 
-    # P0-04：pgrep 返回 2 或 3 必须判为 unknown，空间探测返回空对象 {} 必须判为 unknown，锁占用时关页必须抛错且保留会话记录
+    # P0-04：pgrep 返回 2/3、空间回执为空对象或 busy=false 但带原因冲突、锁忙或关页未确认 closed=true 均必须拒绝
     orig_sub_run = mod.subprocess.run
     def _mock_pgrep_err(cmd_args, *a, **kw):
         if cmd_args and "pgrep" in str(cmd_args[0]):
@@ -2247,7 +2468,7 @@ with tempfile.TemporaryDirectory() as td:
     assert mod._probe_ego_slot_process_state("xhs-backup").startswith("unknown")
     assert mod._inspect_slot_active_user_work("xhs-backup")["state"] == "unknown"
 
-    def _mock_empty_spaces(cmd_args, *a, **kw):
+    def _mock_conflicting_spaces(cmd_args, *a, **kw):
         if cmd_args and "pgrep" in str(cmd_args[0]):
             class _P:
                 returncode = 0
@@ -2256,10 +2477,10 @@ with tempfile.TemporaryDirectory() as td:
             return _P()
         class _E:
             returncode = 0
-            stdout = "VF_INSPECT_SPACES:{}\\n"
+            stdout = 'VF_INSPECT_SPACES:{"schemaOk":true,"total":1,"busy":false,"reasons":["user_space:u1"]}\\n'
             stderr = ""
         return _E()
-    mod.subprocess.run = _mock_empty_spaces
+    mod.subprocess.run = _mock_conflicting_spaces
     assert mod._inspect_slot_active_user_work("default")["state"] == "unknown"
     mod.subprocess.run = orig_sub_run
 
@@ -2280,8 +2501,26 @@ with tempfile.TemporaryDirectory() as td:
         mod.process_account_resets("", "", "mini", [{"platform": "douyin", "slot": "default", "requestId": "req-busy-1"}])
         assert mod.load_platform_accounts_state().get("douyin", {}).get("status") == "ok"
 
-    # P1-15：独占写锁长时间占用时 _query_cookie_db_rows 必须在 <1.6s 内干净失败，不走文件复制回退
-    import time as _t
+    # P2-20：实时核验通过但本地 SQLite 尚未落盘时，首次心跳失败后从缓存重发仍必须上报权威 status=ok
+    sent_hbs = []
+    orig_verify_fn = mod.verify_platform_login
+    orig_post_fn = mod.post_workbench
+    mod.verify_platform_login = lambda plat, sl, **kw: ("模拟实时CDP通过", True)
+    def _mock_post_hb(url, key, action, payload, timeout_s=25):
+        sent_hbs.append(payload)
+        if len(sent_hbs) == 1:
+            raise RuntimeError("模拟首次网络抖动")
+        return {"ok": True, "accountResets": []}
+    mod.post_workbench = _mock_post_hb
+    # 清空本地 SQLite 的 x Cookie，仅靠实时 CDP 通过
+    mod.process_account_resets("http://127.0.0.1:9", "k", "mini", [{"platform": "x", "slot": "default", "requestId": "req-p2-20"}])
+    mod.process_account_resets("http://127.0.0.1:9", "k", "mini", [{"platform": "x", "slot": "default", "requestId": "req-p2-20"}])
+    mod.verify_platform_login = orig_verify_fn
+    mod.post_workbench = orig_post_fn
+    assert len(sent_hbs) == 2 and sent_hbs[0]["xAccount"]["status"] == "ok" and sent_hbs[1]["xAccount"]["status"] == "ok", sent_hbs
+
+    # P1-15：持续独占写锁争用下多次调用 _query_cookie_db_rows，耗时有界且后台备份线程数绝不累积增长
+    import threading as _th, time as _t
     locked_ck = root / "LockedCookies"
     excl_init = sqlite3.connect(str(locked_ck))
     excl_init.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, expires_utc INTEGER)")
@@ -2294,11 +2533,15 @@ with tempfile.TemporaryDirectory() as td:
     excl_con.execute("BEGIN EXCLUSIVE")
     excl_con.execute("INSERT INTO cookies VALUES ('.douyin.com', 'sessionid', 99999999999999999)")
     t0 = _t.monotonic()
-    ok_locked, rows_locked = mod._query_cookie_db_rows(locked_ck, max_wait_s=0.8)
+    for _ in range(4):
+        ok_locked, rows_locked = mod._query_cookie_db_rows(locked_ck, max_wait_s=0.25)
+        assert ok_locked is False and rows_locked == []
     elapsed_lock = _t.monotonic() - t0
+    _t.sleep(0.35)
+    lingering_backup_threads = [t.name for t in _th.enumerate() if t.name.startswith("vf-ck-backup-")]
     excl_con.execute("ROLLBACK")
     excl_con.close()
-    assert ok_locked is False and rows_locked == [] and elapsed_lock < 1.6, (ok_locked, rows_locked, elapsed_lock)
+    assert elapsed_lock < 1.8 and len(lingering_backup_threads) == 0, (elapsed_lock, lingering_backup_threads)
 
     # P0-05：严格 HTTPS 主机名校验
     assert mod._is_allowed_https_url("https://www.xiaohongshu.com/explore", "xiaohongshu") is True

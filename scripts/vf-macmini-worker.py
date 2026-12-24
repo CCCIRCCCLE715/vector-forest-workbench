@@ -61,26 +61,28 @@ PLATFORM_EXPECTED_HOSTS = {
 MAX_QR_DATA_URL_CHARS = 740_000
 SOFT_QR_DATA_URL_CHARS = 660_000
 
-_SENSITIVE_KEY_EXACT_RE = re.compile(
-    r"^(?:set-cookie|cookie|cookies|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|"
+MAX_REDACT_DEPTH = 12
+
+_SENSITIVE_KEY_BODY_PATTERN = (
+    r"(?:set-cookie|cookie|cookies|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|"
     r"refresh[-_]?token|id[-_]?token|csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|"
     r"sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|mstoken|"
-    r"auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token|qrImageDataUrl)$",
-    re.IGNORECASE,
+    r"auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token|qrImageDataUrl)"
 )
 
+_SENSITIVE_KEY_EXACT_RE = re.compile(rf"^{_SENSITIVE_KEY_BODY_PATTERN}$", re.IGNORECASE)
+
 _SENSITIVE_LOG_RE = re.compile(
-    r"(?i)((?:\\?[\"''])?(?:set-cookie|cookie|cookies|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|"
-    r"refresh[-_]?token|id[-_]?token|csrf[-_]?token|xsec[-_]?token|web[-_]?session|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|"
-    r"sessdata|bili_jct|dedeuserid|mstoken|auth_token|ct0|ds_user_id|csrftoken|workbench_account|"
-    r"password|passwd|secret|token|qrImageDataUrl)(?:\\?[\"''])?\s*[:=]\s*)"
-    r"(?:\\\"(?:[^\"\\]|\\.)*(?:\\\"|$)|\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\s,;&\"')}\]]+)"
+    rf"(?i)((?:(?<=[\"''])|(?<=\b))(?:\\?[\"''])?{_SENSITIVE_KEY_BODY_PATTERN}(?:\\?[\"''])?\s*[:=]\s*)"
+    r"(?:(?:\\+\"(?:[^\"\\]|\\.)*(?:\\+\"|$))|\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\s,;&\"')}\]]+)"
 )
 
 
 def _redact_embedded_json_spans(text: str, depth: int = 0) -> str:
-    if depth > 6 or not text or ("{" not in text and "[" not in text):
+    if not text or ("{" not in text and "[" not in text):
         return text
+    if depth > MAX_REDACT_DEPTH:
+        return "[已省略深层嵌套内容]"
     decoder = json.JSONDecoder()
     parts: list[str] = []
     pos = 0
@@ -102,7 +104,7 @@ def _redact_embedded_json_spans(text: str, depth: int = 0) -> str:
             pos = start + 1
             continue
         if isinstance(parsed, (dict, list)):
-            parts.append(json.dumps(_redact_structured_obj(parsed, depth + 1), ensure_ascii=False))
+            parts.append(json.dumps(_redact_structured_obj(parsed, depth), ensure_ascii=False))
             pos = end
         else:
             parts.append(text[start:end])
@@ -111,13 +113,17 @@ def _redact_embedded_json_spans(text: str, depth: int = 0) -> str:
 
 
 def _redact_structured_obj(val: object, depth: int = 0) -> object:
-    if depth > 6 or val is None:
+    if val is None:
+        return None
+    if depth > MAX_REDACT_DEPTH:
+        if isinstance(val, (dict, list)):
+            return "[已省略深层嵌套内容]"
+        if isinstance(val, str) and ("{" in val or "[" in val or ":" in val or "=" in val):
+            return "[已省略深层嵌套内容]"
         return val
     if isinstance(val, str):
-        if "{" in val or "[" in val:
-            redacted_str = _redact_embedded_json_spans(val, depth + 1)
-            return _SENSITIVE_LOG_RE.sub(r"\1[已脱敏凭据]", redacted_str)
-        return val
+        redacted_str = _redact_embedded_json_spans(val, depth + 1) if ("{" in val or "[" in val) else val
+        return _SENSITIVE_LOG_RE.sub(r"\1[已脱敏凭据]", redacted_str)
     if isinstance(val, list):
         return [_redact_structured_obj(item, depth + 1) for item in val]
     if isinstance(val, dict):
@@ -136,7 +142,7 @@ def _redact_structured_obj(val: object, depth: int = 0) -> object:
 
 def sanitize_log_text(raw: object, limit: int = 260) -> str:
     if isinstance(raw, (dict, list)):
-        text = json.dumps(_redact_structured_obj(raw), ensure_ascii=False)
+        text = json.dumps(_redact_structured_obj(raw, 0), ensure_ascii=False)
     else:
         text = _redact_embedded_json_spans(str(raw or ""), 0)
 
@@ -399,6 +405,10 @@ def _evaluate_cookie_names_by_host(rows: list[tuple[str, str, int]], now_chrome:
     return res
 
 
+_COOKIE_BACKUP_GUARD = threading.Lock()
+_COOKIE_BACKUP_INFLIGHT: dict[str, threading.Thread] = {}
+
+
 def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool, list[tuple[str, str, int]]]:
     sql = (
         "SELECT host_key, name, expires_utc FROM cookies "
@@ -406,21 +416,38 @@ def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool,
         "OR host_key LIKE '%bilibili.com' OR host_key LIKE '%x.com' OR host_key LIKE '%twitter.com' "
         "OR host_key LIKE '%tiktok.com' OR host_key LIKE '%instagram.com'"
     )
-    # P1-15：仅使用可中断整体时限（默认 1.2 秒）的 SQLite 官方在线 backup API 在共享读锁下建立内存一致性快照；
-    # 彻底移除逐文件复制回退，杜绝并发 WAL checkpoint 撕裂脏读与独占写锁长时间阻塞，失败明确返回 (False, [])。
+    # P1-15：单路径单飞保护 + 短 busy_timeout + 进度回调截止检查：同一数据库上一次读取尚未退出时绝不新开后台线程或叠加连接
     if not db_path.is_file():
         return False, []
+    resolved_key = str(db_path.resolve())
+    with _COOKIE_BACKUP_GUARD:
+        prev_th = _COOKIE_BACKUP_INFLIGHT.get(resolved_key)
+        if prev_th is not None and prev_th.is_alive():
+            return False, []
+
+    effective_wait = max(0.15, float(max_wait_s))
+    busy_ms = max(40, min(250, int(effective_wait * 400)))
+    deadline_mono = time.monotonic() + effective_wait
+    cancel_evt = threading.Event()
     result_box: dict = {"ok": False, "rows": [], "src_con": None}
 
     def _backup_worker() -> None:
         src_con = None
         mem_con = None
         try:
-            uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
-            src_con = sqlite3.connect(uri, uri=True, timeout=0.35, check_same_thread=False)
+            uri = f"file:{urllib.parse.quote(resolved_key)}?mode=ro"
+            src_con = sqlite3.connect(uri, uri=True, timeout=busy_ms / 1000.0, check_same_thread=False)
             result_box["src_con"] = src_con
+            src_con.execute(f"PRAGMA busy_timeout = {busy_ms}")
             mem_con = sqlite3.connect(":memory:")
-            src_con.backup(mem_con, pages=200, sleep=0.01)
+
+            def _on_progress(_status: int, _remaining: int, _total: int) -> None:
+                if cancel_evt.is_set() or time.monotonic() >= deadline_mono:
+                    raise RuntimeError("cookie_backup_deadline_exceeded")
+
+            src_con.backup(mem_con, pages=64, progress=_on_progress, sleep=0.005)
+            if cancel_evt.is_set() or time.monotonic() >= deadline_mono:
+                return
             result_box["rows"] = mem_con.execute(sql).fetchall()
             result_box["ok"] = True
         except Exception:
@@ -437,18 +464,27 @@ def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool,
                     src_con.close()
                 except Exception:
                     pass
+            with _COOKIE_BACKUP_GUARD:
+                if _COOKIE_BACKUP_INFLIGHT.get(resolved_key) is threading.current_thread():
+                    _COOKIE_BACKUP_INFLIGHT.pop(resolved_key, None)
 
-    worker = threading.Thread(target=_backup_worker, daemon=True)
+    worker = threading.Thread(target=_backup_worker, name=f"vf-ck-backup-{os.path.basename(resolved_key)}", daemon=True)
+    with _COOKIE_BACKUP_GUARD:
+        prev_th = _COOKIE_BACKUP_INFLIGHT.get(resolved_key)
+        if prev_th is not None and prev_th.is_alive():
+            return False, []
+        _COOKIE_BACKUP_INFLIGHT[resolved_key] = worker
     worker.start()
-    worker.join(timeout=max(0.2, max_wait_s))
+    worker.join(timeout=effective_wait)
     if worker.is_alive():
+        cancel_evt.set()
         live_con = result_box.get("src_con")
         if live_con is not None:
             try:
                 live_con.interrupt()
             except Exception:
                 pass
-        worker.join(timeout=0.15)
+        worker.join(timeout=0.35)
         return False, []
     return bool(result_box["ok"]), list(result_box["rows"])
 
@@ -1030,17 +1066,16 @@ def _resolve_platform_login_url(platform: str, clean_slot: str) -> str:
 _ACTIVE_LOGIN_SESSION_BY_SLOT: dict[str, dict[str, str]] = {}
 
 
-def _is_stale_qr_session(slot_key: str, qr_session_id: str = "", capture_cmd_id: str = "") -> bool:
+def _matches_active_qr_session(slot_key: str, qr_session_id: str = "", capture_cmd_id: str = "") -> bool:
+    """P0-01：扫码核验必须严格匹配本机当前登记的活跃扫码会话与截图指令编号；本机无匹配绑定时一律拒绝执行。"""
     active_sess = _ACTIVE_LOGIN_SESSION_BY_SLOT.get(slot_key)
     if not isinstance(active_sess, dict):
         return False
     act_qrs = str(active_sess.get("qrSessionId") or "")
     act_cid = str(active_sess.get("captureCommandId") or "")
-    if qr_session_id and act_qrs and act_qrs != qr_session_id:
-        return True
-    if capture_cmd_id and act_cid and act_cid != capture_cmd_id:
-        return True
-    return False
+    if not qr_session_id or not capture_cmd_id or not act_qrs or not act_cid:
+        return False
+    return act_qrs == qr_session_id and act_cid == capture_cmd_id
 
 
 def _is_allowed_https_url(final_url: str, platform: str) -> bool:
@@ -1245,29 +1280,38 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
       if (loginBtn) loginBtn.click();
     }}).catch(() => {{}});
     await new Promise((r) => setTimeout(r, 1800));
-    const finalUrl = await page.url();
-    if (!isAllowedHttpsUrl(finalUrl)) {{
+    const preProbeUrl = await page.url();
+    if (!isAllowedHttpsUrl(preProbeUrl)) {{
       await task.finish({{ keep: [] }});
-      console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
+      console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: preProbeUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
     }} else {{
-      const probe = await page.evaluate(() => {{
+      const navToken = "vf_qr_" + Math.random().toString(36).slice(2) + "_" + Date.now();
+      const probe = await page.evaluate((tok) => {{
+        window.__vfQrGuardToken = tok;
+        const docHref = String(location.href || "");
         const vw = window.innerWidth || 1280;
         const vh = window.innerHeight || 800;
         const bodyText = (document.body && document.body.innerText) || "";
         const pathStr = location.pathname || "";
         const titleStr = document.title || "";
-        const hasChallengeWidget = Boolean(
-          document.querySelector(
-            "[class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]"
-          )
-        );
-        const hasManualChallengeText = /滑块|拖动完成|向右拖动|拼图|点击依次|接收短信验证码|输入短信验证码|手机验证码登录|Verify you are human|arkose/i.test(bodyText);
-        const hasExplicitQrEl = Boolean(
-          document.querySelector("[class*='qrcode' i], [class*='qr-code' i], [class*='qr_code' i], [id*='qrcode' i], img[src*='qr' i], img[alt*='二维码' i], img[alt*='QR' i]")
-        );
-        // P1-09：人工滑块/拼图/短信/Arkose 挑战优先拦截，即使附带画布也不得误判为二维码
-        if ((hasChallengeWidget || hasManualChallengeText) && !hasExplicitQrEl) {{
+        const isVis = (el) => {{
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 12 || r.height < 12 || r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity || "1") > 0.05;
+        }};
+        const challengeEls = [
+          ...document.querySelectorAll(
+            "[class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]"
+          ),
+        ];
+        const hasVisibleChallengeWidget = challengeEls.some(isVis);
+        const hasManualChallengeText = /滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码登录|Verify you are human|arkose/i.test(bodyText);
+        // P1-09：只要页面存在人机滑块/拼图/短信/Arkose 挑战（即便底层同时存在二维码元素），一律优先判定为人工挑战并禁止截图
+        if (hasVisibleChallengeWidget || hasManualChallengeText) {{
           return {{
+            docHref,
             hasQrCandidate: false,
             hasManualChallenge: true,
             hasQrHint: false,
@@ -1277,47 +1321,61 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           }};
         }}
         const hasQrHint = /扫码|二维码|扫描|QR\\s*Code/i.test(bodyText) || /\\/website-login\\/captcha/i.test(pathStr) || /安全验证/.test(titleStr);
+        // P1-09：只接受明确具有二维码语义的元素，或二维码容器/安全验证页内的近正方形画布；绝不接受对话框里的普通图片
         const explicitSelectors = [
           "[class*='qrcode' i]",
           "[class*='qr-code' i]",
           "[class*='qr_code' i]",
           "[id*='qrcode' i]",
-          "img[src*='qr' i]",
+          "[id*='qr-code' i]",
+          "img[src*='qrcode' i]",
+          "img[src*='qr_code' i]",
+          "img[src*='qr-code' i]",
           "img[alt*='二维码' i]",
+          "img[alt*='扫码' i]",
           "img[alt*='QR' i]",
         ];
-        const scopedSelectors = [
-          "[class*='login-modal' i] canvas",
-          "[class*='login-modal' i] img",
-          "[class*='login-container' i] canvas",
-          "[class*='login-container' i] img",
-          "[class*='login-box' i] canvas",
-          "[class*='login-box' i] img",
+        const scopedCanvasSelectors = [
+          "[class*='qrcode' i] canvas",
+          "[class*='qr-code' i] canvas",
+          "[class*='login-qr' i] canvas",
           "[class*='captcha' i] canvas",
-          "[class*='captcha' i] img",
+          "[class*='login-modal' i] canvas",
+          "[class*='login-container' i] canvas",
           "[role='dialog'] canvas",
-          "[role='dialog'] img",
         ];
         const candidates = [
           ...document.querySelectorAll(explicitSelectors.join(", ")),
-          ...(hasQrHint ? document.querySelectorAll(scopedSelectors.join(", ")) : []),
+          ...(hasQrHint ? document.querySelectorAll(scopedCanvasSelectors.join(", ")) : []),
         ];
         let bestRect = null;
         for (const el of candidates) {{
+          if (!isVis(el)) continue;
           const r = el.getBoundingClientRect();
-          if (r.width < 80 || r.height < 80 || r.width > 860 || r.height > 860) continue;
+          if (r.width < 80 || r.height < 80 || r.width > 640 || r.height > 640) continue;
+          const ratio = r.width / Math.max(1, r.height);
+          if (el.tagName === "CANVAS" && (ratio < 0.75 || ratio > 1.33)) continue;
           const visLeft = Math.max(0, r.left);
           const visTop = Math.max(0, r.top);
           const visRight = Math.min(vw, r.right);
           const visBottom = Math.min(vh, r.bottom);
           const visW = visRight - visLeft;
           const visH = visBottom - visTop;
-          if (visW >= 80 && visH >= 80 && visW >= r.width * 0.7 && visH >= r.height * 0.7) {{
-            bestRect = {{ x: visLeft, y: visTop, width: visW, height: visH }};
-            break;
+          if (visW < 80 || visH < 80 || visW < r.width * 0.75 || visH < r.height * 0.75) continue;
+          // 确认二维码中心未被上层遮罩或挑战弹窗覆盖
+          if (typeof document.elementFromPoint === "function") {{
+            const cx = Math.floor(visLeft + visW / 2);
+            const cy = Math.floor(visTop + visH / 2);
+            const topEl = document.elementFromPoint(cx, cy);
+            if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {{
+              continue;
+            }}
           }}
+          bestRect = {{ x: visLeft, y: visTop, width: visW, height: visH }};
+          break;
         }}
         return {{
+          docHref,
           hasQrCandidate: Boolean(bestRect),
           hasManualChallenge: false,
           hasQrHint: Boolean(hasQrHint),
@@ -1325,12 +1383,23 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           vw,
           vh,
         }};
-      }});
+      }}, navToken);
 
-      if (!probe || !probe.hasQrCandidate || !probe.rect) {{
+      const probeHref = String((probe && probe.docHref) || preProbeUrl);
+      if (!isAllowedHttpsUrl(probeHref)) {{
+        await task.finish({{ keep: [] }});
+        console.log("VF_QR_RESULT:" + JSON.stringify({{
+          finalUrl: probeHref,
+          untrustedUrl: true,
+          alreadyLoggedIn: false,
+          hasQrCandidate: false,
+          dataUrl: "",
+        }}));
+      }} else if (!probe || !probe.hasQrCandidate || !probe.rect) {{
+        const curUrl = await page.url();
         await task.finish({{ keep: [keepLabel] }});
         console.log("VF_QR_RESULT:" + JSON.stringify({{
-          finalUrl,
+          finalUrl: curUrl,
           alreadyLoggedIn: false,
           hasQrCandidate: false,
           hasManualChallenge: Boolean(probe && probe.hasManualChallenge),
@@ -1346,9 +1415,10 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           ? {{ x, y, width: w, height: h, scale: 1 }}
           : null;
         if (!clip) {{
+          const curUrl = await page.url();
           await task.finish({{ keep: [keepLabel] }});
           console.log("VF_QR_RESULT:" + JSON.stringify({{
-            finalUrl,
+            finalUrl: curUrl,
             alreadyLoggedIn: false,
             hasQrCandidate: false,
             hasManualChallenge: false,
@@ -1356,28 +1426,79 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
             dataUrl: "",
           }}));
         }} else {{
-          let shot = await page.cdp("Page.captureScreenshot", {{
-            format: "jpeg",
-            quality: 68,
-            clip,
-          }});
-          let b64 = (shot && shot.data) || "";
-          if (b64.length > SOFT_LIMIT) {{
-            shot = await page.cdp("Page.captureScreenshot", {{
+          // P0-05：截图调用前再次比对实时地址与文档标识，截图完成后复核同一文档未发生中途跳转
+          const verifySameTrustedDoc = async () => {{
+            const livePageUrl = await page.url();
+            if (!isAllowedHttpsUrl(livePageUrl) || livePageUrl !== preProbeUrl) {{
+              return {{ ok: false, url: livePageUrl }};
+            }}
+            try {{
+              const docCheck = await page.evaluate((tok) => ({{
+                href: String(location.href || ""),
+                sameToken: window.__vfQrGuardToken === tok,
+              }}), navToken);
+              const effUrl = String((docCheck && docCheck.href) || livePageUrl);
+              if (!docCheck || !docCheck.sameToken || !isAllowedHttpsUrl(effUrl) || effUrl !== probeHref) {{
+                return {{ ok: false, url: effUrl }};
+              }}
+              return {{ ok: true, url: effUrl }};
+            }} catch {{
+              return {{ ok: false, url: await page.url() }};
+            }}
+          }};
+
+          const preShotGuard = await verifySameTrustedDoc();
+          if (!preShotGuard.ok) {{
+            await task.finish({{ keep: [] }});
+            console.log("VF_QR_RESULT:" + JSON.stringify({{
+              finalUrl: preShotGuard.url,
+              midNavigationAborted: true,
+              alreadyLoggedIn: false,
+              hasQrCandidate: false,
+              dataUrl: "",
+            }}));
+          }} else {{
+            let shot = await page.cdp("Page.captureScreenshot", {{
               format: "jpeg",
-              quality: 40,
+              quality: 68,
               clip,
             }});
-            b64 = (shot && shot.data) || "";
+            let b64 = (shot && shot.data) || "";
+            if (b64.length > SOFT_LIMIT) {{
+              const midGuard = await verifySameTrustedDoc();
+              if (!midGuard.ok) {{
+                b64 = "";
+              }} else {{
+                shot = await page.cdp("Page.captureScreenshot", {{
+                  format: "jpeg",
+                  quality: 40,
+                  clip,
+                }});
+                b64 = (shot && shot.data) || "";
+              }}
+            }}
+            const postShotGuard = await verifySameTrustedDoc();
+            if (!postShotGuard.ok) {{
+              b64 = "";
+              await task.finish({{ keep: [] }});
+              console.log("VF_QR_RESULT:" + JSON.stringify({{
+                finalUrl: postShotGuard.url,
+                midNavigationAborted: true,
+                alreadyLoggedIn: false,
+                hasQrCandidate: false,
+                dataUrl: "",
+              }}));
+            }} else {{
+              await task.finish({{ keep: [keepLabel] }});
+              console.log("VF_QR_RESULT:" + JSON.stringify({{
+                finalUrl: postShotGuard.url,
+                alreadyLoggedIn: false,
+                hasQrCandidate: true,
+                hasManualChallenge: false,
+                dataUrl: b64 ? ("data:image/jpeg;base64," + b64) : "",
+              }}));
+            }}
           }}
-          await task.finish({{ keep: [keepLabel] }});
-          console.log("VF_QR_RESULT:" + JSON.stringify({{
-            finalUrl,
-            alreadyLoggedIn: false,
-            hasQrCandidate: true,
-            hasManualChallenge: false,
-            dataUrl: b64 ? ("data:image/jpeg;base64," + b64) : "",
-          }}));
         }}
       }}
     }}
@@ -1391,6 +1512,8 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
 
         receipt = _extract_marker_json(proc.stdout, "VF_QR_RESULT:")
         final_url = str(receipt.get("finalUrl") or "")
+        if receipt.get("midNavigationAborted"):
+            raise RuntimeError(f"截取二维码期间页面发生跳转（{sanitize_log_text(final_url, 80)}），已丢弃截图，请点击刷新重试")
         _assert_allowed_https_url(final_url, platform, "登录截图页")
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
@@ -1421,10 +1544,23 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
     }
 
 
+def _is_superseded_by_newer_qr_session(slot_key: str, qr_session_id: str = "", capture_cmd_id: str = "") -> bool:
+    active_sess = _ACTIVE_LOGIN_SESSION_BY_SLOT.get(slot_key)
+    if not isinstance(active_sess, dict):
+        return False
+    act_qrs = str(active_sess.get("qrSessionId") or "")
+    act_cid = str(active_sess.get("captureCommandId") or "")
+    if qr_session_id and act_qrs and act_qrs != qr_session_id:
+        return True
+    if capture_cmd_id and act_cid and act_cid != capture_cmd_id:
+        return True
+    return False
+
+
 def close_platform_login_tab(platform: str, slot: str, qr_session_id: str = "", capture_cmd_id: str = "") -> str:
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
     slot_key = f"{platform}:{clean_slot}"
-    if _is_stale_qr_session(slot_key, qr_session_id, capture_cmd_id):
+    if _is_superseded_by_newer_qr_session(slot_key, qr_session_id, capture_cmd_id):
         return f"跳过关闭旧扫码会话标签页：{platform}（{clean_slot}）已有新扫码会话接管"
 
     space_name = f"vf-login-{platform}-{clean_slot}"
@@ -1432,31 +1568,39 @@ def close_platform_login_tab(platform: str, slot: str, qr_session_id: str = "", 
     cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
     close_js = f"""
 const NAME = {json.dumps(space_name)};
-const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
-if (!entry) {{
-  console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: true, existed: false }}));
+const beforeList = await listTaskSpaces();
+if (!Array.isArray(beforeList)) {{
+  console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: false, existed: true, invalidSpaces: true }}));
 }} else {{
-  const task = entry.ownership === "user"
-    ? await claimTaskSpace(NAME)
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(NAME)
-      : await useTaskSpace(NAME);
-  const fin = await task.finish({{ keep: [] }});
-  console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: Boolean(fin && fin.closedSpace !== false), existed: true }}));
+  const entry = beforeList.find((s) => s && s.name === NAME);
+  if (!entry) {{
+    console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: true, existed: false }}));
+  }} else {{
+    const task = entry.ownership === "user"
+      ? await claimTaskSpace(NAME)
+      : entry.ownership === "agentDelegatedToUser"
+        ? await takeOverTaskSpace(NAME)
+        : await useTaskSpace(NAME);
+    const fin = await task.finish({{ keep: [] }});
+    const afterList = await listTaskSpaces();
+    const confirmedGone = Array.isArray(afterList) && !afterList.some((s) => s && s.name === NAME);
+    const strictlyClosed = Boolean((fin && fin.closedSpace === true) || confirmedGone) && (!Array.isArray(afterList) || confirmedGone);
+    console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: strictlyClosed, existed: true }}));
+  }}
 }}
 """
     with browser_operation_lock(blocking=False) as locked:
         if not locked:
             raise RuntimeError(f"当前浏览器锁被占用，暂未关闭 {platform}（{clean_slot}）临时扫码页")
-        if _is_stale_qr_session(slot_key, qr_session_id, capture_cmd_id):
+        if _is_superseded_by_newer_qr_session(slot_key, qr_session_id, capture_cmd_id):
             return f"跳过关闭旧扫码会话标签页：{platform}（{clean_slot}）已有新扫码会话接管"
         proc = subprocess.run(cmd, input=close_js, capture_output=True, text=True, timeout=20)
         if proc.returncode != 0:
             err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
             raise RuntimeError(f"关闭 {platform}（{clean_slot}）临时扫码页进程异常：{sanitize_log_text(err_tail, 120)}")
         res = _extract_marker_json(proc.stdout, "VF_CLOSE_RESULT:")
-        if not res.get("closed"):
-            raise RuntimeError(f"请求清理 {platform}（{clean_slot}）临时扫码页时仍有保留标签未完全关闭")
+        if res.get("closed") is not True:
+            raise RuntimeError(f"请求清理 {platform}（{clean_slot}）临时扫码页未确认完成")
         _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
         return f"已清理 {platform}（{clean_slot}）临时扫码标签页"
 
@@ -1472,16 +1616,16 @@ def verify_platform_login(
 ) -> tuple[str, bool]:
     """
     严格实时核验目标槽位（P0-01 / P0-02 / P0-05）：
-    - 旧扫码会话的迟到核验绝不触碰已被新二维码接管的扫码页面，也绝不清除新会话记录；
-    - 页面内在读取会话与结束页面前先核验当前受信任 HTTPS 域名；
+    - 扫码核验（allow_probe_open=False）必须存在本机当前匹配的 (qrSessionId, captureCommandId) 活跃绑定记录，缺记录或被替换一律拒绝触碰浏览器；
+    - 读取会话前后均比对页面实时地址与文档标识，中途发生跳转立即作废回执；
     - 以目标槽实时浏览器 CDP 会话 + 页面非验证页 + HTTPS 受信主机名为唯一权威依据（Fail-Closed）。
     """
     if platform not in PLATFORM_LOGIN_URLS:
         return f"不支持核验该平台: {platform}", False
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
     slot_key = f"{platform}:{clean_slot}"
-    if not allow_probe_open and _is_stale_qr_session(slot_key, qr_session_id, capture_cmd_id):
-        return f"该槽位扫码会话已被新二维码替换，已忽略旧核验请求", False
+    if not allow_probe_open and not _matches_active_qr_session(slot_key, qr_session_id, capture_cmd_id):
+        return f"未找到与本次核验匹配的活跃扫码会话记录（可能已刷新、已关闭或已过期），请刷新二维码后重试", False
 
     space_name = f"vf-verify-{platform}-{clean_slot}" if allow_probe_open else f"vf-login-{platform}-{clean_slot}"
     probe_url = _resolve_platform_login_url(platform, clean_slot) if allow_probe_open else ""
@@ -1491,8 +1635,8 @@ def verify_platform_login(
     with lock_ctx as locked:
         if not locked:
             return f"当前 Mac mini 正在执行浏览器任务，请稍后再点击核验", False
-        if not allow_probe_open and _is_stale_qr_session(slot_key, qr_session_id, capture_cmd_id):
-            return f"该槽位扫码会话已被新二维码替换，已忽略旧核验请求", False
+        if not allow_probe_open and not _matches_active_qr_session(slot_key, qr_session_id, capture_cmd_id):
+            return f"未找到与本次核验匹配的活跃扫码会话记录（可能已刷新、已关闭或已过期），请刷新二维码后重试", False
         cmd = _prepare_ego_slot_cmd(clean_slot) if allow_probe_open else (
             [resolve_ego_browser_bin(), "--ego-server-name=xhs-backup", "nodejs"]
             if clean_slot == "xhs-backup"
@@ -1541,8 +1685,8 @@ if (!entry && !ALLOW_OPEN) {{
     console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk: false, noTab: true }}));
   }} else {{
     const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
-    const finalUrl = await page.url();
-    if (!isAllowedHttpsUrl(finalUrl)) {{
+    const initialUrl = await page.url();
+    if (!isAllowedHttpsUrl(initialUrl)) {{
       if (ALLOW_OPEN) {{
         await task.finish({{ keep: [] }});
       }} else {{
@@ -1550,7 +1694,7 @@ if (!entry && !ALLOW_OPEN) {{
       }}
       console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
         spaceFound: true,
-        finalUrl,
+        finalUrl: initialUrl,
         untrustedUrl: true,
         evalError: false,
         onGate: true,
@@ -1558,64 +1702,122 @@ if (!entry && !ALLOW_OPEN) {{
         closedTab: Boolean(ALLOW_OPEN),
       }}));
     }} else {{
+      const navToken = "vf_ver_" + Math.random().toString(36).slice(2) + "_" + Date.now();
       let evalError = false;
       let pageGate = true;
+      let evalHref = initialUrl;
       try {{
-        pageGate = await page.evaluate(() => {{
+        const gateRes = await page.evaluate((tok) => {{
+          window.__vfVerifyGuardToken = tok;
           const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
-          return (
-            /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
-            /安全验证/.test(document.title || "") ||
-            !!document.querySelector(".login-container, .captcha-container") ||
-            /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead)
-          );
-        }});
+          return {{
+            href: String(location.href || ""),
+            onGate: (
+              /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
+              /安全验证/.test(document.title || "") ||
+              !!document.querySelector(".login-container, .captcha-container") ||
+              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead)
+            ),
+          }};
+        }}, navToken);
+        evalHref = String((gateRes && gateRes.href) || initialUrl);
+        pageGate = Boolean(!gateRes || gateRes.onGate);
       }} catch (err) {{
         evalError = true;
         pageGate = true;
       }}
-      const ckRes = await page.cdp("Network.getCookies");
-      const nowSec = Date.now() / 1000;
-      const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
-        .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
-      const hostMatches = (rawDom, target) => {{
-        const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
-        return clean === target || clean.endsWith("." + target);
-      }};
-      const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
-      let cookieOk = false;
-      if (!evalError && !pageGate) {{
-        if (PLAT === "xiaohongshu") cookieOk = namesFor("xiaohongshu.com").has("web_session");
-        else if (PLAT === "douyin") {{
-          const s = namesFor("douyin.com");
-          cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
-        }} else if (PLAT === "bilibili") {{
-          const s = namesFor("bilibili.com");
-          cookieOk = s.has("SESSDATA") || s.has("DedeUserID");
-        }} else if (PLAT === "x") {{
-          const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
-          cookieOk = s.has("auth_token") && s.has("ct0");
-        }} else if (PLAT === "tiktok") {{
-          const s = namesFor("tiktok.com");
-          cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
-        }} else if (PLAT === "instagram") {{
-          const s = namesFor("instagram.com");
-          cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+
+      const preCkUrl = await page.url();
+      let preCkDocOk = isAllowedHttpsUrl(preCkUrl) && isAllowedHttpsUrl(evalHref) && preCkUrl === initialUrl;
+      if (preCkDocOk && !evalError) {{
+        try {{
+          const preDoc = await page.evaluate((tok) => ({{
+            href: String(location.href || ""),
+            same: window.__vfVerifyGuardToken === tok,
+          }}), navToken);
+          preCkDocOk = Boolean(preDoc && preDoc.same && isAllowedHttpsUrl(preDoc.href) && preDoc.href === evalHref);
+        }} catch {{
+          preCkDocOk = false;
         }}
       }}
-      if (cookieOk || ALLOW_OPEN) {{
-        await task.finish({{ keep: [] }});
+
+      if (!preCkDocOk) {{
+        const curUrl = await page.url();
+        if (ALLOW_OPEN) {{
+          await task.finish({{ keep: [] }});
+        }} else {{
+          await task.finish({{ keep: [keepLabel] }});
+        }}
+        console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
+          spaceFound: true,
+          finalUrl: curUrl,
+          untrustedUrl: !isAllowedHttpsUrl(curUrl),
+          midNavigationAborted: true,
+          evalError,
+          onGate: true,
+          cookieOk: false,
+          closedTab: Boolean(ALLOW_OPEN),
+        }}));
       }} else {{
-        await task.finish({{ keep: [keepLabel] }});
+        const ckRes = await page.cdp("Network.getCookies");
+        const postCkUrl = await page.url();
+        let postCkDocOk = isAllowedHttpsUrl(postCkUrl) && postCkUrl === initialUrl;
+        if (postCkDocOk && !evalError) {{
+          try {{
+            const postDoc = await page.evaluate((tok) => ({{
+              href: String(location.href || ""),
+              same: window.__vfVerifyGuardToken === tok,
+            }}), navToken);
+            postCkDocOk = Boolean(postDoc && postDoc.same && isAllowedHttpsUrl(postDoc.href) && postDoc.href === evalHref);
+          }} catch {{
+            postCkDocOk = false;
+          }}
+        }}
+
+        const nowSec = Date.now() / 1000;
+        const activeCookies = (postCkDocOk && ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
+          .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
+        const hostMatches = (rawDom, target) => {{
+          const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
+          return clean === target || clean.endsWith("." + target);
+        }};
+        const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
+        let cookieOk = false;
+        if (postCkDocOk && !evalError && !pageGate) {{
+          if (PLAT === "xiaohongshu") cookieOk = namesFor("xiaohongshu.com").has("web_session");
+          else if (PLAT === "douyin") {{
+            const s = namesFor("douyin.com");
+            cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
+          }} else if (PLAT === "bilibili") {{
+            const s = namesFor("bilibili.com");
+            cookieOk = s.has("SESSDATA") || s.has("DedeUserID");
+          }} else if (PLAT === "x") {{
+            const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
+            cookieOk = s.has("auth_token") && s.has("ct0");
+          }} else if (PLAT === "tiktok") {{
+            const s = namesFor("tiktok.com");
+            cookieOk = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
+          }} else if (PLAT === "instagram") {{
+            const s = namesFor("instagram.com");
+            cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+          }}
+        }}
+        if (cookieOk || ALLOW_OPEN) {{
+          await task.finish({{ keep: [] }});
+        }} else {{
+          await task.finish({{ keep: [keepLabel] }});
+        }}
+        console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
+          spaceFound: true,
+          finalUrl: postCkUrl,
+          untrustedUrl: !postCkDocOk,
+          midNavigationAborted: !postCkDocOk,
+          evalError,
+          onGate: Boolean(pageGate),
+          cookieOk: Boolean(cookieOk),
+          closedTab: Boolean(cookieOk || ALLOW_OPEN),
+        }}));
       }}
-      console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
-        spaceFound: true,
-        finalUrl,
-        evalError,
-        onGate: Boolean(pageGate),
-        cookieOk: Boolean(cookieOk),
-        closedTab: Boolean(cookieOk || ALLOW_OPEN),
-      }}));
     }}
   }}
 }}
@@ -1635,14 +1837,14 @@ if (!entry && !ALLOW_OPEN) {{
     if v_res.get("evalError"):
         return f"读取 {platform}（{clean_slot}）页面状态异常，请刷新二维码或稍后重试核验", False
     final_url = str(v_res.get("finalUrl") or "")
-    if v_res.get("untrustedUrl") or not _is_allowed_https_url(final_url, platform):
-        return f"当前扫码页面未停留在受信任的 {platform} HTTPS 域名，已拒绝通过核验", False
+    if v_res.get("midNavigationAborted") or v_res.get("untrustedUrl") or not _is_allowed_https_url(final_url, platform):
+        return f"当前扫码页面发生跳转或未停留在受信任的 {platform} HTTPS 域名，已拒绝通过核验", False
     if v_res.get("onGate"):
         return f"当前 {platform}（{clean_slot}）页面仍处于扫码或安全验证状态，请先在手机端完成验证确认后再点击核验", False
     if not v_res.get("cookieOk"):
         return f"暂未检测到 {platform}（{clean_slot}）有效登录会话，请确认手机端已点确认登录，或点刷新二维码重试", False
 
-    if not _is_stale_qr_session(slot_key, qr_session_id, capture_cmd_id):
+    if allow_probe_open or _matches_active_qr_session(slot_key, qr_session_id, capture_cmd_id):
         _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
     clear_local_blocked_account_state(platform, clean_slot, request_id)
     return f"扫码核验通过：{platform}（{clean_slot}）目标槽位有效登录会话已实时确认，临时扫码页已清理", True
@@ -1690,25 +1892,57 @@ def _inspect_slot_active_user_work(clean_slot: str) -> dict:
     cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
     inspect_js = """
 const spaces = await listTaskSpaces();
-let busyReasons = [];
-for (const sp of spaces) {
-  const name = String(sp.name || "");
-  const unmanagedCnt = Number(sp.unmanagedTabCount || sp.preservedUnmanagedCount || 0);
-  const tabCnt = Number(sp.tabCount ?? (Array.isArray(sp.tabs) ? sp.tabs.length : 0));
-  if (name.startsWith("vf-login-")) {
-    busyReasons.push("login_space:" + name);
-  } else if (sp.ownership === "user" || sp.ownership === "agentDelegatedToUser" || sp.state === "user_control") {
-    busyReasons.push("user_space:" + (name || sp.id));
-  } else if (sp.state === "ready" || sp.state === "running" || unmanagedCnt > 0 || tabCnt > 0) {
-    busyReasons.push("active_space:" + (name || sp.id));
+if (!Array.isArray(spaces)) {
+  console.log("VF_INSPECT_SPACES:" + JSON.stringify({ schemaOk: false, invalidReason: "spaces_not_array" }));
+} else {
+  let busyReasons = [];
+  let invalidEntries = [];
+  const IDLE_STATES = new Set(["closed", "finished", "idle", "empty", "archived", "completed"]);
+  const KNOWN_OWNERS = new Set(["agent", "user", "agentDelegatedToUser"]);
+  const isNonNegInt = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+
+  for (let idx = 0; idx < spaces.length; idx++) {
+    const sp = spaces[idx];
+    if (!sp || typeof sp !== "object" || Array.isArray(sp)) {
+      invalidEntries.push("entry_not_object:" + idx);
+      continue;
+    }
+    const name = typeof sp.name === "string" ? sp.name.trim() : "";
+    const sid = typeof sp.id === "string" ? sp.id.trim() : "";
+    const ownership = typeof sp.ownership === "string" ? sp.ownership.trim() : "";
+    const state = typeof sp.state === "string" ? sp.state.trim() : "";
+    const rawTabCnt = sp.tabCount !== undefined ? sp.tabCount : (Array.isArray(sp.tabs) ? sp.tabs.length : undefined);
+    const rawUnmanaged = sp.unmanagedTabCount !== undefined ? sp.unmanagedTabCount : (sp.preservedUnmanagedCount !== undefined ? sp.preservedUnmanagedCount : 0);
+
+    if ((!name && !sid) || !KNOWN_OWNERS.has(ownership) || !state || !isNonNegInt(rawTabCnt) || !isNonNegInt(rawUnmanaged)) {
+      invalidEntries.push("incomplete_space_entry:" + (name || sid || idx));
+      continue;
+    }
+    if (name.startsWith("vf-login-")) {
+      busyReasons.push("login_space:" + name);
+    } else if (ownership === "user" || ownership === "agentDelegatedToUser" || state === "user_control") {
+      busyReasons.push("user_space:" + (name || sid));
+    } else if (!IDLE_STATES.has(state) || rawUnmanaged > 0 || rawTabCnt > 0) {
+      busyReasons.push("active_space:" + (name || sid));
+    }
+  }
+  if (invalidEntries.length > 0) {
+    console.log("VF_INSPECT_SPACES:" + JSON.stringify({
+      schemaOk: false,
+      invalidReason: invalidEntries.slice(0, 3).join(","),
+      total: spaces.length,
+      busy: true,
+      reasons: invalidEntries.slice(0, 3),
+    }));
+  } else {
+    console.log("VF_INSPECT_SPACES:" + JSON.stringify({
+      schemaOk: true,
+      total: spaces.length,
+      busy: busyReasons.length > 0,
+      reasons: busyReasons.slice(0, 5),
+    }));
   }
 }
-console.log("VF_INSPECT_SPACES:" + JSON.stringify({
-  schemaOk: true,
-  total: spaces.length,
-  busy: busyReasons.length > 0,
-  reasons: busyReasons.slice(0, 5),
-}));
 """
     try:
         proc = subprocess.run(cmd, input=inspect_js, capture_output=True, text=True, timeout=8)
@@ -1725,10 +1959,13 @@ console.log("VF_INSPECT_SPACES:" + JSON.stringify({
             or total_val < 0
             or not isinstance(busy_val, bool)
             or not isinstance(reasons_val, list)
+            or any(not isinstance(item, str) or not item.strip() for item in reasons_val)
+            or (busy_val is False and len(reasons_val) > 0)
+            or (busy_val is True and len(reasons_val) == 0)
         ):
-            return {"state": "unknown", "reason": "浏览器空间探测回执字段缺失或类型无效"}
+            return {"state": "unknown", "reason": str(info.get("invalidReason") or "浏览器空间探测回执字段缺失、原始空间状态不完整或标志冲突")}
         if busy_val:
-            return {"state": "busy", "reason": ", ".join(str(x) for x in (reasons_val or ["存在在用标签页"]))}
+            return {"state": "busy", "reason": ", ".join(reasons_val)}
         return {"state": "idle", "reason": "verified_idle"}
     except subprocess.TimeoutExpired:
         return {"state": "unknown", "reason": "浏览器空间探测超时"}
@@ -1867,6 +2104,29 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
 
     log(f"收到工作台远程控制指令 {cmd_id}: {cmd_type} | platform={platform} | slot={slot}")
 
+    # P1-13：若指令携带 cancelRequestedAt 取消标记，节点在执行前直接中止，绝不重跑浏览器截图或核验
+    if cmd_obj.get("cancelRequestedAt"):
+        log(f"指令 {cmd_id} 已携带取消标记，跳过浏览器执行直接回报")
+        cancel_report = {
+            "commandId": cmd_id,
+            **({"claimId": claim_id} if claim_id else {}),
+            "status": "failed",
+            "host": host,
+            "error": "指令已在执行前被取消",
+            **(
+                {
+                    "verified": False,
+                    "verifiedPlatform": platform,
+                    "verifiedSlot": clean_slot,
+                    **({"captureCommandId": capture_cmd_id} if capture_cmd_id else {}),
+                }
+                if cmd_type == "verify_login"
+                else {}
+            ),
+        }
+        _report_command_with_retry(base_url, api_key, cancel_report)
+        return
+
     report_payload: dict
     try:
         qr_data_url = ""
@@ -1972,67 +2232,110 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
 
 
 _PROCESSED_RESET_KEYS: OrderedDict[str, bool] = OrderedDict()
-_CACHED_RESET_RESULTS: OrderedDict[str, tuple[str, bool]] = OrderedDict()
+_CACHED_RESET_RESULTS: OrderedDict[str, dict] = OrderedDict()
 MAX_PROCESSED_RESET_KEYS = 96
 
 
 def process_account_resets(base_url: str, api_key: str, host: str, resets: list) -> None:
     if not isinstance(resets, list) or not resets:
         return
-    pending_sync_keys: list[str] = []
+    pending_sync_entries: list[tuple[str, dict]] = []
     handled_any = False
     for item in resets:
         if not isinstance(item, dict):
             continue
         plat = str(item.get("platform") or "").strip()
         sl = str(item.get("slot") or "default").strip()
+        clean_sl = "xhs-backup" if sl == "xhs-backup" else "default"
         req_at = str(item.get("requestedAt") or "").strip()
         req_id = str(item.get("requestId") or "").strip()
         if not plat:
             continue
-        dedup_key = f"{plat}:{sl}:{req_id or req_at}" if (req_id or req_at) else ""
+        dedup_key = f"{plat}:{clean_sl}:{req_id or req_at}" if (req_id or req_at) else ""
         if dedup_key and dedup_key in _PROCESSED_RESET_KEYS:
             continue
         if dedup_key and dedup_key in _CACHED_RESET_RESULTS:
-            msg, ok_verified = _CACHED_RESET_RESULTS[dedup_key]
+            cached_entry = _CACHED_RESET_RESULTS[dedup_key]
         else:
             # P1-14 / P2-20：若浏览器锁正被抓取或其他控制操作占用，严禁在未核验情况下把账号写为挂起，保留到锁空闲后再执行核验
             with browser_operation_lock(blocking=False) as locked:
                 if not locked:
-                    log(f"浏览器锁正忙，延后执行账号恢复核验 ({plat}:{sl})，不改写本地状态")
+                    log(f"浏览器锁正忙，延后执行账号恢复核验 ({plat}:{clean_sl})，不改写本地状态")
                     continue
-                mark_local_pending_account_verify(plat, sl, req_id)
+                mark_local_pending_account_verify(plat, clean_sl, req_id)
                 msg, ok_verified = verify_platform_login(
-                    plat, sl, request_id=req_id, allow_probe_open=True, _already_locked=True
+                    plat, clean_sl, request_id=req_id, allow_probe_open=True, _already_locked=True
                 )
+                ver_iso = datetime.now(SH_TZ).isoformat()
                 if not ok_verified:
-                    restore_local_blocked_account_state(plat, sl, msg, req_id)
+                    restore_local_blocked_account_state(plat, clean_sl, msg, req_id)
+            cached_entry = {
+                "platform": plat,
+                "slot": clean_sl,
+                "requestId": req_id,
+                "verified": bool(ok_verified),
+                "verifiedAt": ver_iso,
+                "message": msg,
+            }
             if dedup_key:
-                _CACHED_RESET_RESULTS[dedup_key] = (msg, ok_verified)
+                _CACHED_RESET_RESULTS[dedup_key] = cached_entry
                 while len(_CACHED_RESET_RESULTS) > MAX_PROCESSED_RESET_KEYS:
                     _CACHED_RESET_RESULTS.popitem(last=False)
-            log(f"响应后台状态重置核验 ({plat}:{sl}) -> verified={ok_verified} | {msg}")
-        if dedup_key:
-            pending_sync_keys.append(dedup_key)
+            log(f"响应后台状态重置核验 ({plat}:{clean_sl}) -> verified={ok_verified} | {msg}")
+        pending_sync_entries.append((dedup_key, cached_entry))
         handled_any = True
 
     if not handled_any:
         return
     try:
-        post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+        hb_health = safe_collect_metrics_and_health()
+        # P2-20：显式叠加上报本次或缓存待重发的权威实时核验结果（含 slot、verifiedAt 与 resetRequestId），避免浏览器 SQLite 尚未落盘时被被动探针覆盖为挂起
+        for _dk, entry in pending_sync_entries:
+            e_plat = entry["platform"]
+            e_slot = entry["slot"]
+            e_req = entry["requestId"]
+            e_ver_ts = entry["verifiedAt"]
+            if entry["verified"]:
+                if e_plat == "xiaohongshu":
+                    xhs_map = dict(hb_health.get("xhsAccounts") or {})
+                    xhs_map[e_slot] = {
+                        "status": "ok",
+                        "slot": e_slot,
+                        "lastSuccessAt": e_ver_ts,
+                        "verifiedAt": e_ver_ts,
+                        **({"resetRequestId": e_req} if e_req else {}),
+                    }
+                    hb_health["xhsAccounts"] = xhs_map
+                elif e_plat in PLATFORM_LOGIN_URLS:
+                    hb_health[f"{e_plat}Account"] = {
+                        "status": "ok",
+                        "slot": e_slot,
+                        "checkedAt": e_ver_ts,
+                        "verifiedAt": e_ver_ts,
+                        **({"resetRequestId": e_req} if e_req else {}),
+                    }
+        hb_ack = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
             "workerId": "macmini",
             "host": host,
             "state": "idle",
-            **safe_collect_metrics_and_health(),
+            **hb_health,
             "claimNext": False,
         })
-        for dk in pending_sync_keys:
-            _PROCESSED_RESET_KEYS[dk] = True
-            _CACHED_RESET_RESULTS.pop(dk, None)
-            while len(_PROCESSED_RESET_KEYS) > MAX_PROCESSED_RESET_KEYS:
-                _PROCESSED_RESET_KEYS.popitem(last=False)
+        if isinstance(hb_ack, dict) and hb_ack.get("ok") is True:
+            remaining_resets = hb_ack.get("accountResets") if isinstance(hb_ack.get("accountResets"), list) else []
+            still_pending_reqs = {
+                f"{str(r.get('platform') or '').strip()}:{'xhs-backup' if str(r.get('slot') or '').strip() == 'xhs-backup' else 'default'}:{str(r.get('requestId') or r.get('requestedAt') or '').strip()}"
+                for r in remaining_resets
+                if isinstance(r, dict)
+            }
+            for dk, _entry in pending_sync_entries:
+                if dk and dk not in still_pending_reqs:
+                    _PROCESSED_RESET_KEYS[dk] = True
+                    _CACHED_RESET_RESULTS.pop(dk, None)
+                    while len(_PROCESSED_RESET_KEYS) > MAX_PROCESSED_RESET_KEYS:
+                        _PROCESSED_RESET_KEYS.popitem(last=False)
     except Exception as exc:
-        log(f"状态重置核验后同步心跳失败（下次轮询将自动重发核验结果）: {exc}")
+        log(f"状态重置核验后同步心跳失败（下次轮询将自动重发缓存的权威核验结果）: {exc}")
 
 
 def drain_control_commands_nonblocking(

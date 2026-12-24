@@ -184,6 +184,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const qrExpiryTimerRef = useRef(null)
   const qrDialogRef = useRef(null)
   const lastFocusElRef = useRef(null)
+  const loadAbortRef = useRef(null)
+  const [qrWaitStage, setQrWaitStage] = useState('capturing')
 
   isVisibleRef.current = active
   qrModalRef.current = qrModal
@@ -195,6 +197,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       try { qrAbortRef.current.abort() } catch {}
       qrAbortRef.current = null
     }
+  }
+
+  function abortInFlightMonitorLoad() {
+    if (loadAbortRef.current) {
+      try { loadAbortRef.current.abort() } catch {}
+      loadAbortRef.current = null
+    }
+  }
+
+  async function safeRefreshAuthBounded() {
+    if (!refreshAuth) return
+    await Promise.race([
+      Promise.resolve().then(() => refreshAuth()),
+      new Promise(r => setTimeout(r, 5000)),
+    ]).catch(() => {})
   }
 
   async function fetchJsonWithDeadline(url, init, deadlineMs, parentSignal) {
@@ -246,23 +263,35 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     return true
   }
 
-  async function load({ manual = false } = {}) {
+  async function load({ manual = false, silentError = false } = {}) {
     const version = ++readVersion.current
+    abortInFlightMonitorLoad()
+    const loadCtrl = new AbortController()
+    loadAbortRef.current = loadCtrl
     if (manual) setRefreshing(true)
     try {
-      const res = await fetch('/api/workbench?opsMonitor=1')
-      const json = await res.json().catch(() => ({}))
-      if (version !== readVersion.current) return
+      const { res, json: parsedJson } = await fetchJsonWithDeadline(
+        '/api/workbench?opsMonitor=1',
+        {},
+        Date.now() + 8000,
+        loadCtrl.signal
+      )
+      const json = parsedJson || {}
+      if (version !== readVersion.current || loadCtrl.signal.aborted) return
       if (res.status === 401) {
-        await refreshAuth?.()
+        await safeRefreshAuthBounded()
         return
       }
       if (!res.ok) throw new Error(json.error || '无法读取运维监控状态')
       applySnapshot(json)
       setError('')
     } catch (err) {
-      if (version === readVersion.current) setError(err.message)
+      if (loadCtrl.signal.aborted || version !== readVersion.current) return
+      if (!silentError) {
+        setError(err?.message === 'DEADLINE_EXCEEDED' ? '刷新运维监控数据超时，请稍后点击刷新重试' : (err?.message || '读取失败'))
+      }
     } finally {
+      if (loadAbortRef.current === loadCtrl) loadAbortRef.current = null
       if (manual) setRefreshing(false)
       if (version === readVersion.current) setLoading(false)
     }
@@ -298,6 +327,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       window.removeEventListener('popstate', onRouteLeaveMonitor)
       readVersion.current++
       clearFastPollTimers()
+      abortInFlightMonitorLoad()
       abortActiveQrRequests()
       if (qrAutoCloseTimerRef.current) clearTimeout(qrAutoCloseTimerRef.current)
       if (qrExpiryTimerRef.current) clearTimeout(qrExpiryTimerRef.current)
@@ -580,12 +610,19 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       void burnServerQrWithRetry(prevModal, true)
     }
 
+    const workerNowStatus = data.worker?.status || 'never_connected'
+    const workerInitiallyBusy = workerNowStatus === 'online_busy' || (data.queue?.runningCount || 0) > 0
+    setQrWaitStage(workerInitiallyBusy ? 'queued_busy' : (workerNowStatus === 'offline' || workerNowStatus === 'never_connected' ? 'queued_offline' : 'capturing'))
+
     const captureDeadline = Date.now() + 32_000
+    const queueTtlDeadline = Date.now() + 10 * 60 * 1000
     setQrModal({
       sessionSeq: mySeq,
       qrSessionId,
       commandId: '',
       captureDeadline,
+      queueTtlDeadline,
+      workerInitiallyBusy,
       platform: target.platform,
       slot: target.slot,
       title: target.title,
@@ -713,7 +750,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           if (qrSessionSeqRef.current !== mySeq || sessionSignal?.aborted) return
           if (res.status === 401) {
             setQrFeedback('登录会话已过期，请重新登录工作台后再试')
-            await refreshAuth?.()
+            await safeRefreshAuthBounded()
             return
           }
           if (!res.ok || !json?.command) {
@@ -727,9 +764,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           }
           finished = true
           if (vCmd.status === 'succeeded' && vCmd.verified === true) {
-            await load()
-            if (qrSessionSeqRef.current !== mySeq || sessionSignal?.aborted) return
+            // P1-08：先立即更新弹窗并释放按钮，再异步刷新监控面板，绝不因后续监控列表请求慢或超时卡死弹窗
+            setQrVerifying(false)
+            setQrSnapshot(null)
+            qrSnapshotRef.current = null
+            setQrImageDecoded(false)
             setQrFeedback('扫码核验通过！登录态已恢复正常，内存截图已自动销毁。')
+            void load({ silentError: true })
             qrAutoCloseTimerRef.current = setTimeout(() => {
               if (qrSessionSeqRef.current === mySeq && isVisibleRef.current) {
                 void closeAndBurnQrModal({ closeRemoteTab: false })
@@ -800,7 +841,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     let cancelled = false
 
     async function runLoop() {
-      const waitDeadline = qrModal.captureDeadline || (Date.now() + 32_000)
+      let execDeadline = qrModal.captureDeadline || (Date.now() + 32_000)
+      const queueTtlDeadline = qrModal.queueTtlDeadline || (Date.now() + 10 * 60 * 1000)
+      let hasSeenExecuting = false
+      let stayQueuedForBusyWorker = Boolean(qrModal.workerInitiallyBusy)
+
+      const abortAndBurnOnTimeout = msg => {
+        qrCaptureErrorRef.current = msg
+        setQrCaptureError(msg)
+        void burnServerQrWithRetry({ platform, slot, commandId, qrSessionId }, true)
+      }
+
       while (!cancelled && qrSessionSeqRef.current === sessionSeq && isVisibleRef.current && !sessionSignal?.aborted) {
         if (qrCaptureErrorRef.current) return
         const currentSnap = qrSnapshotRef.current
@@ -834,7 +885,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               setQrImageDecoded(false)
               qrCaptureErrorRef.current = '登录会话已失效，请重新登录工作台'
               setQrCaptureError(qrCaptureErrorRef.current)
-              await refreshAuth?.()
+              await safeRefreshAuthBounded()
               return
             }
             if (chkRes.ok && chkJson && !chkJson.available) {
@@ -850,13 +901,18 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         }
 
         if (qrCaptureErrorRef.current) return
-        if (Date.now() >= waitDeadline) {
-          qrCaptureErrorRef.current = '等待 Mac mini 回传二维码截图超时（32 秒），请检查节点是否在线后点击「刷新二维码截图」重试'
-          setQrCaptureError(qrCaptureErrorRef.current)
+        const activeDeadline = (stayQueuedForBusyWorker && !hasSeenExecuting) ? queueTtlDeadline : execDeadline
+        if (Date.now() >= activeDeadline) {
+          abortAndBurnOnTimeout(
+            stayQueuedForBusyWorker && !hasSeenExecuting
+              ? '扫码排队等待已超过 10 分钟有效期，已自动撤销请求，请点击「刷新二维码截图」重试'
+              : '等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请检查节点在线后点击「刷新二维码截图」重试'
+          )
           return
         }
 
-        // 2. 尚未拿到本次图片时：按同一截止时间覆盖响应头与正文解析
+        // 2. 尚未拿到本次图片时：单轮查询设 8 秒时限且不超过当前总截止时间
+        const pollReqDeadline = Math.min(activeDeadline, Date.now() + 8000)
         try {
           const q = new URLSearchParams({
             opsQrSnapshot: '1',
@@ -866,20 +922,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             qrSessionId,
           })
           const [snapOut, cmdOut] = await Promise.all([
-            fetchJsonWithDeadline('/api/workbench?' + q.toString(), {}, waitDeadline, sessionSignal),
-            fetchJsonWithDeadline('/api/workbench?opsCommand=' + encodeURIComponent(commandId), {}, waitDeadline, sessionSignal),
+            fetchJsonWithDeadline('/api/workbench?' + q.toString(), {}, pollReqDeadline, sessionSignal),
+            fetchJsonWithDeadline('/api/workbench?opsCommand=' + encodeURIComponent(commandId), {}, pollReqDeadline, sessionSignal),
           ])
           if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted || qrCaptureErrorRef.current) return
           if (snapOut.res.status === 401 || cmdOut.res.status === 401) {
             qrCaptureErrorRef.current = '登录会话已过期，请重新登录后重试'
             setQrCaptureError(qrCaptureErrorRef.current)
-            await refreshAuth?.()
+            await safeRefreshAuthBounded()
             return
           }
           const snapJson = snapOut.json
           const cmdJson = cmdOut.json
 
           if (snapOut.res.ok && snapJson?.available && snapJson.commandId === commandId && snapJson.imageDataUrl) {
+            setQrWaitStage('capturing')
             setQrImageDecoded(false)
             setQrSnapshot(snapJson)
             qrSnapshotRef.current = snapJson
@@ -889,10 +946,24 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           }
 
           const cmdState = cmdJson?.command
+          if (cmdState?.status === 'executing' && !hasSeenExecuting) {
+            // P2-22：节点已结束前序抓取并实际认领截图指令，切换为「正在截取」状态并从认领时刻起算 32 秒执行时限
+            hasSeenExecuting = true
+            stayQueuedForBusyWorker = false
+            execDeadline = Date.now() + 32_000
+            setQrWaitStage('capturing')
+          } else if (cmdState?.status === 'pending') {
+            const liveBusy = data.worker?.status === 'online_busy' || (data.queue?.runningCount || 0) > 0
+            if (liveBusy) {
+              stayQueuedForBusyWorker = true
+              setQrWaitStage('queued_busy')
+            }
+          }
+
           if (cmdState?.alreadyLoggedIn) {
-            await load()
-            if (cancelled || qrSessionSeqRef.current !== sessionSeq || sessionSignal?.aborted) return
+            // P1-08：先更新弹窗与反馈、释放等待态，再后台异步刷新面板
             setQrFeedback(cmdState.resultSummary || '检测到该槽位已处于有效登录态，已自动恢复正常！')
+            void load({ silentError: true })
             qrAutoCloseTimerRef.current = setTimeout(() => {
               if (qrSessionSeqRef.current === sessionSeq && isVisibleRef.current) {
                 void closeAndBurnQrModal({ closeRemoteTab: false })
@@ -910,18 +981,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           }
         } catch (err) {
           if (sessionSignal?.aborted) return
-          if (err?.message === 'DEADLINE_EXCEEDED' || Date.now() >= waitDeadline) {
-            qrCaptureErrorRef.current = '等待 Mac mini 回传二维码截图超时（32 秒），请检查节点是否在线后点击「刷新二维码截图」重试'
-            setQrCaptureError(qrCaptureErrorRef.current)
+          const nextBoundary = (stayQueuedForBusyWorker && !hasSeenExecuting) ? queueTtlDeadline : execDeadline
+          if (Date.now() >= nextBoundary) {
+            abortAndBurnOnTimeout('等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请点击「刷新二维码截图」重试')
             return
           }
         }
 
-        if (Date.now() >= waitDeadline) {
-          setQrCaptureError('等待 Mac mini 回传二维码截图超时（32 秒），请检查节点是否在线后点击「刷新二维码截图」重试')
+        const postBoundary = (stayQueuedForBusyWorker && !hasSeenExecuting) ? queueTtlDeadline : execDeadline
+        if (Date.now() >= postBoundary) {
+          abortAndBurnOnTimeout('等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请点击「刷新二维码截图」重试')
           return
         }
-        const sleepSlice = Math.min(1200, Math.max(50, waitDeadline - Date.now()))
+        const pollGap = (stayQueuedForBusyWorker && !hasSeenExecuting) ? 1800 : 1200
+        const sleepSlice = Math.min(pollGap, Math.max(50, postBoundary - Date.now()))
         await new Promise(r => setTimeout(r, sleepSlice))
       }
     }
@@ -2022,11 +2095,25 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 <strong>{qrCaptureError}</strong>
                 <small>点击左下角「刷新二维码截图」可重新向 Mac mini 请求实时画面。</small>
               </div>
-            ) : (
+            ) : qrFeedback ? null : (
               <div className="ops-qr-waiting">
                 <RefreshCw size={22} className="spin"/>
-                <strong>正在唤醒 Mac mini 对应浏览器槽位并纯内存截取画面…</strong>
-                <small>若 Mac mini 守护进程在线，约 2～5 秒自动回传画面；若长时间未响应可点击刷新重试。</small>
+                {qrWaitStage === 'queued_busy' ? (
+                  <>
+                    <strong>Mac mini 正在执行抓取任务，本次扫码请求已入队等待…</strong>
+                    <small>指令在队列保留 10 分钟；当前抓取完成后节点将自动认领并在 32 秒内回传二维码画面，也可随时关闭取消。</small>
+                  </>
+                ) : qrWaitStage === 'queued_offline' ? (
+                  <>
+                    <strong>Mac mini 当前离线或未连接，扫码请求等待节点响应中…</strong>
+                    <small>若 32 秒内节点未上线认领将自动终止并撤销本次请求（队列保留上限 10 分钟）。</small>
+                  </>
+                ) : (
+                  <>
+                    <strong>正在唤醒 Mac mini 对应浏览器槽位并纯内存截取画面…</strong>
+                    <small>Mac mini 节点空闲认领后约 2～5 秒自动回传画面（单次截取最长等待 32 秒）。</small>
+                  </>
+                )}
               </div>
             )}
 

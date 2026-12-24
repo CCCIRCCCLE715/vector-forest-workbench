@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 
@@ -150,6 +150,10 @@ function isQrIdBurned(id) {
 function pruneExpiredQrSnapshots(nowMs = Date.now()) {
   for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
     if (!entry || entry.expiresAt <= nowMs || isQrIdBurned(cmdId) || isQrIdBurned(entry.qrSessionId)) {
+      if (entry) {
+        recordBurnedQrId(cmdId, nowMs)
+        if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+      }
       ephemeralQrSnapshots.delete(cmdId)
       const slotKey = `${entry?.platform}:${entry?.slot}`
       if (latestQrCommandBySlot.get(slotKey) === cmdId) {
@@ -165,6 +169,26 @@ function pruneExpiredQrSnapshots(nowMs = Date.now()) {
   for (const [bId, ts] of burnedQrIds.entries()) {
     if (nowMs - ts > CONTROL_COMMAND_TTL_MS) burnedQrIds.delete(bId)
   }
+}
+
+function validateLiveQrSnapshotForVerify({
+  captureCommandId = '',
+  qrSessionId = '',
+  platform = '',
+  slot = '',
+  ownerAccountId = '',
+  nowMs = Date.now(),
+} = {}) {
+  pruneExpiredQrSnapshots(nowMs)
+  if (!captureCommandId || !qrSessionId || !platform || !slot) return false
+  if (isQrIdBurned(captureCommandId) || isQrIdBurned(qrSessionId)) return false
+  if (latestQrCommandBySlot.get(`${platform}:${slot}`) !== captureCommandId) return false
+  const snap = ephemeralQrSnapshots.get(captureCommandId)
+  if (!snap || snap.expiresAt <= nowMs) return false
+  if (snap.platform !== platform || snap.slot !== slot) return false
+  if (!snap.qrSessionId || snap.qrSessionId !== qrSessionId) return false
+  if (ownerAccountId && snap.ownerAccountId && snap.ownerAccountId !== ownerAccountId) return false
+  return true
 }
 
 setInterval(() => pruneExpiredQrSnapshots(), 30_000).unref()
@@ -268,36 +292,71 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
     if (err?.code !== 'EEXIST') throw err
   }
 
-  // P2-23：存在历史锁文件时，必须先获取原子目录互斥锁再校验与接管，杜绝双进程同时判定失效或读到半写空文件竞态双双成功
+  // P2-23：存在历史锁文件时，先获取原子目录互斥锁再校验与接管；若互斥目录由异常崩溃进程遗留（持有者已不存在或超 3 秒未完成），核实后安全恢复
+  const isPidAlive = pidNum => {
+    if (!Number.isInteger(pidNum) || pidNum <= 0) return false
+    if (pidNum === process.pid) return true
+    try {
+      process.kill(pidNum, 0)
+      return true
+    } catch (killErr) {
+      return killErr?.code === 'EPERM'
+    }
+  }
+
   let gotReclaimMutex = false
-  try {
-    mkdirSync(reclaimMutexDir)
-    gotReclaimMutex = true
-  } catch {
-    throw new Error('运维远控与内存扫码模块仅支持单实例运行（检测到并发实例正在启动或接管锁）')
+  const reclaimOwnerPath = join(reclaimMutexDir, 'owner.pid')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(reclaimMutexDir)
+      gotReclaimMutex = true
+      try { writeFileSync(reclaimOwnerPath, `${process.pid}\n`, { mode: 0o600 }) } catch {}
+      break
+    } catch {
+      if (attempt === 0) {
+        let reclaimDead = false
+        try {
+          const ownerPid = Number(readFileSync(reclaimOwnerPath, 'utf8').trim())
+          if (Number.isInteger(ownerPid) && ownerPid > 0 && !isPidAlive(ownerPid)) {
+            reclaimDead = true
+          }
+        } catch {
+          try {
+            const st = statSync(reclaimMutexDir)
+            if (Date.now() - st.mtimeMs >= 3000) reclaimDead = true
+          } catch {}
+        }
+        if (reclaimDead) {
+          try { rmSync(reclaimMutexDir, { recursive: true, force: true }) } catch {}
+          continue
+        }
+      }
+      throw new Error('运维远控与内存扫码模块仅支持单实例运行（检测到并发实例正在启动或接管锁）')
+    }
   }
 
   try {
     let existingPid = 0
+    let rawPidText = ''
     try {
-      existingPid = Number(readFileSync(pidPath, 'utf8').trim())
+      rawPidText = readFileSync(pidPath, 'utf8').trim()
+      existingPid = Number(rawPidText)
     } catch {
       existingPid = 0
     }
     if (!Number.isInteger(existingPid) || existingPid <= 0) {
-      throw new Error('运维远控与内存扫码模块仅支持单实例运行（检测到另一实例正在初始化锁文件）')
-    }
-    if (existingPid !== process.pid) {
-      let alive = false
+      // 若文件刚在 2 秒内创建尚未写完 PID，视为并发进程正在初始化，立即拒绝；若超过 2 秒仍为空/损坏，视为崩溃遗留空文件允许安全接管
+      let ageMs = 0
       try {
-        process.kill(existingPid, 0)
-        alive = true
-      } catch (killErr) {
-        if (killErr?.code === 'EPERM') alive = true
+        ageMs = Date.now() - statSync(pidPath).mtimeMs
+      } catch {
+        ageMs = 0
       }
-      if (alive) {
-        throw new Error(`运维远控与内存扫码模块仅支持单实例运行（检测到同数据目录已有存活进程 PID ${existingPid}）`)
+      if (ageMs < 2000) {
+        throw new Error('运维远控与内存扫码模块仅支持单实例运行（检测到另一实例正在初始化锁文件）')
       }
+    } else if (existingPid !== process.pid && isPidAlive(existingPid)) {
+      throw new Error(`运维远控与内存扫码模块仅支持单实例运行（检测到同数据目录已有存活进程 PID ${existingPid}）`)
     }
     rmSync(pidPath, { force: true })
     const fd2 = openSync(pidPath, 'wx', 0o600)
@@ -460,16 +519,25 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
       let sawForeignCommand = false
 
       for (const cmd of list) {
-        if (!cmd || cmd.command !== 'capture_login_qr') continue
-        const matched = (targetCmdId && cmd.id === targetCmdId) ||
-          (targetSessionId && cmd.qrSessionId === targetSessionId) ||
-          (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status))
+        if (!cmd || (cmd.command !== 'capture_login_qr' && cmd.command !== 'verify_login')) continue
+        const matched = cmd.command === 'capture_login_qr'
+          ? (
+            (targetCmdId && cmd.id === targetCmdId) ||
+            (targetSessionId && cmd.qrSessionId === targetSessionId) ||
+            (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status))
+          )
+          : (
+            (targetCmdId && cmd.captureCommandId === targetCmdId) ||
+            (targetSessionId && cmd.qrSessionId === targetSessionId) ||
+            (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status))
+          )
         if (!matched) continue
         if (cmd.createdBy?.id && cmd.createdBy.id !== actor.id) {
           sawForeignCommand = true
           continue
         }
-        recordBurnedQrId(cmd.id, nowMs)
+        if (cmd.command === 'capture_login_qr') recordBurnedQrId(cmd.id, nowMs)
+        if (cmd.captureCommandId) recordBurnedQrId(cmd.captureCommandId, nowMs)
         if (cmd.qrSessionId) recordBurnedQrId(cmd.qrSessionId, nowMs)
         burnedByCommandOwner = true
         if (['pending', 'executing'].includes(cmd.status)) {
@@ -479,7 +547,7 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
           } else {
             cmd.status = 'canceled'
             cmd.finishedAt = nowIso
-            cmd.error = '扫码弹窗已关闭，本次截图请求已取消并销毁'
+            cmd.error = '扫码弹窗已关闭，本次操作请求已取消并销毁'
             mutated = true
           }
         }
@@ -504,9 +572,16 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
           ephemeralQrSnapshots.has(newerLiveSnapId) &&
           (!targetCmdId || newerLiveSnapId !== targetCmdId)
         )
-        const otherActiveOnSlot = list.some(c =>
+        const anyExecutingOnSlot = list.some(c =>
           c &&
-          ['pending', 'executing'].includes(c.status) &&
+          c.status === 'executing' &&
+          ['capture_login_qr', 'verify_login', 'open_platform', 'close_login_tab'].includes(c.command) &&
+          c.platform === platform &&
+          c.slot === slot
+        )
+        const newerUncanceledPendingOnSlot = list.some(c =>
+          c &&
+          c.status === 'pending' &&
           !c.cancelRequestedAt &&
           ['capture_login_qr', 'verify_login', 'open_platform'].includes(c.command) &&
           c.platform === platform &&
@@ -515,10 +590,10 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         const alreadyClosing = list.some(c =>
           c && ['pending', 'executing'].includes(c.status) && c.command === 'close_login_tab' && c.platform === platform && c.slot === slot
         )
-        if (!hasNewerSessionSnap && !otherActiveOnSlot && !alreadyClosing) {
-          // P1-13：关页指令仅合并同平台同槽旧关页，绝不误取消其他槽关页；若 12 条活动容量已满，登记到 pendingCloseLoginTabs 待腾出容量后自动补投
+        if (!hasNewerSessionSnap && !newerUncanceledPendingOnSlot && !alreadyClosing) {
+          // P1-13：若同槽仍有正在设备执行中的旧截图/旧核验，或 12 条活动队列已满，一律登记到 pendingCloseLoginTabs 待旧操作结算或腾出容量后自动补投
           const activeNow = list.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
-          if (activeNow < MAX_ACTIVE_CONTROL_COMMANDS) {
+          if (!anyExecutingOnSlot && activeNow < MAX_ACTIVE_CONTROL_COMMANDS) {
             if (Array.isArray(data.pendingCloseLoginTabs)) {
               data.pendingCloseLoginTabs = data.pendingCloseLoginTabs.filter(item => !(item && item.platform === platform && item.slot === slot))
             }
@@ -3181,9 +3256,8 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
     trimControlCommands(data)
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
-    if (materializedDeferredClose) {
-      queueMicrotask(() => wakeCommandWaiters())
-    }
+    // 任意指令执行结束（含被标记取消的旧截图/旧核验结算）均立即唤醒等待队列，使排队中的下一条同槽指令或补投关页即时执行
+    queueMicrotask(() => wakeCommandWaiters())
     return formatMonitorView(data, { nowMs, config })
   })
   if (shouldWakeWaiters) wakeCommandWaiters()
@@ -3202,12 +3276,39 @@ function trimControlCommands(data) {
   data.controlCommands = [...active, ...finished]
 }
 
+function isCommandCancellationRequested(cmd, nowMs = Date.now()) {
+  if (!cmd) return false
+  if (cmd.cancelRequestedAt) return true
+  if (cmd.command === 'capture_login_qr') {
+    return isQrIdBurned(cmd.id) || Boolean(cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId))
+  }
+  if (cmd.command === 'verify_login') {
+    return !validateLiveQrSnapshotForVerify({
+      captureCommandId: cmd.captureCommandId,
+      qrSessionId: cmd.qrSessionId,
+      platform: cmd.platform,
+      slot: cmd.slot,
+      ownerAccountId: cmd.createdBy?.id || '',
+      nowMs,
+    })
+  }
+  return false
+}
+
 function projectControlCommand(cmd, nowMs = Date.now()) {
   if (!cmd || typeof cmd !== 'object') return cmd
   if (cmd.status === 'pending' || cmd.status === 'executing') {
     const createdMs = Date.parse(cmd.createdAt || '')
     const leaseMs = cmd.status === 'executing' && cmd.leaseExpiresAt ? Date.parse(cmd.leaseExpiresAt) : NaN
     const ttlExpired = Number.isFinite(createdMs) && (nowMs - createdMs > CONTROL_COMMAND_TTL_MS)
+    if (Number.isFinite(leaseMs) && nowMs > leaseMs && isCommandCancellationRequested(cmd, nowMs)) {
+      return {
+        ...cmd,
+        status: 'canceled',
+        finishedAt: cmd.finishedAt || new Date(nowMs).toISOString(),
+        error: cmd.error || '指令已取消且原执行租约已结束',
+      }
+    }
     const leaseExpiredTerminal = Number.isFinite(leaseMs) && nowMs > leaseMs && (cmd.command === 'recycle_browsers' || (cmd.attempts || 1) >= 2)
     if (ttlExpired || leaseExpiredTerminal) {
       return {
@@ -3223,22 +3324,29 @@ function projectControlCommand(cmd, nowMs = Date.now()) {
 
 function ensureControlCommands(data, nowMs = Date.now()) {
   if (!Array.isArray(data.controlCommands)) data.controlCommands = []
+  pruneExpiredQrSnapshots(nowMs)
   let expiredChanged = false
   const nowIso = new Date(nowMs).toISOString()
   for (const cmd of data.controlCommands) {
     if (!cmd || (cmd.status !== 'pending' && cmd.status !== 'executing')) continue
     const createdMs = Date.parse(cmd.createdAt || '')
     if (Number.isFinite(createdMs) && nowMs - createdMs > CONTROL_COMMAND_TTL_MS) {
-      cmd.status = 'expired'
+      cmd.status = cmd.cancelRequestedAt ? 'canceled' : 'expired'
       cmd.finishedAt = nowIso
-      cmd.error = 'Mac mini 超时未响应，请检查节点是否在线'
+      cmd.error = cmd.cancelRequestedAt ? '指令已取消' : 'Mac mini 超时未响应，请检查节点是否在线'
       expiredChanged = true
       continue
     }
     if (cmd.status === 'executing' && cmd.leaseExpiresAt) {
       const leaseMs = Date.parse(cmd.leaseExpiresAt)
       if (Number.isFinite(leaseMs) && nowMs > leaseMs) {
-        if (cmd.command !== 'recycle_browsers' && (cmd.attempts || 1) < 2) {
+        // P1-13：已被标记取消或对应二维码已销毁/过期的指令，在租约到期时直接进入 canceled 终态，绝不回退为 pending 重领
+        if (isCommandCancellationRequested(cmd, nowMs)) {
+          cmd.status = 'canceled'
+          cmd.leaseExpiresAt = null
+          cmd.finishedAt = nowIso
+          cmd.error = '指令已取消且原执行租约已结束'
+        } else if (cmd.command !== 'recycle_browsers' && (cmd.attempts || 1) < 2) {
           cmd.status = 'pending'
           cmd.claimedAt = null
           cmd.leaseExpiresAt = null
@@ -3252,6 +3360,9 @@ function ensureControlCommands(data, nowMs = Date.now()) {
         expiredChanged = true
       }
     }
+  }
+  if (materializeDeferredCloseLoginTabs(data, data.controlCommands, nowMs, nowIso)) {
+    expiredChanged = true
   }
   trimControlCommands(data)
   return { list: data.controlCommands, expiredChanged }
@@ -3306,6 +3417,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       dedupWindowMs = 4_000
     } else if (rawCmd === 'verify_login') {
       if (!captureCommandId) fail('缺少对应的扫码截图指令编号 captureCommandId')
+      if (!qrSessionId) fail('缺少扫码会话编号 qrSessionId')
       title = `核验${platformDisplayName(platform)}（${slotLabel}）扫码登录状态`
       dedupWindowMs = 4_000
     } else {
@@ -3358,27 +3470,18 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       }
     }
 
-    // P0-01：发起核验前校验该截图指令与会话仍是当前最新有效组合，拒绝已被刷新替换或已销毁的旧核验
+    // P0-01：发起核验前统一强制要求当前存在且未过期的同一张二维码截图，严格核对发起人、平台、槽位、qrSessionId 与 captureCommandId
     if (rawCmd === 'verify_login') {
-      pruneExpiredQrSnapshots(nowMs)
-      const latestSlotCmd = latestQrCommandBySlot.get(`${platform}:${slot}`)
-      if (
-        isQrIdBurned(captureCommandId) ||
-        (qrSessionId && isQrIdBurned(qrSessionId)) ||
-        (latestSlotCmd && latestSlotCmd !== captureCommandId)
-      ) {
-        fail('该二维码已被刷新替换或已关闭失效，请对最新二维码重新核验', 409)
-      }
-      const targetSnap = ephemeralQrSnapshots.get(captureCommandId)
-      if (targetSnap) {
-        if (
-          targetSnap.platform !== platform ||
-          targetSnap.slot !== slot ||
-          (targetSnap.ownerAccountId && targetSnap.ownerAccountId !== actor.id) ||
-          (qrSessionId && targetSnap.qrSessionId && targetSnap.qrSessionId !== qrSessionId)
-        ) {
-          fail('核验参数与当前活跃扫码会话不匹配', 409)
-        }
+      const liveOk = validateLiveQrSnapshotForVerify({
+        captureCommandId,
+        qrSessionId,
+        platform,
+        slot,
+        ownerAccountId: actor.id,
+        nowMs,
+      })
+      if (!liveOk) {
+        fail('当前没有有效未过期的对应二维码截图可供核验，请点击「刷新二维码截图」获取新码后再核验', 409)
       }
     }
 
@@ -3429,8 +3532,8 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
           recordBurnedQrId(prev.id, nowMs)
           if (prev.qrSessionId) recordBurnedQrId(prev.qrSessionId, nowMs)
           if (prev.captureCommandId) recordBurnedQrId(prev.captureCommandId, nowMs)
-          // P1-13：若旧截图正在设备执行中（status==='executing'），仅标记作废请求等待其返回后转为 canceled，杜绝设备在旧浏览器调用未返回时并发重入第二条同槽截图
-          if (prev.command === 'capture_login_qr' && prev.status === 'executing') {
+          // P1-13：若旧截图或旧核验正在设备执行中（status==='executing'），仅标记 cancelRequestedAt 等待设备确认返回或租约结束后结算为 canceled，绝不在旧调用未结束前并领新指令
+          if (prev.status === 'executing') {
             prev.cancelRequestedAt = nowIso
           } else {
             prev.status = 'canceled'
@@ -3473,9 +3576,8 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
     trimControlCommands(data)
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
-    if (materializedDeferredClose) {
-      queueMicrotask(() => wakeCommandWaiters())
-    }
+    // 任意指令执行结束（含被标记取消的旧截图/旧核验结算）均立即唤醒等待队列，使排队中的下一条同槽指令或补投关页即时执行
+    queueMicrotask(() => wakeCommandWaiters())
 
     return {
       ok: true,
@@ -3514,24 +3616,38 @@ function materializeDeferredCloseLoginTabs(data, list, nowMs, nowIso) {
       changed = true
       continue
     }
+    const itemCreatedMs = Date.parse(item.createdAt || '')
     const newerSnapId = latestQrCommandBySlot.get(`${item.platform}:${item.slot}`)
     const hasNewerSnap = Boolean(
       newerSnapId &&
       ephemeralQrSnapshots.has(newerSnapId) &&
       (!item.captureCommandId || newerSnapId !== item.captureCommandId)
     )
-    const hasOtherActive = list.some(c =>
+    const hasNewerTakeoverCmd = list.some(c => {
+      if (!c || !['pending', 'executing'].includes(c.status) || c.cancelRequestedAt) return false
+      if (!['capture_login_qr', 'verify_login', 'open_platform'].includes(c.command)) return false
+      if (c.platform !== item.platform || c.slot !== item.slot) return false
+      if (item.captureCommandId && (c.id === item.captureCommandId || c.captureCommandId === item.captureCommandId)) return false
+      if (item.qrSessionId && c.qrSessionId && c.qrSessionId === item.qrSessionId) return false
+      const cMs = Date.parse(c.createdAt || '')
+      return !Number.isFinite(itemCreatedMs) || !Number.isFinite(cMs) || cMs >= itemCreatedMs
+    })
+    const alreadyClosing = list.some(c =>
+      c && ['pending', 'executing'].includes(c.status) && c.command === 'close_login_tab' && c.platform === item.platform && c.slot === item.slot
+    )
+    if (hasNewerSnap || hasNewerTakeoverCmd || alreadyClosing) {
+      changed = true
+      continue
+    }
+    // P1-13：若旧的在途 executing 指令尚未回报完成，继续保留待关页记录，等其回报或租约结束后立即补投
+    const hasInFlightExecutingOnSlot = list.some(c =>
       c &&
-      ['pending', 'executing'].includes(c.status) &&
+      c.status === 'executing' &&
       ['capture_login_qr', 'verify_login', 'open_platform', 'close_login_tab'].includes(c.command) &&
       c.platform === item.platform &&
       c.slot === item.slot
     )
-    if (hasNewerSnap || hasOtherActive) {
-      changed = true
-      continue
-    }
-    if (activeNow < MAX_ACTIVE_CONTROL_COMMANDS) {
+    if (!hasInFlightExecutingOnSlot && activeNow < MAX_ACTIVE_CONTROL_COMMANDS) {
       list.unshift({
         id: 'cmd-' + randomUUID().slice(0, 8),
         command: 'close_login_tab',
@@ -3610,22 +3726,40 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null, wo
       if (onlyReadOnly && cand.command !== 'refresh_metrics') {
         continue
       }
+      if (cand.cancelRequestedAt) {
+        cand.status = 'canceled'
+        cand.finishedAt = nowIso
+        cand.error = cand.error || '指令已在领取前被取消'
+        mutated = true
+        continue
+      }
+      // P1-13：同平台同槽位仍有任何正在设备执行中的浏览器控制指令（含已请求取消但尚未收到设备回执的旧截图或旧核验）时，绝不提前并领下一条同槽浏览器指令
       if (
-        cand.command === 'capture_login_qr' &&
-        list.some(c => c && c.id !== cand.id && c.status === 'executing' && c.command === 'capture_login_qr' && c.platform === cand.platform && c.slot === cand.slot)
+        ['capture_login_qr', 'verify_login', 'open_platform', 'close_login_tab'].includes(cand.command) &&
+        list.some(c =>
+          c &&
+          c.id !== cand.id &&
+          c.status === 'executing' &&
+          ['capture_login_qr', 'verify_login', 'open_platform', 'close_login_tab'].includes(c.command) &&
+          c.platform === cand.platform &&
+          c.slot === cand.slot
+        )
       ) {
         continue
       }
       if (cand.command === 'verify_login') {
-        const latestSlotCmd = latestQrCommandBySlot.get(`${cand.platform}:${cand.slot}`)
-        if (
-          (cand.captureCommandId && isQrIdBurned(cand.captureCommandId)) ||
-          (cand.qrSessionId && isQrIdBurned(cand.qrSessionId)) ||
-          (latestSlotCmd && cand.captureCommandId && latestSlotCmd !== cand.captureCommandId)
-        ) {
+        const liveOk = validateLiveQrSnapshotForVerify({
+          captureCommandId: cand.captureCommandId,
+          qrSessionId: cand.qrSessionId,
+          platform: cand.platform,
+          slot: cand.slot,
+          ownerAccountId: cand.createdBy?.id || '',
+          nowMs,
+        })
+        if (!liveOk) {
           cand.status = 'canceled'
           cand.finishedAt = nowIso
-          cand.error = '对应二维码已刷新或关闭，旧核验请求已自动取消'
+          cand.error = '对应二维码已过期、已刷新或已关闭，核验请求已自动取消'
           mutated = true
           continue
         }
@@ -3676,12 +3810,19 @@ export async function releaseClaimedControlCommands(commandIds = [], nowMs = Dat
     const { list } = ensureControlCommands(data, nowMs)
     for (const cmd of list) {
       if (cmd && ids.has(cmd.id) && cmd.status === 'executing') {
-        cmd.status = 'pending'
-        cmd.claimedAt = null
-        cmd.leaseExpiresAt = null
-        cmd.claimId = null
-        cmd.claimedByWorkerId = null
-        cmd.attempts = Math.max(0, (cmd.attempts || 1) - 1)
+        if (isCommandCancellationRequested(cmd, nowMs)) {
+          cmd.status = 'canceled'
+          cmd.leaseExpiresAt = null
+          cmd.finishedAt = new Date(nowMs).toISOString()
+          cmd.error = '指令已取消'
+        } else {
+          cmd.status = 'pending'
+          cmd.claimedAt = null
+          cmd.leaseExpiresAt = null
+          cmd.claimId = null
+          cmd.claimedByWorkerId = null
+          cmd.attempts = Math.max(0, (cmd.attempts || 1) - 1)
+        }
         released++
       }
     }
@@ -3799,7 +3940,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       : ''
 
     if (cmd.command === 'capture_login_qr') {
-      const wasBurned = isQrIdBurned(cmd.id) || (cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId))
+      const wasBurned = Boolean(cmd.cancelRequestedAt) || isQrIdBurned(cmd.id) || (cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId))
       if (wasBurned) {
         effectiveStatus = 'canceled'
         resultSummary = ''
@@ -3835,38 +3976,60 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       }
     }
 
-    // P0-01 & P0-02：核验必须由节点显式上报全部核验证据（status=succeeded、verified=true、verifiedPlatform、verifiedSlot、captureCommandId 及对应目标槽 ok 账户摘要），缺一不可，且不能是已被新二维码取代的旧核验
-    const latestSlotSnapId = qrPlat ? latestQrCommandBySlot.get(`${qrPlat}:${qrSlot}`) : ''
-    const isSupersededVerify = cmd.command === 'verify_login' && Boolean(
-      (cmd.captureCommandId && isQrIdBurned(cmd.captureCommandId)) ||
-      (cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId)) ||
-      (latestSlotSnapId && cmd.captureCommandId && latestSlotSnapId !== cmd.captureCommandId)
-    )
+    // P0-01 & P0-02：核验回执到达时，原二维码必须仍处于未过期、未被销毁且未被新会话取代的有效存活状态；同时显式校验全部 6 项证据及槽位内部一致性，拒绝被动探针、待核验或矛盾摘要
+    const liveVerifySnapOk = cmd.command === 'verify_login'
+      ? validateLiveQrSnapshotForVerify({
+        captureCommandId: cmd.captureCommandId,
+        qrSessionId: cmd.qrSessionId,
+        platform: qrPlat,
+        slot: qrSlot,
+        ownerAccountId: cmd.createdBy?.id || '',
+        nowMs,
+      })
+      : false
+    const isSupersededVerify = cmd.command === 'verify_login' && (Boolean(cmd.cancelRequestedAt) || !liveVerifySnapOk)
     if (isSupersededVerify) {
       effectiveStatus = 'canceled'
       resultSummary = ''
-      errorText = '该核验对应的旧二维码已刷新或关闭，已忽略迟到核验结果'
+      errorText = '该核验对应的二维码已过期、已刷新或已关闭，已忽略迟到核验结果'
     }
 
     const explicitVerifyPlat = typeof input.verifiedPlatform === 'string' ? normalizePlatformKey(input.verifiedPlatform) : ''
     const explicitVerifySlot = typeof input.verifiedSlot === 'string' ? cleanIdentifier(input.verifiedSlot, 40, '') : ''
     const explicitCapId = typeof input.captureCommandId === 'string' ? cleanIdentifier(input.captureCommandId, 80, '') : ''
     const targetSummaryExplicitOk = (() => {
-      if (!qrPlat) return false
+      if (!qrPlat || !qrSlot) return false
       if (qrPlat === 'xiaohongshu') {
-        const slotObj = input.xhsAccounts && typeof input.xhsAccounts === 'object' ? input.xhsAccounts[qrSlot] : null
-        return Boolean(slotObj && typeof slotObj === 'object' && slotObj.status === 'ok')
+        if (!input.xhsAccounts || typeof input.xhsAccounts !== 'object' || Array.isArray(input.xhsAccounts)) return false
+        const slotObj = input.xhsAccounts[qrSlot]
+        if (!slotObj || typeof slotObj !== 'object' || Array.isArray(slotObj)) return false
+        if (String(slotObj.status || '').trim().toLowerCase() !== 'ok') return false
+        if (slotObj.passiveProbe === true || slotObj.pendingVerification === true) return false
+        if (slotObj.blockedAt || slotObj.verifyFailedAt) return false
+        if (slotObj.slot !== undefined && cleanIdentifier(slotObj.slot, 40, '') !== qrSlot) return false
+        if (slotObj.platform !== undefined && normalizePlatformKey(slotObj.platform) !== qrPlat) return false
+        // 拒绝另一槽条目内部显式声称自己是当前目标槽且处于非 ok 状态的矛盾报文
+        for (const [otherKey, otherVal] of Object.entries(input.xhsAccounts)) {
+          if (otherKey === qrSlot || !otherVal || typeof otherVal !== 'object') continue
+          if (otherVal.slot !== undefined && cleanIdentifier(otherVal.slot, 40, '') === qrSlot) return false
+        }
+        return true
       }
       const field = SINGLE_ACCOUNT_META[qrPlat]?.workerField
-      const accObj = (field && input[field] && typeof input[field] === 'object') ? input[field] : null
+      const accObj = (field && input[field] && typeof input[field] === 'object' && !Array.isArray(input[field])) ? input[field] : null
       if (!accObj) return false
-      const reportedAccSlot = cleanIdentifier(accObj.slot || 'default', 40, 'default')
-      return accObj.status === 'ok' && reportedAccSlot === qrSlot
+      if (String(accObj.status || '').trim().toLowerCase() !== 'ok') return false
+      if (accObj.passiveProbe === true || accObj.pendingVerification === true) return false
+      if (accObj.blockedAt || accObj.verifyFailedAt) return false
+      if (accObj.platform !== undefined && normalizePlatformKey(accObj.platform) !== qrPlat) return false
+      const reportedAccSlot = accObj.slot !== undefined ? cleanIdentifier(accObj.slot, 40, '') : (qrSlot === 'default' ? 'default' : '')
+      return reportedAccSlot === qrSlot
     })()
 
     const isVerifiedLogin = cmd.command === 'verify_login'
       ? Boolean(
         !isSupersededVerify &&
+        liveVerifySnapOk &&
         effectiveStatus === 'succeeded' &&
         input.verified === true &&
         Boolean(qrPlat) &&
@@ -3878,7 +4041,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       )
       : undefined
     if (cmd.command === 'verify_login' && effectiveStatus === 'succeeded' && !isVerifiedLogin && !errorText) {
-      resultSummary = resultSummary || '核验证据不完整或尚未检测到有效登录态，已保留原二维码与待验证状态'
+      resultSummary = resultSummary || '核验证据不完整、存在冲突或尚未检测到有效登录态，已保留原二维码与待验证状态'
     }
 
     cmd.status = effectiveStatus
@@ -3960,9 +4123,8 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     trimControlCommands(data)
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
-    if (materializedDeferredClose) {
-      queueMicrotask(() => wakeCommandWaiters())
-    }
+    // 任意指令执行结束（含被标记取消的旧截图/旧核验结算）均立即唤醒等待队列，使排队中的下一条同槽指令或补投关页即时执行
+    queueMicrotask(() => wakeCommandWaiters())
 
     // 待持久化成功后再发布或仅销毁与本次核验绑定的对应截图（严禁旧核验误删同槽后续刷出的新图）
     if (pendingQrSnapshotToPublish) {

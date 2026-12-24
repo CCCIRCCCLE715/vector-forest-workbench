@@ -50,21 +50,43 @@ def _host_matches_domain(host_key: str, domain: str) -> bool:
     return h == d or h.endswith("." + d)
 
 
+_OV_COOKIE_BACKUP_GUARD = threading.Lock()
+_OV_COOKIE_BACKUP_INFLIGHT: dict[str, threading.Thread] = {}
+
+
 def _read_cookie_db_online_backup(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool, list[tuple[str, str, int]]]:
-    """P1-15：使用带整体硬超时的 SQLite 官方在线 backup API 在共享读锁下建立内存快照，彻底移除逐文件复制回退。"""
+    """P1-15：单路径单飞保护 + 短 busy_timeout + 进度回调截止检查，彻底杜绝持续锁争用下后台备份线程与连接累积。"""
     if not db_path.is_file():
         return False, []
+    resolved_key = str(db_path.resolve())
+    with _OV_COOKIE_BACKUP_GUARD:
+        prev_th = _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key)
+        if prev_th is not None and prev_th.is_alive():
+            return False, []
+
+    effective_wait = max(0.15, float(max_wait_s))
+    busy_ms = max(40, min(250, int(effective_wait * 400)))
+    deadline_mono = time.monotonic() + effective_wait
+    cancel_evt = threading.Event()
     box: dict[str, Any] = {"ok": False, "rows": [], "src_con": None}
 
     def _worker() -> None:
         src_con = None
         mem_con = None
         try:
-            uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
-            src_con = sqlite3.connect(uri, uri=True, timeout=0.35, check_same_thread=False)
+            uri = f"file:{urllib.parse.quote(resolved_key)}?mode=ro"
+            src_con = sqlite3.connect(uri, uri=True, timeout=busy_ms / 1000.0, check_same_thread=False)
             box["src_con"] = src_con
+            src_con.execute(f"PRAGMA busy_timeout = {busy_ms}")
             mem_con = sqlite3.connect(":memory:")
-            src_con.backup(mem_con, pages=200, sleep=0.01)
+
+            def _on_progress(_st: int, _rem: int, _tot: int) -> None:
+                if cancel_evt.is_set() or time.monotonic() >= deadline_mono:
+                    raise RuntimeError("ov_cookie_backup_deadline_exceeded")
+
+            src_con.backup(mem_con, pages=64, progress=_on_progress, sleep=0.005)
+            if cancel_evt.is_set() or time.monotonic() >= deadline_mono:
+                return
             box["rows"] = mem_con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
             box["ok"] = True
         except Exception:
@@ -81,18 +103,27 @@ def _read_cookie_db_online_backup(db_path: Path, max_wait_s: float = 1.2) -> tup
                     src_con.close()
                 except Exception:
                     pass
+            with _OV_COOKIE_BACKUP_GUARD:
+                if _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key) is threading.current_thread():
+                    _OV_COOKIE_BACKUP_INFLIGHT.pop(resolved_key, None)
 
-    th = threading.Thread(target=_worker, daemon=True)
+    th = threading.Thread(target=_worker, name=f"vf-ov-ck-backup-{os.path.basename(resolved_key)}", daemon=True)
+    with _OV_COOKIE_BACKUP_GUARD:
+        prev_th = _OV_COOKIE_BACKUP_INFLIGHT.get(resolved_key)
+        if prev_th is not None and prev_th.is_alive():
+            return False, []
+        _OV_COOKIE_BACKUP_INFLIGHT[resolved_key] = th
     th.start()
-    th.join(timeout=max(0.2, max_wait_s))
+    th.join(timeout=effective_wait)
     if th.is_alive():
+        cancel_evt.set()
         live_con = box.get("src_con")
         if live_con is not None:
             try:
                 live_con.interrupt()
             except Exception:
                 pass
-        th.join(timeout=0.15)
+        th.join(timeout=0.35)
         return False, []
     return bool(box["ok"]), list(box["rows"])
 
