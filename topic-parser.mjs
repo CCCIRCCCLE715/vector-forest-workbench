@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import { randomUUID } from 'node:crypto'
 import { cloud, fail, getDataDirectory } from './storage.mjs'
-import { removeMediaObjects, upsertMediaObject } from './db.mjs'
+import { getIndexedTopicThumbKey, removeMediaObjects, upsertMediaObject } from './db.mjs'
 import {
   copyObject,
   deleteObjects,
@@ -16,6 +16,7 @@ import {
   headObject,
   isTosEnabled,
   listObjects,
+  presignDailyCachedThumbUrl,
   presignGetUrl,
   putObject,
   uploadFileToObject,
@@ -460,20 +461,21 @@ export async function captureTopicThumbnail(id, { thumbnail, videoUrl }) {
   return false
 }
 
-// 本地或存储桶已缓存的封面直接响应，无需重读整份选题库。
+// 本地或存储桶已缓存的封面直接响应，无需重读整份选题库；数据库已知 thumb_key 在桶内时免发远端 HEAD 请求直接秒签 302。
 export async function sendCachedTopicThumbById(id, response, method = 'GET') {
   if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return false
   if (isTosEnabled()) {
     const key = topicThumbObjectKey(id)
-    const meta = await headObject(key).catch(() => null)
-    if (meta) {
-      const signedUrl = presignGetUrl(key, {
+    const indexedKey = getIndexedTopicThumbKey(id)
+    const confirmedInTos = indexedKey === key || Boolean(await headObject(key).catch(() => null))
+    if (confirmedInTos) {
+      const signedUrl = presignDailyCachedThumbUrl(key) || presignGetUrl(key, {
         expiresIn: 86400,
-        responseContentType: meta.contentType || 'image/jpeg',
+        responseContentType: 'image/jpeg',
       })
       response.writeHead(302, {
         Location: signedUrl,
-        'Cache-Control': 'private, max-age=3600',
+        'Cache-Control': 'private, max-age=86400',
       })
       response.end()
       return true

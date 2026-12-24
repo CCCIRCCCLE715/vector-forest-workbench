@@ -474,6 +474,15 @@ function hasDatabaseOrLegacyJson(dataDir) {
   return collectLegacyJsonFiles(dataDir).length > 0
 }
 
+export function getIndexedTopicThumbKey(topicId, customDir) {
+  if (!topicId) return ''
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) return ''
+  const db = getDb(dataDir)
+  const row = db.prepare('SELECT thumb_key FROM topics_index WHERE id = ?').get(String(topicId))
+  return row?.thumb_key ? String(row.thumb_key) : ''
+}
+
 export function kvReadRevision(key, customDir) {
   const dataDir = resolveDataDirectory(customDir)
   if (!hasDatabaseOrLegacyJson(dataDir)) return { exists: false, revision: 0 }

@@ -166,14 +166,22 @@ function sanitizeStaleParsing(items = []) {
   return { items: healed ? next : items, healed }
 }
 
+// 仅对各分库首屏前 60 条直接内联按天恒定的 TOS 封面直链（首屏 0 跳转秒出，且避免 2000 条签名串膨胀 JSON 体积）；后续翻页走免 HEAD 的 0ms 302 强缓存。
 function attachDirectThumbUrls(items = []) {
   if (cloud || !isTosEnabled() || !Array.isArray(items) || !items.length) return items
+  let topicSigned = 0
+  let refSigned = 0
   return items.map(item => {
-    if (!item || typeof item.thumbKey !== 'string' || !item.thumbKey.startsWith('topic-media/thumbs/')) {
+    if (!item || item.deletedAt || typeof item.thumbKey !== 'string' || !item.thumbKey.startsWith('topic-media/thumbs/')) {
       return item
     }
+    const isTopic = item.category === '选题'
+    if (isTopic ? topicSigned >= 60 : refSigned >= 60) return item
     const url = presignDailyCachedThumbUrl(item.thumbKey)
-    return url ? { ...item, thumbUrl: url } : item
+    if (!url) return item
+    if (isTopic) topicSigned++
+    else refSigned++
+    return { ...item, thumbUrl: url }
   })
 }
 
