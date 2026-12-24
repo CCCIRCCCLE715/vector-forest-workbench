@@ -3,17 +3,17 @@
 向量森林 · Mac mini 海外三平台（X / TikTok / Instagram）低频巡航、周高赞检索与精准锁卡收藏模块
 
 核心安全与防风控机制：
-1. 严格导航与每步前置风控复检：
+1. 严格导航与全阶段风控复检：
    - 任何 `page.goto` 失败立即报 `nav_failed` 终止，绝不吞异常读旧页面；
-   - 每次提取与点击收藏前，复检全页与弹窗（`[role="dialog"]`、登录墙、滑块、Arkose/Turnstile 挑战），哪怕底下有推文/视频也立即 0 重试熔断停机。
-2. 整轮平台共用收藏配额 + 作品唯一 ID 同卡锁定 + 点击后状态复核：
-   - 收藏上限由调用方按整轮每平台共用剩余额度（默认每平台整轮最多 4 次）传入，X 多词+刷流共享同一配额；
-   - 只对真正命中 AI / 编程 / 视觉特效创作信号且非黄白本人账号的作品才允许点原站收藏（纯超高赞泛娱乐帖不自动点原站收藏，防污染账号推荐模型）；
-   - TikTok 与 Instagram 均在同一个视频卡片容器内同时提取作品 ID、作者、文案、点赞与收藏按钮，点击前复核同卡作品 ID 未发生视口漂移且按钮处于明确未收藏态，点击后复核按钮确实变为已收藏态才记 `bookmarked=True`（区分 `already_bookmarked` 与 `newly_bookmarked`）。
-3. 封面本机即时缓存（转 Base64 DataURL 随入库落盘火山 TOS / 本地封面库）：
-   - 利用 Mac mini 本机代理在采集完后将海外 CDN 时效封面下载压缩为小体积 JPEG DataURL，解决大陆服务器无海外代理及 CDN 签名过期导致的封面 403 问题。
+   - 在提取前、点击前、点击后、滚动前与函数退出前均复检全页与弹窗（`[role="dialog"]`、登录墙、滑块、Arkose/Turnstile 挑战），哪怕底下有推文/视频也立即 0 重试熔断停机。
+2. 整轮平台共用收藏尝试配额 + 实时作品唯一 ID 同卡锁定 + 点击后状态复核：
+   - 收藏上限按实际点击尝试（`bookmarkAttempts`）立即扣减额度，防止按钮回执延迟导致单批超额点击；
+   - X 仅提取每张推文卡片的首个主推文状态链接，排除引用帖内层链接干扰，且严格核验有效时间戳与窗口期；
+   - TikTok 与 Instagram 每次点击前后均实时重算当前卡片作品 ID（不依赖可能被虚拟列表节点复用的自定义 DOM 属性，也不跨卡片借用全局操作栏），点击后复核目标作品变为已收藏态才记 `newly_bookmarked=True`（严格区分 `already_bookmarked` 与 `newly_bookmarked`）。
+3. 封面本机即时缓存（转小体积 Base64 DataURL 随分批入库落盘）：
+   - 利用 Mac mini 本机代理在采集完后将海外 CDN 时效封面下载压缩为 <=140KB 的 JPEG DataURL，解决大陆服务器无海外代理及 CDN 签名过期导致的封面 403 问题。
 4. 安全收尾防误接管用户空间：
-   - `finish` 仅关闭本脚本创建的 `agent` 任务空间并校验 `closedSpace`，不存在时绝不反向创建，且绝不调用 `claimTaskSpace` 接管用户空间。
+   - `finish` 仅关闭本脚本创建的 `agent` 任务空间并严格要求 `closedSpace === true` 回执，不存在时绝不反向创建，且绝不调用 `claimTaskSpace` 接管用户空间。
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -96,7 +95,7 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
         dy_names = {n for h, n in active if _host_matches_domain(h, "douyin.com")}
         xhs_names = {n for h, n in active if _host_matches_domain(h, "xiaohongshu.com")}
         bili_names = {n for h, n in active if _host_matches_domain(h, "bilibili.com")}
-        x_names = {n for h, n in active if _host_matches_domain(h, "x.com")}
+        x_names = {n for h, n in active if _host_matches_domain(h, "x.com") or _host_matches_domain(h, "twitter.com")}
         tt_names = {n for h, n in active if _host_matches_domain(h, "tiktok.com")}
         ig_names = {n for h, n in active if _host_matches_domain(h, "instagram.com")}
 
@@ -129,7 +128,7 @@ def resolve_overseas_ego_slot(platform: str, fallback_slot: str = "default") -> 
 
 
 def fetch_cover_as_data_url(cover_url: str, platform: str) -> str:
-    """在 Mac mini 本机通过系统/本地代理拉取海外封面并转为 <=180KB 的 JPEG DataURL，供服务端永久持久化。"""
+    """在 Mac mini 本机通过系统/本地代理拉取海外封面并转为 <=140KB 的紧凑 JPEG DataURL，供服务端永久持久化。"""
     u = (cover_url or "").strip()
     if not u.startswith(("http://", "https://")):
         return ""
@@ -164,16 +163,16 @@ def fetch_cover_as_data_url(cover_url: str, platform: str) -> str:
         src_p.write_bytes(raw)
         try:
             proc = subprocess.run(
-                ["/usr/bin/sips", "-Z", "640", "-s", "format", "jpeg", "-s", "formatOptions", "72", str(src_p), "--out", str(out_p)],
+                ["/usr/bin/sips", "-Z", "480", "-s", "format", "jpeg", "-s", "formatOptions", "62", str(src_p), "--out", str(out_p)],
                 capture_output=True,
                 timeout=8,
             )
-            if proc.returncode == 0 and out_p.is_file() and 512 <= out_p.stat().st_size <= 360_000:
+            if proc.returncode == 0 and out_p.is_file() and 512 <= out_p.stat().st_size <= 140_000:
                 b64 = base64.b64encode(out_p.read_bytes()).decode("ascii")
                 return f"data:image/jpeg;base64,{b64}"
         except Exception:
             pass
-    if raw[:3] == b"\xff\xd8\xff" and len(raw) <= 360_000:
+    if raw[:3] == b"\xff\xd8\xff" and len(raw) <= 140_000:
         return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
     return ""
 
@@ -236,7 +235,7 @@ if (cfg.action === "finish") {
   }
   const task = await useTaskSpace(cfg.spaceName);
   const finRes = await task.finish({ keep: [] });
-  const closedOk = finRes && finRes.closedSpace !== undefined ? Boolean(finRes.closedSpace) : true;
+  const closedOk = Boolean(finRes && finRes.closedSpace === true);
   console.log("EGORESULT:" + JSON.stringify({ finished: closedOk, existed: true, closedSpace: closedOk }));
   return;
 }
@@ -259,7 +258,14 @@ const maxBookmarks = cfg.autoBookmark
 const publishWindowDays = Math.max(1, Math.min(365, Number(cfg.publishWindowDays) || 7));
 
 if (maxKeep <= 0) {
-  console.log("EGORESULT:" + JSON.stringify({ blocked: false, scanned: 0, bookmarkedCount: 0, items: [] }));
+  console.log("EGORESULT:" + JSON.stringify({
+    blocked: false,
+    scanned: 0,
+    validCards: 0,
+    bookmarkAttempts: 0,
+    bookmarkedCount: 0,
+    items: [],
+  }));
   return;
 }
 
@@ -314,11 +320,13 @@ if (cfg.platform === "x") {
   }
 
   const maxScrolls = Math.max(1, Math.min(15, Number(cfg.scrollSteps) || 4));
+  let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
+  let validCards = 0;
   const seenIds = new Set();
   const collected = [];
   let scannedCount = 0;
-  const cutoffMs = Date.now() - (publishWindowDays + 1) * 86400 * 1000;
+  const cutoffMs = Date.now() - publishWindowDays * 86400 * 1000;
 
   for (let step = 0; step < maxScrolls; step++) {
     const stepRisk = await checkXRisk();
@@ -327,6 +335,8 @@ if (cfg.platform === "x") {
         blocked: true,
         reason: stepRisk.reason,
         scanned: scannedCount,
+        validCards,
+        bookmarkAttempts,
         bookmarkedCount,
         items: collected,
       }));
@@ -347,17 +357,22 @@ if (cfg.platform === "x") {
         return Math.round(v);
       };
 
+      const getPrimaryTweetMatch = art => {
+        const firstLink = [...art.querySelectorAll('a[href*="/status/"]')].find(a =>
+          /^\/[\w]+\/status\/\d+$/.test((a.getAttribute("href") || "").split("?")[0])
+        );
+        if (!firstLink) return null;
+        const cleanHref = (firstLink.getAttribute("href") || "").split("?")[0];
+        return cleanHref.match(/^\/([\w]+)\/status\/(\d+)$/);
+      };
+
       const out = [];
       const arts = [...document.querySelectorAll('article[data-testid="tweet"]')];
       for (const art of arts) {
-        const statusLink = [...art.querySelectorAll('a[href*="/status/"]')].find(a => /\/[\w]+\/status\/\d+$/.test((a.getAttribute("href") || "").split("?")[0]));
-        if (!statusLink) continue;
-        const cleanHref = (statusLink.getAttribute("href") || "").split("?")[0];
-        const m = cleanHref.match(/^\/([\w]+)\/status\/(\d+)$/);
+        const m = getPrimaryTweetMatch(art);
         if (!m) continue;
         const handle = m[1];
         const statusId = m[2];
-        art.setAttribute("data-vf-status-id", statusId);
 
         const textEl = art.querySelector('[data-testid="tweetText"]');
         const text = (textEl?.innerText || "").trim();
@@ -402,13 +417,12 @@ if (cfg.platform === "x") {
       if (seenIds.has(row.statusId)) continue;
       seenIds.add(row.statusId);
       scannedCount++;
+      validCards++;
       if (isOwnHandle(row.handle)) continue;
       if (minLikes > 0 && (row.likes === null || row.likes < minLikes)) continue;
 
-      if (row.datetime) {
-        const dtMs = Date.parse(row.datetime);
-        if (Number.isFinite(dtMs) && dtMs < cutoffMs) continue;
-      }
+      const dtMs = row.datetime ? Date.parse(row.datetime) : NaN;
+      if (!Number.isFinite(dtMs) || dtMs < cutoffMs) continue;
 
       const signalMatched = hasTopicSignal(row.text);
       if (!signalMatched) continue;
@@ -417,7 +431,7 @@ if (cfg.platform === "x") {
       let alreadyBm = Boolean(row.alreadyBookmarked);
       let newlyBm = false;
 
-      if (cfg.autoBookmark && signalMatched && !alreadyBm && row.canBookmark && bookmarkedCount < maxBookmarks) {
+      if (cfg.autoBookmark && signalMatched && !alreadyBm && row.canBookmark && bookmarkAttempts < maxBookmarks) {
         await sleep(rand(1400, 2600));
         const preClickRisk = await checkXRisk();
         if (preClickRisk.blocked) {
@@ -425,6 +439,8 @@ if (cfg.platform === "x") {
             blocked: true,
             reason: preClickRisk.reason,
             scanned: scannedCount,
+            validCards,
+            bookmarkAttempts,
             bookmarkedCount,
             items: collected,
           }));
@@ -432,10 +448,16 @@ if (cfg.platform === "x") {
         }
 
         const clicked = await page.evaluate(sid => {
+          const getPrimarySid = art => {
+            const firstLink = [...art.querySelectorAll('a[href*="/status/"]')].find(a =>
+              /^\/[\w]+\/status\/\d+$/.test((a.getAttribute("href") || "").split("?")[0])
+            );
+            if (!firstLink) return "";
+            const m = (firstLink.getAttribute("href") || "").split("?")[0].match(/^\/[\w]+\/status\/(\d+)$/);
+            return m ? m[1] : "";
+          };
           const arts = [...document.querySelectorAll('article[data-testid="tweet"]')];
-          const target = arts.find(a =>
-            [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute("href") || "").split("?")[0].endsWith("/status/" + sid))
-          );
+          const target = arts.find(a => getPrimarySid(a) === sid);
           if (!target) return { ok: false, reason: "card_gone" };
           const btn = target.querySelector('[data-testid="bookmark"], [data-testid="removeBookmark"]');
           if (!btn) return { ok: false, reason: "no_btn" };
@@ -448,12 +470,32 @@ if (cfg.platform === "x") {
         if (clicked?.already) {
           alreadyBm = true;
         } else if (clicked?.clicked) {
+          bookmarkAttempts++;
           await sleep(rand(900, 1800));
+          const postClickRisk = await checkXRisk();
+          if (postClickRisk.blocked) {
+            console.log("EGORESULT:" + JSON.stringify({
+              blocked: true,
+              reason: postClickRisk.reason,
+              scanned: scannedCount,
+              validCards,
+              bookmarkAttempts,
+              bookmarkedCount,
+              items: collected,
+            }));
+            return;
+          }
           const verified = await page.evaluate(sid => {
+            const getPrimarySid = art => {
+              const firstLink = [...art.querySelectorAll('a[href*="/status/"]')].find(a =>
+                /^\/[\w]+\/status\/\d+$/.test((a.getAttribute("href") || "").split("?")[0])
+              );
+              if (!firstLink) return "";
+              const m = (firstLink.getAttribute("href") || "").split("?")[0].match(/^\/[\w]+\/status\/(\d+)$/);
+              return m ? m[1] : "";
+            };
             const arts = [...document.querySelectorAll('article[data-testid="tweet"]')];
-            const target = arts.find(a =>
-              [...a.querySelectorAll('a[href*="/status/"]')].some(l => (l.getAttribute("href") || "").split("?")[0].endsWith("/status/" + sid))
-            );
+            const target = arts.find(a => getPrimarySid(a) === sid);
             const btn = target?.querySelector('[data-testid="removeBookmark"], [data-testid="bookmark"]');
             return btn?.getAttribute("data-testid") === "removeBookmark" || btn?.getAttribute("aria-pressed") === "true";
           }, row.statusId);
@@ -486,14 +528,43 @@ if (cfg.platform === "x") {
 
     if (collected.length >= maxKeep) break;
     if (step + 1 < maxScrolls) {
+      const preScrollRisk = await checkXRisk();
+      if (preScrollRisk.blocked) {
+        console.log("EGORESULT:" + JSON.stringify({
+          blocked: true,
+          reason: preScrollRisk.reason,
+          scanned: scannedCount,
+          validCards,
+          bookmarkAttempts,
+          bookmarkedCount,
+          items: collected,
+        }));
+        return;
+      }
       await page.evaluate(dy => window.scrollBy({ top: dy, behavior: "smooth" }), rand(780, 1250));
       await sleep(rand(3800, 6500));
     }
   }
 
+  const exitRisk = await checkXRisk();
+  if (exitRisk.blocked) {
+    console.log("EGORESULT:" + JSON.stringify({
+      blocked: true,
+      reason: exitRisk.reason,
+      scanned: scannedCount,
+      validCards,
+      bookmarkAttempts,
+      bookmarkedCount,
+      items: collected,
+    }));
+    return;
+  }
+
   console.log("EGORESULT:" + JSON.stringify({
     blocked: false,
     scanned: scannedCount,
+    validCards,
+    bookmarkAttempts,
     bookmarkedCount,
     items: collected,
   }));
@@ -536,7 +607,9 @@ if (cfg.platform === "x") {
   }
 
   const steps = Math.max(1, Math.min(60, Number(cfg.feedSteps) || 12));
+  let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
+  let validCards = 0;
   const seenIds = new Set();
   const collected = [];
 
@@ -547,6 +620,8 @@ if (cfg.platform === "x") {
         blocked: true,
         reason: risk.reason,
         scanned: seenIds.size,
+        validCards,
+        bookmarkAttempts,
         bookmarkedCount,
         items: collected,
       }));
@@ -554,6 +629,17 @@ if (cfg.platform === "x") {
     }
 
     const cur = await page.evaluate(() => {
+      const extractLiveVid = c => {
+        if (!c) return "";
+        for (const el of c.querySelectorAll("[id]")) {
+          const m = (el.id || "").match(/(\d{16,22})$/);
+          if (m) return m[1];
+        }
+        const vidLink = c.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
+        const lm = vidLink.match(/\/video\/(\d{16,22})/);
+        return lm ? lm[1] : "";
+      };
+
       const containers = [...document.querySelectorAll('[data-e2e="recommend-list-item-container"]')];
       const vh = window.innerHeight || 900;
       let best = null, bestDist = 1e9;
@@ -569,36 +655,24 @@ if (cfg.platform === "x") {
       }
 
       const globalHost = document.querySelector('[data-e2e="anchoring-chrome-host"]');
-      const bestHasGlobal = Boolean(best && globalHost && best.querySelector('[data-e2e="anchoring-chrome-host"]'));
-      const scope = (best && (best.querySelector('[data-e2e="video-desc"]') || best.querySelector('[data-e2e="like-count"]') || best.querySelector('a[href^="/@"]')))
-        ? best
-        : (containers.length <= 1 ? (globalHost || best) : (bestHasGlobal ? best : (globalHost || best)));
+      const globalOwner = globalHost ? globalHost.closest('[data-e2e="recommend-list-item-container"]') : null;
+      const canUseGlobal = Boolean(globalHost && (!globalOwner || globalOwner === best));
+      const bestHasOwnFields = Boolean(
+        best && (best.querySelector('[data-e2e="video-desc"]') || best.querySelector('[data-e2e="like-count"]') || best.querySelector('a[href^="/@"]'))
+      );
+      const fieldRoot = bestHasOwnFields ? best : (canUseGlobal ? globalHost : best);
 
-      if (!best && !scope) return { videoId: "" };
+      if (!best && !fieldRoot) return { videoId: "" };
 
-      let videoId = "";
-      let poster = "";
-      if (best) {
-        for (const el of best.querySelectorAll("[id]")) {
-          const m = (el.id || "").match(/(\d{16,22})$/);
-          if (m) { videoId = m[1]; break; }
-        }
-        const vidLink = best.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
-        if (!videoId && vidLink) {
-          const lm = vidLink.match(/\/video\/(\d{16,22})/);
-          if (lm) videoId = lm[1];
-        }
-        poster = best.querySelector("video")?.getAttribute("poster") || best.querySelector("img")?.getAttribute("src") || "";
-      }
-      if (!videoId) {
+      let videoId = extractLiveVid(best);
+      const poster = best
+        ? (best.querySelector("video")?.getAttribute("poster") || best.querySelector("img")?.getAttribute("src") || "")
+        : "";
+      if (!videoId && containers.length === 0) {
         const m = String(location.href || "").match(/\/video\/(\d{16,22})/);
         if (m) videoId = m[1];
       }
-      if (best && videoId) {
-        best.setAttribute("data-vf-vid", videoId);
-      }
 
-      const fieldRoot = (best && containers.length > 1 && !globalHost) ? best : (scope || best);
       const authorHref = fieldRoot?.querySelector('[data-e2e="cinema-creator-identity"] a[href^="/@"], a[href^="/@"]')?.getAttribute("href") || "";
       const handle = authorHref.replace(/^\/@/, "").split(/[/?#]/)[0];
       const desc = (fieldRoot?.querySelector('[data-e2e="video-desc"]')?.innerText || "").trim();
@@ -622,6 +696,7 @@ if (cfg.platform === "x") {
 
     if (cur.videoId && !seenIds.has(cur.videoId)) {
       seenIds.add(cur.videoId);
+      validCards++;
       if (!isOwnHandle(cur.handle)) {
         const likes = parseMetricCount(cur.likeRaw);
         const likesPass = minLikes <= 0 ? true : (likes !== null && likes >= minLikes);
@@ -631,7 +706,7 @@ if (cfg.platform === "x") {
           let alreadyBm = Boolean(cur.alreadyFav);
           let newlyBm = false;
 
-          if (cfg.autoBookmark && signalMatched && !alreadyBm && cur.canSafelyClickFav && bookmarkedCount < maxBookmarks) {
+          if (cfg.autoBookmark && signalMatched && !alreadyBm && cur.canSafelyClickFav && bookmarkAttempts < maxBookmarks) {
             await sleep(rand(1500, 2700));
             const preClickRisk = await checkTtRisk();
             if (preClickRisk.blocked) {
@@ -639,6 +714,8 @@ if (cfg.platform === "x") {
                 blocked: true,
                 reason: preClickRisk.reason,
                 scanned: seenIds.size,
+                validCards,
+                bookmarkAttempts,
                 bookmarkedCount,
                 items: collected,
               }));
@@ -646,6 +723,16 @@ if (cfg.platform === "x") {
             }
 
             const clickRes = await page.evaluate(expectedVid => {
+              const extractLiveVid = c => {
+                if (!c) return "";
+                for (const el of c.querySelectorAll("[id]")) {
+                  const m = (el.id || "").match(/(\d{16,22})$/);
+                  if (m) return m[1];
+                }
+                const vidLink = c.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
+                const lm = vidLink.match(/\/video\/(\d{16,22})/);
+                return lm ? lm[1] : "";
+              };
               const containers = [...document.querySelectorAll('[data-e2e="recommend-list-item-container"]')];
               const vh = window.innerHeight || 900;
               let best = null, bestDist = 1e9;
@@ -655,17 +742,19 @@ if (cfg.platform === "x") {
                 const d = Math.abs((r.top + h / 2) - vh / 2);
                 if (h > 120 && d < bestDist) { bestDist = d; best = c; }
               }
-              let currentVid = best?.getAttribute("data-vf-vid") || "";
-              if (!currentVid && best) {
-                for (const el of best.querySelectorAll("[id]")) {
-                  const m = (el.id || "").match(/(\d{16,22})$/);
-                  if (m) { currentVid = m[1]; break; }
-                }
+              let currentVid = extractLiveVid(best);
+              if (!currentVid && containers.length === 0) {
+                const m = String(location.href || "").match(/\/video\/(\d{16,22})/);
+                if (m) currentVid = m[1];
               }
               if (currentVid !== expectedVid) return { ok: false, reason: "card_drifted" };
 
               const globalHost = document.querySelector('[data-e2e="anchoring-chrome-host"]');
-              const fieldRoot = (best && (best.querySelector('[data-e2e="favorite-icon"]') || !globalHost)) ? best : globalHost;
+              const globalOwner = globalHost ? globalHost.closest('[data-e2e="recommend-list-item-container"]') : null;
+              const canUseGlobal = Boolean(globalHost && (!globalOwner || globalOwner === best));
+              const fieldRoot = (best && best.querySelector('[data-e2e="favorite-icon"]'))
+                ? best
+                : (canUseGlobal ? globalHost : best);
               const favIcon = fieldRoot?.querySelector('[data-e2e="favorite-icon"]');
               const btn = favIcon?.closest("button");
               if (!btn) return { ok: false, reason: "no_button" };
@@ -679,22 +768,44 @@ if (cfg.platform === "x") {
             if (clickRes?.already) {
               alreadyBm = true;
             } else if (clickRes?.clicked) {
+              bookmarkAttempts++;
               await sleep(rand(900, 1700));
-              const verified = await page.evaluate(() => {
+              const postClickRisk = await checkTtRisk();
+              if (postClickRisk.blocked) {
+                console.log("EGORESULT:" + JSON.stringify({
+                  blocked: true,
+                  reason: postClickRisk.reason,
+                  scanned: seenIds.size,
+                  validCards,
+                  bookmarkAttempts,
+                  bookmarkedCount,
+                  items: collected,
+                }));
+                return;
+              }
+              const verified = await page.evaluate(expectedVid => {
+                const extractLiveVid = c => {
+                  if (!c) return "";
+                  for (const el of c.querySelectorAll("[id]")) {
+                    const m = (el.id || "").match(/(\d{16,22})$/);
+                    if (m) return m[1];
+                  }
+                  const vidLink = c.querySelector('a[href*="/video/"]')?.getAttribute("href") || "";
+                  const lm = vidLink.match(/\/video\/(\d{16,22})/);
+                  return lm ? lm[1] : "";
+                };
                 const containers = [...document.querySelectorAll('[data-e2e="recommend-list-item-container"]')];
-                const vh = window.innerHeight || 900;
-                let best = null, bestDist = 1e9;
-                for (const c of containers) {
-                  const r = c.getBoundingClientRect();
-                  const h = r.height || 400;
-                  const d = Math.abs((r.top + h / 2) - vh / 2);
-                  if (h > 120 && d < bestDist) { bestDist = d; best = c; }
-                }
+                const targetCard = containers.find(c => extractLiveVid(c) === expectedVid) || null;
+                if (!targetCard && containers.length > 0) return false;
                 const globalHost = document.querySelector('[data-e2e="anchoring-chrome-host"]');
-                const fieldRoot = (best && (best.querySelector('[data-e2e="favorite-icon"]') || !globalHost)) ? best : globalHost;
+                const globalOwner = globalHost ? globalHost.closest('[data-e2e="recommend-list-item-container"]') : null;
+                const canUseGlobal = Boolean(globalHost && (!globalOwner || globalOwner === targetCard));
+                const fieldRoot = (targetCard && targetCard.querySelector('[data-e2e="favorite-icon"]'))
+                  ? targetCard
+                  : (canUseGlobal ? globalHost : targetCard);
                 const btn = fieldRoot?.querySelector('[data-e2e="favorite-icon"]')?.closest("button");
                 return btn?.getAttribute("aria-pressed") === "true";
-              });
+              }, cur.videoId);
               if (verified) {
                 newlyBm = true;
                 bookmarkedCount++;
@@ -731,6 +842,19 @@ if (cfg.platform === "x") {
     if (collected.length >= maxKeep) break;
     if (i + 1 < steps) {
       await sleep(rand(4500, 8800));
+      const preScrollRisk = await checkTtRisk();
+      if (preScrollRisk.blocked) {
+        console.log("EGORESULT:" + JSON.stringify({
+          blocked: true,
+          reason: preScrollRisk.reason,
+          scanned: seenIds.size,
+          validCards,
+          bookmarkAttempts,
+          bookmarkedCount,
+          items: collected,
+        }));
+        return;
+      }
       const moved = await page.evaluate(() => {
         const nextBtn = document.querySelector('[data-e2e="feed-navigation-next"]');
         if (nextBtn && !nextBtn.disabled) {
@@ -746,9 +870,25 @@ if (cfg.platform === "x") {
     }
   }
 
+  const exitRisk = await checkTtRisk();
+  if (exitRisk.blocked) {
+    console.log("EGORESULT:" + JSON.stringify({
+      blocked: true,
+      reason: exitRisk.reason,
+      scanned: seenIds.size,
+      validCards,
+      bookmarkAttempts,
+      bookmarkedCount,
+      items: collected,
+    }));
+    return;
+  }
+
   console.log("EGORESULT:" + JSON.stringify({
     blocked: false,
     scanned: seenIds.size,
+    validCards,
+    bookmarkAttempts,
     bookmarkedCount,
     items: collected,
   }));
@@ -792,7 +932,9 @@ if (cfg.platform === "x") {
   }
 
   const steps = Math.max(1, Math.min(60, Number(cfg.feedSteps) || 12));
+  let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
+  let validCards = 0;
   const seenCodes = new Set();
   const collected = [];
 
@@ -803,6 +945,8 @@ if (cfg.platform === "x") {
         blocked: true,
         reason: risk.reason,
         scanned: seenCodes.size,
+        validCards,
+        bookmarkAttempts,
         bookmarkedCount,
         items: collected,
       }));
@@ -832,29 +976,28 @@ if (cfg.platform === "x") {
         if ((card.innerText || "").length > 25 && card.querySelector("video, img")) break;
         card = card.parentElement;
       }
+      if (!bestSave || !card || !card.querySelector("video, img")) {
+        return { code: "", noCard: true };
+      }
 
       let cardCode = "";
-      if (card) {
-        for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
-          const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
-          if (m) { cardCode = m[1]; break; }
-        }
+      for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+        const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
+        if (m) { cardCode = m[1]; break; }
       }
       if (cardCode && urlCode && cardCode !== urlCode) {
         return { code: "", misaligned: true };
       }
       const code = cardCode || urlCode;
-      if (card && code) {
-        card.setAttribute("data-vf-ig-code", code);
-      }
+      if (!code) return { code: "", noCard: true };
 
-      const saveAria = bestSave?.getAttribute("aria-label") || "";
+      const saveAria = bestSave.getAttribute("aria-label") || "";
       const alreadySaved = /^(已收藏|Remove)$/i.test(saveAria);
       const canSafelySave = /^(收藏|Save)$/i.test(saveAria);
 
-      const likeSvg = card
-        ? [...card.querySelectorAll("svg[aria-label]")].find(s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || ""))
-        : null;
+      const likeSvg = [...card.querySelectorAll("svg[aria-label]")].find(s =>
+        /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "")
+      );
       let likeRaw = "";
       let probe = likeSvg?.parentElement;
       for (let k = 0; k < 3 && probe; k++) {
@@ -874,7 +1017,7 @@ if (cfg.platform === "x") {
         probe = probe.parentElement;
       }
 
-      const lines = (card?.innerText || "")
+      const lines = (card.innerText || "")
         .split(/\n+/)
         .map(s => s.trim())
         .filter(Boolean);
@@ -887,8 +1030,8 @@ if (cfg.platform === "x") {
       );
       const caption = captionLines.join(" ").slice(0, 400);
       const poster =
-        card?.querySelector("video")?.getAttribute("poster") ||
-        [...(card?.querySelectorAll("img") || [])].find(img => (img.width || 200) > 120)?.getAttribute("src") ||
+        card.querySelector("video")?.getAttribute("poster") ||
+        [...(card.querySelectorAll("img") || [])].find(img => (img.width || 200) > 120)?.getAttribute("src") ||
         "";
 
       return { code, author, caption, likeRaw, poster, alreadySaved, canSafelySave };
@@ -896,6 +1039,7 @@ if (cfg.platform === "x") {
 
     if (cur.code && !seenCodes.has(cur.code)) {
       seenCodes.add(cur.code);
+      validCards++;
       if (!isOwnHandle(cur.author)) {
         const likes = parseMetricCount(cur.likeRaw);
         const likesPass = minLikes <= 0 ? true : (likes !== null && likes >= minLikes);
@@ -905,7 +1049,7 @@ if (cfg.platform === "x") {
           let alreadyBm = Boolean(cur.alreadySaved);
           let newlyBm = false;
 
-          if (cfg.autoBookmark && signalMatched && !alreadyBm && cur.canSafelySave && bookmarkedCount < maxBookmarks) {
+          if (cfg.autoBookmark && signalMatched && !alreadyBm && cur.canSafelySave && bookmarkAttempts < maxBookmarks) {
             await sleep(rand(1500, 2800));
             const preClickRisk = await checkIgRisk();
             if (preClickRisk.blocked) {
@@ -913,6 +1057,8 @@ if (cfg.platform === "x") {
                 blocked: true,
                 reason: preClickRisk.reason,
                 scanned: seenCodes.size,
+                validCards,
+                bookmarkAttempts,
                 bookmarkedCount,
                 items: collected,
               }));
@@ -921,17 +1067,40 @@ if (cfg.platform === "x") {
 
             const clickRes = await page.evaluate(expectedCode => {
               const urlM = String(location.href || "").match(/\/reels?\/([\w-]{5,24})/);
-              if (urlM && urlM[1] !== expectedCode) return { ok: false, reason: "url_drifted" };
-              const card = document.querySelector(`[data-vf-ig-code="${expectedCode}"]`);
-              if (!card) return { ok: false, reason: "card_missing" };
-              const saveSvg = [...card.querySelectorAll("svg[aria-label]")].find(s =>
+              const urlCode = urlM ? urlM[1] : "";
+              if (urlCode && urlCode !== expectedCode) return { ok: false, reason: "url_drifted" };
+
+              const vh = window.innerHeight || 900;
+              const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(s =>
                 /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "")
               );
-              if (!saveSvg) return { ok: false, reason: "no_svg" };
-              const aria = saveSvg.getAttribute("aria-label") || "";
+              let bestSave = null, bestDist = 1e9;
+              for (const s of saveSvgs) {
+                const r = s.getBoundingClientRect();
+                const h = r.height || 24;
+                const w = r.width || 24;
+                const d = Math.abs((r.top + h / 2) - vh / 2);
+                if (w > 0 && d < bestDist) { bestDist = d; bestSave = s; }
+              }
+              let card = bestSave?.parentElement;
+              for (let k = 0; k < 11 && card?.parentElement; k++) {
+                if ((card.innerText || "").length > 25 && card.querySelector("video, img")) break;
+                card = card.parentElement;
+              }
+              if (!bestSave || !card || !card.querySelector("video, img")) return { ok: false, reason: "card_missing" };
+
+              let cardCode = "";
+              for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
+                if (m) { cardCode = m[1]; break; }
+              }
+              if (cardCode && cardCode !== expectedCode) return { ok: false, reason: "card_recycled" };
+              if (!cardCode && urlCode !== expectedCode) return { ok: false, reason: "code_unverified" };
+
+              const aria = bestSave.getAttribute("aria-label") || "";
               if (/^(已收藏|Remove)$/i.test(aria)) return { ok: true, already: true };
               if (!/^(收藏|Save)$/i.test(aria)) return { ok: false, reason: "ambiguous_aria" };
-              const btn = saveSvg.closest('div[role="button"], button') || saveSvg.parentElement;
+              const btn = bestSave.closest('div[role="button"], button') || bestSave.parentElement;
               if (!btn) return { ok: false, reason: "no_btn" };
               btn.click();
               return { ok: true, clicked: true };
@@ -940,13 +1109,51 @@ if (cfg.platform === "x") {
             if (clickRes?.already) {
               alreadyBm = true;
             } else if (clickRes?.clicked) {
+              bookmarkAttempts++;
               await sleep(rand(900, 1700));
+              const postClickRisk = await checkIgRisk();
+              if (postClickRisk.blocked) {
+                console.log("EGORESULT:" + JSON.stringify({
+                  blocked: true,
+                  reason: postClickRisk.reason,
+                  scanned: seenCodes.size,
+                  validCards,
+                  bookmarkAttempts,
+                  bookmarkedCount,
+                  items: collected,
+                }));
+                return;
+              }
               const verified = await page.evaluate(expectedCode => {
-                const card = document.querySelector(`[data-vf-ig-code="${expectedCode}"]`);
-                const saveSvg = card
-                  ? [...card.querySelectorAll("svg[aria-label]")].find(s => /^(已收藏|Remove)$/i.test(s.getAttribute("aria-label") || ""))
-                  : null;
-                return Boolean(saveSvg);
+                const urlM = String(location.href || "").match(/\/reels?\/([\w-]{5,24})/);
+                const urlCode = urlM ? urlM[1] : "";
+                if (urlCode && urlCode !== expectedCode) return false;
+                const vh = window.innerHeight || 900;
+                const saveSvgs = [...document.querySelectorAll("svg[aria-label]")].filter(s =>
+                  /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "")
+                );
+                let bestSave = null, bestDist = 1e9;
+                for (const s of saveSvgs) {
+                  const r = s.getBoundingClientRect();
+                  const h = r.height || 24;
+                  const w = r.width || 24;
+                  const d = Math.abs((r.top + h / 2) - vh / 2);
+                  if (w > 0 && d < bestDist) { bestDist = d; bestSave = s; }
+                }
+                let card = bestSave?.parentElement;
+                for (let k = 0; k < 11 && card?.parentElement; k++) {
+                  if ((card.innerText || "").length > 25 && card.querySelector("video, img")) break;
+                  card = card.parentElement;
+                }
+                if (!bestSave || !card) return false;
+                let cardCode = "";
+                for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                  const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
+                  if (m) { cardCode = m[1]; break; }
+                }
+                if (cardCode && cardCode !== expectedCode) return false;
+                if (!cardCode && urlCode !== expectedCode) return false;
+                return /^(已收藏|Remove)$/i.test(bestSave.getAttribute("aria-label") || "");
               }, cur.code);
               if (verified) {
                 newlyBm = true;
@@ -982,14 +1189,43 @@ if (cfg.platform === "x") {
     if (collected.length >= maxKeep) break;
     if (i + 1 < steps) {
       await sleep(rand(4800, 9200));
+      const preScrollRisk = await checkIgRisk();
+      if (preScrollRisk.blocked) {
+        console.log("EGORESULT:" + JSON.stringify({
+          blocked: true,
+          reason: preScrollRisk.reason,
+          scanned: seenCodes.size,
+          validCards,
+          bookmarkAttempts,
+          bookmarkedCount,
+          items: collected,
+        }));
+        return;
+      }
       await page.keyboard.press("ArrowDown");
       await sleep(rand(2000, 3300));
     }
   }
 
+  const exitRisk = await checkIgRisk();
+  if (exitRisk.blocked) {
+    console.log("EGORESULT:" + JSON.stringify({
+      blocked: true,
+      reason: exitRisk.reason,
+      scanned: seenCodes.size,
+      validCards,
+      bookmarkAttempts,
+      bookmarkedCount,
+      items: collected,
+    }));
+    return;
+  }
+
   console.log("EGORESULT:" + JSON.stringify({
     blocked: false,
     scanned: seenCodes.size,
+    validCards,
+    bookmarkAttempts,
     bookmarkedCount,
     items: collected,
   }));
@@ -1017,12 +1253,18 @@ def run_overseas_ego(server_name: str, cfg: dict[str, Any], timeout_s: int = 600
 
 def close_overseas_space(server_name: str) -> bool:
     res = run_overseas_ego(server_name, {"action": "finish"}, timeout_s=45)
-    return bool(res.get("closedSpace", False))
+    return bool(res.get("closedSpace") is True)
 
 
-def build_x_weekly_queries(keywords: list[str] | None, min_likes: int, days: int) -> list[tuple[str, str]]:
+def build_x_weekly_queries(
+    keywords: list[str] | None,
+    min_likes: int,
+    days: int,
+    rotation_offset: int = 0,
+) -> list[tuple[str, str]]:
     """构造 X 原生高赞搜索语法：
     - 若用户显式将 xSearchKeywords 清空为 `[]`，返回空列表（只跑 For You 推荐流，不强跑默认搜索词）；
+    - 若配置超过 3 个搜索词，按 `rotation_offset` 轮换选取本轮 3 个词，兼顾全词表覆盖与单轮防风控限频；
     - `min_likes` 支持 0（为 0 时不加 `min_faves:` 限制），`days` 支持 1 ~ 365 天。
     """
     if keywords is not None and len(keywords) == 0:
@@ -1031,11 +1273,16 @@ def build_x_weekly_queries(keywords: list[str] | None, min_likes: int, days: int
     since_date = (datetime.now(SH_TZ) - timedelta(days=window_days)).strftime("%Y-%m-%d")
     faves = max(0, int(min_likes if min_likes is not None else 500))
     source_kws = keywords if keywords is not None else ["AI video", "Vibe Coding"]
+    cleaned = [str(kw or "").strip() for kw in source_kws if str(kw or "").strip()]
+    if not cleaned:
+        return []
+    if len(cleaned) > 3:
+        start = max(0, int(rotation_offset or 0)) % len(cleaned)
+        picked = [cleaned[(start + i) % len(cleaned)] for i in range(3)]
+    else:
+        picked = cleaned[:3]
     out: list[tuple[str, str]] = []
-    for kw in source_kws[:3]:
-        clean = str(kw or "").strip()
-        if not clean:
-            continue
+    for clean in picked:
         parts = [clean]
         if faves > 0:
             parts.append(f"min_faves:{faves}")

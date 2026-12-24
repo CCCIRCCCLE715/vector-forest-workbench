@@ -6,7 +6,6 @@ export function favoriteStart(today) {
 
 export function favoriteKey(item) {
   if (!item) return ''
-  if (/^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24})$/.test(item.sourcePostId)) return item.sourcePostId
   for (const raw of [item.resolvedUrl, item.url]) {
     if (!raw) continue
     let url
@@ -20,6 +19,11 @@ export function favoriteKey(item) {
       if (id) return 'xiaohongshu:' + id.toLowerCase()
     }
   }
+  const hasUrlHost = [item.resolvedUrl, item.url].some(raw => {
+    if (typeof raw !== 'string' || !raw) return false
+    try { return Boolean(new URL(raw).hostname) } catch { return false }
+  })
+  if (!hasUrlHost && /^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24})$/.test(item.sourcePostId)) return item.sourcePostId
   return ''
 }
 
@@ -48,27 +52,32 @@ function normalizePlatformAlias(raw) {
   return clean
 }
 
-// 跨平台统一提取原帖唯一标识，消除分享参数与长短链差异造成的重复入库。
+function inferKnownUrlPlatform(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'x.com' || host === 'twitter.com' || host === 't.co') return 'x'
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
+    if (host === 'instagram.com' || host.endsWith('.instagram.com') || host === 'instagr.am') return 'instagram'
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
+    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
+  } catch {}
+  return ''
+}
+
+// 跨平台统一提取原帖唯一标识，始终以真实链接域名与路径编号为最高优先级，防止跨平台编号伪造。
 export function canonicalPostKey(input) {
   const item = typeof input === 'string' ? { url: input } : input
   if (!item) return ''
   const fav = favoriteKey(item)
   if (fav) return fav
-  if (typeof item.sourcePostId === 'string') {
-    const prefixed = item.sourcePostId.trim().match(/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):([\w:-]+)$/i)
-    if (prefixed) {
-      const plat = prefixed[1].toLowerCase()
-      const rest = prefixed[2]
-      if (plat === 'xiaohongshu' && /^[\da-f]{24}$/i.test(rest)) return 'xiaohongshu:' + rest.toLowerCase()
-      if (plat === 'bilibili') {
-        const normBili = normalizeBilibiliVideoId(rest)
-        return 'bilibili:' + (normBili || rest)
-      }
-      return plat + ':' + rest
-    }
-  }
+
+  let detectedUrlHostPlat = ''
   for (const raw of [item.resolvedUrl, item.url]) {
     if (typeof raw !== 'string' || !raw) continue
+    if (!detectedUrlHostPlat) detectedUrlHostPlat = inferKnownUrlPlatform(raw)
     const ig = instagramCode(raw)
     if (ig) return 'instagram:' + ig
     let url
@@ -102,19 +111,39 @@ export function canonicalPostKey(input) {
       if (id) return 'tiktok:' + id
     }
   }
-  const fallbackIdRaw = (typeof item.sourcePostId === 'string' && item.sourcePostId.trim())
-    ? item.sourcePostId.trim()
-    : ((typeof item.postId === 'string' && item.postId.trim()) ? item.postId.trim() : '')
+
+  if (typeof item.sourcePostId === 'string') {
+    const prefixed = item.sourcePostId.trim().match(/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):([\w:-]+)$/i)
+    if (prefixed) {
+      const plat = prefixed[1].toLowerCase()
+      const rest = prefixed[2]
+      if (!detectedUrlHostPlat || detectedUrlHostPlat === plat) {
+        if (plat === 'xiaohongshu' && /^[\da-f]{24}$/i.test(rest)) return 'xiaohongshu:' + rest.toLowerCase()
+        if (plat === 'bilibili') {
+          const normBili = normalizeBilibiliVideoId(rest)
+          return 'bilibili:' + (normBili || rest)
+        }
+        return plat + ':' + rest
+      }
+    }
+  }
+
+  const rawSourceTrimmed = typeof item.sourcePostId === 'string' ? item.sourcePostId.trim() : ''
+  const rawPostTrimmed = typeof item.postId === 'string' ? item.postId.trim() : ''
+  const usableSourceTrimmed = rawSourceTrimmed && !/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):/i.test(rawSourceTrimmed)
+    ? rawSourceTrimmed
+    : ''
+  const fallbackIdRaw = usableSourceTrimmed || rawPostTrimmed
   if (fallbackIdRaw) {
     const rawId = fallbackIdRaw
-    const plat = normalizePlatformAlias(item.platform)
+    const plat = detectedUrlHostPlat || normalizePlatformAlias(item.platform)
     if ((plat === 'xiaohongshu' || !plat) && /^[a-f0-9]{24}$/i.test(rawId)) {
       return 'xiaohongshu:' + rawId.toLowerCase()
     }
     if ((plat === 'douyin' || !plat) && /^\d{15,21}$/.test(rawId)) {
       return 'douyin:' + rawId
     }
-    if (plat === 'bilibili' || /^BV[A-Za-z0-9]{10}(?::p\d+)?$/i.test(rawId)) {
+    if (plat === 'bilibili' || (!detectedUrlHostPlat && /^BV[A-Za-z0-9]{10}(?::p\d+)?$/i.test(rawId))) {
       const normBili = normalizeBilibiliVideoId(rawId)
       if (normBili) return 'bilibili:' + normBili
     }

@@ -17,11 +17,11 @@ import {
 import { topicDecisions } from './src/model.js'
 import {
   MAX_TOPIC_VIDEO_BYTES, cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
-  favoriteCoverURL, fetchFavoriteCover, imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
+  favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
-import { isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
+import { assertTaskAttemptActive, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -458,6 +458,7 @@ export async function importWeeklyHot(input = {}) {
   const runId = cleanText(input?.runId || input?.taskId, 120)
   if (!runId) fail('请提供有效的 runId 或 taskId')
   if (isReservedOpsRunId(runId)) fail('该 runId 为系统保留标识')
+  await assertTaskAttemptActive(runId, input?.attemptId)
   if (input.items !== undefined && !Array.isArray(input.items)) fail('items 必须为数组')
   const rows = Array.isArray(input.items) ? input.items : []
   if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
@@ -512,12 +513,12 @@ export async function importWeeklyHot(input = {}) {
       const effectivePlatHint = hostPlat || declaredPlat
       const key = canonicalPostKey({
         platform: effectivePlatHint,
-        sourcePostId: (!hostPlat || !declaredPlat || hostPlat === declaredPlat) ? row.sourcePostId : '',
-        postId: (!hostPlat || !declaredPlat || hostPlat === declaredPlat) ? (row.postId || row.post_id) : '',
+        sourcePostId: row.sourcePostId,
+        postId: row.postId || row.post_id,
         url,
       })
       const keyPlat = key ? key.split(':')[0] : ''
-      const platform = keyPlat || hostPlat || declaredPlat
+      const platform = hostPlat || keyPlat || declaredPlat
       const rawTitle = cleanText(row.title, 300)
       const title = rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : ''
       const urlHandleInfo = extractUrlHandle(url)
@@ -543,6 +544,13 @@ export async function importWeeklyHot(input = {}) {
       const typeTags = normalizeTopicTypeTags(row.typeTags || row.type_tags)
       const longDescription = cleanText(row.longDescription || row.long_description, 3000)
       const bookmarkedOnSource = parseStrictBoolean(row.bookmarked, false, false, '')
+      const alreadyBookmarkedOnSource = parseStrictBoolean(row.alreadyBookmarked ?? row.already_bookmarked, false, false, '')
+      const newlyBookmarkedOnSource = parseStrictBoolean(row.newlyBookmarked ?? row.newly_bookmarked, false, false, '')
+      const sourceBookmarkType = newlyBookmarkedOnSource
+        ? 'new'
+        : alreadyBookmarkedOnSource
+          ? 'existing'
+          : ''
       const rawCapMode = cleanText(row.captureMode || row.capture_mode, 32)
       const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
       const captureMode = rawCapMode || (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
@@ -560,22 +568,45 @@ export async function importWeeklyHot(input = {}) {
       const coverInfo = normalizeWeeklyCover(row.cover || row.thumbnail || row.coverUrl || row.cover_url)
       const embedUrl = deriveBilibiliEmbedUrl(key)
 
+      const requiredMinLikes = platform && Number.isFinite(minLikesByPlatform[platform]) ? minLikesByPlatform[platform] : 0
+      const passesLikesThreshold = !enforceMinLikes || requiredMinLikes <= 0 || (likes !== null && likes >= requiredMinLikes)
+      let passesPublishWindow = true
+      if (publishWindowDays > 0 && publishedAt) {
+        const refDateStr = shanghaiDate(Date.parse(capturedAt) || Date.now())
+        const cutoffDateStr = new Date(Date.parse(refDateStr + 'T00:00:00Z') - publishWindowDays * 86400 * 1000).toISOString().slice(0, 10)
+        if (publishedAt < cutoffDateStr) {
+          passesPublishWindow = false
+        }
+      }
+      const rowQualifiesThreshold = passesLikesThreshold && passesPublishWindow
+
       const existing = (key && knownByKey.get(key)) || knownByUrl.get(url)
       if (existing) {
         duplicates++
-        acceptedRowsForAutoStats.push({ platform, keyword, passed: true })
+        acceptedRowsForAutoStats.push({ platform, keyword, passed: rowQualifiesThreshold })
         if (!existing.deletedAt) {
-          if (key && !existing.sourcePostId) {
-            existing.sourcePostId = key
-            mutatedExisting = true
+          if (key) {
+            if (!existing.sourcePostId) {
+              existing.sourcePostId = key
+              mutatedExisting = true
+            }
+            knownByKey.set(key, existing)
           }
+          knownByUrl.set(url, existing)
           if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && hasValidXsecToken(url)) {
             const parsedUrl = new URL(url)
             existing.resolvedUrl = redNoteUrl(key.split(':')[1], parsedUrl.searchParams.get('xsec_token'), parsedUrl.searchParams.get('xsec_source') || '')
+            knownByUrl.set(existing.resolvedUrl, existing)
             mutatedExisting = true
           }
-          if (platform === 'tiktok' && existing.url && /\/video\/\d+/.test(existing.url) && !/\/@[\w.-]+\/video\//.test(existing.url) && /\/@[\w.-]+\/video\//.test(url)) {
+          if (
+            platform === 'tiktok' &&
+            existing.url &&
+            (!/\/@[\w.-]+\/video\//.test(existing.url)) &&
+            /\/@[\w.-]+\/video\//.test(url)
+          ) {
             existing.url = url
+            knownByUrl.set(url, existing)
             mutatedExisting = true
           }
           if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) {
@@ -638,18 +669,27 @@ export async function importWeeklyHot(input = {}) {
             }
             mutatedExisting = true
           }
+          if (sourceBookmarkType && !existing.sourceBookmarkType) {
+            existing.sourceBookmarkType = sourceBookmarkType
+            mutatedExisting = true
+          }
           if (captureMode && !existing.captureMode) {
             existing.captureMode = captureMode
             mutatedExisting = true
           }
-          // 若历史卡片尚未真正持久化出本地/桶内封面（!existing.hasThumb），允许用新传入的时效封面 URL 刷新重试
+          // 若历史卡片尚未真正持久化出本地/桶内封面（!existing.hasThumb），允许用新传入的内嵌或外链封面刷新重试（写盘成功后再标 hasThumb 与 done）
           if (!existing.hasThumb) {
             if (coverInfo.bytes) {
-              if (cloud) existing.thumbnail = coverInfo.dataUrl
-              else pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
-              existing.hasThumb = true
-              if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
-              mutatedExisting = true
+              if (cloud) {
+                existing.thumbnail = coverInfo.dataUrl
+                existing.hasThumb = true
+                if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
+                const hasCoreExisting = Boolean(existing.title && existing.sourceAuthor && (existing.likes != null || existing.publishedAt || existing.publishedLabel))
+                if (hasCoreExisting && existing.parseStatus === 'partial') existing.parseStatus = 'done'
+                mutatedExisting = true
+              } else {
+                pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
+              }
             } else if (coverInfo.coverUrl) {
               existing.thumbnail = coverInfo.coverUrl
               pendingUrlCovers.push({ id: existing.id, coverUrl: coverInfo.coverUrl })
@@ -668,25 +708,10 @@ export async function importWeeklyHot(input = {}) {
         continue
       }
 
-      if (addedItems.length >= maxItemsPerRun) {
+      if (addedItems.length >= maxItemsPerRun || !rowQualifiesThreshold) {
         skipped++
         acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
         continue
-      }
-      const requiredMinLikes = platform && Number.isFinite(minLikesByPlatform[platform]) ? minLikesByPlatform[platform] : 0
-      if (enforceMinLikes && requiredMinLikes > 0 && (likes === null || likes < requiredMinLikes)) {
-        skipped++
-        acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
-        continue
-      }
-      if (publishWindowDays > 0 && publishedAt) {
-        const pubEndMs = Date.parse(publishedAt + 'T23:59:59Z')
-        const refMs = Date.parse(capturedAt) || Date.now()
-        if (Number.isFinite(pubEndMs) && pubEndMs < refMs - (publishWindowDays + 1) * 86400 * 1000) {
-          skipped++
-          acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
-          continue
-        }
       }
 
       acceptedRowsForAutoStats.push({ platform, keyword, passed: true })
@@ -695,7 +720,7 @@ export async function importWeeklyHot(input = {}) {
       try {
         shouldAutoParse = videoPlatformHost.test(new URL(url).hostname)
       } catch {}
-      const hasPersistedCoverNow = Boolean(coverInfo.bytes)
+      const hasPersistedCoverNow = Boolean(cloud && coverInfo.bytes)
       const hasAnyCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
       const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
 
@@ -716,6 +741,7 @@ export async function importWeeklyHot(input = {}) {
         ...(isOverseasPlatform ? { isOverseasHot: true } : {}),
         ...(captureMode ? { captureMode } : {}),
         ...(bookmarkedOnSource ? { sourceBookmarked: true } : {}),
+        ...(sourceBookmarkType ? { sourceBookmarkType } : {}),
         ...(platform ? { sourcePlatform: platform } : {}),
         ...(title ? { title } : {}),
         ...(author ? { sourceAuthor: author } : {}),
@@ -753,10 +779,13 @@ export async function importWeeklyHot(input = {}) {
       }
 
       if (coverInfo.bytes) {
-        if (cloud) item.thumbnail = coverInfo.dataUrl
-        else pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
-        item.hasThumb = true
-        if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
+        if (cloud) {
+          item.thumbnail = coverInfo.dataUrl
+          item.hasThumb = true
+          if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
+        } else {
+          pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
+        }
       } else if (coverInfo.coverUrl) {
         item.thumbnail = coverInfo.coverUrl
         pendingUrlCovers.push({ id, coverUrl: coverInfo.coverUrl })
@@ -781,7 +810,42 @@ export async function importWeeklyHot(input = {}) {
   })
 
   if (!cloud && pendingBase64Covers.length > 0) {
-    await Promise.all(pendingBase64Covers.map(({ id, bytes }) => saveFavoriteCover(id, bytes).catch(() => {})))
+    const savedCoverIds = []
+    await Promise.all(pendingBase64Covers.map(async ({ id, bytes }) => {
+      try {
+        await saveFavoriteCover(id, bytes)
+        savedCoverIds.push(id)
+      } catch {}
+    }))
+    if (savedCoverIds.length > 0) {
+      await runWrite(async () => {
+        const latest = await readJson(path, empty, true)
+        let changed = false
+        for (const id of savedCoverIds) {
+          const target = latest.data.items.find(row => row.id === id)
+          if (target) {
+            if (!target.hasThumb) {
+              target.hasThumb = true
+              if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+              changed = true
+            }
+            if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
+              delete target.thumbnail
+              changed = true
+            }
+            const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
+            if (hasCoreNow && target.parseStatus === 'partial') {
+              target.parseStatus = 'done'
+              changed = true
+            }
+          }
+        }
+        if (changed) {
+          latest.data.revision++
+          await writeJson(path, latest.data, latest.etag)
+        }
+      })
+    }
   }
 
   const normalizedRunInput = (() => {
@@ -828,7 +892,7 @@ export async function importWeeklyHot(input = {}) {
   const allowAsyncCoverFetch =
     process.env.VF_DISABLE_ASYNC_ENRICH !== '1' ||
     process.env.VF_ALLOW_TEST_COVER_FETCH === '1' ||
-    (typeof globalThis.fetch === 'function' && !Function.prototype.toString.call(globalThis.fetch).includes('[native code]'))
+    hasCustomCoverFetcher()
 
   if (!cloud && ((allowAsyncCoverFetch && pendingUrlCovers.length > 0) || (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && (pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')))) {
     void (async () => {

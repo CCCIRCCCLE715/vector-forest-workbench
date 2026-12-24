@@ -613,8 +613,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     await until(() => find('.weekly-hot-dialog .weekly-hot-config-form'), 'weekly hot dialog open')
     const hotDlg = find('.weekly-hot-dialog')
     const hotForm = find('.weekly-hot-config-form')
-    if (hotDlg.scrollWidth > hotDlg.clientWidth + 1 || hotForm.scrollWidth > hotDlg.clientWidth + 1) {
-      issues.push('weekly-hot-dialog overflow at ' + window.innerWidth + ': dlg=' + hotDlg.scrollWidth + '/' + hotDlg.clientWidth + ' form=' + hotForm.scrollWidth)
+    if (hotDlg.scrollWidth > hotDlg.clientWidth + 1 || hotForm.scrollWidth > hotForm.clientWidth + 1) {
+      issues.push('weekly-hot-dialog overflow at ' + window.innerWidth + ': dlg=' + hotDlg.scrollWidth + '/' + hotDlg.clientWidth + ' form=' + hotForm.scrollWidth + '/' + hotForm.clientWidth)
     }
     find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')?.click()
     await until(() => !find('.weekly-hot-dialog'), 'weekly hot dialog closed')

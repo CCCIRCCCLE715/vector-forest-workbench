@@ -17,15 +17,16 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
 
   const origFetch = globalThis.fetch
   const coverFetches = []
-  globalThis.fetch = async (url, opts) => {
+  const mockCoverFetch = async (url, opts) => {
     const u = String(url)
-    if (u.startsWith('http://127.0.0.1:')) return origFetch(url, opts)
     coverFetches.push([u, opts?.headers?.Referer || ''])
     if (u.includes('expired')) return new Response('', { status: 403 })
     return new Response(Buffer.concat([Buffer.from('ffd8ff', 'hex'), Buffer.alloc(580)]), { status: 200 })
   }
 
   const { api } = await import('../server.mjs')
+  const { setCoverFetchImplForTests } = await import('../topic-parser.mjs')
+  setCoverFetchImplForTests(mockCoverFetch)
   const m = await import('../ops-monitor.mjs')
   const { matchesTopicSourceChannel } = await import('../src/topic-week.js')
 
@@ -35,6 +36,7 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   let cookie = ''
 
   t.after(async () => {
+    setCoverFetchImplForTests(null)
     globalThis.fetch = origFetch
     delete process.env.VF_AUTOMATION_API_KEY
     delete process.env.VF_DISABLE_ASYNC_ENRICH
@@ -83,20 +85,27 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
     xSearchKeywords: [],
   })
 
-  // 2. P0 #3: JSON 序列化敏感凭据（auth_token / ct0 / ds_user_id / csrftoken）深度脱敏
-  await req('ops.reportJobRun', {
-    runId: 'qa-json-sanitize',
-    status: 'failed',
-    error: JSON.stringify({
-      auth_token: 'QATEST_ONE',
-      ct0: 'QATEST_TWO',
-      ds_user_id: 'QATEST_THREE',
-      csrftoken: 'QATEST_FOUR',
-    }),
-  }, true)
-  const monSan = (await req('?opsMonitor=1')).data
-  const sanRunStr = JSON.stringify(monSan.runs.find(r => r.runId === 'qa-json-sanitize'))
-  assert.deepEqual(sanRunStr.match(/QATEST_\w+/g) || [], [])
+  // 2. P0 #3: 多层嵌套 JSON 与 Cookie name/value 数组敏感凭据（auth_token / ct0 / ds_user_id / csrftoken）结构化递归脱敏
+  const rawSecrets = {
+    auth_token: 'QATEST_ONE',
+    ct0: 'QATEST_TWO',
+    ds_user_id: 'QATEST_THREE',
+    csrftoken: 'QATEST_FOUR',
+  }
+  for (const [idx, errPayload] of [
+    JSON.stringify(rawSecrets),
+    JSON.stringify({ outerMsg: JSON.stringify(rawSecrets) }),
+    JSON.stringify({ cookies: [{ name: 'auth_token', value: 'QATEST_COOKIE_VAL' }, { key: 'ct0', value: 'QATEST_CT0_VAL' }] }),
+  ].entries()) {
+    await req('ops.reportJobRun', {
+      runId: `qa-json-sanitize-${idx}`,
+      status: 'failed',
+      error: errPayload,
+    }, true)
+    const monSan = (await req('?opsMonitor=1')).data
+    const sanRunStr = JSON.stringify(monSan.runs.find(r => r.runId === `qa-json-sanitize-${idx}`))
+    assert.deepEqual(sanRunStr.match(/QATEST_\w+/g) || [], [], `leak in case ${idx}: ${sanRunStr}`)
+  }
   await req('ops.acknowledgeErrors', { all: true })
 
   // 3. P1 #9 & #10: B站 blocked 红点计入 + 连续掉线指纹稳定（checkedAt 推进不导致消红后复亮）+ 恢复先置为待检测 (idle)
@@ -153,18 +162,53 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
     xSearchKeywords: ['AI'],
   })
 
-  // X 处于 blocked 期间，心跳请求领单应挂起不派发该单
-  const hbWhileBlocked = await req('ops.workerHeartbeat', { claimNext: true }, true)
+  // X 处于 blocked 期间，单 X 任务挂起不派发；混合单 ['x', 'instagram'] 自动剔除被拦的 X 仅派发 ['instagram']
+  const hbWhileBlocked = await req('ops.workerHeartbeat', { instagramAccount: 'ok', claimNext: true }, true)
   assert.equal(hbWhileBlocked.data.claimedTask, null)
+  const enqMixedBlocked = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x', 'instagram'] })).data.task
+  const claimedMixed = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
+  assert.equal(claimedMixed.id, enqMixedBlocked.id)
+  assert.deepEqual(claimedMixed.platforms, ['instagram'])
+  assert.deepEqual(claimedMixed.skippedBlockedPlatforms, ['x'])
+  await req('ops.manageQueue', { operation: 'cancel', taskId: claimedMixed.id })
+  // 取消后立即点重试（处于 queued 尚未领单），旧执行器的迟到 succeeded 回报绝不能把重试单改成 succeeded
+  await req('ops.manageQueue', { operation: 'retry', taskId: claimedMixed.id })
+  const lateAfterRetry = await req('ops.updateWorkerTask', {
+    taskId: claimedMixed.id,
+    attemptId: claimedMixed.attemptId,
+    status: 'succeeded',
+  }, true)
+  assert.equal(lateAfterRetry.data.task.status, 'queued')
+  await req('ops.manageQueue', { operation: 'cancel', taskId: claimedMixed.id })
 
-  // 解除 X 挂起后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
+  // 点击恢复 X 后在未收到核验 ok 前属于 pendingVerification，仍不得派发 X 任务
+  await req('ops.manageQueue', { operation: 'resetPlatformAccount', platform: 'x' })
+  const hbPendingVerify = await req('ops.workerHeartbeat', { claimNext: true }, true)
+  assert.equal(hbPendingVerify.data.claimedTask, null)
+
+  // 子进程意外退出 1 且未提前写运行记录时，updateWorkerTask(failed) 必须自动补齐运行记录并使告警数 +1
+  const enqCrash = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['instagram'] })).data.task
+  const claimedCrash = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
+  assert.equal(claimedCrash.id, enqCrash.id)
+  const beforeCrashAlerts = (await req('?opsMonitor=1')).data.unresolvedErrorCount
+  await req('ops.updateWorkerTask', {
+    taskId: enqCrash.id,
+    attemptId: claimedCrash.attemptId,
+    linkedRunId: enqCrash.id,
+    status: 'failed',
+    error: 'unexpected exit 1',
+  }, true)
+  assert.equal((await req('?opsMonitor=1')).data.unresolvedErrorCount, beforeCrashAlerts + 1)
+  await req('ops.acknowledgeErrors', { all: true })
+
+  // 解除 X 挂起（核验 ok）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
   await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(t0 + 5000).toISOString() }, claimNext: false }, true)
   const claimed1 = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   assert.equal(claimed1.id, enqX.data.task.id)
   await req('ops.workerHeartbeat', { state: 'idle', claimNext: false }, true)
   mon = (await req('?opsMonitor=1')).data
   assert.equal(mon.queue.tasks.find(tk => tk.id === claimed1.id).status, 'running')
-  const fin1 = await req('ops.updateWorkerTask', { taskId: claimed1.id, status: 'succeeded' }, true)
+  const fin1 = await req('ops.updateWorkerTask', { taskId: claimed1.id, attemptId: claimed1.attemptId, status: 'succeeded' }, true)
   assert.equal(fin1.data.task.status, 'succeeded')
 
   // 运行中取消后，迟到的 succeeded 回报不得覆盖 canceled 终态
@@ -273,21 +317,58 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.match(ttCard2.url, /\/@realcreator\/video\//)
   assert.ok(coverFetches.some(([u, ref]) => u.includes('fresh.jpg') && ref === 'https://www.instagram.com/'))
 
-  // 边界过滤校验：伪造 platform:'x' 配 TikTok 1500 赞链接（应按 TikTok 5000 门槛拦截）、未知赞/hidden赞拦截、2021过期帖拦截、海外本人 @huangbai_ 拦截、B站非本人同名 huangbai 放行
+  // 边界过滤校验：伪造 platform:'x' 或 sourcePostId:'x:...' 配 TikTok 低赞链接、未知赞/hidden赞拦截、8天前过期帖拦截、同批短链补号去重、已收录再传1赞达标数0、10张大图批量入库
+  const eightDaysAgo = new Date(Date.now() + 8 * 3600_000 - 8 * 86400_000).toISOString().slice(0, 10)
   const edgeImp = await req('topics.importWeeklyHot', {
     runId: 'qa-edge-03',
     items: [
       { platform: 'x', url: 'https://www.tiktok.com/@spoof/video/7399999999999999001', title: 'Spoof Platform', author: 'spoof', likes: 1500 },
+      { platform: 'tiktok', sourcePostId: 'x:7399999999999999099', url: 'https://www.tiktok.com/@spoof2/video/7399999999999999099', title: 'Spoof SourcePostId Prefix', author: 'spoof2', likes: 600 },
       { platform: 'tiktok', url: 'https://www.tiktok.com/@unk/video/7399999999999999002', title: 'Null Likes', author: 'unk', likes: null },
       { platform: 'instagram', url: 'https://www.instagram.com/reel/HiddenLk99/', title: 'Hidden Likes', author: 'unk', likes: 'hidden' },
-      { platform: 'tiktok', url: 'https://www.tiktok.com/@old/video/7399999999999999003', title: 'Stale 2021', author: 'old', likes: 9900, publishedAt: '2021-01-01' },
+      { platform: 'x', url: 'https://x.com/oldx/status/1899999999999999088', title: '8 Days Old X', author: 'oldx', likes: 2000, publishedAt: eightDaysAgo },
       { url: 'https://x.com/huangbai_/status/1899999999999999004', title: 'Own X in URL', author: '', likes: 9999 },
       { url: 'https://www.instagram.com/reel/OwnIg999/', title: 'Own IG with @', author: 'other', authorId: '@HuangBai_', likes: 9999 },
       { url: 'https://www.bilibili.com/video/BV12Abc3DEFG/', title: 'Unrelated Bilibili Same Pinyin', author: 'huangbai', authorId: '88888888', likes: 6000 },
     ],
   }, true)
   assert.equal(edgeImp.data.added, 1, 'only unrelated Bilibili UP should be added')
-  assert.equal(edgeImp.data.skipped, 6)
+  assert.equal(edgeImp.data.skipped, 7)
+
+  // 同批短链无号 -> 同链补号 -> 同号长链必须合并为 1 张卡；已收录 X 再传 1 赞时 aboveThreshold 必须为 0
+  const shortBatch = await req('topics.importWeeklyHot', {
+    runId: 'qa-short-merge-04',
+    items: [
+      { platform: 'tiktok', url: 'https://vm.tiktok.com/ZMshort99/', title: 'Short 1', author: 'u', likes: 8000 },
+      { platform: 'tiktok', url: 'https://vm.tiktok.com/ZMshort99/', postId: '7488888888888888111', title: 'Short 2', author: 'u', likes: 8100 },
+      { platform: 'tiktok', url: 'https://www.tiktok.com/@u/video/7488888888888888111', title: 'Long 3', author: 'u', likes: 8200 },
+    ],
+  }, true)
+  assert.equal(shortBatch.data.added, 1)
+  assert.equal(shortBatch.data.duplicates, 2)
+
+  await req('topics.importWeeklyHot', {
+    runId: 'qa-dup-lowlike-05',
+    items: [{ platform: 'x', url: `https://x.com/homeuser/status/${xId}`, likes: 1 }],
+  }, true)
+  const lowLikeRun = (await req('?opsMonitor=1')).data.runs.find(r => r.runId === 'qa-dup-lowlike-05')
+  assert.equal(lowLikeRun.stats.aboveThreshold, 0)
+
+  // 10 张 180KB Base64 内嵌封面（~2.4MB 请求体）一次性入库成功
+  const bigImg = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from('ffd8ff', 'hex'), Buffer.alloc(180_000 - 3)]).toString('base64')
+  const tenCovers = await req('topics.importWeeklyHot', {
+    runId: 'qa-10-covers-06',
+    items: Array.from({ length: 10 }, (_, idx) => ({
+      platform: 'x',
+      url: `https://x.com/creator/status/19888888888888880${String(idx).padStart(2, '0')}`,
+      title: `Big Cover ${idx}`,
+      author: 'creator',
+      likes: 1600,
+      thumbnail: bigImg,
+    })),
+  }, true)
+  assert.equal(tenCovers.status, 200)
+  assert.equal(tenCovers.data.added, 10)
 
   // 抖音链接参数含 x.com 不得错分为海外
   assert.equal(

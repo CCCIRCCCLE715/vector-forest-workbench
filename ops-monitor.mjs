@@ -715,16 +715,58 @@ export function verifyAutomationKey(request) {
   }
 }
 
-const SENSITIVE_FIELD_NAMES = '(?:set-cookie|cookie|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|passport[-_]?csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|websectiga|sec[-_]?poison[-_]?id|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|buvid[34]|mstoken|ttwid|s_v_web_id|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)'
+const SENSITIVE_FIELD_NAMES = '(?:set-cookie|cookie|cookies|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|passport[-_]?csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|websectiga|sec[-_]?poison[-_]?id|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|buvid[34]|mstoken|ttwid|s_v_web_id|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)'
+const SENSITIVE_KEY_EXACT_RE = new RegExp(`^${SENSITIVE_FIELD_NAMES}$`, 'i')
 const SENSITIVE_KV_PATTERN = new RegExp(`(?:^|[\\s,;?&"'({\\[])(${SENSITIVE_FIELD_NAMES}\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;&"')}\\]]+)`, 'gi')
-const SENSITIVE_JSON_KV_PATTERN = new RegExp(`(["']?${SENSITIVE_FIELD_NAMES}["']?\\s*:\\s*)(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]"']+)`, 'gi')
+const SENSITIVE_JSON_KV_PATTERN = new RegExp(`(\\\\*["']?${SENSITIVE_FIELD_NAMES}\\\\*["']?\\s*:\\s*)(?:\\\\*"(?:\\\\.|[^"\\\\])*\\\\*"|\\\\*'(?:\\\\.|[^'\\\\])*\\\\*'|[^\\s,}\\]"']+)`, 'gi')
+const SENSITIVE_COOKIE_OBJ_PATTERN = new RegExp(`(\\\\*["']?(?:name|key)\\\\*["']?\\s*:\\s*\\\\*["']${SENSITIVE_FIELD_NAMES}\\\\*["']\\s*,\\s*\\\\*["']?value\\\\*["']?\\s*:\\s*)(?:\\\\*"(?:\\\\.|[^"\\\\])*\\\\*"|\\\\*'(?:\\\\.|[^'\\\\])*\\\\*'|[^\\s,}\\]"']+)`, 'gi')
 
-// 严格脱敏：严禁把任何 Cookie、Token、页面 HTML、JSON 凭据字段或隐私凭据存入日志或返回给前端。
+function sanitizeStructuredJsonValue(val, depth = 0) {
+  if (depth > 5 || val === null || val === undefined) return val
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        return JSON.stringify(sanitizeStructuredJsonValue(parsed, depth + 1))
+      } catch {}
+    }
+    return val
+  }
+  if (Array.isArray(val)) {
+    return val.map(item => sanitizeStructuredJsonValue(item, depth + 1))
+  }
+  if (typeof val === 'object') {
+    const candidateName = typeof val.name === 'string' ? val.name.trim() : (typeof val.key === 'string' ? val.key.trim() : '')
+    const isSensitiveNameValueObj = candidateName && SENSITIVE_KEY_EXACT_RE.test(candidateName) && ('value' in val || 'val' in val)
+    const out = {}
+    for (const [k, v] of Object.entries(val)) {
+      if (SENSITIVE_KEY_EXACT_RE.test(k.trim())) {
+        out[k] = '[已脱敏凭据]'
+      } else if (isSensitiveNameValueObj && (k === 'value' || k === 'val')) {
+        out[k] = '[已脱敏凭据]'
+      } else {
+        out[k] = sanitizeStructuredJsonValue(v, depth + 1)
+      }
+    }
+    return out
+  }
+  return val
+}
+
+// 严格脱敏：支持多层嵌套/转义 JSON 与 Cookie {name, value} 数组结构递归脱敏，严禁凭据落盘或返回前端。
 export function sanitizeOpsText(raw, maxLength = 320) {
   if (typeof raw !== 'string') return ''
   let text = raw
   if (/<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<script[\s>]|<style[\s>]/i.test(text)) {
     return '[已过滤页面HTML]'
+  }
+  const trimmedRaw = text.trim()
+  if ((trimmedRaw.startsWith('{') && trimmedRaw.endsWith('}')) || (trimmedRaw.startsWith('[') && trimmedRaw.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmedRaw)
+      text = JSON.stringify(sanitizeStructuredJsonValue(parsed, 0))
+    } catch {}
   }
   if (/<\/?[a-z][\w:-]*(?:\s[^>]*)?>/i.test(text)) {
     text = text.replace(/<[^>]+>/g, ' ')
@@ -732,6 +774,7 @@ export function sanitizeOpsText(raw, maxLength = 320) {
   text = text.replace(/\b(?:Set-Cookie|Cookie|Authorization|X-VF-Automation-Key)\s*:\s*[^\r\n]+/gi, '[已脱敏凭据]')
   text = text.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi, '[已脱敏凭据]')
   text = text.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[已脱敏凭据]')
+  text = text.replace(SENSITIVE_COOKIE_OBJ_PATTERN, '$1"[已脱敏凭据]"')
   text = text.replace(SENSITIVE_JSON_KV_PATTERN, '$1"[已脱敏凭据]"')
   text = text.replace(SENSITIVE_KV_PATTERN, match => {
     const trimmed = match.trimStart()
@@ -925,12 +968,13 @@ export async function recordJobRun(input = {}, extraStats = {}) {
     if (existingIdx >= 0) {
       const prev = data.runs[existingIdx]
       // 若本次上报没有新增错误且之前没有错误，保留原状态；若有错误则确保亮红点（除非只是补充统计）
+      const isAccumulate = Boolean(input?.accumulateBatch)
       const mergedStats = {
-        found: record.stats.found || prev.stats?.found || 0,
-        aboveThreshold: record.stats.aboveThreshold || prev.stats?.aboveThreshold || 0,
-        added: Math.max(record.stats.added, prev.stats?.added || 0),
-        duplicates: Math.max(record.stats.duplicates, prev.stats?.duplicates || 0),
-        skipped: Math.max(record.stats.skipped, prev.stats?.skipped || 0),
+        found: isAccumulate ? ((prev.stats?.found || 0) + (record.stats.found || 0)) : (record.stats.found || prev.stats?.found || 0),
+        aboveThreshold: isAccumulate ? ((prev.stats?.aboveThreshold || 0) + (record.stats.aboveThreshold || 0)) : (record.stats.aboveThreshold || prev.stats?.aboveThreshold || 0),
+        added: isAccumulate ? ((prev.stats?.added || 0) + record.stats.added) : Math.max(record.stats.added, prev.stats?.added || 0),
+        duplicates: isAccumulate ? ((prev.stats?.duplicates || 0) + record.stats.duplicates) : Math.max(record.stats.duplicates, prev.stats?.duplicates || 0),
+        skipped: isAccumulate ? ((prev.stats?.skipped || 0) + record.stats.skipped) : Math.max(record.stats.skipped, prev.stats?.skipped || 0),
         maxFilterVerifyAttempts: Math.max(record.stats.maxFilterVerifyAttempts, prev.stats?.maxFilterVerifyAttempts || 0),
       }
       data.runs[existingIdx] = {
@@ -957,6 +1001,7 @@ export async function recordJobRun(input = {}, extraStats = {}) {
 
 export async function reportJobRun(input = {}) {
   if (!input || typeof input !== 'object') fail('请提供有效的任务运行状态数据')
+  await assertTaskAttemptActive(input.runId || input.taskId, input.attemptId)
   const record = await recordJobRun(input)
   return {
     ok: true,
@@ -1333,9 +1378,16 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
         ? prevSlot.blockedAt
         : safeIsoTime(src.blockedAt || src.checkedAt, ''))
       : ''
-    // 若管理员刚点击过恢复（status=idle 且带 resetRequestedAt），拦截节点尚未同步前发回的旧 blockedAt 状态防覆盖
+    // 若管理员刚点击过恢复（status=idle 且带 resetRequestedAt），拦截节点尚未同步前发回的旧 blockedAt 状态防覆盖；若核验失败（带更新的 verifyFailedAt）则立即恢复 blocked
+    const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
+    const isFreshVerifyFailure = Boolean(
+      verifyFailedIso &&
+      prevSlot?.resetRequestedAt &&
+      Date.parse(verifyFailedIso) >= Date.parse(prevSlot.resetRequestedAt)
+    )
     if (
       status === 'blocked' &&
+      !isFreshVerifyFailure &&
       prevSlot?.status === 'idle' &&
       prevSlot?.resetRequestedAt &&
       incomingBlockedAt &&
@@ -1343,8 +1395,13 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     ) {
       status = 'idle'
     }
+    let pendingVerification = Boolean(src.pendingVerification ?? prevSlot?.pendingVerification)
+    if (status === 'ok' || status === 'blocked') {
+      pendingVerification = false
+    }
     merged[cleanSlot] = {
       status,
+      ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
       ...(status === 'idle' && (src.resetRequestedAt || prevSlot?.resetRequestedAt)
         ? { resetRequestedAt: src.resetRequestedAt || prevSlot.resetRequestedAt }
         : {}),
@@ -1496,8 +1553,15 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
       : 'idle'
   const slot = cleanIdentifier(src.slot || prevObj?.slot || 'default', 40, 'default')
   const explicitBlockedIso = safeIsoTime(src.blockedAt || src.checkedAt, '')
+  const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
+  const isFreshVerifyFailure = Boolean(
+    verifyFailedIso &&
+    prevObj?.resetRequestedAt &&
+    Date.parse(verifyFailedIso) >= Date.parse(prevObj.resetRequestedAt)
+  )
   if (
     status === 'blocked' &&
+    !isFreshVerifyFailure &&
     prevObj?.status === 'idle' &&
     prevObj?.resetRequestedAt &&
     explicitBlockedIso &&
@@ -1509,9 +1573,14 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
   const preservedBlockedAt = (status === 'blocked' && prevObj?.status === 'blocked' && prevObj?.blockedAt)
     ? prevObj.blockedAt
     : (explicitBlockedIso || new Date().toISOString())
+  let pendingVerification = Boolean(src.pendingVerification ?? prevObj?.pendingVerification)
+  if (status === 'ok' || status === 'blocked') {
+    pendingVerification = false
+  }
   return {
     status,
     slot,
+    ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
     ...(status === 'idle' && (src.resetRequestedAt || prevObj?.resetRequestedAt)
       ? { resetRequestedAt: src.resetRequestedAt || prevObj.resetRequestedAt }
       : {}),
@@ -1891,11 +1960,22 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
 function isPlatformBlockedOnWorker(plat, worker, data = null) {
   if (!worker) return false
   if (plat === 'xiaohongshu') {
-    return evaluateXhsAccounts(worker.xhsAccounts, data).level === 'error'
+    const map = worker.xhsAccounts && typeof worker.xhsAccounts === 'object' ? worker.xhsAccounts : {}
+    const slotKeys = [...new Set([...DEFAULT_XHS_SLOTS, ...Object.keys(map)])]
+    const anyReported = slotKeys.some(k => map[k] && typeof map[k] === 'object')
+    if (!anyReported) return false
+    const hasUsableSlot = slotKeys.some(k => {
+      const entry = map[k]
+      if (!entry || typeof entry !== 'object') return true
+      return entry.status !== 'blocked' && !entry.pendingVerification
+    })
+    return !hasUsableSlot
   }
   const meta = SINGLE_ACCOUNT_META[plat]
   if (meta) {
-    return evaluateSinglePlatformAccount(plat, worker[meta.workerField], data).level === 'error'
+    const rawAcc = worker[meta.workerField]
+    if (rawAcc?.pendingVerification) return true
+    return evaluateSinglePlatformAccount(plat, rawAcc, data).level === 'error'
   }
   return false
 }
@@ -1904,29 +1984,42 @@ function claimFirstQueuedTask(queue, worker, nowIso, data = null) {
   if (queue.paused) return null
   const alreadyRunning = queue.tasks.find(t => t && t.status === 'running')
   if (alreadyRunning) return null
-  // 与「释放空闲浏览器内存」严格互斥：有待执行或正在执行的释压指令时暂缓领单，等释压回执后再领
   const activeRecycle = Array.isArray(data?.controlCommands) && data.controlCommands.some(c =>
     c && (c.status === 'pending' || c.status === 'executing') && c.command === 'recycle_browsers'
   )
   if (activeRecycle) return null
   const candidates = orderedQueuedCandidates(queue.tasks)
   let next = null
+  let runnablePlats = []
+  let skippedBlockedPlats = []
   for (const cand of candidates) {
     const reqPlats = Array.isArray(cand.platforms) ? cand.platforms : []
     const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, worker, data))
     if (reqPlats.length > 0 && blockedPlats.length >= reqPlats.length) {
       const names = blockedPlats.map(platformDisplayName).join(' / ')
-      cand.progress = `暂停领单：${names} 当前处于掉线/需验证状态，恢复登录后将自动解锁执行`
+      cand.progress = `暂停领单：${names} 当前处于掉线/待核验状态，核验恢复登录后将自动解锁执行`
       continue
     }
     next = cand
+    runnablePlats = reqPlats.filter(p => !blockedPlats.includes(p))
+    skippedBlockedPlats = blockedPlats
     break
   }
   if (!next) return null
+  const nextAttempt = (Number(next.attempt) || 0) + 1
+  next.attempt = nextAttempt
+  next.attemptId = `${next.id}-att${nextAttempt}-${randomUUID().slice(0, 6)}`
+  if (skippedBlockedPlats.length > 0 && runnablePlats.length > 0) {
+    next.platforms = runnablePlats
+    next.skippedBlockedPlatforms = skippedBlockedPlats
+  }
   next.status = 'running'
   next.startedAt = nowIso
   next.updatedAt = nowIso
-  next.progress = 'Mac mini 已领单，正在启动执行…'
+  const skipHint = skippedBlockedPlats.length > 0
+    ? `（已自动剔除风控/待核验平台：${skippedBlockedPlats.map(platformDisplayName).join(' / ')}）`
+    : ''
+  next.progress = `Mac mini 已领单，正在启动执行…${skipHint}`
   next.progressPercent = 5
   if (worker) {
     worker.state = 'busy'
@@ -1934,6 +2027,22 @@ function claimFirstQueuedTask(queue, worker, nowIso, data = null) {
     worker.currentStep = next.progress
   }
   return { ...next }
+}
+
+export async function assertTaskAttemptActive(runId, attemptId = '') {
+  if (!runId || typeof runId !== 'string' || !runId.startsWith('qtask-')) return
+  const { data } = await readJson(monitorPath, emptyMonitor)
+  const task = (data?.queue?.tasks || []).find(t => t && t.id === runId)
+  if (!task) return
+  if (task.status === 'canceled') {
+    fail('该队列任务已取消，已拦截迟到写入', 409)
+  }
+  if (attemptId && task.attemptId && attemptId !== task.attemptId) {
+    fail('该任务已进入新一轮重试尝试，已拦截旧执行器迟到写入', 409)
+  }
+  if (task.status === 'queued' && (Number(task.attempt) || 0) > 0) {
+    fail('该任务处于重试待领单状态，已拦截上一轮迟到写入', 409)
+  }
 }
 
 function trimQueueTasks(queue) {
@@ -2113,23 +2222,28 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       fail('任务状态无效')
     }
 
-    // 终态锁（尤其是人工已取消 canceled，或已结单 succeeded/failed）：拒绝迟到的旧回报覆盖终态
-    if (['canceled', 'succeeded', 'failed'].includes(task.status)) {
+    const incomingAttemptId = cleanIdentifier(input.attemptId, 120, '')
+    const attemptMismatch = Boolean(incomingAttemptId && task.attemptId && incomingAttemptId !== task.attemptId)
+
+    // 严格运行态与执行尝试锁：任务未处于 running（含已取消 canceled、重试后尚未领单的 queued、或已结单 succeeded/failed）或 attemptId 不匹配时，拒绝迟到旧回报覆盖新状态
+    if (task.status !== 'running' || attemptMismatch) {
       let nextTask = null
       if (input.claimNext === true && data.worker) {
-        if (data.worker.currentTaskId === task.id) {
+        if (data.worker.currentTaskId === task.id && task.status !== 'running') {
           data.worker.currentTaskId = null
           data.worker.state = 'idle'
           data.worker.currentStep = ''
         }
-        nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
+        if (!queue.tasks.some(t => t && t.status === 'running')) {
+          nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
+        }
       }
       data.revision = (data.revision || 0) + 1
       await writeJson(monitorPath, data, etag)
       return {
         ok: true,
         ignoredTerminalUpdate: true,
-        canceled: task.status === 'canceled',
+        canceled: task.status === 'canceled' || task.status === 'queued' || attemptMismatch,
         task,
         nextTask,
         queuePaused: queue.paused,
@@ -2196,7 +2310,7 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
         const alreadyRecordedForTask = data.runs.some(r =>
           r && (r.runId === task.id || (linkedRunId && r.runId === linkedRunId))
         )
-        if (!linkedRunId && !alreadyRecordedForTask && input.reportRunError !== false && !anyPlatformAccountBlocked) {
+        if (!alreadyRecordedForTask && input.reportRunError !== false && !anyPlatformAccountBlocked) {
           const errRun = buildRunRecord({
             runId: task.id,
             triggerSource: task.triggerSource || 'manual',
@@ -2361,10 +2475,11 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       if (!meta) fail('不支持重置该平台账号状态')
       const targetSlot = cleanIdentifier(input.slot || data.worker?.[meta.workerField]?.slot || 'default', 40, 'default')
       if (data.worker) {
-        // 先置为 idle（待节点核验），记录 resetRequestedAt 防旧状态覆盖，并通过轻量 accountResets 通道唤醒节点同步清理本地状态
+        // 先置为 idle + pendingVerification（待节点核验前按禁用保护处理，核验成功后自动解锁）
         data.worker[meta.workerField] = {
           ...(data.worker[meta.workerField] || { slot: targetSlot }),
           status: 'idle',
+          pendingVerification: true,
           slot: targetSlot,
           resetRequestedAt: nowIso,
           lastCheckedAt: nowIso,
@@ -2387,6 +2502,7 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
             data.worker.xhsAccounts[slotKey] = {
               ...(val && typeof val === 'object' ? val : {}),
               status: 'idle',
+              pendingVerification: true,
               resetRequestedAt: nowIso,
             }
             delete data.worker.xhsAccounts[slotKey].blockedAt
@@ -2435,6 +2551,7 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
           fail('只能重试失败或已取消的任务')
         }
         task.status = 'queued'
+        task.attemptId = null
         task.startedAt = null
         task.finishedAt = null
         task.updatedAt = nowIso
@@ -3003,6 +3120,31 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
   })
 }
 
+function isRunCoveredByActiveAccountAlert(run, unresolvedAccountPlatforms) {
+  if (!run || !run.hasError || run.acknowledgedAt) return false
+  if (run.status !== 'blocked' || unresolvedAccountPlatforms.size === 0) return false
+  const pResults = Array.isArray(run.platformResults) ? run.platformResults : []
+  const errPlats = pResults
+    .filter(pr => pr && (pr.status !== 'ok' || pr.error))
+    .map(pr => pr.platform)
+    .filter(Boolean)
+  const targetPlats = errPlats.length > 0 ? errPlats : (Array.isArray(run.platforms) ? run.platforms : [])
+  if (targetPlats.length === 0) return false
+  const allBlockedOnly = pResults.length === 0 || pResults.every(pr => !pr || pr.status === 'ok' || pr.status === 'blocked')
+  return allBlockedOnly && targetPlats.every(p => unresolvedAccountPlatforms.has(p))
+}
+
+function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth) {
+  const set = new Set()
+  if (xhsHealth?.unresolved) set.add('xiaohongshu')
+  if (douyinHealth?.unresolved) set.add('douyin')
+  if (bilibiliHealth?.unresolved) set.add('bilibili')
+  if (xHealth?.unresolved) set.add('x')
+  if (tiktokHealth?.unresolved) set.add('tiktok')
+  if (instagramHealth?.unresolved) set.add('instagram')
+  return set
+}
+
 function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '' } = {}) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
@@ -3013,7 +3155,12 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
   const xHealth = workerState.xAccount
   const tiktokHealth = workerState.tiktokAccount
   const instagramHealth = workerState.instagramAccount
-  const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
+  const unresolvedAccountPlats = buildUnresolvedAccountPlatformSet(
+    xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth,
+  )
+  const unresolvedRunErrors = runs.filter(r =>
+    r.hasError && !r.acknowledgedAt && !isRunCoveredByActiveAccountAlert(r, unresolvedAccountPlats)
+  ).length
   const unresolvedErrorCount =
     unresolvedRunErrors +
     (overdueAlert.unresolved ? 1 : 0) +
@@ -3081,7 +3228,12 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
   const xHealth = workerState.xAccount
   const tiktokHealth = workerState.tiktokAccount
   const instagramHealth = workerState.instagramAccount
-  const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
+  const unresolvedAccountPlats = buildUnresolvedAccountPlatformSet(
+    xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth,
+  )
+  const unresolvedRunErrors = runs.filter(r =>
+    r.hasError && !r.acknowledgedAt && !isRunCoveredByActiveAccountAlert(r, unresolvedAccountPlats)
+  ).length
   const unresolvedErrorCount =
     unresolvedRunErrors +
     (overdueAlert.unresolved ? 1 : 0) +
@@ -3152,8 +3304,10 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       }
     }
 
+    const ackedPlatforms = new Set()
     if (xhsHealth.level === 'error' && (ackAll || targetIds.has(XHS_DUAL_BLOCKED_RUN_ID))) {
       if (xhsHealth.unresolved) changed++
+      ackedPlatforms.add('xiaohongshu')
       data.xhsDualBlockedAck = {
         fingerprint: xhsHealth.fingerprint,
         acknowledgedAt: nowIso,
@@ -3165,10 +3319,21 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       const pHealth = workerState[meta.workerField]
       if (pHealth?.level === 'error' && (ackAll || targetIds.has(meta.runId))) {
         if (pHealth.unresolved) changed++
+        ackedPlatforms.add(pKey)
         data[meta.ackField] = {
           fingerprint: pHealth.fingerprint,
           acknowledgedAt: nowIso,
           acknowledgedBy: operator,
+        }
+      }
+    }
+
+    if (ackedPlatforms.size > 0 && !ackAll) {
+      for (const run of data.runs) {
+        if (!run.hasError || run.acknowledgedAt) continue
+        if (isRunCoveredByActiveAccountAlert(run, ackedPlatforms)) {
+          run.acknowledgedAt = nowIso
+          run.acknowledgedBy = operator
         }
       }
     }

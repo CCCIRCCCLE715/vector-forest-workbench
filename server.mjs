@@ -724,7 +724,7 @@ export async function api(request, response) {
       }
       return json(response, 200, saved)
     }
-    const body = await bodyJson(request, hasAutomationHeader(request) ? 2 * 1024 * 1024 : 256 * 1024)
+    const body = await bodyJson(request, hasAutomationHeader(request) ? 12 * 1024 * 1024 : 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {
       if (!equal(request.headers['x-workbench-import-key'],process.env.WORKBENCH_IMPORT_KEY)) fail('导入凭据无效',401)
       if (!body.data || !Array.isArray(body.data.projects) || !Array.isArray(body.data.stages) || !Array.isArray(body.data.members)) fail('导入数据格式无效')

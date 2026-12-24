@@ -21,11 +21,13 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
@@ -174,28 +176,76 @@ def load_platform_accounts_state() -> dict:
         return {}
 
 
-def reset_local_pending_account_state(platform: str, slot: str) -> None:
-    """后台点击『已恢复』后先清除本地硬性 blocked 锁为待检测，再结合实时 Cookie 复核真实状态。"""
+def mark_local_pending_account_verify(platform: str, slot: str) -> None:
+    """后台点击『已恢复』后先标记为 pending_verify（继续禁止领单与定时抓取），待实时核验通过后再真正解锁。"""
     clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
     if platform == "xiaohongshu":
         slot_file = Path(os.environ.get("VF_XHS_SLOT_STATE_FILE", str(Path.home() / ".vf-xhs-accounts-state.json")))
 
-        def _reset_xhs(cur: dict) -> dict:
+        def _mark_xhs(cur: dict) -> dict:
             slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
-            slots[clean_slot] = {"status": "idle"}
+            prev = slots.get(clean_slot) if isinstance(slots.get(clean_slot), dict) else {}
+            slots[clean_slot] = {
+                **prev,
+                "status": "pending_verify",
+            }
             cur["slots"] = slots
             return cur
 
-        _locked_update_json_file(slot_file, _reset_xhs)
+        _locked_update_json_file(slot_file, _mark_xhs)
         return
 
     p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
 
-    def _reset_plat(cur: dict) -> dict:
-        cur.pop(platform, None)
+    def _mark_plat(cur: dict) -> dict:
+        prev = cur.get(platform) if isinstance(cur.get(platform), dict) else {}
+        cur[platform] = {
+            **prev,
+            "status": "pending_verify",
+            "slot": clean_slot,
+        }
         return cur
 
-    _locked_update_json_file(p_file, _reset_plat)
+    _locked_update_json_file(p_file, _mark_plat)
+
+
+def restore_local_blocked_account_state(platform: str, slot: str, reason: str = "") -> None:
+    """当恢复核验未通过时，将本地状态立即还原为 blocked（保留原 blockedAt 指纹并记录 verifyFailedAt 以通知服务端恢复红灯）。"""
+    now_iso = datetime.now(SH_TZ).isoformat()
+    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    if platform == "xiaohongshu":
+        slot_file = Path(os.environ.get("VF_XHS_SLOT_STATE_FILE", str(Path.home() / ".vf-xhs-accounts-state.json")))
+
+        def _restore_xhs(cur: dict) -> dict:
+            slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+            prev = slots.get(clean_slot) if isinstance(slots.get(clean_slot), dict) else {}
+            slots[clean_slot] = {
+                **prev,
+                "status": "blocked",
+                "blockedAt": prev.get("blockedAt") or now_iso,
+                "verifyFailedAt": now_iso,
+            }
+            cur["slots"] = slots
+            return cur
+
+        _locked_update_json_file(slot_file, _restore_xhs)
+        return
+
+    p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
+
+    def _restore_plat(cur: dict) -> dict:
+        prev = cur.get(platform) if isinstance(cur.get(platform), dict) else {}
+        cur[platform] = {
+            **prev,
+            "status": "blocked",
+            "slot": clean_slot,
+            "blockedAt": prev.get("blockedAt") or now_iso,
+            "verifyFailedAt": now_iso,
+            **({"reason": reason[:100]} if reason else {}),
+        }
+        return cur
+
+    _locked_update_json_file(p_file, _restore_plat)
 
 
 def clear_local_blocked_account_state(platform: str, slot: str) -> None:
@@ -338,18 +388,15 @@ def probe_all_accounts_health() -> dict:
         prev = saved_xhs.get(slot) if isinstance(saved_xhs.get(slot), dict) else {}
         if prev.get("status") == "blocked":
             xhs_out[slot] = prev
+        elif prev.get("status") == "pending_verify":
+            xhs_out[slot] = {"status": "idle", "pendingVerification": True}
         elif pres.get("xiaohongshu"):
             xhs_out[slot] = {
                 "status": "ok",
                 "lastSuccessAt": prev.get("lastSuccessAt") or now_iso,
             }
         elif has_ego_dir:
-            xhs_out[slot] = {
-                "status": prev.get("status") or "idle",
-                **({k: v for k, v in prev.items() if k != "status"} if prev else {}),
-            }
-        elif prev:
-            xhs_out[slot] = prev
+            xhs_out[slot] = {"status": "idle"}
 
     plat_state = load_platform_accounts_state()
 
@@ -358,6 +405,8 @@ def probe_all_accounts_health() -> dict:
         preferred_slot = prev.get("slot") if prev.get("slot") in ("default", "xhs-backup") else "default"
         if prev.get("status") == "blocked":
             return prev
+        if prev.get("status") == "pending_verify":
+            return {"status": "idle", "slot": preferred_slot, "pendingVerification": True}
         # 优先按该平台绑定的槽位判断，避免默认槽掉线却被备用槽残留 cookie 掩盖
         if preferred_slot == "xhs-backup":
             if backup_presence.get(plat_key):
@@ -392,12 +441,12 @@ def probe_all_accounts_health() -> dict:
     bili_prev = plat_state.get("bilibili") if isinstance(plat_state.get("bilibili"), dict) else {}
     if bili_prev.get("status") == "blocked":
         bilibili_account = bili_prev
+    elif bili_prev.get("status") == "pending_verify":
+        bilibili_account = {"status": "idle", "slot": bili_prev.get("slot") or "default", "pendingVerification": True}
     elif default_presence.get("bilibili"):
         bilibili_account = {"status": "ok", "slot": "default", "checkedAt": now_iso}
     elif backup_presence.get("bilibili"):
         bilibili_account = {"status": "ok", "slot": "xhs-backup", "checkedAt": now_iso}
-    elif bili_prev.get("status") == "ok":
-        bilibili_account = {"status": "ok", "slot": bili_prev.get("slot") or "default", "checkedAt": bili_prev.get("checkedAt") or now_iso}
     else:
         bilibili_account = {}
 
@@ -658,7 +707,27 @@ def save_state(path: Path, state: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _build_worker_opener(scheme: str) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    if scheme == "https":
+        ca_file = os.environ.get("VF_CA_CERT_FILE", "").strip()
+        if ca_file and Path(ca_file).is_file():
+            ctx = ssl.create_default_context(cafile=ca_file)
+        else:
+            ctx = ssl.create_default_context()
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
 def _http_post_json(endpoint: str, api_key: str, body_bytes: bytes, timeout_s: int = 25) -> tuple[int, str]:
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme not in ("http", "https"):
+        raise RuntimeError(f"不支持的工作台协议: {parsed.scheme}")
+    host_lower = (parsed.hostname or "").strip().lower()
+    is_loopback = host_lower in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme != "https" and not is_loopback and os.environ.get("VF_ALLOW_INSECURE_HTTP") != "1":
+        raise RuntimeError(f"安全策略拦截：非本机回环地址必须使用 HTTPS 加密传输 ({parsed.scheme}://{host_lower})")
+
     req = urllib.request.Request(
         endpoint,
         data=body_bytes,
@@ -666,11 +735,12 @@ def _http_post_json(endpoint: str, api_key: str, body_bytes: bytes, timeout_s: i
         headers={
             "Content-Type": "application/json; charset=utf-8",
             "X-VF-Automation-Key": api_key,
-            "User-Agent": "VF-MacMini-Worker/1.1",
+            "User-Agent": "VF-MacMini-Worker/1.2",
         },
     )
+    opener = _build_worker_opener(parsed.scheme)
     try:
-        with NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 200) or 200
             text = resp.read().decode("utf-8", errors="replace")
             return int(status), text
@@ -1061,9 +1131,6 @@ if (!entry) {{
     if not cdp_verified and not sqlite_verified:
         time.sleep(1.0)
         sqlite_verified = _check_slot_cookie_presence(clean_slot).get(platform, False)
-    bili_py = Path("/Users/huangbai/orca/projects/Home/topic-assistant-public/backend/.venv/bin/python")
-    if platform == "bilibili" and not cdp_verified and not sqlite_verified and bili_py.is_file():
-        sqlite_verified = True
 
     if cdp_verified or sqlite_verified:
         clear_local_blocked_account_state(platform, clean_slot)
@@ -1263,8 +1330,10 @@ def process_account_resets(base_url: str, api_key: str, host: str, resets: list)
         sl = str(item.get("slot") or "default").strip()
         if not plat:
             continue
-        reset_local_pending_account_state(plat, sl)
+        mark_local_pending_account_verify(plat, sl)
         msg, ok_verified = verify_platform_login(plat, sl)
+        if not ok_verified:
+            restore_local_blocked_account_state(plat, sl, msg)
         log(f"响应后台状态重置核验 ({plat}:{sl}) -> verified={ok_verified} | {msg}")
     try:
         post_workbench(base_url, api_key, "ops.workerHeartbeat", {
@@ -1301,12 +1370,6 @@ def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sle
             if isinstance(resets, list) and resets:
                 process_account_resets(base_url, api_key, host, resets)
             commands = resp.get("commands") if isinstance(resp, dict) else []
-            resets = resp.get("accountResets") if isinstance(resp, dict) else []
-            if isinstance(resets, list) and resets:
-                for r_item in resets:
-                    if isinstance(r_item, dict) and r_item.get("platform"):
-                        clear_local_blocked_account_state(str(r_item["platform"]), str(r_item.get("slot") or "default"))
-                log(f"已同步清除 {len(resets)} 个平台槽位的本地风控挂起标记")
             if isinstance(commands, list) and commands:
                 for cmd_obj in commands:
                     if isinstance(cmd_obj, dict) and cmd_obj.get("id"):
@@ -1378,36 +1441,53 @@ def compute_heartbeat_delay_seconds(config: dict) -> int:
     return random.randint(low, high)
 
 
-def is_platform_locally_blocked(platform: str, xhs_slots: dict, plat_state: dict) -> bool:
+def is_platform_locally_blocked(platform: str, xhs_slots: dict, plat_state: dict, server_worker: dict | None = None) -> bool:
     if platform == "xiaohongshu":
         s1 = (xhs_slots.get("default") or {}).get("status") if isinstance(xhs_slots.get("default"), dict) else ""
         s2 = (xhs_slots.get("xhs-backup") or {}).get("status") if isinstance(xhs_slots.get("xhs-backup"), dict) else ""
-        return s1 == "blocked" and s2 == "blocked"
+        if s1 in ("blocked", "pending_verify") and s2 in ("blocked", "pending_verify"):
+            return True
+        if isinstance(server_worker, dict):
+            srv_xhs = server_worker.get("xhsAccounts")
+            if isinstance(srv_xhs, dict) and srv_xhs.get("level") == "error":
+                return True
+        return False
     info = plat_state.get(platform) if isinstance(plat_state.get(platform), dict) else {}
-    return info.get("status") == "blocked"
+    if info.get("status") in ("blocked", "pending_verify", "offline"):
+        return True
+    if isinstance(server_worker, dict):
+        srv_acc = server_worker.get(f"{platform}Account")
+        if isinstance(srv_acc, dict):
+            if srv_acc.get("level") == "error" or srv_acc.get("status") in ("blocked", "offline", "error") or srv_acc.get("pendingVerification"):
+                return True
+    return False
 
 
 def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: str) -> dict | None:
     task_id = task.get("id", "")
+    attempt_id = str(task.get("attemptId") or "").strip()
+    attempt_payload = {"attemptId": attempt_id} if attempt_id else {}
     title = task.get("title", "抓取任务")
     platforms = task.get("platforms") or []
     keywords = task.get("keywords") or []
-    log(f"开始串行执行队列任务 {task_id}: {title} | 平台={platforms} | 关键词数={len(keywords)}")
+    log(f"开始串行执行队列任务 {task_id} (attempt={attempt_id or '1'}): {title} | 平台={platforms} | 关键词数={len(keywords)}")
 
     start_res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
         "taskId": task_id,
+        **attempt_payload,
         "status": "running",
         "progress": f"已启动任务：{', '.join(platforms)}（共 {len(keywords)} 个关键词）",
         "progressPercent": 15,
     })
-    if start_res.get("canceled") or (isinstance(start_res.get("task"), dict) and start_res["task"].get("status") == "canceled"):
-        log(f"队列任务 {task_id} 在启动前已被工作台取消，跳过执行")
+    if start_res.get("canceled") or start_res.get("staleAttempt") or (isinstance(start_res.get("task"), dict) and start_res["task"].get("status") != "running"):
+        log(f"队列任务 {task_id} 在启动前已被工作台取消或接替，跳过执行")
         return start_res.get("nextTask")
 
     if not scraper_cmd:
         time.sleep(1.0)
         res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
             "taskId": task_id,
+            **attempt_payload,
             "status": "succeeded",
             "progress": "节点队列链路校验完成（当前为待机校验模式，未挂载浏览器抓取命令）",
             "resultSummary": "节点接单与回传正常（待挂载实际抓取脚本命令）",
@@ -1421,6 +1501,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
     env["VF_WORKBENCH_URL"] = base_url
     env["VF_AUTOMATION_API_KEY"] = api_key
     env["VF_TASK_ID"] = task_id
+    env["VF_TASK_ATTEMPT_ID"] = attempt_id
     env["VF_TASK_JSON"] = json.dumps(task, ensure_ascii=False)
 
     with browser_operation_lock(blocking=True):
@@ -1437,6 +1518,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                 safe_summary = sanitize_log_text(summary_line[0], 200)
                 res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
                     "taskId": task_id,
+                    **attempt_payload,
                     "linkedRunId": task_id,
                     "status": "succeeded",
                     "resultSummary": safe_summary,
@@ -1444,8 +1526,8 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                     **safe_collect_metrics_and_health(),
                     "claimNext": True,
                 })
-                if res.get("canceled"):
-                    log(f"队列任务 {task_id} 已由用户取消，保留取消终态")
+                if res.get("canceled") or res.get("staleAttempt"):
+                    log(f"队列任务 {task_id} 已由用户取消或重试，保留终态")
                 else:
                     log(f"队列任务 {task_id} 执行成功: {safe_summary}")
                 return res.get("nextTask")
@@ -1454,6 +1536,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             safe_err = sanitize_log_text(err_tail, 220)
             res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
                 "taskId": task_id,
+                **attempt_payload,
                 "linkedRunId": task_id,
                 "status": "failed",
                 "error": f"抓取脚本异常退出：{safe_err}",
@@ -1466,6 +1549,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             safe_exc = sanitize_log_text(exc, 220)
             res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
                 "taskId": task_id,
+                **attempt_payload,
                 "linkedRunId": task_id,
                 "status": "failed",
                 "error": f"守护进程调用异常：{safe_exc}",
@@ -1476,21 +1560,42 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             return res.get("nextTask")
 
 
-def run_scheduled_scrape_job(base_url: str, api_key: str, host: str, slot_key: str, cached_config: dict, scraper_cmd: str) -> bool:
-    """执行到点的浮动定时抓取任务，返回是否成功（被拦平台前置熔断跳过，失败时关联同一 run_id 上报）。"""
+def run_scheduled_scrape_job(
+    base_url: str,
+    api_key: str,
+    host: str,
+    slot_key: str,
+    cached_config: dict,
+    scraper_cmd: str,
+    server_worker: dict | None = None,
+) -> bool:
+    """执行到点的浮动定时抓取任务，返回是否成功（同时参考本机与服务端拦截状态前置熔断跳过，未上报记录时关联同一 run_id 补报）。"""
     run_id = f"sched-{int(time.time())}"
     if not scraper_cmd:
         log(f"定时点 {slot_key} 已触发（当前未配置 --scraper-cmd，跳过实际执行）")
         return True
 
+    latest_srv_worker = server_worker
+    try:
+        probe_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+            "workerId": "macmini",
+            "host": host,
+            "state": "idle",
+            "claimNext": False,
+        })
+        if isinstance(probe_resp, dict) and isinstance(probe_resp.get("worker"), dict):
+            latest_srv_worker = probe_resp["worker"]
+    except Exception:
+        pass
+
     cfg_platforms = cached_config.get("platforms") or []
     xhs_slots_now = load_xhs_accounts_slots()
     plat_state_now = load_platform_accounts_state()
     runnable_platforms = [
-        p for p in cfg_platforms if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now)
+        p for p in cfg_platforms if not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
     ]
     blocked_platforms = [
-        p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now)
+        p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
     ]
     if cfg_platforms and not runnable_platforms:
         hold_msg = f"定时抓取 ({slot_key}) 已暂停保护：目标平台 ({', '.join(blocked_platforms)}) 当前处于风控需验证状态"
@@ -1540,17 +1645,22 @@ def run_scheduled_scrape_job(base_url: str, api_key: str, host: str, slot_key: s
             if proc.returncode == 0:
                 log(f"定时抓取任务 ({slot_key}) 执行成功")
                 return True
+            combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            already_reported = "VF_RUN_REPORTED:1" in combined_out
             err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"退出码 {proc.returncode}"])[0]
             safe_err = sanitize_log_text(err_tail, 220)
             log(f"定时抓取脚本返回非零 ({proc.returncode}): {safe_err}")
-            if proc.returncode not in (1, 42):
-                post_workbench(base_url, api_key, "ops.reportJobRun", {
-                    "runId": run_id,
-                    "triggerSource": "schedule",
-                    "platforms": runnable_platforms,
-                    "status": "failed",
-                    "error": f"定时高赞抓取异常退出：{safe_err}",
-                })
+            if not already_reported:
+                try:
+                    post_workbench(base_url, api_key, "ops.reportJobRun", {
+                        "runId": run_id,
+                        "triggerSource": "schedule",
+                        "platforms": runnable_platforms,
+                        "status": "blocked" if proc.returncode == 42 else "failed",
+                        "error": f"定时高赞抓取异常退出：{safe_err}",
+                    })
+                except Exception:
+                    pass
             return False
         except Exception as exc:
             safe_exc = sanitize_log_text(exc, 220)
@@ -1598,6 +1708,10 @@ def main() -> int:
             if sec_to_sched > 0:
                 actual_sleep_sec = max(15, min(planned_hb_delay, int(sec_to_sched) + 2))
 
+        reported_sleep_sec = actual_sleep_sec
+        reported_sched_iso = next_sched_dt.isoformat() if next_sched_dt else ""
+        latest_server_worker: dict | None = None
+
         try:
             hb_resp = post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
                 "workerId": "macmini",
@@ -1605,20 +1719,22 @@ def main() -> int:
                 "host": host,
                 "state": "idle",
                 "nextHeartbeatInSeconds": actual_sleep_sec,
-                # 暂停定时抓取时显式传空字符串以通知服务端清空旧的 nextScheduledRunAt
-                "nextScheduledRunAt": next_sched_dt.isoformat() if next_sched_dt else "",
+                "nextScheduledRunAt": reported_sched_iso,
                 **safe_collect_metrics_and_health(),
                 "claimNext": True,
             })
+            if isinstance(hb_resp.get("worker"), dict):
+                latest_server_worker = hb_resp["worker"]
             new_cfg = hb_resp.get("config")
             if isinstance(new_cfg, dict):
                 cached_config = new_cfg
                 state["config"] = cached_config
                 save_state(state_path, state)
-                # 若规则刚在后台发生修改，按最新规则修正本次睡眠窗口
-                next_sched_dt, slot_key = compute_next_scheduled_run(cached_config, datetime.now(SH_TZ), state.get("lastExecutedSlot", ""))
+                now_cfg_dt = datetime.now(SH_TZ)
+                next_sched_dt, slot_key = compute_next_scheduled_run(cached_config, now_cfg_dt, state.get("lastExecutedSlot", ""))
+                actual_sleep_sec = planned_hb_delay
                 if next_sched_dt:
-                    sec_to_sched = (next_sched_dt - datetime.now(SH_TZ)).total_seconds()
+                    sec_to_sched = (next_sched_dt - now_cfg_dt).total_seconds()
                     if sec_to_sched > 0:
                         actual_sleep_sec = max(15, min(planned_hb_delay, int(sec_to_sched) + 2))
 
@@ -1644,14 +1760,37 @@ def main() -> int:
             sec_until_sched = (next_sched_dt - now_after).total_seconds()
             if sec_until_sched <= 0:
                 log(f"到达浮动定时抓取时间点 ({slot_key})，自动触发定时任务")
-                # 记录尝试过的 slot_key 防止同槽位失败死循环刷屏，同时失败会通过 reportJobRun 亮红点告警
                 state["lastExecutedSlot"] = slot_key
                 save_state(state_path, state)
-                run_scheduled_scrape_job(args.url, args.api_key, host, slot_key, cached_config, args.scraper_cmd)
+                run_scheduled_scrape_job(
+                    args.url,
+                    args.api_key,
+                    host,
+                    slot_key,
+                    cached_config,
+                    args.scraper_cmd,
+                    server_worker=latest_server_worker,
+                )
                 continue
             actual_sleep_sec = max(15, min(planned_hb_delay, int(sec_until_sched) + 2))
 
-        sleep_with_command_polling(args.url, args.api_key, host, max(15, actual_sleep_sec))
+        final_sleep_sec = max(15, actual_sleep_sec)
+        final_sched_iso = next_sched_dt.isoformat() if next_sched_dt else ""
+        if abs(final_sleep_sec - reported_sleep_sec) > 20 or final_sched_iso != reported_sched_iso:
+            try:
+                post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
+                    "workerId": "macmini",
+                    "workerName": args.worker_name,
+                    "host": host,
+                    "state": "idle",
+                    "nextHeartbeatInSeconds": final_sleep_sec,
+                    "nextScheduledRunAt": final_sched_iso,
+                    "claimNext": False,
+                })
+            except Exception:
+                pass
+
+        sleep_with_command_polling(args.url, args.api_key, host, final_sleep_sec)
 
 
 if __name__ == "__main__":

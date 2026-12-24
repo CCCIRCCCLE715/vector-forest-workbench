@@ -672,7 +672,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                 <div className="weekly-hot-clean-group">
                   <div className="weekly-hot-group-head">
                     <div className="weekly-hot-group-title">
-                      X 周高赞搜索词（{(draft.overseas?.xSearchKeywords || []).length}，留空仅刷推荐流）
+                      X 周高赞搜索词（{(draft.overseas?.xSearchKeywords || []).length}，单轮最多轮换 3 词防风控，留空仅刷推荐流）
                     </div>
                     {(draft.overseas?.xSearchKeywords || []).length === 0 && (
                       <button type="button" className="weekly-hot-text-btn"

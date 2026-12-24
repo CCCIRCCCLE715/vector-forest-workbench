@@ -403,12 +403,23 @@ export async function saveFavoriteCover(id, bytes) {
   return `topic-thumbs/${id}.jpg`
 }
 
+let customCoverFetcher = null
+
+export function setCoverFetchImplForTests(fn) {
+  customCoverFetcher = typeof fn === 'function' ? fn : null
+}
+
+export function hasCustomCoverFetcher() {
+  return typeof customCoverFetcher === 'function'
+}
+
 async function tryDownloadThumbBytes(url) {
   if (!isSafePublicUrl(url)) return null
   try {
     const referer = platformReferer(url)
     const headers = { 'User-Agent': DESKTOP_UA, ...(referer ? { Referer: referer } : {}) }
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(10000) })
+    const activeFetch = customCoverFetcher || fetch
+    const res = await activeFetch(url, { headers, signal: AbortSignal.timeout(10000) })
     if (!res.ok) return null
     return await readBoundedImageBytes(res)
   } catch {
