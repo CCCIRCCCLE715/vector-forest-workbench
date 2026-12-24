@@ -101,8 +101,13 @@ def parse_strict_bool(val: Any, default: bool = True) -> bool:
     return default
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"安全策略拒绝携密钥请求跟随重定向 ({code})", headers, fp)
+
+
 def _build_direct_opener(scheme: str) -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
     if scheme == "https":
         ca_file = os.environ.get("VF_CA_CERT_FILE", "").strip()
         if ca_file and Path(ca_file).is_file():
@@ -154,13 +159,13 @@ def post_workbench(base_url: str, api_key: str, action: str, payload: dict[str, 
 def ensure_egolite_slot_running(slot: str) -> str:
     server_name = "" if slot == "default" else slot
     if server_name == "xhs-backup":
-        chk = subprocess.run(["pgrep", "-f", f"--ego-server-name={server_name}"], capture_output=True)
+        chk = subprocess.run(["/usr/bin/pgrep", "-f", "--", f"--ego-server-name={server_name}"], capture_output=True)
         if chk.returncode != 0 and BACKUP_EGO_SCRIPT.is_file():
             log(f"正在启动独立小号2 Ego Lite ({server_name})...")
             subprocess.run(["bash", str(BACKUP_EGO_SCRIPT)], check=False)
             time.sleep(4.0)
     else:
-        chk = subprocess.run(["pgrep", "-ix", "ego lite"], capture_output=True)
+        chk = subprocess.run(["/usr/bin/pgrep", "-ix", "--", "ego lite"], capture_output=True)
         if chk.returncode != 0:
             log("正在启动默认槽 Ego Lite 实例...")
             subprocess.run(["open", "-a", "/Applications/Ego Lite.app"], capture_output=True, check=False)
@@ -232,14 +237,13 @@ def claim_next_xhs_slot() -> tuple[str, dict[str, Any]]:
 
 
 def update_single_xhs_slot_state(slot_key: str, slot_info: dict[str, Any]) -> dict[str, Any]:
-    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新。"""
+    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新，绝不把待核验槽覆盖回旧 ok (P1-15)。"""
     def _merge_slot(cur: dict[str, Any]) -> dict[str, Any]:
         slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
         prev = slots.get(slot_key) if isinstance(slots.get(slot_key), dict) else {}
         merged = dict(slot_info)
         if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
             merged["blockedAt"] = prev["blockedAt"]
-        # 若守护进程在抓取途中刚将该槽置为 pending_verify，且本次是旧轮次的 ok，不覆盖 pending_verify
         if merged.get("status") == "ok" and prev.get("status") == "pending_verify":
             return cur
         slots[slot_key] = merged
@@ -247,27 +251,6 @@ def update_single_xhs_slot_state(slot_key: str, slot_info: dict[str, Any]) -> di
         return cur
 
     return _locked_update_json_file(XHS_SLOT_STATE_FILE, _merge_slot)
-
-
-def save_xhs_slot_state(state: dict[str, Any]) -> None:
-    """兼容旧调用：锁内只合并传入的单个变更或 nextIndex，不盲目抹除其他槽的 pending_verify。"""
-    incoming_slots = state.get("slots") if isinstance(state.get("slots"), dict) else {}
-
-    def _safe_merge(cur: dict[str, Any]) -> dict[str, Any]:
-        if "nextIndex" in state:
-            cur["nextIndex"] = max(int(cur.get("nextIndex", 0)), int(state.get("nextIndex", 0)))
-        slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
-        for k, v in incoming_slots.items():
-            if not isinstance(v, dict):
-                continue
-            prev = slots.get(k) if isinstance(slots.get(k), dict) else {}
-            if prev.get("status") == "pending_verify" and v.get("status") == "ok" and not v.get("verifiedAt"):
-                continue
-            slots[k] = v
-        cur["slots"] = slots
-        return cur
-
-    _locked_update_json_file(XHS_SLOT_STATE_FILE, _safe_merge)
 
 
 def load_platform_state() -> dict[str, Any]:

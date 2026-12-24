@@ -25,7 +25,9 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -48,8 +50,55 @@ def _host_matches_domain(host_key: str, domain: str) -> bool:
     return h == d or h.endswith("." + d)
 
 
+def _read_cookie_db_online_backup(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool, list[tuple[str, str, int]]]:
+    """P1-15：使用带整体硬超时的 SQLite 官方在线 backup API 在共享读锁下建立内存快照，彻底移除逐文件复制回退。"""
+    if not db_path.is_file():
+        return False, []
+    box: dict[str, Any] = {"ok": False, "rows": [], "src_con": None}
+
+    def _worker() -> None:
+        src_con = None
+        mem_con = None
+        try:
+            uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
+            src_con = sqlite3.connect(uri, uri=True, timeout=0.35, check_same_thread=False)
+            box["src_con"] = src_con
+            mem_con = sqlite3.connect(":memory:")
+            src_con.backup(mem_con, pages=200, sleep=0.01)
+            box["rows"] = mem_con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
+            box["ok"] = True
+        except Exception:
+            box["ok"] = False
+            box["rows"] = []
+        finally:
+            if mem_con is not None:
+                try:
+                    mem_con.close()
+                except Exception:
+                    pass
+            if src_con is not None:
+                try:
+                    src_con.close()
+                except Exception:
+                    pass
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join(timeout=max(0.2, max_wait_s))
+    if th.is_alive():
+        live_con = box.get("src_con")
+        if live_con is not None:
+            try:
+                live_con.interrupt()
+            except Exception:
+                pass
+        th.join(timeout=0.15)
+        return False, []
+    return bool(box["ok"]), list(box["rows"])
+
+
 def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
-    """复制 SQLite Cookies (+ wal/shm) 到临时目录做一致性只读快照（不使用 immutable=1 避免读到过期旧页），并做精确域名后缀匹配。"""
+    """通过带可终止时限的 SQLite 在线备份 API 做一致性只读快照（无逐文件复制回退），并做精确域名后缀匹配。"""
     res = {
         "ok": False,
         "douyin": False,
@@ -79,34 +128,7 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
             db_files.append(app_dir / "Network" / "Cookies")
 
     for db_path in db_files:
-        rows: list[tuple[str, str, int]] = []
-        read_succeeded = False
-        try:
-            uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
-            src_con = sqlite3.connect(uri, uri=True, timeout=1.8)
-            mem_con = sqlite3.connect(":memory:")
-            try:
-                src_con.backup(mem_con)
-                rows = mem_con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
-                read_succeeded = True
-            finally:
-                mem_con.close()
-                src_con.close()
-        except Exception:
-            with tempfile.TemporaryDirectory(prefix="vf_ck_") as tmp_dir:
-                tmp_db = Path(tmp_dir) / "Cookies"
-                try:
-                    shutil.copy2(db_path, tmp_db)
-                    for suffix in ("-wal", "-shm"):
-                        side = Path(str(db_path) + suffix)
-                        if side.is_file():
-                            shutil.copy2(side, Path(str(tmp_db) + suffix))
-                    con = sqlite3.connect(str(tmp_db), timeout=2.0)
-                    rows = con.execute("SELECT host_key, name, expires_utc FROM cookies").fetchall()
-                    con.close()
-                    read_succeeded = True
-                except Exception:
-                    continue
+        read_succeeded, rows = _read_cookie_db_online_backup(db_path)
         if not read_succeeded:
             continue
         res["ok"] = True

@@ -542,13 +542,50 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
             issues.push('old QR image must be cleared immediately on refresh')
           }
 
-          const burnBtn = Array.from(document.querySelectorAll('.ops-qr-dialog button'))
-            .find(b => b.textContent.includes('关闭并销毁截图'))
-          burnBtn?.click()
-          await until(() => !find('.ops-qr-dialog'), 'QR modal closed')
-          const checkBurned = await fetch('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup').then(r => r.json())
-          if (checkBurned.available !== false) {
-            issues.push('QR snapshot should be burned immediately on modal close')
+          // P1-06 真实侧边栏 pushState 切走再切回回归：先为刷新会话回传第二张二维码使其可见，再点击真实侧边栏「总览」->「运维监控」
+          await until(() => !refreshQrBtn.textContent.includes('截图中'), 'second QR capture POST settled')
+          const qrCmdObj2 = await drainPendingExcept('capture_login_qr')
+          if (qrCmdObj2) {
+            await fetch('/api/workbench', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+              body: JSON.stringify({
+                action: 'ops.reportWorkerCommand',
+                input: {
+                  commandId: qrCmdObj2.id,
+                  claimId: qrCmdObj2.claimId,
+                  status: 'succeeded',
+                  resultSummary: '已截取第 2 张实时二维码',
+                  qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv8WvAAAADklEQVR42mNk+M/AQAIAAfsB/ch269YAAAAASUVORK5CYII=',
+                },
+              }),
+            })
+            await until(() => find('.ops-qr-dialog .ops-qr-image'), 'second QR image visible before sidebar switch')
+          }
+          const sidebarOverviewLink = find('.sidebar-nav a[href="#overview"]')
+          const sidebarMonitorLink = find('.sidebar-nav a[href="#monitor"]')
+          if (!sidebarOverviewLink || !sidebarMonitorLink) {
+            issues.push('missing real sidebar links for #overview or #monitor')
+          } else {
+            sidebarOverviewLink.click()
+            await frame()
+            await new Promise(r => setTimeout(r, 120))
+            const burnedOnLeave = await fetch('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup').then(r => r.json())
+            if (burnedOnLeave.available !== false) {
+              issues.push('QR snapshot must be burned immediately when leaving monitor via real sidebar pushState')
+            }
+            sidebarMonitorLink.click()
+            if (find('.ops-qr-dialog') || find('.ops-qr-image')) {
+              issues.push('stale QR dialog/image flashed at 0ms on sidebar return to #monitor')
+            }
+            await frame()
+            if (find('.ops-qr-dialog') || find('.ops-qr-image')) {
+              issues.push('stale QR dialog/image remained visible after 1 frame on sidebar return')
+            }
+            await new Promise(r => setTimeout(r, 400))
+            if (find('.ops-qr-dialog') || find('.ops-qr-image')) {
+              issues.push('stale QR dialog/image visible at 400ms on sidebar return')
+            }
           }
         }
       }

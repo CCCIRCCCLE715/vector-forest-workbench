@@ -473,10 +473,15 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         if (cmd.qrSessionId) recordBurnedQrId(cmd.qrSessionId, nowMs)
         burnedByCommandOwner = true
         if (['pending', 'executing'].includes(cmd.status)) {
-          cmd.status = 'canceled'
-          cmd.finishedAt = nowIso
-          cmd.error = '扫码弹窗已关闭，本次截图请求已取消并销毁'
-          mutated = true
+          if (cmd.status === 'executing') {
+            cmd.cancelRequestedAt = nowIso
+            mutated = true
+          } else {
+            cmd.status = 'canceled'
+            cmd.finishedAt = nowIso
+            cmd.error = '扫码弹窗已关闭，本次截图请求已取消并销毁'
+            mutated = true
+          }
         }
       }
 
@@ -502,6 +507,7 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         const otherActiveOnSlot = list.some(c =>
           c &&
           ['pending', 'executing'].includes(c.status) &&
+          !c.cancelRequestedAt &&
           ['capture_login_qr', 'verify_login', 'open_platform'].includes(c.command) &&
           c.platform === platform &&
           c.slot === slot
@@ -3403,8 +3409,8 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
           recordBurnedQrId(prev.id, nowMs)
           if (prev.qrSessionId) recordBurnedQrId(prev.qrSessionId, nowMs)
           if (prev.captureCommandId) recordBurnedQrId(prev.captureCommandId, nowMs)
-          // P1-13：若旧截图正由真实串行节点（带 claimedByWorkerId）执行中，仅标记作废等待其返回后转为 canceled，避免同节点在前一浏览器调用未返回时并发重入第二条截图
-          if (prev.command === 'capture_login_qr' && prev.status === 'executing' && prev.claimedByWorkerId) {
+          // P1-13：若旧截图正在设备执行中（status==='executing'），仅标记作废请求等待其返回后转为 canceled，杜绝设备在旧浏览器调用未返回时并发重入第二条同槽截图
+          if (prev.command === 'capture_login_qr' && prev.status === 'executing') {
             prev.cancelRequestedAt = nowIso
           } else {
             prev.status = 'canceled'
@@ -3582,6 +3588,12 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null, wo
     let chosen = null
     for (const cand of pendingOrdered) {
       if (onlyReadOnly && cand.command !== 'refresh_metrics') {
+        continue
+      }
+      if (
+        cand.command === 'capture_login_qr' &&
+        list.some(c => c && c.id !== cand.id && c.status === 'executing' && c.command === 'capture_login_qr' && c.platform === cand.platform && c.slot === cand.slot)
+      ) {
         continue
       }
       if (cand.command === 'verify_login') {
