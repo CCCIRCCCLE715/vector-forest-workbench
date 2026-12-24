@@ -3,13 +3,23 @@ import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
-const emptyMonitor = () => ({ revision: 0, runs: [], overdueAck: null, worker: null, workerOfflineAck: null, queue: { paused: false, tasks: [] } })
+const emptyMonitor = () => ({
+  revision: 0,
+  runs: [],
+  overdueAck: null,
+  worker: null,
+  workerOfflineAck: null,
+  xhsDualBlockedAck: null,
+  queue: { paused: false, tasks: [] },
+})
 const MAX_STORED_RUNS = 200
 const MAX_STORED_QUEUE_TASKS = 80
 const DEFAULT_Returned_RUNS = 60
 const DEFAULT_OVERDUE_DAYS = 8
 const OVERDUE_RUN_ID = 'overdue:weekly_hot_topics'
 export const WORKER_OFFLINE_RUN_ID = 'worker_offline:macmini'
+export const XHS_DUAL_BLOCKED_RUN_ID = 'xhs_accounts:all_blocked'
+const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
 
@@ -425,7 +435,7 @@ function normalizePlatformResults(rawList, topLevel = {}) {
 function buildRunRecord(input = {}, extraStats = {}) {
   const nowIso = new Date().toISOString()
   const runId = cleanIdentifier(input.runId, 120, '') || ('run-' + randomUUID())
-  if (runId === OVERDUE_RUN_ID || runId === WORKER_OFFLINE_RUN_ID) fail('该 runId 为系统保留标识')
+  if (runId === OVERDUE_RUN_ID || runId === WORKER_OFFLINE_RUN_ID || runId === XHS_DUAL_BLOCKED_RUN_ID) fail('该 runId 为系统保留标识')
   const jobName = cleanIdentifier(input.jobName, 80, 'weekly_hot_topics')
   const triggerSource = input.triggerSource === 'manual' ? 'manual' : 'schedule'
   const startedAt = safeIsoTime(input.startedAt, nowIso)
@@ -623,7 +633,7 @@ function evaluateOverdueAlert(data, nowMs = Date.now(), config = null) {
   }
 }
 
-function buildPlatformSummaries(runs = []) {
+function buildPlatformSummaries(runs = [], xhsHealth = null) {
   return MONITORED_PLATFORMS.map(({ key, label }) => {
     let latestEntry = null
     let latestRun = null
@@ -666,7 +676,62 @@ function buildPlatformSummaries(runs = []) {
       )
     ).length
 
+    if (key === 'xiaohongshu' && xhsHealth && xhsHealth.level !== 'idle') {
+      if (xhsHealth.level === 'error') {
+        return {
+          platform: key,
+          label,
+          status: 'blocked',
+          healthy: false,
+          lamp: 'red',
+          acknowledged: !xhsHealth.unresolved && unresolvedForPlatform === 0,
+          lastRunAt: latestRun?.finishedAt || latestRun?.startedAt || null,
+          lastRunId: latestRun?.runId || '',
+          unresolvedErrors: unresolvedForPlatform + (xhsHealth.unresolved ? 1 : 0),
+          error: `双小号均需验证（${xhsHealth.detail}）`,
+          found: latestEntry?.found || 0,
+          aboveThreshold: latestEntry?.aboveThreshold || 0,
+          filterVerifyAttempts: latestEntry?.filterVerifyAttempts || 0,
+          xhsSummary: xhsHealth.summary,
+        }
+      }
+      if (xhsHealth.level === 'warning' && unresolvedForPlatform === 0) {
+        return {
+          platform: key,
+          label,
+          status: 'degraded',
+          healthy: true,
+          lamp: 'yellow',
+          acknowledged: false,
+          lastRunAt: latestRun?.finishedAt || latestRun?.startedAt || null,
+          lastRunId: latestRun?.runId || '',
+          unresolvedErrors: 0,
+          error: `${xhsHealth.summary}（已自动切换健康小号分摊）`,
+          found: latestEntry?.found || 0,
+          aboveThreshold: latestEntry?.aboveThreshold || 0,
+          filterVerifyAttempts: latestEntry?.filterVerifyAttempts || 0,
+          xhsSummary: xhsHealth.summary,
+        }
+      }
+    }
+
     if (!latestEntry) {
+      if (key === 'xiaohongshu' && xhsHealth?.level === 'ok') {
+        return {
+          platform: key,
+          label,
+          status: 'ok',
+          healthy: true,
+          lamp: 'green',
+          lastRunAt: null,
+          unresolvedErrors: 0,
+          error: '',
+          found: 0,
+          aboveThreshold: 0,
+          filterVerifyAttempts: 0,
+          xhsSummary: xhsHealth.summary,
+        }
+      }
       return {
         platform: key,
         label,
@@ -784,12 +849,159 @@ function formatQueueView(rawQueue) {
   }
 }
 
+function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
+  const merged = {}
+  const copySlot = (slotKey, src) => {
+    if (!slotKey || !src || typeof src !== 'object') return
+    const cleanSlot = cleanIdentifier(slotKey, 40, '')
+    if (!cleanSlot) return
+    const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
+    const status = rawStatus === 'blocked' || rawStatus === 'verify_required' || rawStatus === 'error'
+      ? 'blocked'
+      : rawStatus === 'ok' || rawStatus === 'healthy' || rawStatus === 'normal'
+        ? 'ok'
+        : 'idle'
+    merged[cleanSlot] = {
+      status,
+      ...(src.lastSuccessAt ? { lastSuccessAt: safeIsoTime(src.lastSuccessAt, '') || undefined } : {}),
+      ...(src.blockedAt ? { blockedAt: safeIsoTime(src.blockedAt, '') || undefined } : {}),
+      ...(src.keyword ? { keyword: sanitizeOpsText(String(src.keyword), 60) } : {}),
+    }
+  }
+
+  if (prevMap && typeof prevMap === 'object' && !Array.isArray(prevMap)) {
+    for (const [k, v] of Object.entries(prevMap)) copySlot(k, v)
+  }
+  if (Array.isArray(rawInput)) {
+    rawInput.slice(0, 6).forEach((entry, idx) => {
+      if (entry && typeof entry === 'object') {
+        copySlot(entry.slot || entry.id || entry.name || DEFAULT_XHS_SLOTS[idx] || `slot-${idx + 1}`, entry)
+      }
+    })
+  } else if (rawInput && typeof rawInput === 'object') {
+    for (const [k, v] of Object.entries(rawInput).slice(0, 6)) {
+      if (typeof v === 'string') copySlot(k, { status: v })
+      else copySlot(k, v)
+    }
+  }
+  return merged
+}
+
+function evaluateXhsAccounts(rawSlotsMap, data = null) {
+  const map = rawSlotsMap && typeof rawSlotsMap === 'object' ? rawSlotsMap : {}
+  const extraKeys = Object.keys(map).filter(k => !DEFAULT_XHS_SLOTS.includes(k)).slice(0, 4)
+  const slotOrder = [...DEFAULT_XHS_SLOTS, ...extraKeys]
+
+  const slots = slotOrder.map((slotKey, idx) => {
+    const entry = map[slotKey] || {}
+    const status = entry.status === 'blocked' ? 'blocked' : entry.status === 'ok' ? 'ok' : 'idle'
+    const num = idx + 1
+    const shortLabel = `${num}号`
+    const label = slotKey === 'default'
+      ? '小号1（默认槽）'
+      : slotKey === 'xhs-backup'
+        ? '小号2（备用槽）'
+        : `小号${num}（${slotKey}）`
+    const statusText = status === 'blocked' ? '需验证' : status === 'ok' ? '正常' : '待命'
+    return {
+      slot: slotKey,
+      index: num,
+      shortLabel,
+      label,
+      status,
+      statusText,
+      lamp: status === 'blocked' ? 'red' : status === 'ok' ? 'green' : 'idle',
+      lastSuccessAt: entry.lastSuccessAt || null,
+      blockedAt: entry.blockedAt || null,
+      keyword: entry.keyword || '',
+    }
+  })
+
+  const totalCount = slots.length
+  const blockedCount = slots.filter(s => s.status === 'blocked').length
+  const okCount = slots.filter(s => s.status === 'ok').length
+  const detail = slots.map(s => `${s.shortLabel}${s.statusText}`).join(' / ')
+
+  if (totalCount > 0 && blockedCount >= totalCount) {
+    const fingerprint = slots.map(s => `${s.slot}:${s.blockedAt || 'blocked'}`).join('|')
+    const ack = data?.xhsDualBlockedAck
+    const isAcked = Boolean(ack && ack.fingerprint === fingerprint)
+    return {
+      runId: XHS_DUAL_BLOCKED_RUN_ID,
+      level: 'error',
+      lamp: 'red',
+      summary: '双号均需验证',
+      detail,
+      message: `小红书双小号均触发登录/安全验证（${detail}），请在 Mac mini 独立小号窗口扫码恢复`,
+      totalCount,
+      blockedCount,
+      okCount,
+      unresolved: !isAcked,
+      warning: false,
+      fingerprint,
+      acknowledgedAt: isAcked ? ack.acknowledgedAt : null,
+      acknowledgedBy: isAcked ? ack.acknowledgedBy : null,
+      slots,
+    }
+  }
+
+  if (blockedCount > 0) {
+    return {
+      runId: '',
+      level: 'warning',
+      lamp: 'yellow',
+      summary: detail,
+      detail,
+      message: `小红书小号状态提醒：${detail}（已自动切换健康小号继续分摊抓取）`,
+      totalCount,
+      blockedCount,
+      okCount,
+      unresolved: false,
+      warning: true,
+      slots,
+    }
+  }
+
+  if (okCount > 0) {
+    return {
+      runId: '',
+      level: 'ok',
+      lamp: 'green',
+      summary: detail,
+      detail,
+      message: '',
+      totalCount,
+      blockedCount: 0,
+      okCount,
+      unresolved: false,
+      warning: false,
+      slots,
+    }
+  }
+
+  return {
+    runId: '',
+    level: 'idle',
+    lamp: 'idle',
+    summary: detail,
+    detail,
+    message: '',
+    totalCount,
+    blockedCount: 0,
+    okCount: 0,
+    unresolved: false,
+    warning: false,
+    slots,
+  }
+}
+
 function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const thresholdMinutes = computeWorkerOfflineThresholdMinutes(config)
   const intervalMinutes = Number(config?.heartbeatIntervalMinutes) || 60
   const jitterMinutes = Number.isFinite(Number(config?.heartbeatJitterMinutes)) ? Number(config.heartbeatJitterMinutes) : 10
   const rawWorker = data?.worker
   const queueView = formatQueueView(data?.queue)
+  const xhsAccounts = evaluateXhsAccounts(rawWorker?.xhsAccounts, data)
 
   if (!rawWorker || !rawWorker.lastHeartbeatAt) {
     return {
@@ -809,6 +1021,8 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
         offlineThresholdMinutes: thresholdMinutes,
         currentTaskId: null,
         currentStep: '',
+        lastAlert: '',
+        xhsAccounts,
       },
       offlineAlert: {
         runId: WORKER_OFFLINE_RUN_ID,
@@ -816,6 +1030,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
         unresolved: false,
         thresholdMinutes,
       },
+      xhsAccounts,
       queue: queueView,
     }
   }
@@ -855,7 +1070,15 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const activeTask = queueView.activeTask
   const isBusy = !isOffline && (Boolean(activeTask) || rawWorker.state === 'busy')
   const status = isOffline ? 'offline' : (isBusy ? 'online_busy' : 'online_idle')
-  const lamp = isOffline ? 'red' : (isBusy ? 'blue' : 'green')
+  const lamp = isOffline
+    ? 'red'
+    : isBusy
+      ? 'blue'
+      : xhsAccounts.level === 'error'
+        ? 'red'
+        : xhsAccounts.level === 'warning'
+          ? 'yellow'
+          : 'green'
 
   return {
     worker: {
@@ -864,7 +1087,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       host: rawWorker.host || '',
       status,
       lamp,
-      healthy: !isOffline,
+      healthy: !isOffline && xhsAccounts.level !== 'error',
       lastHeartbeatAt: rawWorker.lastHeartbeatAt,
       nextExpectedHeartbeatAt: rawWorker.nextExpectedHeartbeatAt || null,
       nextScheduledRunAt: rawWorker.nextScheduledRunAt || null,
@@ -874,8 +1097,11 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       offlineThresholdMinutes: thresholdMinutes,
       currentTaskId: activeTask?.id || rawWorker.currentTaskId || null,
       currentStep: activeTask?.progress || rawWorker.currentStep || '',
+      lastAlert: rawWorker.lastAlert || '',
+      xhsAccounts,
     },
     offlineAlert,
+    xhsAccounts,
     queue: queueView,
   }
 }
@@ -921,14 +1147,21 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const workerId = cleanIdentifier(input.workerId, 60, 'macmini')
     const name = sanitizeOpsText(input.workerName || input.name || data.worker?.name || 'Mac mini 抓取节点', 60) || 'Mac mini 抓取节点'
     const host = sanitizeOpsText(input.host || data.worker?.host || '', 80)
-    const rawState = input.state === 'busy' ? 'busy' : 'idle'
+    const isErrorReport = input.state === 'error'
+    const rawState = input.state === 'busy' ? 'busy' : isErrorReport ? (data.worker?.state || 'idle') : 'idle'
     const reportedTaskId = cleanIdentifier(input.currentTaskId, 80, '')
     const reportedStep = sanitizeOpsText(input.progress || input.currentStep || '', 200)
+    const lastAlert = isErrorReport
+      ? sanitizeOpsText(input.alert || input.lastError || '', 300)
+      : (input.alert || input.lastError ? sanitizeOpsText(input.alert || input.lastError, 300) : '')
+    const xhsAccountsMap = normalizeXhsAccountsMap(input.xhsAccounts, data.worker?.xhsAccounts)
 
     const defaultNextSec = (config.heartbeatIntervalMinutes || 60) * 60
     const nextSecRaw = Number(input.nextHeartbeatInSeconds)
     const nextSec = Number.isFinite(nextSecRaw) && nextSecRaw >= 30 && nextSecRaw <= 86400 ? Math.floor(nextSecRaw) : defaultNextSec
-    const nextExpectedHeartbeatAt = new Date(nowMs + nextSec * 1000).toISOString()
+    const nextExpectedHeartbeatAt = input.nextHeartbeatInSeconds !== undefined || !data.worker?.nextExpectedHeartbeatAt
+      ? new Date(nowMs + nextSec * 1000).toISOString()
+      : data.worker.nextExpectedHeartbeatAt
     const nextScheduledRunAt = input.nextScheduledRunAt ? safeIsoTime(input.nextScheduledRunAt, '') || null : (data.worker?.nextScheduledRunAt || null)
 
     data.worker = {
@@ -939,15 +1172,21 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       lastHeartbeatAt: nowIso,
       nextExpectedHeartbeatAt,
       nextScheduledRunAt,
-      currentTaskId: reportedTaskId || null,
-      currentStep: reportedStep,
+      currentTaskId: reportedTaskId || (isErrorReport ? data.worker?.currentTaskId || null : null),
+      currentStep: reportedStep || (isErrorReport ? data.worker?.currentStep || '' : ''),
+      lastAlert,
+      xhsAccounts: xhsAccountsMap,
     }
-    // 收到新心跳后自动清除旧的掉线确认状态
+    // 收到新心跳后自动清除旧的掉线确认状态；若双小号已有至少一个恢复，清除双号封锁确认状态
     data.workerOfflineAck = null
+    const xhsEval = evaluateXhsAccounts(xhsAccountsMap, data)
+    if (xhsEval.level !== 'error') {
+      data.xhsDualBlockedAck = null
+    }
 
-    // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（例如进程重启）
+    // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（error 上报时不误杀正在收尾的任务）
     const runningTask = queue.tasks.find(t => t && t.status === 'running')
-    if (runningTask) {
+    if (runningTask && !isErrorReport) {
       if (reportedTaskId === runningTask.id) {
         if (reportedStep) runningTask.progress = reportedStep
         if (Number.isFinite(Number(input.progressPercent))) {
@@ -966,7 +1205,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     }
 
     let claimedTask = null
-    if (input.claimNext !== false && rawState === 'idle') {
+    if (!isErrorReport && input.claimNext !== false && rawState === 'idle') {
       claimedTask = claimFirstQueuedTask(queue, data.worker, nowIso)
     }
 
@@ -999,10 +1238,16 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     const task = queue.tasks.find(t => t && t.id === taskId)
     if (!task) fail('找不到对应的队列任务', 404)
 
-    // 任何任务进度上报同时刷新节点活跃心跳时间
+    // 任何任务进度上报同时刷新节点活跃心跳时间与小红书小号状态（若附带）
     if (data.worker) {
       data.worker.lastHeartbeatAt = nowIso
       data.workerOfflineAck = null
+      if (input.xhsAccounts) {
+        data.worker.xhsAccounts = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
+        if (evaluateXhsAccounts(data.worker.xhsAccounts, data).level !== 'error') {
+          data.xhsDualBlockedAck = null
+        }
+      }
     }
 
     const rawStatus = typeof input.status === 'string' ? input.status.trim().toLowerCase() : task.status
@@ -1015,7 +1260,18 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     const errorText = sanitizeOpsText(input.error || '', 300)
     const linkedRunId = cleanIdentifier(input.linkedRunId || input.runId, 120, '')
 
-    task.status = rawStatus
+    // 判断是否为「单小红书小号遇验证但已成功切另一健康小号兜底」（此时亮黄点提醒，不误报红点崩溃）
+    const xhsEvalNow = evaluateXhsAccounts(data.worker?.xhsAccounts, data)
+    const isSingleXhsFailover =
+      rawStatus === 'failed' &&
+      xhsEvalNow.level === 'warning' &&
+      /\[xiaohongshu:[^\]]+\]/.test(errorText) &&
+      !/\[(?:douyin|bilibili)\]/.test(errorText) &&
+      !errorText.includes('均处于需验证')
+
+    const effectiveStatus = isSingleXhsFailover ? 'succeeded' : rawStatus
+
+    task.status = effectiveStatus
     task.updatedAt = nowIso
     if (!task.startedAt) task.startedAt = nowIso
     if (progress) task.progress = progress
@@ -1026,7 +1282,7 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     if (resultSummary) task.resultSummary = resultSummary
 
     let nextTask = null
-    if (rawStatus === 'running') {
+    if (effectiveStatus === 'running') {
       if (data.worker) {
         data.worker.state = 'busy'
         data.worker.currentTaskId = task.id
@@ -1034,22 +1290,30 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       }
     } else {
       task.finishedAt = nowIso
-      if (rawStatus === 'succeeded') {
+      if (effectiveStatus === 'succeeded') {
         task.progressPercent = 100
         task.error = ''
-        if (!progress && resultSummary) task.progress = resultSummary
-        else if (!progress) task.progress = '执行完成'
-      } else if (rawStatus === 'failed') {
+        if (isSingleXhsFailover) {
+          const note = `已完成（小红书 ${xhsEvalNow.summary}，已自动切健康小号完成抓取）`
+          task.resultSummary = note
+          task.progress = note
+        } else if (!progress && resultSummary) {
+          task.progress = resultSummary
+        } else if (!progress) {
+          task.progress = '执行完成'
+        }
+      } else if (effectiveStatus === 'failed') {
         task.error = errorText || '任务执行失败'
         if (!progress) task.progress = task.error
-        if (!linkedRunId && input.reportRunError !== false) {
+        const isDualXhsErrorOnly = xhsEvalNow.level === 'error' && /xiaohongshu/.test(task.error) && !/douyin|bilibili/.test(task.error)
+        if (!linkedRunId && input.reportRunError !== false && !isDualXhsErrorOnly) {
           const errRun = buildRunRecord({
             runId: `qfail-${task.id}-${Date.now()}`,
             triggerSource: task.triggerSource || 'manual',
             startedAt: task.startedAt,
             finishedAt: nowIso,
             platforms: task.platforms || [],
-            status: input.errorKind === 'blocked' ? 'blocked' : 'failed',
+            status: input.errorKind === 'blocked' || /验证|登录/.test(task.error) ? 'blocked' : 'failed',
             error: `${task.title}：${task.error}`,
           })
           data.runs.unshift(errRun)
@@ -1156,7 +1420,7 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
 export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
   if (!actor?.id) fail('请先登录账号', 401)
   const op = typeof input.operation === 'string' ? input.operation.trim() : ''
-  if (!['pause', 'resume', 'prioritize', 'cancel', 'retry', 'clearFinished'].includes(op)) {
+  if (!['pause', 'resume', 'prioritize', 'cancel', 'retry', 'clearFinished', 'resetXhsSlot'].includes(op)) {
     fail('不支持的队列管理操作')
   }
   const taskId = cleanIdentifier(input.taskId || input.id, 80, '')
@@ -1173,6 +1437,22 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       queue.paused = false
     } else if (op === 'clearFinished') {
       queue.tasks = queue.tasks.filter(t => t && (t.status === 'running' || t.status === 'queued'))
+    } else if (op === 'resetXhsSlot') {
+      const targetSlot = cleanIdentifier(input.slot, 40, 'all')
+      if (data.worker && data.worker.xhsAccounts && typeof data.worker.xhsAccounts === 'object') {
+        for (const [slotKey, val] of Object.entries(data.worker.xhsAccounts)) {
+          if (targetSlot === 'all' || slotKey === targetSlot) {
+            data.worker.xhsAccounts[slotKey] = {
+              ...(val && typeof val === 'object' ? val : {}),
+              status: 'ok',
+              lastSuccessAt: nowIso,
+            }
+            delete data.worker.xhsAccounts[slotKey].blockedAt
+            delete data.worker.xhsAccounts[slotKey].keyword
+          }
+        }
+        data.xhsDualBlockedAck = null
+      }
     } else {
       if (!taskId) fail('请指定要操作的队列任务')
       const task = queue.tasks.find(t => t && t.id === taskId)
@@ -1225,11 +1505,15 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const workerState = evaluateWorkerStatus(data, nowMs, config)
+  const xhsHealth = workerState.xhsAccounts
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
   const unresolvedErrorCount =
     unresolvedRunErrors +
     (overdueAlert.unresolved ? 1 : 0) +
-    (workerState.offlineAlert.unresolved ? 1 : 0)
+    (workerState.offlineAlert.unresolved ? 1 : 0) +
+    (xhsHealth.unresolved ? 1 : 0)
+  const warningCount = xhsHealth.warning ? 1 : 0
+  const warningSummary = xhsHealth.warning ? `小红书双小号：${xhsHealth.summary}` : ''
   const latestRun = runs[0] || null
   const latestSuccess = runs.find(r => !r.hasError && r.status === 'ok') || null
 
@@ -1237,14 +1521,18 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     revision: data?.revision || 0,
     unresolvedErrorCount,
     hasUnresolvedError: unresolvedErrorCount > 0,
+    warningCount,
+    hasWarning: warningCount > 0,
+    warningSummary,
     lastRunAt: latestRun ? (latestRun.finishedAt || latestRun.startedAt || null) : null,
     lastSuccessAt: latestSuccess ? (latestSuccess.finishedAt || latestSuccess.startedAt || null) : null,
     overdueAlert,
     workerOfflineAlert: workerState.offlineAlert,
+    xhsAccountsAlert: xhsHealth,
     worker: workerState.worker,
     queue: workerState.queue,
     ...(config ? { config } : {}),
-    platforms: buildPlatformSummaries(runs),
+    platforms: buildPlatformSummaries(runs, xhsHealth),
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
   }
@@ -1266,14 +1554,20 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const workerState = evaluateWorkerStatus(data, nowMs, config)
+  const xhsHealth = workerState.xhsAccounts
   const unresolvedRunErrors = runs.filter(r => r.hasError && !r.acknowledgedAt).length
   const unresolvedErrorCount =
     unresolvedRunErrors +
     (overdueAlert.unresolved ? 1 : 0) +
-    (workerState.offlineAlert.unresolved ? 1 : 0)
+    (workerState.offlineAlert.unresolved ? 1 : 0) +
+    (xhsHealth.unresolved ? 1 : 0)
+  const warningCount = xhsHealth.warning ? 1 : 0
   return {
     unresolvedErrorCount,
     hasUnresolvedError: unresolvedErrorCount > 0,
+    warningCount,
+    hasWarning: warningCount > 0,
+    warningSummary: xhsHealth.warning ? `小红书双小号：${xhsHealth.summary}` : '',
   }
 }
 
@@ -1296,6 +1590,7 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
     data.runs = Array.isArray(data.runs) ? data.runs : []
     const overdue = evaluateOverdueAlert(data, nowMs, config)
     const workerState = evaluateWorkerStatus(data, nowMs, config)
+    const xhsHealth = workerState.xhsAccounts
     let changed = 0
 
     for (const run of data.runs) {
@@ -1320,6 +1615,15 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       if (workerState.offlineAlert.unresolved) changed++
       data.workerOfflineAck = {
         lastHeartbeatAt: workerState.offlineAlert.lastHeartbeatAt,
+        acknowledgedAt: nowIso,
+        acknowledgedBy: operator,
+      }
+    }
+
+    if (xhsHealth.level === 'error' && (ackAll || targetIds.has(XHS_DUAL_BLOCKED_RUN_ID))) {
+      if (xhsHealth.unresolved) changed++
+      data.xhsDualBlockedAck = {
+        fingerprint: xhsHealth.fingerprint,
         acknowledgedAt: nowIso,
         acknowledgedBy: operator,
       }

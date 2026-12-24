@@ -246,6 +246,59 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       await until(() => !find('.navitem[href="#monitor"] .nav-alert-dot'), 'red dot disappears after ack')
     }
 
+    // 5. 验证小红书双小号：1号正常 / 2号需验证 -> 侧边栏亮 #f59e0b 黄点；双号均需验证 -> 升级亮 #ef4444 红点
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerId: 'macmini',
+          state: 'error',
+          xhsAccounts: {
+            default: { status: 'ok', lastSuccessAt: '2026-12-24T10:00:00Z' },
+            'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:01:00Z', keyword: 'Seedance' },
+          },
+        },
+      }),
+    })
+    window.dispatchEvent(new Event('focus'))
+    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot.is-warning'), 'yellow warning dot appears for 1-of-2 XHS blocked')
+    const yellowDot = find('.navitem[href="#monitor"] .nav-alert-dot.is-warning')
+    if (getComputedStyle(yellowDot).backgroundColor !== 'rgb(245, 158, 11)') {
+      issues.push('unexpected yellow dot color: ' + getComputedStyle(yellowDot).backgroundColor)
+    }
+    if (!find('.ops-monitor-workspace').innerText.includes('1号正常 / 2号需验证')) {
+      issues.push('missing 1号正常 / 2号需验证 text in OpsMonitor')
+    }
+
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerId: 'macmini',
+          state: 'error',
+          xhsAccounts: {
+            default: { status: 'blocked', blockedAt: '2026-12-24T10:03:00Z', keyword: 'AI短片' },
+            'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:01:00Z', keyword: 'Seedance' },
+          },
+        },
+      }),
+    })
+    window.dispatchEvent(new Event('focus'))
+    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot:not(.is-warning)'), 'red error dot appears when both XHS blocked')
+    if (!find('.ops-monitor-workspace').innerText.includes('双号均需验证')) {
+      issues.push('missing 双号均需验证 text in OpsMonitor')
+    }
+
     window.navigationIssues = issues
   `
   await writeFile(scriptFile, browserScript, 'utf8')

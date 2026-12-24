@@ -42,6 +42,7 @@ function formatMonitorTime(iso) {
 
 function statusLabel(status) {
   if (status === 'ok') return '正常'
+  if (status === 'degraded') return '单号需验证'
   if (status === 'blocked') return '风控 / 需验证'
   if (status === 'filter_failed') return '筛选校验失败'
   if (status === 'empty_or_failed') return '空结果 / 校验异常'
@@ -52,8 +53,13 @@ function statusLabel(status) {
 
 function workerStatusMeta(worker) {
   const st = worker?.status || 'never_connected'
+  const lamp = worker?.lamp || 'idle'
   if (st === 'online_busy') return { label: '在线 · 正在执行', lamp: 'is-blue' }
-  if (st === 'online_idle') return { label: '在线空闲', lamp: 'is-green' }
+  if (st === 'online_idle') {
+    if (lamp === 'red') return { label: '在线 · 双号需验证', lamp: 'is-red' }
+    if (lamp === 'yellow') return { label: '在线 · 单号需验证', lamp: 'is-yellow' }
+    return { label: '在线空闲', lamp: 'is-green' }
+  }
   if (st === 'offline') return { label: '已掉线', lamp: 'is-red' }
   return { label: '待首次心跳接入', lamp: 'is-idle' }
 }
@@ -70,15 +76,19 @@ function triggerLabel(triggerSource) {
   return triggerSource === 'manual' ? '手动触发' : '定时抓取'
 }
 
-export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange }) {
+export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, onWarningStateChange }) {
   const [snapshot, setSnapshot, refreshOnShow] = usePageState('opsMonitor', null)
   const data = snapshot ?? {
     unresolvedErrorCount: 0,
     hasUnresolvedError: false,
+    warningCount: 0,
+    hasWarning: false,
+    warningSummary: '',
     lastRunAt: null,
     lastSuccessAt: null,
     overdueAlert: null,
     workerOfflineAlert: null,
+    xhsAccountsAlert: null,
     worker: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
     config: null,
@@ -102,6 +112,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
     const normalized = pageResult('opsMonitor', next)
     setSnapshot(normalized)
     onAlertCountChange?.(normalized.unresolvedErrorCount || 0)
+    onWarningStateChange?.(normalized.warningCount || 0, normalized.warningSummary || '')
   }
 
   async function load({ manual = false } = {}) {
@@ -131,8 +142,9 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
   useEffect(() => {
     if (snapshot && typeof snapshot.unresolvedErrorCount === 'number') {
       onAlertCountChange?.(snapshot.unresolvedErrorCount)
+      onWarningStateChange?.(snapshot.warningCount || 0, snapshot.warningSummary || '')
     }
-  }, [snapshot?.unresolvedErrorCount])
+  }, [snapshot?.unresolvedErrorCount, snapshot?.warningCount, snapshot?.warningSummary])
 
   useEffect(() => {
     refreshOnShow(() => load())
@@ -207,8 +219,8 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
     }
   }
 
-  async function manageQueue(operation, taskId = '') {
-    const busyKey = `${operation}:${taskId}`
+  async function manageQueue(operation, taskId = '', extraInput = {}) {
+    const busyKey = `${operation}:${taskId || extraInput.slot || ''}`
     if (queueBusyKey) return
     setQueueBusyKey(busyKey)
     setError('')
@@ -219,7 +231,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'ops.manageQueue',
-          input: { operation, ...(taskId ? { taskId } : {}) },
+          input: { operation, ...(taskId ? { taskId } : {}), ...extraInput },
         }),
       })
       const json = await res.json().catch(() => ({}))
@@ -243,6 +255,8 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
   const unresolvedCount = Number(data.unresolvedErrorCount) || 0
   const overdue = data.overdueAlert
   const workerOffline = data.workerOfflineAlert
+  const xhsAlert = data.xhsAccountsAlert || data.worker?.xhsAccounts || null
+  const xhsSlots = Array.isArray(xhsAlert?.slots) ? xhsAlert.slots : []
   const worker = data.worker || {}
   const workerMeta = workerStatusMeta(worker)
   const queue = data.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, tasks: [] }
@@ -299,7 +313,13 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
         </div>
         <div className="ops-monitor-lamps">
           {platforms.map(plat => {
-            const lampClass = plat.lamp === 'red' ? 'is-red' : plat.lamp === 'green' ? 'is-green' : 'is-idle'
+            const lampClass = plat.lamp === 'red'
+              ? 'is-red'
+              : plat.lamp === 'yellow'
+                ? 'is-yellow'
+                : plat.lamp === 'green'
+                  ? 'is-green'
+                  : 'is-idle'
             return <div key={plat.platform} className={'ops-platform-pill ' + lampClass}>
               <div className="ops-platform-pill-top">
                 <i className={'ops-lamp-dot ' + lampClass} aria-hidden="true"/>
@@ -311,7 +331,9 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
                   ? '暂无上报数据'
                   : plat.error
                     ? (plat.acknowledged ? `已确认：${plat.error}` : plat.error)
-                    : `最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条`}
+                    : plat.xhsSummary
+                      ? `小号状态：${plat.xhsSummary} · 最近达标 ${plat.aboveThreshold || 0} 条`
+                      : `最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条`}
               </small>
             </div>
           })}
@@ -338,6 +360,52 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
             <Check size={13}/>{ackingId === workerOffline.runId ? '处理中…' : '标为已处理'}
           </Button>
         )}
+      </div>
+    )}
+
+    {xhsAlert?.level === 'error' && (
+      <div className={'ops-overdue-banner' + (xhsAlert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
+        <div className="ops-overdue-main">
+          <AlertTriangle size={17}/>
+          <div>
+            <strong>{xhsAlert.message}</strong>
+            <small>
+              双号状态：{xhsAlert.detail}
+              {xhsAlert.acknowledgedAt && ` · 已由 ${xhsAlert.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(xhsAlert.acknowledgedAt)} 确认`}
+            </small>
+          </div>
+        </div>
+        <div className="ops-banner-btns">
+          <Button type="button" size="xs" variant="outline"
+            disabled={Boolean(queueBusyKey)}
+            onClick={() => manageQueue('resetXhsSlot', '', { slot: 'all' })}>
+            已扫码恢复双号
+          </Button>
+          {xhsAlert.unresolved && (
+            <Button type="button" size="xs" variant="outline"
+              disabled={Boolean(ackingId)}
+              onClick={() => acknowledge({ runId: xhsAlert.runId }, xhsAlert.runId)}>
+              <Check size={13}/>{ackingId === xhsAlert.runId ? '处理中…' : '标为已处理'}
+            </Button>
+          )}
+        </div>
+      </div>
+    )}
+
+    {xhsAlert?.level === 'warning' && (
+      <div className="ops-overdue-banner is-warning" role="status">
+        <div className="ops-overdue-main">
+          <AlertTriangle size={17}/>
+          <div>
+            <strong>{xhsAlert.message}</strong>
+            <small>侧边栏已亮黄点提醒；可在空闲时打开 Mac mini 对应 Ego Lite 小号窗口扫码恢复，不影响当前自动抓取。</small>
+          </div>
+        </div>
+        <Button type="button" size="xs" variant="outline"
+          disabled={Boolean(queueBusyKey)}
+          onClick={() => manageQueue('resetXhsSlot', '', { slot: 'all' })}>
+          已扫码恢复小号
+        </Button>
       </div>
     )}
 
@@ -399,6 +467,45 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange })
               <strong>连续 {Math.round((worker.offlineThresholdMinutes || 140) / 60 * 10) / 10} 小时无心跳亮红点</strong>
             </div>
           </div>
+
+          {xhsSlots.length > 0 && (
+            <div className="ops-xhs-accounts-box">
+              <div className="ops-xhs-accounts-head">
+                <span>小红书双小号轮换池</span>
+                <strong className={'ops-xhs-summary-tag is-' + (xhsAlert?.lamp || 'idle')}>
+                  {xhsAlert?.summary || '1号待命 / 2号待命'}
+                </strong>
+              </div>
+              <div className="ops-xhs-slots-grid">
+                {xhsSlots.map(slot => {
+                  const slotLamp = slot.status === 'blocked' ? 'is-red' : slot.status === 'ok' ? 'is-green' : 'is-idle'
+                  return (
+                    <div key={slot.slot} className={'ops-xhs-slot-pill ' + slotLamp}>
+                      <div className="ops-xhs-slot-top">
+                        <i className={'ops-lamp-dot ' + slotLamp} aria-hidden="true"/>
+                        <strong>{slot.label}</strong>
+                        <span>{slot.statusText}</span>
+                      </div>
+                      {slot.status === 'blocked' ? (
+                        <div className="ops-xhs-slot-sub">
+                          <small>{slot.keyword ? `于「${slot.keyword}」触发验证` : '需扫码验证'}</small>
+                          <button type="button" className="ops-xhs-recover-link"
+                            disabled={Boolean(queueBusyKey)}
+                            onClick={() => manageQueue('resetXhsSlot', '', { slot: slot.slot })}>
+                            已恢复
+                          </button>
+                        </div>
+                      ) : slot.lastSuccessAt ? (
+                        <small className="ops-xhs-slot-time numeric">最近正常：{formatMonitorTime(slot.lastSuccessAt)}</small>
+                      ) : (
+                        <small className="ops-xhs-slot-time">独立 Ego Lite 实例待命</small>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           {queue.activeTask && (
             <div className="ops-worker-active-box">

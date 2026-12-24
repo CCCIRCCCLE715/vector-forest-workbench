@@ -192,6 +192,8 @@ function App() {
   const [reviewContext, setReviewContext] = useState(null)
   const [reviewTarget, setReviewTarget] = useState(null)
   const [opsAlertCount, setOpsAlertCount] = useState(0)
+  const [opsWarningCount, setOpsWarningCount] = useState(0)
+  const [opsWarningSummary, setOpsWarningSummary] = useState('')
   const [notifyOpen, setNotifyOpen] = useState(false)
   const [notifyState, setNotifyState] = useState(emptyNotificationState)
   const notifyStateRef = useRef({ userId: '', state: emptyNotificationState() })
@@ -233,6 +235,8 @@ function App() {
     const account = next.currentAccount
     setUser(current => current?.id === account.id && current.name === account.name && current.username === account.username && current.role === account.role ? current : account)
     setOpsAlertCount(Number(next.opsAlert?.unresolvedErrorCount) || 0)
+    setOpsWarningCount(Number(next.opsAlert?.warningCount) || 0)
+    setOpsWarningSummary(next.opsAlert?.warningSummary || '')
     setData(current => {
       if (forceReplace || !current) return next
       // 若另一标签页切换了登录账号，即使 revision 未变也必须替换以刷新 canDelete 权限标记
@@ -839,15 +843,20 @@ function App() {
           <span className="studio-nav-group">{section}</span>
           {pages.filter(([key]) => keys.includes(key)).map(([key, label, Icon]) => {
             const hasOpsError = key === 'monitor' && opsAlertCount > 0
+            const hasOpsWarning = key === 'monitor' && !hasOpsError && opsWarningCount > 0
+            const warnLabel = opsWarningSummary || `${opsWarningCount} 条运行提醒`
             const navTitle = hasOpsError
               ? (compactNav ? `${label}（${opsAlertCount} 条未处理报错）` : `${opsAlertCount} 条未处理报错`)
-              : (compactNav ? label : undefined)
+              : hasOpsWarning
+                ? (compactNav ? `${label}（${warnLabel}）` : warnLabel)
+                : (compactNav ? label : undefined)
             return <a key={key}
               href={navHref(key)} aria-busy={opening === key || undefined} title={navTitle} aria-label={label}
               aria-current={page === key ? 'page' : undefined} className={'navitem' + (page === key ? ' active' : '')}>
               <Icon size={17}/><span>{label}</span>
               {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
               {hasOpsError && <i className="nav-alert-dot" role="status" title={`${opsAlertCount} 条未处理报错`} aria-label={`${opsAlertCount} 条未处理报错`}/>}
+              {hasOpsWarning && <i className="nav-alert-dot is-warning" role="status" title={warnLabel} aria-label={warnLabel}/>}
             </a>
           })}
         </React.Fragment>)}
@@ -952,7 +961,14 @@ function App() {
             <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
           </WorkspacePage>
           <WorkspacePage active={page === 'monitor'}>
-            <OpsMonitorWorkspace refreshAuth={refresh} onAlertCountChange={setOpsAlertCount}/>
+            <OpsMonitorWorkspace
+              refreshAuth={refresh}
+              onAlertCountChange={setOpsAlertCount}
+              onWarningStateChange={(count, summary) => {
+                setOpsWarningCount(Number(count) || 0)
+                setOpsWarningSummary(summary || '')
+              }}
+            />
           </WorkspacePage>
           {['overview', 'timeline', 'tasks'].includes(page) && (
             <CollabToolbar
@@ -1038,6 +1054,7 @@ function App() {
                     <Icon size={20}/>
                     {key === 'review' && pendingReviewCount > 0 && <em>{pendingReviewCount}</em>}
                     {key === 'monitor' && opsAlertCount > 0 && <i className="mobile-tile-dot" title={`${opsAlertCount} 条未处理报错`}/>}
+                    {key === 'monitor' && opsAlertCount === 0 && opsWarningCount > 0 && <i className="mobile-tile-dot is-warning" title={opsWarningSummary || '小红书小号运行提醒'}/>}
                   </span>
                   <span>{label}</span>
                 </a>
@@ -1085,6 +1102,7 @@ function App() {
         <span className="mobile-tab-icon">
           <Layers3 size={20}/>
           {opsAlertCount > 0 && <i className="mobile-tab-dot" title={`${opsAlertCount} 条未处理运维报错`}/>}
+          {opsAlertCount === 0 && opsWarningCount > 0 && <i className="mobile-tab-dot is-warning" title={opsWarningSummary || '小红书小号运行提醒'}/>}
         </span>
         <span>{isSecondaryMobilePage ? (mobileSecondaryLabels[page] || '工作台') : '工作台'}</span>
       </button>

@@ -907,3 +907,126 @@ test('Mac mini 1小时浮动心跳、掉线亮红点与恢复自动消红点、�
   assert.equal(recoveredView.worker.lamp, 'green')
   assert.equal(recoveredView.workerOfflineAlert.active, false)
 })
+
+test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红书双小号黄点/红点流转', async () => {
+  process.env.VF_AUTOMATION_API_KEY = 'vf-auto-secret-2026-test-key'
+  const authHeaders = { 'X-VF-Automation-Key': 'vf-auto-secret-2026-test-key' }
+
+  // 1. 严格模拟 vf_macmini_scraper.py 的入库 payload（仅传 taskId + items，含 thumbnail/postId/appDeeplink/permanentSearchUrl）
+  const scraperIngest = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        taskId: 'qtask-macmini-01',
+        source: 'macmini_worker',
+        items: [{
+          sourcePostId: 'xiaohongshu:67b1c2d3e4f5012345678901',
+          platform: 'xiaohongshu',
+          postId: '67b1c2d3e4f5012345678901',
+          url: 'https://www.xiaohongshu.com/explore/67b1c2d3e4f5012345678901?xsec_token=AbCdEfGhIjKlMn123456&xsec_source=pc_search',
+          appDeeplink: 'xhsdiscover://item/67b1c2d3e4f5012345678901',
+          permanentSearchUrl: 'https://www.xiaohongshu.com/search_result?keyword=Seedance%20%E6%B5%8B%E8%AF%95%E4%BD%9C%E8%80%85',
+          title: 'Mac mini 实抓高赞小红书视频',
+          sourceAuthor: '测试作者',
+          author: '测试作者',
+          description: '详细拆解运镜与提示词结构',
+          likes: 8600,
+          likesLabel: '8600',
+          publishedAt: '2026-12-23',
+          thumbnail: 'https://sns-webpic-qc.xhscdn.com/20261224/cover.jpg',
+          keyword: 'Seedance',
+          capturedAt: '2026-12-24T10:00:00Z',
+        }],
+      },
+    },
+  })
+  assert.equal(scraperIngest.status, 200)
+  assert.equal(scraperIngest.json.added, 1)
+  assert.equal(scraperIngest.json.runId, 'qtask-macmini-01')
+
+  const topicsRes = await call('/api/workbench?topics=1')
+  const savedCard = topicsRes.json.items.find(i => i.postId === '67b1c2d3e4f5012345678901')
+  assert.ok(savedCard)
+  assert.equal(savedCard.appDeeplink, 'xhsdiscover://item/67b1c2d3e4f5012345678901')
+  assert.ok(savedCard.permanentSearchUrl.includes('xiaohongshu.com/search_result'))
+  assert.equal(savedCard.thumbnail, 'https://sns-webpic-qc.xhscdn.com/20261224/cover.jpg')
+
+  // 先清理之前历史未处理报错，使初始红点归零
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.acknowledgeErrors', input: { all: true } },
+  })
+
+  // 2. 小红书双小号：1号正常 / 2号需验证 -> 亮黄点（warningCount=1, unresolvedErrorCount=0）
+  const singleBlockedHb = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        workerName: 'Mac mini 抓取机',
+        state: 'error',
+        alert: '[xiaohongshu:xhs-backup] 触发登录或安全验证，已0重试挂起该小号并关闭其任务空间',
+        xhsAccounts: {
+          default: { status: 'ok', lastSuccessAt: '2026-12-24T10:01:00Z' },
+          'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:02:00Z', keyword: 'Seedance' },
+        },
+      },
+    },
+  })
+  assert.equal(singleBlockedHb.status, 200)
+  assert.equal(singleBlockedHb.json.claimedTask, null)
+
+  const warnAlert = await readOpsAlertSummary()
+  assert.equal(warnAlert.unresolvedErrorCount, 0)
+  assert.equal(warnAlert.warningCount, 1)
+  assert.equal(warnAlert.hasWarning, true)
+  assert.match(warnAlert.warningSummary, /1号正常 \/ 2号需验证/)
+
+  const warnMonitor = await call('/api/workbench?opsMonitor=1')
+  assert.equal(warnMonitor.json.xhsAccountsAlert.lamp, 'yellow')
+  assert.equal(warnMonitor.json.xhsAccountsAlert.summary, '1号正常 / 2号需验证')
+  assert.equal(warnMonitor.json.platforms.find(p => p.platform === 'xiaohongshu').lamp, 'yellow')
+
+  // 3. 小红书双小号：双号均需验证 -> 升级为红点（unresolvedErrorCount=1）
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'error',
+        alert: '[xiaohongshu] 2 个小红书小号均处于需验证/登录状态',
+        xhsAccounts: {
+          default: { status: 'blocked', blockedAt: '2026-12-24T10:05:00Z', keyword: 'AI短片' },
+          'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:02:00Z', keyword: 'Seedance' },
+        },
+      },
+    },
+  })
+  const dualErrAlert = await readOpsAlertSummary()
+  assert.equal(dualErrAlert.unresolvedErrorCount, 1)
+  assert.equal(dualErrAlert.hasUnresolvedError, true)
+
+  const dualMonitor = await call('/api/workbench?opsMonitor=1')
+  assert.equal(dualMonitor.json.xhsAccountsAlert.lamp, 'red')
+  assert.equal(dualMonitor.json.xhsAccountsAlert.summary, '双号均需验证')
+
+  // 4. 在后台扫码恢复后点击「已扫码恢复双号」重置 -> 恢复绿灯，红点与黄点均清零
+  const resetRes = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.manageQueue', input: { operation: 'resetXhsSlot', slot: 'all' } },
+  })
+  assert.equal(resetRes.status, 200)
+  assert.equal(resetRes.json.unresolvedErrorCount, 0)
+  assert.equal(resetRes.json.warningCount, 0)
+  assert.equal(resetRes.json.xhsAccountsAlert.lamp, 'green')
+  assert.equal(resetRes.json.xhsAccountsAlert.summary, '1号正常 / 2号正常')
+})

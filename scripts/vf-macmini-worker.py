@@ -32,6 +32,18 @@ def log(msg: str) -> None:
     print(f"[{now}] {msg}", flush=True)
 
 
+def load_xhs_accounts_slots() -> dict:
+    slot_file = Path(os.environ.get("VF_XHS_SLOT_STATE_FILE", str(Path.home() / ".vf-xhs-accounts-state.json")))
+    if not slot_file.is_file():
+        return {}
+    try:
+        raw = json.loads(slot_file.read_text(encoding="utf-8"))
+        slots = raw.get("slots") if isinstance(raw, dict) else {}
+        return slots if isinstance(slots, dict) else {}
+    except Exception:
+        return {}
+
+
 def load_state(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -169,6 +181,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                 "status": "succeeded",
                 "resultSummary": summary_line[0][:200],
                 "progressPercent": 100,
+                "xhsAccounts": load_xhs_accounts_slots(),
                 "claimNext": True,
             })
             log(f"队列任务 {task_id} 执行成功: {summary_line[0][:120]}")
@@ -179,6 +192,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             "taskId": task_id,
             "status": "failed",
             "error": f"抓取脚本异常退出：{err_tail[:220]}",
+            "xhsAccounts": load_xhs_accounts_slots(),
             "claimNext": True,
         })
         log(f"队列任务 {task_id} 执行失败: {err_tail[:160]}")
@@ -226,6 +240,7 @@ def main() -> int:
                 "state": "idle",
                 "nextHeartbeatInSeconds": hb_delay,
                 "nextScheduledRunAt": next_sched_dt.isoformat() if next_sched_dt else "",
+                "xhsAccounts": load_xhs_accounts_slots(),
                 "claimNext": True,
             })
             cached_config = hb_resp.get("config") or cached_config

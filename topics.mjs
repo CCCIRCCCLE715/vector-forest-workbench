@@ -399,8 +399,8 @@ function normalizeWeeklyCover(rawCover) {
 }
 
 export async function importWeeklyHot(input = {}) {
-  const runId = cleanText(input?.runId, 120)
-  if (!runId) fail('请提供有效的 runId')
+  const runId = cleanText(input?.runId || input?.taskId, 120)
+  if (!runId) fail('请提供有效的 runId 或 taskId')
   if (input.items !== undefined && !Array.isArray(input.items)) fail('items 必须为数组')
   const rows = Array.isArray(input.items) ? input.items : []
   if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
@@ -453,16 +453,24 @@ export async function importWeeklyHot(input = {}) {
       const platform = rawPlatform || (key ? key.split(':')[0] : '')
       const rawTitle = cleanText(row.title, 300)
       const title = rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : ''
-      const author = cleanText(row.author, 120)
+      const author = cleanText(row.author || row.sourceAuthor, 120)
 
       if (isOwnAuthor(author, row.authorId, platform) || excludedPost(data, url, author, row.authorId)) {
         skipped++
         continue
       }
 
-      const { likes, likesLabel } = parseWeeklyLikes(row.likes)
+      const { likes, likesLabel } = parseWeeklyLikes(row.likes ?? row.likesLabel)
       const { publishedAt, publishedLabel } = parseWeeklyPublished(row.publishedAt, row.publishedLabel)
       const keyword = cleanText(row.keyword, 80)
+      const postId = cleanText(row.postId || row.post_id || (key ? key.split(':').slice(1).join(':') : ''), 120)
+      const appDeeplink = cleanText(row.appDeeplink || row.app_deeplink, 500)
+      const rawPermUrl = cleanText(row.permanentSearchUrl || row.permanent_search_url, 1500)
+      const permanentSearchUrl = rawPermUrl && isSafePublicUrl(rawPermUrl) ? rawPermUrl : ''
+      const rawDesc = cleanText(row.sourceDescription || row.description, 2000)
+      const sourceDescription = rawDesc && rawDesc !== title ? rawDesc : ''
+      const typeTags = normalizeTopicTypeTags(row.typeTags || row.type_tags)
+      const longDescription = cleanText(row.longDescription || row.long_description, 3000)
       const capturedAt = (() => {
         if (typeof row.capturedAt === 'string' && Number.isFinite(Date.parse(row.capturedAt))) {
           return new Date(Date.parse(row.capturedAt)).toISOString()
@@ -474,7 +482,7 @@ export async function importWeeklyHot(input = {}) {
       })()
       const attemptsNum = Number(row.filterVerifyAttempts)
       const filterVerifyAttempts = Number.isFinite(attemptsNum) && attemptsNum >= 0 ? Math.floor(attemptsNum) : null
-      const coverInfo = normalizeWeeklyCover(row.cover)
+      const coverInfo = normalizeWeeklyCover(row.cover || row.thumbnail || row.coverUrl || row.cover_url)
       const embedUrl = deriveBilibiliEmbedUrl(key)
 
       const existing = (key && knownByKey.get(key)) || knownByUrl.get(url)
@@ -516,6 +524,30 @@ export async function importWeeklyHot(input = {}) {
           }
           if (embedUrl && !existing.embedUrl) {
             existing.embedUrl = embedUrl
+            mutatedExisting = true
+          }
+          if (postId && !existing.postId) {
+            existing.postId = postId
+            mutatedExisting = true
+          }
+          if (appDeeplink && !existing.appDeeplink) {
+            existing.appDeeplink = appDeeplink
+            mutatedExisting = true
+          }
+          if (permanentSearchUrl && !existing.permanentSearchUrl) {
+            existing.permanentSearchUrl = permanentSearchUrl
+            mutatedExisting = true
+          }
+          if (sourceDescription && !existing.sourceDescription) {
+            existing.sourceDescription = sourceDescription
+            mutatedExisting = true
+          }
+          if (typeTags.length > 0 && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0)) {
+            existing.typeTags = typeTags
+            mutatedExisting = true
+          }
+          if (longDescription && !existing.longDescription) {
+            existing.longDescription = longDescription
             mutatedExisting = true
           }
           if (!existing.hasThumb && !existing.thumbnail) {
@@ -564,11 +596,17 @@ export async function importWeeklyHot(input = {}) {
         id,
         url,
         ...(key ? { sourcePostId: key } : {}),
+        ...(postId ? { postId } : {}),
+        ...(appDeeplink ? { appDeeplink } : {}),
+        ...(permanentSearchUrl ? { permanentSearchUrl } : {}),
         category: '参考',
         topicSource: 'weekly_hot',
         ...(platform ? { sourcePlatform: platform } : {}),
         ...(title ? { title } : {}),
         ...(author ? { sourceAuthor: author } : {}),
+        ...(sourceDescription ? { sourceDescription } : {}),
+        ...(typeTags.length > 0 ? { typeTags } : {}),
+        ...(longDescription ? { longDescription } : {}),
         ...(likes !== null ? { likes } : {}),
         ...(likesLabel ? { likesLabel } : {}),
         ...(publishedAt ? { publishedAt } : {}),
@@ -631,7 +669,47 @@ export async function importWeeklyHot(input = {}) {
     await Promise.all(pendingBase64Covers.map(({ id, bytes }) => saveFavoriteCover(id, bytes).catch(() => {})))
   }
 
-  const runRecord = await recordJobRun(input, counts)
+  const normalizedRunInput = (() => {
+    const derivedTrigger = input?.triggerSource === 'manual'
+      ? 'manual'
+      : input?.triggerSource === 'schedule'
+        ? 'schedule'
+        : (runId.startsWith('sched-') ? 'schedule' : (input?.source === 'macmini_worker' ? 'manual' : 'schedule'))
+    let platformResults = Array.isArray(input?.platformResults) ? input.platformResults : null
+    if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
+      platformResults = input.platformLogs.map(logRow => ({
+        platform: logRow?.platform,
+        keyword: logRow?.keyword,
+        status: logRow?.status || 'ok',
+        found: logRow?.found ?? logRow?.kept ?? 0,
+        aboveThreshold: logRow?.aboveThreshold ?? logRow?.kept ?? 0,
+        filterVerifyAttempts: logRow?.filterVerifyAttempts ?? 1,
+        ...(logRow?.error ? { error: logRow.error } : {}),
+      }))
+    }
+    if (!platformResults && rows.length > 0) {
+      const grouped = new Map()
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue
+        const p = normalizePlatformKey(row.platform) || 'unknown'
+        const kw = cleanText(row.keyword, 80)
+        const gKey = `${p}::${kw}`
+        const cur = grouped.get(gKey) || { platform: p, keyword: kw, status: 'ok', found: 0, aboveThreshold: 0, filterVerifyAttempts: 1 }
+        cur.found += 1
+        cur.aboveThreshold += 1
+        grouped.set(gKey, cur)
+      }
+      platformResults = [...grouped.values()]
+    }
+    return {
+      ...input,
+      runId,
+      triggerSource: derivedTrigger,
+      ...(platformResults ? { platformResults } : {}),
+    }
+  })()
+
+  const runRecord = await recordJobRun(normalizedRunInput, counts)
 
   if (!cloud && (pendingUrlCovers.length > 0 || pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')) {
     void (async () => {

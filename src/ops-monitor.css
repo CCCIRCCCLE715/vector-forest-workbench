@@ -133,6 +133,11 @@
   background: var(--vf-danger-soft, #fef2f2);
 }
 
+.ops-platform-pill.is-yellow {
+  border-color: var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+}
+
 .ops-platform-pill-top {
   display: flex;
   align-items: center;
@@ -162,6 +167,10 @@
   color: var(--vf-danger, #dc2626);
 }
 
+.ops-platform-pill.is-yellow .ops-platform-status-text {
+  color: var(--vf-warning, #d97706);
+}
+
 .ops-lamp-dot {
   width: 9px;
   height: 9px;
@@ -183,6 +192,11 @@
 .ops-lamp-dot.is-blue {
   background: #3b82f6;
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
+}
+
+.ops-lamp-dot.is-yellow {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24);
 }
 
 /* Mac mini 节点可视化与任务队列 */
@@ -219,6 +233,11 @@
 .ops-worker-node-card.is-red {
   border-color: var(--vf-danger-border, #fca5a5);
   background: var(--vf-danger-soft, #fef2f2);
+}
+
+.ops-worker-node-card.is-yellow {
+  border-color: var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
 }
 
 .ops-worker-node-head {
@@ -282,6 +301,145 @@
 .ops-worker-status-pill.is-red {
   color: var(--vf-danger, #dc2626);
   border-color: var(--vf-danger-border, #fca5a5);
+}
+
+.ops-worker-status-pill.is-yellow {
+  color: var(--vf-warning, #b45309);
+  border-color: var(--vf-warning-border, #fde68a);
+}
+
+/* 小红书双小号状态区 */
+.ops-xhs-accounts-box {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: grid;
+  gap: 8px;
+}
+
+.ops-xhs-accounts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.ops-xhs-summary-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 620;
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+
+.ops-xhs-summary-tag.is-green {
+  background: var(--vf-success-soft, #ecfdf5);
+  color: var(--vf-success, #047857);
+  border: 1px solid var(--vf-success-border, #a7f3d0);
+}
+
+.ops-xhs-summary-tag.is-yellow {
+  background: var(--vf-warning-soft, #fffbeb);
+  color: var(--vf-warning, #b45309);
+  border: 1px solid var(--vf-warning-border, #fde68a);
+}
+
+.ops-xhs-summary-tag.is-red {
+  background: var(--vf-danger-soft, #fef2f2);
+  color: var(--vf-danger, #dc2626);
+  border: 1px solid var(--vf-danger-border, #fca5a5);
+}
+
+.ops-xhs-slots-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.ops-xhs-slot-pill {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ops-xhs-slot-pill.is-red {
+  border-color: var(--vf-danger-border, #fca5a5);
+  background: var(--vf-danger-soft, #fef2f2);
+}
+
+.ops-xhs-slot-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.ops-xhs-slot-top strong {
+  font-weight: 610;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ops-xhs-slot-top span {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.ops-xhs-slot-pill.is-green .ops-xhs-slot-top span {
+  color: var(--vf-success, #047857);
+  font-weight: 580;
+}
+
+.ops-xhs-slot-pill.is-red .ops-xhs-slot-top span {
+  color: var(--vf-danger, #dc2626);
+  font-weight: 600;
+}
+
+.ops-xhs-slot-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--vf-danger, #b91c1c);
+}
+
+.ops-xhs-recover-link {
+  color: var(--primary);
+  text-decoration: underline;
+  font-size: 10.5px;
+  font-weight: 580;
+  white-space: nowrap;
+}
+
+.ops-xhs-slot-time {
+  font-size: 10.5px;
+  color: var(--muted-foreground);
+}
+
+.ops-overdue-banner.is-warning {
+  border-color: var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+  color: var(--vf-warning, #92400e);
+}
+
+.ops-banner-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .ops-worker-kv-list {
