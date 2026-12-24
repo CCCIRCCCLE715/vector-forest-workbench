@@ -172,7 +172,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     else {
       weeklyBtn.click()
       await frame()
-      const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\n')
+      const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\\n')
       if (!allCardsText.includes('每周高赞') || !allCardsText.includes('关键词：AI动画分镜') || !allCardsText.includes('2.9万')) {
         issues.push('weekly card content mismatch: ' + allCardsText)
       }
