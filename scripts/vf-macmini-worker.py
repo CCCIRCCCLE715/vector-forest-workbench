@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -16,10 +17,12 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -65,6 +68,33 @@ def load_platform_accounts_state() -> dict:
         return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
+
+
+def clear_local_blocked_account_state(platform: str, slot: str) -> None:
+    """当扫码核验确认浏览器 Cookie 已恢复在线时，同步清除本地挂起状态文件里的 blocked 标记。"""
+    now_iso = datetime.now(SH_TZ).isoformat()
+    if platform == "xiaohongshu":
+        slot_file = Path(os.environ.get("VF_XHS_SLOT_STATE_FILE", str(Path.home() / ".vf-xhs-accounts-state.json")))
+        if slot_file.is_file():
+            try:
+                raw = json.loads(slot_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("slots"), dict):
+                    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+                    raw["slots"][clean_slot] = {"status": "ok", "lastSuccessAt": now_iso}
+                    slot_file.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return
+
+    p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
+    if p_file.is_file():
+        try:
+            raw = json.loads(p_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and platform in raw:
+                raw[platform] = {"status": "ok", "slot": slot or "default", "checkedAt": now_iso}
+                p_file.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
 
 def _check_chromium_cookie_presence(app_dir: Path) -> dict[str, bool]:
@@ -458,6 +488,168 @@ console.log("OPENED_OK:" + firstLabel);
     return f"已在 Mac mini 拉起 {slot_label} 并打开 {platform} 页面，可直接扫码或确认登录态"
 
 
+def _ego_slot_cmd(clean_slot: str) -> list[str]:
+    ego_bin = resolve_ego_browser_bin()
+    if clean_slot == "xhs-backup":
+        backup_launcher = Path("/Users/huangbai/orca/projects/Home/topic-reference-kb/scripts/open_backup_egolite.sh")
+        if backup_launcher.is_file():
+            subprocess.run(["/bin/bash", str(backup_launcher)], capture_output=True, timeout=15)
+        return [ego_bin, "--ego-server-name=xhs-backup", "nodejs"]
+    subprocess.run(["/usr/bin/open", "-a", "Ego Lite"], capture_output=True, timeout=10)
+    return [ego_bin, "nodejs"]
+
+
+def capture_platform_login_qr(platform: str, slot: str, target_url: str) -> tuple[str, str]:
+    """在对应隔离槽位打开登录页并截取当前画面（JPEG 压缩后转内存 DataURL，本机临时截图立即 unlink 销毁不落盘）。"""
+    url = target_url or PLATFORM_LOGIN_URLS.get(platform, "https://www.xiaohongshu.com/explore")
+    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    cmd = _ego_slot_cmd(clean_slot)
+    space_name = f"vf-login-{platform}-{clean_slot}"
+
+    fd_png, tmp_png_str = tempfile.mkstemp(prefix="vf_qr_", suffix=".png")
+    os.close(fd_png)
+    fd_jpg, tmp_jpg_str = tempfile.mkstemp(prefix="vf_qr_", suffix=".jpg")
+    os.close(fd_jpg)
+    tmp_png = Path(tmp_png_str)
+    tmp_jpg = Path(tmp_jpg_str)
+
+    try:
+        js_script = f"""
+const NAME = {json.dumps(space_name)};
+const URL_TARGET = {json.dumps(url)};
+const SHOT_PATH = {json.dumps(str(tmp_png))};
+const spaces = await listTaskSpaces();
+const entry = spaces.find((s) => s.name === NAME);
+const task = !entry
+  ? await createTaskSpace(NAME)
+  : entry.ownership === "user"
+    ? await claimTaskSpace(NAME)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(NAME)
+      : await useTaskSpace(NAME);
+const tabs = await task.tabs();
+const firstLabel = (tabs.find((t) => t.label) || {{}}).label || "p1";
+const page = task.page(firstLabel);
+await page.goto(URL_TARGET);
+await new Promise((r) => setTimeout(r, 1800));
+await page.screenshot({{ path: SHOT_PATH }});
+await task.finish({{ keep: [firstLabel] }});
+console.log("QR_CAPTURED:" + firstLabel);
+"""
+        proc = subprocess.run(
+            cmd,
+            input=js_script,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=50,
+        )
+        if proc.returncode != 0 or not tmp_png.is_file() or tmp_png.stat().st_size == 0:
+            err_msg = (proc.stderr or proc.stdout or f"ego-browser exit {proc.returncode}").strip().splitlines()[-1:]
+            raise RuntimeError((err_msg[0] if err_msg else "截图失败")[:180])
+
+        mime = "image/png"
+        chosen_file = tmp_png
+        sips_proc = subprocess.run(
+            ["/usr/bin/sips", "-Z", "1040", "-s", "format", "jpeg", "-s", "formatOptions", "72", str(tmp_png), "--out", str(tmp_jpg)],
+            capture_output=True,
+            timeout=10,
+        )
+        if sips_proc.returncode == 0 and tmp_jpg.is_file() and tmp_jpg.stat().st_size > 0:
+            mime = "image/jpeg"
+            chosen_file = tmp_jpg
+
+        encoded = base64.b64encode(chosen_file.read_bytes()).decode("ascii")
+        data_url = f"data:{mime};base64,{encoded}"
+        slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
+        return f"已截取 {slot_label} {platform} 实时画面（本机临时文件已销毁，工作台内存保留 3 分钟）", data_url
+    finally:
+        tmp_png.unlink(missing_ok=True)
+        tmp_jpg.unlink(missing_ok=True)
+
+
+def verify_platform_login(platform: str, slot: str) -> str:
+    """扫码完成后实时复检对应隔离目录的登录 Cookie；若已登录成功，自动清除 blocked 标记并关闭临时扫码标签页。"""
+    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
+    target_dir = citro_base / ("ego-lite-backup" if clean_slot == "xhs-backup" else "ego lite")
+
+    # 先让浏览器轻触同步一次会话并视结果关闭临时扫码空间
+    space_name = f"vf-login-{platform}-{clean_slot}"
+    pres = _check_chromium_cookie_presence(target_dir)
+    if not pres.get(platform):
+        # 再给 Chromium 1 秒落盘 Cookie 后复查一次
+        time.sleep(1.2)
+        pres = _check_chromium_cookie_presence(target_dir)
+
+    if pres.get(platform):
+        clear_local_blocked_account_state(platform, clean_slot)
+        try:
+            ego_bin = resolve_ego_browser_bin()
+            cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
+            close_js = f"""
+const NAME = {json.dumps(space_name)};
+const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
+if (entry) {{
+  const task = entry.ownership === "user"
+    ? await claimTaskSpace(NAME)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(NAME)
+      : await useTaskSpace(NAME);
+  await task.finish({{ keep: [] }});
+}}
+"""
+            subprocess.run(cmd, input=close_js, capture_output=True, text=True, timeout=20)
+        except Exception:
+            pass
+        return f"扫码核验通过：{platform}（{clean_slot}）登录态已恢复正常，并已自动关闭临时扫码标签页"
+
+    return f"暂未检测到 {platform}（{clean_slot}）有效登录会话，请确认手机端已点确认登录，或点刷新二维码重试"
+
+
+def recycle_idle_browsers() -> str:
+    """温和退出空闲 Ego Lite 浏览器进程以释放驻留内存（绝不清理任何 Profile / Cookie 目录）。"""
+    before = collect_system_metrics()
+    before_procs = int(before.get("egoProcessCount") or 0)
+    before_mb = int(before.get("egoMemMb") or 0)
+    if before_procs == 0:
+        return "当前没有驻留的 Ego Lite 浏览器进程，内存已处于干净状态"
+
+    # 1. 优先通过 macOS AppleEvents 请求优雅退出，确保 SQLite Cookies 正常刷盘关闭
+    try:
+        subprocess.run(
+            ["/usr/bin/osascript", "-e", 'tell application "Ego Lite" to quit'],
+            capture_output=True,
+            timeout=6,
+        )
+    except Exception:
+        pass
+
+    time.sleep(1.5)
+
+    # 2. 若仍有残留主进程（例如多实例 --user-data-dir 备用槽），仅对 Ego Lite 主程序发温和 SIGTERM（绝不用 SIGKILL）
+    try:
+        ps_out = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=3).stdout
+        for raw_line in ps_out.splitlines():
+            parts = raw_line.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            comm = parts[1]
+            if comm.endswith("Ego Lite") or "Ego Lite.app/Contents/MacOS/Ego Lite" in comm:
+                try:
+                    os.kill(int(parts[0]), signal.SIGTERM)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    time.sleep(1.5)
+    after = collect_system_metrics()
+    after_mb = int(after.get("egoMemMb") or 0)
+    freed_mb = max(0, before_mb - after_mb)
+    return f"已温和关闭空闲 Ego Lite 浏览器（释放约 {freed_mb} MB 内存，各账号登录态完整保留）"
+
+
 def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict) -> None:
     cmd_id = cmd_obj.get("id", "")
     cmd_type = cmd_obj.get("command", "")
@@ -467,21 +659,32 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
     log(f"收到工作台远程控制指令 {cmd_id}: {cmd_type} | platform={platform} | slot={slot}")
 
     try:
+        qr_data_url = ""
         if cmd_type == "open_platform":
             summary = open_platform_on_macmini(platform, slot, target_url)
+        elif cmd_type == "capture_login_qr":
+            summary, qr_data_url = capture_platform_login_qr(platform, slot, target_url)
+        elif cmd_type == "verify_login":
+            summary = verify_platform_login(platform, slot)
+        elif cmd_type == "recycle_browsers":
+            summary = recycle_idle_browsers()
         elif cmd_type == "refresh_metrics":
             summary = "已实时采集 Mac mini 机器负载与六平台登录状态"
         else:
             summary = f"已忽略未知指令 {cmd_type}"
 
-        post_workbench(base_url, api_key, "ops.reportWorkerCommand", {
+        report_payload = {
             "commandId": cmd_id,
             "status": "succeeded",
             "host": host,
             "resultSummary": summary,
             "systemMetrics": collect_system_metrics(),
             **probe_all_accounts_health(),
-        })
+        }
+        if qr_data_url:
+            report_payload["qrImageDataUrl"] = qr_data_url
+
+        post_workbench(base_url, api_key, "ops.reportWorkerCommand", report_payload)
         log(f"远程指令 {cmd_id} 执行完成: {summary}")
     except Exception as exc:
         log(f"远程指令 {cmd_id} 执行失败: {exc}")

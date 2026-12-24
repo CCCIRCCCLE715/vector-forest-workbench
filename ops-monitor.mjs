@@ -100,7 +100,64 @@ export const PLATFORM_LOGIN_URLS = {
 }
 
 const VALID_EGO_SLOTS = new Set(['default', 'xhs-backup'])
+const QR_SNAPSHOT_TTL_MS = 3 * 60 * 1000
 const commandWaiters = new Set()
+// 内存级「用完即焚」远程扫码截图暂存表：严禁写入磁盘 JSON 或日志，3 分钟自动销毁
+const ephemeralQrSnapshots = new Map()
+
+function pruneExpiredQrSnapshots(nowMs = Date.now()) {
+  for (const [key, entry] of ephemeralQrSnapshots.entries()) {
+    if (!entry || entry.expiresAt <= nowMs) {
+      ephemeralQrSnapshots.delete(key)
+    }
+  }
+}
+
+function listActiveQrSnapshotMeta(nowMs = Date.now()) {
+  pruneExpiredQrSnapshots(nowMs)
+  return [...ephemeralQrSnapshots.values()].map(entry => ({
+    key: entry.key,
+    platform: entry.platform,
+    slot: entry.slot,
+    commandId: entry.commandId,
+    capturedAt: entry.capturedAt,
+    expiresAt: new Date(entry.expiresAt).toISOString(),
+  }))
+}
+
+export function readQrSnapshot(input = {}, actor, nowMs = Date.now()) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  pruneExpiredQrSnapshots(nowMs)
+  const platform = normalizePlatformKey(input.platform)
+  const slot = cleanIdentifier(input.slot, 40, 'default')
+  const key = `${platform}:${slot}`
+  const entry = ephemeralQrSnapshots.get(key)
+  if (!entry) {
+    return { ok: true, available: false, platform, slot, imageDataUrl: '', capturedAt: null, expiresAt: null, commandId: '' }
+  }
+  return {
+    ok: true,
+    available: true,
+    platform: entry.platform,
+    slot: entry.slot,
+    commandId: entry.commandId,
+    imageDataUrl: entry.imageDataUrl,
+    capturedAt: entry.capturedAt,
+    expiresAt: new Date(entry.expiresAt).toISOString(),
+  }
+}
+
+export function clearQrSnapshot(input = {}, actor) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (input?.all) {
+    ephemeralQrSnapshots.clear()
+    return { ok: true, burned: true }
+  }
+  const platform = normalizePlatformKey(input?.platform)
+  const slot = cleanIdentifier(input?.slot, 40, 'default')
+  const existed = ephemeralQrSnapshots.delete(`${platform}:${slot}`)
+  return { ok: true, burned: true, existed }
+}
 
 function wakeCommandWaiters() {
   for (const notify of [...commandWaiters]) {
@@ -1962,7 +2019,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
   if (!actor?.id) fail('请先登录账号', 401)
   if (!input || typeof input !== 'object') fail('请提供有效的控制指令参数')
   const rawCmd = typeof input.command === 'string' ? input.command.trim() : ''
-  if (!['open_platform', 'refresh_metrics'].includes(rawCmd)) {
+  if (!['open_platform', 'capture_login_qr', 'verify_login', 'recycle_browsers', 'refresh_metrics'].includes(rawCmd)) {
     fail('不支持的远程控制指令')
   }
 
@@ -1970,8 +2027,9 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
   let slot = ''
   let targetUrl = ''
   let title = '立即刷新 Mac mini 负载与全平台登录态'
+  let dedupWindowMs = 6_000
 
-  if (rawCmd === 'open_platform') {
+  if (rawCmd === 'open_platform' || rawCmd === 'capture_login_qr' || rawCmd === 'verify_login') {
     platform = normalizePlatformKey(input.platform)
     if (!ALL_ALLOWED_PLATFORMS.includes(platform)) {
       fail('请选择有效的目标平台')
@@ -1984,7 +2042,19 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       ? '小号2 · 备用槽'
       : (platform === 'xiaohongshu' ? '小号1 · 默认槽' : '默认槽')
     targetUrl = PLATFORM_LOGIN_URLS[platform]
-    title = `在 Mac mini 打开${platformDisplayName(platform)}（${slotLabel}）`
+    if (rawCmd === 'open_platform') {
+      title = `在 Mac mini 打开${platformDisplayName(platform)}（${slotLabel}）`
+      dedupWindowMs = 30_000
+    } else if (rawCmd === 'capture_login_qr') {
+      title = `获取${platformDisplayName(platform)}（${slotLabel}）远程扫码截图`
+      dedupWindowMs = 4_000
+    } else {
+      title = `核验${platformDisplayName(platform)}（${slotLabel}）扫码登录状态`
+      dedupWindowMs = 4_000
+    }
+  } else if (rawCmd === 'recycle_browsers') {
+    title = '温和重启空闲 Ego Lite 浏览器释放内存'
+    dedupWindowMs = 15_000
   }
 
   const nowIso = new Date(nowMs).toISOString()
@@ -1992,6 +2062,13 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
 
   const result = await queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const queue = ensureQueueStruct(data)
+    if (rawCmd === 'recycle_browsers' && !input.force) {
+      const hasRunningTask = queue.tasks.some(t => t && t.status === 'running') || data.worker?.state === 'busy'
+      if (hasRunningTask) {
+        fail('Mac mini 当前正在执行抓取任务，请等当前任务完成后再释放浏览器内存', 409)
+      }
+    }
     const { list, expiredChanged } = ensureControlCommands(data, nowMs)
 
     const duplicate = list.find(c =>
@@ -2001,7 +2078,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       (c.platform || '') === platform &&
       (c.slot || '') === slot &&
       Number.isFinite(Date.parse(c.createdAt)) &&
-      (nowMs - Date.parse(c.createdAt)) < 30_000
+      (nowMs - Date.parse(c.createdAt)) < dedupWindowMs
     )
 
     if (duplicate) {
@@ -2127,6 +2204,25 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       ? sanitizeOpsText(input.error || input.message || 'Mac mini 执行远程指令失败', 240)
       : ''
 
+    // 若携带远程扫码截图：仅存入内存级「用完即焚」Map（3 分钟 TTL），绝不落盘写入 ops-monitor.json
+    const rawQr = typeof input.qrImageDataUrl === 'string' ? input.qrImageDataUrl.trim() : ''
+    const qrPlat = normalizePlatformKey(cmd.platform || input.platform)
+    const qrSlot = cleanIdentifier(cmd.slot || input.slot, 40, 'default')
+    pruneExpiredQrSnapshots(nowMs)
+    if (rawQr && qrPlat && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{20,900000}$/.test(rawQr)) {
+      const qrKey = `${qrPlat}:${qrSlot}`
+      ephemeralQrSnapshots.set(qrKey, {
+        key: qrKey,
+        commandId: cmd.id,
+        platform: qrPlat,
+        slot: qrSlot,
+        imageDataUrl: rawQr,
+        capturedAt: nowIso,
+        expiresAt: nowMs + QR_SNAPSHOT_TTL_MS,
+      })
+      cmd.hasQrSnapshot = true
+    }
+
     if (!data.worker && (input.systemMetrics || input.xhsAccounts || input.host)) {
       data.worker = {
         workerId: cleanIdentifier(input.workerId, 60, 'macmini'),
@@ -2171,6 +2267,18 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           if (evaluateSinglePlatformAccount(pKey, data.worker[meta.workerField], data).level !== 'error') {
             data[meta.ackField] = null
           }
+        }
+      }
+
+      // 用完即焚：若核验后目标账号槽位已恢复在线（status === 'ok'），立即销毁内存中的扫码截图
+      if (qrPlat) {
+        const isNowOk = qrPlat === 'xiaohongshu'
+          ? data.worker.xhsAccounts?.[qrSlot]?.status === 'ok'
+          : qrPlat === 'bilibili'
+            ? data.worker.bilibiliAccount?.status === 'ok'
+            : data.worker[SINGLE_ACCOUNT_META[qrPlat]?.workerField]?.status === 'ok'
+        if (cmd.command === 'verify_login' && isNowOk) {
+          ephemeralQrSnapshots.delete(`${qrPlat}:${qrSlot}`)
         }
       }
     }
@@ -2225,6 +2333,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     worker: workerState.worker,
     queue: workerState.queue,
     controlCommands: (Array.isArray(data?.controlCommands) ? data.controlCommands : []).slice(0, 12),
+    activeQrSnapshots: listActiveQrSnapshotMeta(nowMs),
     ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
     jobs: buildJobsSummary(runs, overdueAlert),

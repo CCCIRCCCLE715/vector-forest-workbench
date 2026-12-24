@@ -419,6 +419,62 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
           issues.push('command log item missing after dispatch')
         }
       }
+
+      // 6.2 验证「释放空闲浏览器内存」按钮派发
+      const recycleBtn = Array.from(document.querySelectorAll('.ops-node-hero-actions button'))
+        .find(b => b.textContent.includes('释放空闲浏览器内存'))
+      if (!recycleBtn) issues.push('missing 释放空闲浏览器内存 button')
+      else {
+        recycleBtn.click()
+        await until(() => find('.ops-cmd-notice')?.innerText.includes('温和重启空闲 Ego Lite 浏览器释放内存'), 'recycle browsers command dispatched')
+      }
+
+      // 6.3 验证「隔空扫码」弹窗：回传内存截图显示 -> 点击「关闭并销毁截图」立即清空内存截图
+      const blockedCard = Array.from(document.querySelectorAll('.ops-account-control-card'))
+        .find(el => el.innerText.includes('小红书 · 小号 2'))
+      const qrBtn = blockedCard && Array.from(blockedCard.querySelectorAll('button')).find(b => b.textContent.includes('隔空扫码'))
+      if (!qrBtn) issues.push('missing 隔空扫码 button on xhs-backup card')
+      else {
+        qrBtn.click()
+        await until(() => find('.ops-qr-dialog'), 'QR modal opened')
+        const pollRes = await fetch('/api/workbench', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+          },
+          body: JSON.stringify({ action: 'ops.pollWorkerCommands', input: { waitMs: 0 } }),
+        }).then(r => r.json())
+        const qrCmdObj = (pollRes.commands || []).find(c => c.command === 'capture_login_qr')
+        if (!qrCmdObj) issues.push('missing capture_login_qr command in poll')
+        else {
+          await fetch('/api/workbench', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+            },
+            body: JSON.stringify({
+              action: 'ops.reportWorkerCommand',
+              input: {
+                commandId: qrCmdObj.id,
+                status: 'succeeded',
+                resultSummary: '已截取实时二维码画面',
+                qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+              },
+            }),
+          })
+          await until(() => find('.ops-qr-dialog .ops-qr-image'), 'QR screenshot rendered in modal')
+          const burnBtn = Array.from(document.querySelectorAll('.ops-qr-dialog button'))
+            .find(b => b.textContent.includes('关闭并销毁截图'))
+          burnBtn?.click()
+          await until(() => !find('.ops-qr-dialog'), 'QR modal closed')
+          const checkBurned = await fetch('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup').then(r => r.json())
+          if (checkBurned.available !== false) {
+            issues.push('QR snapshot should be burned immediately on modal close')
+          }
+        }
+      }
     }
 
     window.navigationIssues = issues

@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity, AlertTriangle, ArrowUp, Check, CheckCheck, Clock, Cpu, ExternalLink,
-  HardDrive, ListOrdered, Monitor, Pause, Play, Plus, RefreshCw, RotateCcw,
-  Server, ShieldAlert, ShieldCheck, Trash2, X,
+  HardDrive, ListOrdered, Monitor, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw,
+  Server, ShieldAlert, ShieldCheck, Trash2, X, Zap,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -130,6 +130,7 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     worker: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
     controlCommands: [],
+    activeQrSnapshots: [],
     config: null,
     platforms: DEFAULT_PLATFORMS,
     jobs: [],
@@ -143,6 +144,11 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
   const [queueBusyKey, setQueueBusyKey] = useState('')
   const [cmdBusyKey, setCmdBusyKey] = useState('')
   const [cmdNotice, setCmdNotice] = useState('')
+  const [qrModal, setQrModal] = useState(null)
+  const [qrSnapshot, setQrSnapshot] = useState(null)
+  const [qrRequestedAtMs, setQrRequestedAtMs] = useState(0)
+  const [qrVerifying, setQrVerifying] = useState(false)
+  const [qrFeedback, setQrFeedback] = useState('')
   const [customDispatchOpen, setCustomDispatchOpen] = useState(false)
   const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
   const [dispatchKeywords, setDispatchKeywords] = useState('')
@@ -324,12 +330,123 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
         ? `指令已在队列等待响应：${cmdTitle}`
         : `已发送给 Mac mini：${cmdTitle}（约 1~3 秒内自动响应）`)
       scheduleFastFollowupLoads()
+      return json
     } catch (err) {
       setError(err.message)
+      return null
     } finally {
       setCmdBusyKey('')
     }
   }
+
+  async function requestQrCapture(acc) {
+    const target = acc || qrModal
+    if (!target) return
+    setQrModal({
+      platform: target.platform,
+      slot: target.slot,
+      title: target.title,
+      slotBadge: target.slotBadge,
+    })
+    setQrFeedback('')
+    setQrRequestedAtMs(Date.now() - 500)
+    await sendControlCommand(
+      { command: 'capture_login_qr', platform: target.platform, slot: target.slot },
+      `qr:${target.platform}:${target.slot}`
+    )
+  }
+
+  async function closeAndBurnQrModal() {
+    const current = qrModal
+    setQrModal(null)
+    setQrSnapshot(null)
+    setQrFeedback('')
+    setQrVerifying(false)
+    if (current) {
+      fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'ops.clearQrSnapshot',
+          input: { platform: current.platform, slot: current.slot },
+        }),
+      }).catch(() => {})
+    }
+  }
+
+  async function verifyScannedQrLogin() {
+    if (!qrModal || qrVerifying) return
+    setQrVerifying(true)
+    setQrFeedback('已通知 Mac mini 实时核验该槽位登录会话…')
+    try {
+      const sent = await sendControlCommand(
+        { command: 'verify_login', platform: qrModal.platform, slot: qrModal.slot },
+        `verify:${qrModal.platform}:${qrModal.slot}`
+      )
+      const cmdId = sent?.command?.id || ''
+      const deadline = Date.now() + 9000
+      let verifiedOk = false
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 1100))
+        const res = await fetch('/api/workbench?opsMonitor=1')
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json) continue
+        applySnapshot(json)
+        const matchedCmd = (json.controlCommands || []).find(c => c.id === cmdId)
+        const xhsSlotsNow = json.xhsAccountsAlert?.slots || json.worker?.xhsAccounts?.slots || []
+        const isSlotHealthy = qrModal.platform === 'xiaohongshu'
+          ? xhsSlotsNow.find(s => s.slot === qrModal.slot)?.status === 'ok'
+          : qrModal.platform === 'bilibili'
+            ? json.worker?.bilibiliAccount?.status === 'ok'
+            : json[`${qrModal.platform}AccountAlert`]?.status === 'ok'
+        if (isSlotHealthy && (!cmdId || matchedCmd?.status === 'succeeded')) {
+          verifiedOk = true
+          break
+        }
+        if (matchedCmd?.status === 'succeeded' || matchedCmd?.status === 'failed') {
+          setQrFeedback(matchedCmd.error || matchedCmd.resultSummary || '暂未检测到登录会话，请确认手机端已点确认登录')
+          break
+        }
+      }
+      if (verifiedOk) {
+        setQrFeedback('扫码核验通过！登录态已恢复正常，内存截图已自动销毁。')
+        setTimeout(() => { closeAndBurnQrModal() }, 900)
+      } else if (!cmdId) {
+        setQrFeedback('核验指令发送失败，请重试')
+      }
+    } finally {
+      setQrVerifying(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!qrModal) return undefined
+    let active = true
+    async function pollQr() {
+      try {
+        const q = new URLSearchParams({
+          opsQrSnapshot: '1',
+          platform: qrModal.platform,
+          slot: qrModal.slot,
+        })
+        const res = await fetch('/api/workbench?' + q.toString())
+        const json = await res.json().catch(() => null)
+        if (!active || !res.ok || !json) return
+        if (json.available && json.imageDataUrl) {
+          setQrSnapshot(json)
+        }
+      } catch {}
+    }
+    pollQr()
+    const timer = setInterval(pollQr, 1300)
+    const onKey = e => { if (e.key === 'Escape') closeAndBurnQrModal() }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      active = false
+      clearInterval(timer)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [qrModal?.platform, qrModal?.slot, qrRequestedAtMs])
 
   const platforms = data.platforms?.length ? data.platforms : DEFAULT_PLATFORMS
   const runs = Array.isArray(data.runs) ? data.runs : []
@@ -540,6 +657,15 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
             </div>
 
             <div className="ops-node-hero-actions">
+              <Button type="button" size="sm" variant="outline"
+                disabled={Boolean(cmdBusyKey) || queue.runningCount > 0 || worker.status === 'online_busy'}
+                title={queue.runningCount > 0 || worker.status === 'online_busy'
+                  ? '当前有抓取任务执行中，任务跑完后可安全释放空闲浏览器内存'
+                  : '温和关闭空闲 Ego Lite 浏览器进程以释放驻留内存，保留所有已登录 Cookie'}
+                onClick={() => sendControlCommand({ command: 'recycle_browsers' }, 'recycle_browsers')}>
+                <Zap size={13}/>
+                {cmdBusyKey === 'recycle_browsers' ? '释放内存中…' : '释放空闲浏览器内存'}
+              </Button>
               <Button type="button" size="sm"
                 disabled={Boolean(cmdBusyKey)}
                 onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
@@ -671,18 +797,26 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
                     <Button type="button" size="xs"
                       variant={acc.isBlocked ? 'default' : 'outline'}
                       disabled={Boolean(cmdBusyKey)}
+                      onClick={() => requestQrCapture(acc)}>
+                      <QrCode size={12}/>
+                      {cmdBusyKey === `qr:${acc.platform}:${acc.slot}` ? '截图中…' : '隔空扫码'}
+                    </Button>
+
+                    <Button type="button" size="xs"
+                      variant="outline"
+                      disabled={Boolean(cmdBusyKey)}
                       onClick={() => sendControlCommand(
                         { command: 'open_platform', platform: acc.platform, slot: acc.slot },
                         busyOpenKey
                       )}>
                       <ExternalLink size={12}/>
                       {cmdBusyKey === busyOpenKey
-                        ? '正在唤醒…'
+                        ? '唤醒中…'
                         : (acc.isBlocked ? '在 Mac mini 打开登录' : '在 Mac mini 打开页面')}
                     </Button>
 
                     {acc.isBlocked && acc.onRecover && (
-                      <Button type="button" size="xs" variant="outline"
+                      <Button type="button" size="xs" variant="ghost"
                         disabled={Boolean(queueBusyKey)}
                         onClick={acc.onRecover}>
                         <Check size={12}/>已登录恢复
@@ -1305,5 +1439,74 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
       </div>
     </Card>
     </>}
+
+    {qrModal && (
+      <div className="ops-qr-backdrop" role="dialog" aria-modal="true" aria-label={`远程隔空扫码 · ${qrModal.title}`}
+        onClick={e => { if (e.target === e.currentTarget) closeAndBurnQrModal() }}>
+        <div className="ops-qr-dialog">
+          <div className="ops-qr-head">
+            <div>
+              <div className="ops-qr-title-row">
+                <QrCode size={16}/>
+                <strong>远程隔空扫码 · {qrModal.title}</strong>
+                <code>{qrModal.slotBadge}</code>
+              </div>
+              <small className="ops-qr-burn-tag">
+                内存暂存 · 用完即焚（不落盘存凭据，关闭弹窗或 3 分钟后自动销毁）
+              </small>
+            </div>
+            <button type="button" className="ops-qr-close-btn" onClick={closeAndBurnQrModal} aria-label="关闭并销毁截图">
+              <X size={16}/>
+            </button>
+          </div>
+
+          <div className="ops-qr-body">
+            {qrSnapshot?.available && qrSnapshot.imageDataUrl ? (
+              <div className="ops-qr-preview-wrap">
+                <img src={qrSnapshot.imageDataUrl} alt={`${qrModal.title} 远程登录截图`} className="ops-qr-image"/>
+                <small className="ops-qr-time numeric">
+                  实时画面截取于：{formatMonitorTime(qrSnapshot.capturedAt)} · 请用对应手机小号扫码确认后点击下方「我已扫码，立即核验」
+                </small>
+              </div>
+            ) : (
+              <div className="ops-qr-waiting">
+                <RefreshCw size={22} className="spin"/>
+                <strong>正在唤醒 Mac mini 对应浏览器槽位并截取二维码画面…</strong>
+                <small>若 Mac mini 守护进程在线，约 2～5 秒自动回传画面；若二维码过期可点击左下角重新截取。</small>
+              </div>
+            )}
+
+            {qrFeedback && (
+              <div className={'ops-qr-feedback' + (qrFeedback.includes('核验通过') ? ' is-ok' : '')} role="status">
+                {qrFeedback}
+              </div>
+            )}
+          </div>
+
+          <div className="ops-qr-foot">
+            <Button type="button" size="sm" variant="outline"
+              disabled={Boolean(cmdBusyKey) || qrVerifying}
+              onClick={() => requestQrCapture(qrModal)}>
+              <RefreshCw size={13} className={cmdBusyKey === `qr:${qrModal.platform}:${qrModal.slot}` ? 'spin' : ''}/>
+              刷新二维码截图
+            </Button>
+
+            <div className="ops-qr-foot-right">
+              <Button type="button" size="sm" variant="ghost"
+                disabled={qrVerifying}
+                onClick={closeAndBurnQrModal}>
+                <Trash2 size={13}/>关闭并销毁截图
+              </Button>
+              <Button type="button" size="sm"
+                disabled={qrVerifying}
+                onClick={verifyScannedQrLogin}>
+                <Check size={13}/>
+                {qrVerifying ? '正在核验登录态…' : '我已扫码，立即核验'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
   </section>
 }

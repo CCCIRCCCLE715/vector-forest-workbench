@@ -54,6 +54,7 @@ export function pageResult(key, data) {
       worker: data?.worker || null,
       queue: data?.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
       controlCommands: Array.isArray(data?.controlCommands) ? data.controlCommands : [],
+      activeQrSnapshots: Array.isArray(data?.activeQrSnapshots) ? data.activeQrSnapshots : [],
       config: data?.config || null,
       platforms: Array.isArray(data?.platforms) ? data.platforms : [],
       jobs: Array.isArray(data?.jobs) ? data.jobs : [],

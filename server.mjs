@@ -41,8 +41,8 @@ import {
   readTopics, readTopicsRevision, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
-  pollWorkerCommands, readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun,
+  acknowledgeOpsErrors, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
+  pollWorkerCommands, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig, reportJobRun,
   reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
@@ -517,6 +517,13 @@ export async function api(request, response) {
         if (hasAutomationHeader(request)) verifyAutomationKey(request)
         else await currentAccount(request)
         return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
+      }
+      if (query.has('opsQrSnapshot')) {
+        const user = await currentAccount(request)
+        return json(response, 200, readQrSnapshot({
+          platform: query.get('platform') || '',
+          slot: query.get('slot') || 'default',
+        }, user))
       }
       actor = await currentAccount(request)
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
@@ -1276,6 +1283,9 @@ export async function api(request, response) {
       const result = await sendWorkerCommand(body.input, actor)
       activityTarget = result.command?.title || body.input.command || ''
       return await success(result)
+    }
+    if (body.action === 'ops.clearQrSnapshot') {
+      return json(response, 200, clearQrSnapshot(body.input, actor))
     }
     if (body.action === 'skills.save') {
       try {

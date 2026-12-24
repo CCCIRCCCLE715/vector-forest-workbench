@@ -1448,4 +1448,120 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   assert.equal(finalView.json.worker.systemMetrics.nasMounted, true)
   assert.equal(finalView.json.controlCommands.length, 2)
   assert.equal(finalView.json.controlCommands[0].status, 'succeeded')
+
+  // 5. 远程隔空扫码（内存暂存 · 用完即焚，绝不落盘）+ 扫码核验通过自动销毁
+  const qrCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup' },
+    },
+  })
+  assert.equal(qrCmd.status, 200)
+  const pollQr = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  assert.equal(pollQr.json.commands[0].command, 'capture_login_qr')
+
+  const tinyPngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const reportQr = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: qrCmd.json.command.id,
+        status: 'succeeded',
+        resultSummary: '已截取备用槽小红书扫码画面',
+        qrImageDataUrl: tinyPngDataUrl,
+        xhsAccounts: {
+          default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },
+          'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T14:02:00Z' },
+        },
+      },
+    },
+  })
+  assert.equal(reportQr.status, 200)
+
+  // 未登录访客不能读取二维码截图；已登录管理员可读取内存暂存截图
+  const guestQr = await call('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup', { useCookie: false })
+  assert.equal(guestQr.status, 401)
+  const authedQr = await call('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup')
+  assert.equal(authedQr.status, 200)
+  assert.equal(authedQr.json.available, true)
+  assert.equal(authedQr.json.imageDataUrl, tinyPngDataUrl)
+
+  // 严禁把二维码截图写入持久化数据库 ops-monitor.json
+  const persistedMonitor = await readJson('ops-monitor.json', () => ({}))
+  assert.ok(!JSON.stringify(persistedMonitor.data).includes('iVBORw0KGgo'), 'QR image must never be persisted to disk')
+
+  // 管理员点击「我已扫码，立即核验」且节点回传登录恢复 ok 后，内存二维码截图自动销毁
+  const verifyCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup' },
+    },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verifyCmd.json.command.id,
+        status: 'succeeded',
+        resultSummary: '扫码核验通过',
+        xhsAccounts: {
+          default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },
+          'xhs-backup': { status: 'ok', lastSuccessAt: '2026-12-24T14:05:00Z' },
+        },
+      },
+    },
+  })
+  const burnedQr = await call('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup')
+  assert.equal(burnedQr.json.available, false)
+
+  // 6. 空闲浏览器一键释压：执行任务中 (busy) 拒绝重启以防打断抓取；空闲时允许下发
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: { workerId: 'macmini', state: 'busy', claimNext: false },
+    },
+  })
+  const busyRecycle = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'recycle_browsers' } },
+  })
+  assert.equal(busyRecycle.status, 409)
+
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: { workerId: 'macmini', state: 'idle', claimNext: false },
+    },
+  })
+  const idleRecycle = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'recycle_browsers' } },
+  })
+  assert.equal(idleRecycle.status, 200)
+  assert.equal(idleRecycle.json.command.command, 'recycle_browsers')
 })
