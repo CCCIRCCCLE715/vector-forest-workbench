@@ -56,19 +56,45 @@ export function topicWeeklyKeywords(item) {
   return [...new Set(list.filter(Boolean))]
 }
 
+function inferHostPlatform(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'x.com' || host === 'twitter.com') return 'x'
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram'
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
+    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
+  } catch {}
+  return ''
+}
+
 export function isOverseasTopic(item) {
   if (!item) return false
+  const hostPlat = inferHostPlatform(item.resolvedUrl || item.url)
+  if (hostPlat) {
+    return hostPlat === 'x' || hostPlat === 'tiktok' || hostPlat === 'instagram' || hostPlat === 'youtube'
+  }
   if (item.isOverseasHot) return true
   const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
-  if (sp.startsWith('x:') || sp === 'x' || sp.startsWith('tiktok') || sp.startsWith('instagram')) return true
-  const u = String(item.url || '').toLowerCase()
-  return /(?:^|[./])(x\.com|twitter\.com|tiktok\.com|instagram\.com)(?:\/|$)/.test(u)
+  return sp === 'x' || sp.startsWith('x:') || sp.startsWith('tiktok') || sp.startsWith('instagram') || sp.startsWith('youtube')
+}
+
+export function isOverseasFeedTopic(item) {
+  if (!isOverseasTopic(item)) return false
+  if (item.captureMode === 'weekly_search') return false
+  if (item.captureMode === 'feed_scroll' || item.captureMode === 'overseas_feed') return true
+  const kw = String(item.weeklyHotKeyword || '')
+  return /刷流/.test(kw)
 }
 
 export function matchesTopicSourceChannel(item, channel) {
   if (!channel || channel === 'all') return true
   if (channel === 'weekly_hot') return isWeeklyHotTopic(item)
   if (channel === 'overseas_hot') return isWeeklyHotTopic(item) && isOverseasTopic(item)
+  if (channel === 'overseas_feed') return isWeeklyHotTopic(item) && isOverseasFeedTopic(item)
   if (channel === 'domestic_hot') return isWeeklyHotTopic(item) && !isOverseasTopic(item)
   if (channel === 'favorite_sync') return Boolean(item?.favoriteTheme)
   if (channel === 'manual') return !isWeeklyHotTopic(item) && !item?.favoriteTheme

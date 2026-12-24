@@ -15,7 +15,7 @@ export const DEFAULT_WEEKLY_HOT_CONFIG = {
   heartbeatIntervalMinutes: 60,
   heartbeatJitterMinutes: 10,
   platforms: ['xiaohongshu', 'douyin', 'bilibili'],
-  keywords: ['AI短片', 'Seedance', 'ComfyUI工作流', 'AIGC教程', 'Vibe Coding', 'AI分镜'],
+  keywords: ['AI', 'AI教程', 'AI工具', 'Coding', '编程', 'Vibe Coding', 'AI 视频', 'AI 视频教程', 'AIGC', 'AI 设计'],
   thresholds: {
     minLikes: {
       xiaohongshu: 1000,
@@ -144,6 +144,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [draft, setDraft] = useState(savedConfig)
   const [keywordInput, setKeywordInput] = useState('')
+  const [xKeywordInput, setXKeywordInput] = useState('')
   const [saving, setSaving] = useState(false)
   const [enqueueing, setEnqueueing] = useState(false)
   const [queueFeedback, setQueueFeedback] = useState('')
@@ -153,6 +154,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
   useEffect(() => {
     if (!open) {
       setDraft(savedConfig)
+      setKeywordInput('')
+      setXKeywordInput('')
       setAdvancedOpen(false)
       setError('')
     }
@@ -164,11 +167,15 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       .map(p => `${p.label} ≥${formatCompactCount(savedConfig.thresholds.minLikes[p.key])}赞`)
   }, [savedConfig])
 
+  const savedHasDomestic = useMemo(() =>
+    savedConfig.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k)),
+  [savedConfig.platforms])
+
   const isDirty = useMemo(() => {
     const a = JSON.stringify({ ...draft, revision: 0, updatedAt: null, updatedBy: null })
     const b = JSON.stringify({ ...savedConfig, revision: 0, updatedAt: null, updatedBy: null })
-    return a !== b || Boolean(keywordInput.trim())
-  }, [draft, savedConfig, keywordInput])
+    return a !== b || Boolean(keywordInput.trim()) || Boolean(xKeywordInput.trim())
+  }, [draft, savedConfig, keywordInput, xKeywordInput])
 
   function handleFrequencyChange(nextFreq) {
     setSavedNotice('')
@@ -209,37 +216,109 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
     })
   }
 
-  function updateTopInt(field, rawVal, min, max) {
+  function sanitizeDigitDraft(rawVal) {
+    if (rawVal === '' || rawVal === null || rawVal === undefined) return ''
+    return String(rawVal).replace(/[^\d]/g, '')
+  }
+
+  function clampIntValue(rawVal, min, max, fallback) {
+    if (rawVal === '' || rawVal === null || rawVal === undefined) return fallback
+    const num = Number(rawVal)
+    if (!Number.isFinite(num)) return fallback
+    return Math.max(min, Math.min(max, Math.floor(num)))
+  }
+
+  function updateTopInt(field, rawVal) {
     setSavedNotice('')
-    const clean = rawVal === '' ? '' : Math.max(min, Math.min(max, Math.floor(Number(rawVal) || 0)))
-    setDraft(cur => ({ ...cur, [field]: clean }))
+    setDraft(cur => ({ ...cur, [field]: sanitizeDigitDraft(rawVal) }))
+  }
+
+  function blurTopInt(field, min, max, fallback) {
+    setDraft(cur => ({ ...cur, [field]: clampIntValue(cur[field], min, max, fallback) }))
   }
 
   function updateMinLikes(key, rawVal) {
     setSavedNotice('')
-    const clean = rawVal === '' ? '' : Math.max(0, Math.min(10000000, Math.floor(Number(rawVal) || 0)))
     setDraft(cur => ({
       ...cur,
       thresholds: {
         ...cur.thresholds,
         minLikes: {
           ...cur.thresholds.minLikes,
-          [key]: clean,
+          [key]: sanitizeDigitDraft(rawVal),
         },
       },
     }))
   }
 
-  function updateThresholdField(field, rawVal, max) {
-    setSavedNotice('')
-    const clean = rawVal === '' ? '' : Math.max(1, Math.min(max, Math.floor(Number(rawVal) || 1)))
+  function blurMinLikes(key, fallback = 0) {
     setDraft(cur => ({
       ...cur,
       thresholds: {
         ...cur.thresholds,
-        [field]: clean,
+        minLikes: {
+          ...cur.thresholds.minLikes,
+          [key]: clampIntValue(cur.thresholds.minLikes[key], 0, 10000000, fallback),
+        },
       },
     }))
+  }
+
+  function updateThresholdField(field, rawVal) {
+    setSavedNotice('')
+    setDraft(cur => ({
+      ...cur,
+      thresholds: {
+        ...cur.thresholds,
+        [field]: typeof rawVal === 'number' ? rawVal : sanitizeDigitDraft(rawVal),
+      },
+    }))
+  }
+
+  function blurThresholdField(field, min, max, fallback) {
+    setDraft(cur => ({
+      ...cur,
+      thresholds: {
+        ...cur.thresholds,
+        [field]: clampIntValue(cur.thresholds[field], min, max, fallback),
+      },
+    }))
+  }
+
+  function appendXKeywords(rawText) {
+    const incoming = parseInputKeywords(rawText)
+    if (!incoming.length) return
+    setSavedNotice('')
+    setDraft(cur => {
+      const baseList = Array.isArray(cur.overseas?.xSearchKeywords) ? cur.overseas.xSearchKeywords : []
+      const seen = new Set(baseList.map(k => k.toLowerCase()))
+      const next = [...baseList]
+      for (const kw of incoming) {
+        if (seen.has(kw.toLowerCase())) continue
+        seen.add(kw.toLowerCase())
+        next.push(kw)
+        if (next.length >= 20) break
+      }
+      return {
+        ...cur,
+        overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), xSearchKeywords: next },
+      }
+    })
+    setXKeywordInput('')
+  }
+
+  function removeXKeyword(target) {
+    setSavedNotice('')
+    setDraft(cur => {
+      const baseList = Array.isArray(cur.overseas?.xSearchKeywords) ? cur.overseas.xSearchKeywords : []
+      return {
+        ...cur,
+        overseas: {
+          ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas),
+          xSearchKeywords: baseList.filter(k => k !== target),
+        },
+      }
+    })
   }
 
   function appendKeywords(rawText) {
@@ -310,6 +389,21 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       }
     }
 
+    let mergedXKeywords = Array.isArray(draft.overseas?.xSearchKeywords)
+      ? draft.overseas.xSearchKeywords
+      : DEFAULT_WEEKLY_HOT_CONFIG.overseas.xSearchKeywords
+    if (xKeywordInput.trim()) {
+      const extraX = parseInputKeywords(xKeywordInput)
+      const seenX = new Set(mergedXKeywords.map(k => k.toLowerCase()))
+      mergedXKeywords = [...mergedXKeywords]
+      for (const kw of extraX) {
+        if (!seenX.has(kw.toLowerCase()) && mergedXKeywords.length < 20) {
+          seenX.add(kw.toLowerCase())
+          mergedXKeywords.push(kw)
+        }
+      }
+    }
+
     const hasDomestic = draft.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k))
     if (draft.enabled && draft.platforms.length === 0) {
       setError('启用自动抓取时，请至少开启一个抓取平台')
@@ -320,40 +414,56 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       return
     }
 
+    const rawSteps = draft.overseas?.feedStepsPerPlatform
+    if (rawSteps !== undefined && rawSteps !== '' && (Number(rawSteps) < 3 || Number(rawSteps) > 60)) {
+      setError('海外单平台刷流条数须在 3 ~ 60 条之间')
+      return
+    }
+    const rawMaxRun = draft.thresholds.maxItemsPerRun
+    if (rawMaxRun !== undefined && rawMaxRun !== '' && (Number(rawMaxRun) < 1 || Number(rawMaxRun) > 500)) {
+      setError('单次最多入库条数须在 1 ~ 500 条之间')
+      return
+    }
+    const rawJitter = draft.scheduleJitterMinutes
+    if (rawJitter !== undefined && rawJitter !== '' && (Number(rawJitter) < 0 || Number(rawJitter) > 240)) {
+      setError('时间随机浮动范围须在 0 ~ 240 分钟之间')
+      return
+    }
+
     setSaving(true)
     setError('')
     setSavedNotice('')
     try {
-      const hbInterval = Math.max(5, Math.min(360, Number(draft.heartbeatIntervalMinutes) || 60))
-      const hbJitter = Math.max(0, Math.min(Math.floor(hbInterval / 2), Number(draft.heartbeatJitterMinutes ?? 10)))
+      const hbInterval = clampIntValue(draft.heartbeatIntervalMinutes, 5, 360, 60)
+      const hbJitter = clampIntValue(draft.heartbeatJitterMinutes, 0, Math.floor(hbInterval / 2), 10)
       const payload = {
         enabled: draft.enabled,
         frequency: draft.frequency,
         weekdays: draft.weekdays,
         runTime: draft.runTime || '09:00',
-        scheduleJitterMinutes: Math.max(0, Math.min(240, Number(draft.scheduleJitterMinutes ?? 30))),
+        scheduleJitterMinutes: clampIntValue(draft.scheduleJitterMinutes, 0, 240, 30),
         heartbeatIntervalMinutes: hbInterval,
         heartbeatJitterMinutes: hbJitter,
         platforms: draft.platforms,
         keywords: mergedKeywords,
         thresholds: {
           minLikes: {
-            xiaohongshu: Number(draft.thresholds.minLikes.xiaohongshu) || 0,
-            douyin: Number(draft.thresholds.minLikes.douyin) || 0,
-            bilibili: Number(draft.thresholds.minLikes.bilibili) || 0,
-            x: Number(draft.thresholds.minLikes.x) || 0,
-            tiktok: Number(draft.thresholds.minLikes.tiktok) || 0,
-            instagram: Number(draft.thresholds.minLikes.instagram) || 0,
+            xiaohongshu: clampIntValue(draft.thresholds.minLikes.xiaohongshu, 0, 10000000, 0),
+            douyin: clampIntValue(draft.thresholds.minLikes.douyin, 0, 10000000, 0),
+            bilibili: clampIntValue(draft.thresholds.minLikes.bilibili, 0, 10000000, 0),
+            x: clampIntValue(draft.thresholds.minLikes.x, 0, 10000000, 0),
+            tiktok: clampIntValue(draft.thresholds.minLikes.tiktok, 0, 10000000, 0),
+            instagram: clampIntValue(draft.thresholds.minLikes.instagram, 0, 10000000, 0),
           },
-          publishWindowDays: Number(draft.thresholds.publishWindowDays) || 7,
-          maxItemsPerKeyword: Number(draft.thresholds.maxItemsPerKeyword) || 10,
-          maxItemsPerRun: Number(draft.thresholds.maxItemsPerRun) || 50,
+          publishWindowDays: clampIntValue(draft.thresholds.publishWindowDays, 1, 365, 7),
+          maxItemsPerKeyword: clampIntValue(draft.thresholds.maxItemsPerKeyword, 1, 100, 10),
+          maxItemsPerRun: clampIntValue(draft.thresholds.maxItemsPerRun, 1, 500, 50),
           enforceMinLikes: Boolean(draft.thresholds.enforceMinLikes),
         },
         overseas: {
           autoBookmark: Boolean(draft.overseas?.autoBookmark ?? true),
-          feedStepsPerPlatform: Math.max(3, Math.min(60, Number(draft.overseas?.feedStepsPerPlatform) || 16)),
-          xSearchKeywords: draft.overseas?.xSearchKeywords || DEFAULT_WEEKLY_HOT_CONFIG.overseas.xSearchKeywords,
+          feedStepsPerPlatform: clampIntValue(draft.overseas?.feedStepsPerPlatform, 3, 60, 16),
+          xSearchKeywords: mergedXKeywords,
         },
       }
       const res = await fetch('/api/workbench', {
@@ -370,6 +480,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       const next = mergeWithDefaults(json.config)
       setDraft(next)
       setKeywordInput('')
+      setXKeywordInput('')
       onSaved?.(next)
       setSavedNotice('抓取规则已保存')
     } catch (err) {
@@ -409,7 +520,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
 
         <div className="weekly-hot-config-bar-actions">
           <Button type="button" size="sm" variant="ghost"
-            disabled={enqueueing || savedConfig.platforms.length === 0 || savedConfig.keywords.length === 0}
+            disabled={enqueueing || savedConfig.platforms.length === 0 || (savedHasDomestic && savedConfig.keywords.length === 0)}
             title="向 Mac mini 任务队列派发一次高赞抓取任务"
             onClick={quickEnqueue}>
             <Play size={13}/>
@@ -503,7 +614,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                               aria-label={`${plat.label}最低点赞门槛`}
                               placeholder={plat.placeholder}
                               value={draft.thresholds.minLikes[plat.key]}
-                              onChange={e => updateMinLikes(plat.key, e.target.value)}/>
+                              onChange={e => updateMinLikes(plat.key, e.target.value)}
+                              onBlur={() => blurMinLikes(plat.key, 0)}/>
                             <span>赞</span>
                           </label>
                         ) : (
@@ -556,6 +668,53 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                 </div>
               </div>
 
+              {draft.platforms.includes('x') && (
+                <div className="weekly-hot-clean-group">
+                  <div className="weekly-hot-group-head">
+                    <div className="weekly-hot-group-title">
+                      X 周高赞搜索词（{(draft.overseas?.xSearchKeywords || []).length}，留空仅刷推荐流）
+                    </div>
+                    {(draft.overseas?.xSearchKeywords || []).length === 0 && (
+                      <button type="button" className="weekly-hot-text-btn"
+                        onClick={() => setDraft(cur => ({
+                          ...cur,
+                          overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), xSearchKeywords: DEFAULT_WEEKLY_HOT_CONFIG.overseas.xSearchKeywords },
+                        }))}>
+                        <Sparkles size={12}/>恢复默认 X 搜索词
+                      </button>
+                    )}
+                  </div>
+                  <div className="weekly-hot-kw-list">
+                    {(draft.overseas?.xSearchKeywords || []).map(kw => (
+                      <span key={kw} className="weekly-hot-kw-tag">
+                        <span>{kw}</span>
+                        <button type="button" aria-label={`移除 X 关键词 ${kw}`} onClick={() => removeXKeyword(kw)}>
+                          <X size={11}/>
+                        </button>
+                      </span>
+                    ))}
+                    <div className="weekly-hot-kw-inline-add">
+                      <input type="text" maxLength={200}
+                        aria-label="新增 X 搜索关键词"
+                        placeholder="输入 X 英文/中文检索词回车添加（可全部清空）…"
+                        value={xKeywordInput}
+                        onChange={e => setXKeywordInput(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                            e.preventDefault()
+                            appendXKeywords(xKeywordInput)
+                          }
+                        }}/>
+                      {xKeywordInput.trim() && (
+                        <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendXKeywords(xKeywordInput)}>
+                          <Plus size={12}/>添加
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* 4. 渐进式披露：次要低频参数默认折叠隐藏 */}
               <div className="weekly-hot-advanced-box">
                 <button type="button" className="weekly-hot-advanced-toggle"
@@ -577,7 +736,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                         {WINDOW_PRESETS.map(days => (
                           <button key={days} type="button"
                             className={'weekly-hot-freq-btn' + (Number(draft.thresholds.publishWindowDays) === days ? ' is-active' : '')}
-                            onClick={() => updateThresholdField('publishWindowDays', days, 365)}>
+                            onClick={() => updateThresholdField('publishWindowDays', days)}>
                             近 {days} 天
                           </button>
                         ))}
@@ -588,7 +747,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                       <label className="weekly-hot-plat-threshold">
                         <input type="number" min={1} max={500} aria-label="单次总入库上限"
                           value={draft.thresholds.maxItemsPerRun}
-                          onChange={e => updateThresholdField('maxItemsPerRun', e.target.value, 500)}/>
+                          onChange={e => updateThresholdField('maxItemsPerRun', e.target.value)}
+                          onBlur={() => blurThresholdField('maxItemsPerRun', 1, 500, 50)}/>
                         <span>条</span>
                       </label>
                     </div>
@@ -614,10 +774,19 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                           value={draft.overseas?.feedStepsPerPlatform ?? 16}
                           onChange={e => {
                             setSavedNotice('')
-                            const v = e.target.value === '' ? '' : Math.max(3, Math.min(60, Math.floor(Number(e.target.value) || 12)))
+                            const v = sanitizeDigitDraft(e.target.value)
                             setDraft(cur => ({
                               ...cur,
                               overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), feedStepsPerPlatform: v },
+                            }))
+                          }}
+                          onBlur={() => {
+                            setDraft(cur => ({
+                              ...cur,
+                              overseas: {
+                                ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas),
+                                feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 16),
+                              },
                             }))
                           }}/>
                         <span>条 / 轮</span>
@@ -629,7 +798,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                         <span>±</span>
                         <input type="number" min={0} max={240} aria-label="定时随机浮动分钟数"
                           value={draft.scheduleJitterMinutes}
-                          onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value, 0, 240)}/>
+                          onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value)}
+                          onBlur={() => blurTopInt('scheduleJitterMinutes', 0, 240, 30)}/>
                         <span>分钟</span>
                       </label>
                     </div>

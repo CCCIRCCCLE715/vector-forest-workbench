@@ -74,7 +74,7 @@ export function platformReferer(rawUrl) {
     if (/(?:douyin|douyinvod|douyinpic|douyincdn|byteimg)\.com$/.test(host)) return 'https://www.douyin.com/'
     if (/(?:cdninstagram\.com|fbcdn\.net|instagram\.com)$/.test(host)) return 'https://www.instagram.com/'
     if (/(?:twimg\.com|twitter\.com|x\.com)$/.test(host)) return 'https://x.com/'
-    if (/tiktok(?:cdn(?:-us)?)?\.com$/.test(host)) return 'https://www.tiktok.com/'
+    if (/(?:^|\.)tiktok(?:cdn(?:-[a-z0-9]+)?)?\.com$/.test(host)) return 'https://www.tiktok.com/'
   } catch {}
   return ''
 }

@@ -1,21 +1,34 @@
 .ops-monitor-workspace {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .ops-top-tabs-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ops-view-tabs {
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .ops-view-tabs button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
 }
 
 .ops-tab-alert-pill {
@@ -54,6 +67,9 @@
   color: var(--muted-foreground);
   font-size: 11.5px;
   font-weight: 560;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .ops-cmd-notice {
@@ -68,6 +84,8 @@
   color: var(--vf-success, #065f46);
   font-size: 12.5px;
   font-weight: 540;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ops-cmd-notice button {
@@ -102,8 +120,10 @@
 /* Mac mini 负载与账号远程控制 Tab */
 .ops-node-control-view {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .ops-node-metrics-panel,
@@ -111,8 +131,11 @@
 .ops-commands-log-panel {
   padding: 16px 18px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .ops-node-hero-head {
@@ -121,17 +144,24 @@
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .ops-node-hero-title {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .ops-node-hero-sub {
   font-size: 12px;
   color: var(--muted-foreground);
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
 }
 
 .ops-node-hero-actions {
@@ -139,11 +169,20 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ops-node-hero-actions button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 32px;
 }
 
 .ops-node-load-warnings {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   padding: 9px 12px;
   border-radius: 8px;
@@ -152,12 +191,15 @@
   color: var(--vf-warning, #92400e);
   font-size: 12.5px;
   font-weight: 550;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ops-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 .ops-metric-card {
@@ -166,8 +208,10 @@
   border: 1px solid var(--border);
   background: var(--sidebar);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .ops-metric-card.is-warn {
@@ -180,6 +224,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px;
   color: var(--muted-foreground);
   min-width: 0;
@@ -191,6 +236,7 @@
   gap: 6px;
   font-weight: 570;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ops-metric-top strong {
@@ -205,6 +251,7 @@
   border-radius: 999px;
   background: var(--muted);
   overflow: hidden;
+  min-width: 0;
 }
 
 .ops-metric-bar-fill {
@@ -229,7 +276,10 @@
 .ops-metric-card small {
   font-size: 11.5px;
   color: var(--muted-foreground);
-  line-height: 1.4;
+  line-height: 1.45;
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ops-nas-badge {
@@ -276,8 +326,9 @@
 
 .ops-accounts-matrix-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 255px), 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 .ops-account-control-card {
@@ -286,9 +337,11 @@
   border: 1px solid var(--border);
   background: var(--card, var(--background));
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: space-between;
   gap: 9px;
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .ops-account-control-card.is-green {
@@ -352,6 +405,9 @@
   border: 1px solid var(--border);
   font-size: 11px;
   color: var(--muted-foreground);
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .ops-account-detail {
@@ -359,6 +415,7 @@
   font-size: 11.5px;
   color: var(--muted-foreground);
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .ops-account-control-card.is-red .ops-account-detail {
@@ -371,11 +428,21 @@
   gap: 7px;
   flex-wrap: wrap;
   padding-top: 2px;
+  min-width: 0;
+}
+
+.ops-account-actions button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 28px;
 }
 
 .ops-commands-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
 }
 
 /* 远程隔空扫码（用完即焚）弹窗 */
@@ -387,27 +454,39 @@
   backdrop-filter: blur(3px);
   display: grid;
   place-items: center;
-  padding: 18px;
+  padding: 12px;
+  box-sizing: border-box;
 }
 
 .ops-qr-dialog {
-  width: min(760px, 100%);
-  max-height: calc(100vh - 36px);
-  overflow: auto;
+  width: 100%;
+  max-width: min(740px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overflow-x: hidden;
   border-radius: 14px;
   border: 1px solid var(--border);
   background: var(--card, var(--background));
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.24);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
-  padding: 18px 20px;
+  padding: 16px 18px;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .ops-qr-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ops-qr-head-main {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .ops-qr-title-row {
@@ -415,12 +494,14 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .ops-qr-title-row strong {
   font-size: 15.5px;
   font-weight: 660;
   color: var(--foreground);
+  overflow-wrap: anywhere;
 }
 
 .ops-qr-title-row code {
@@ -430,20 +511,27 @@
   border: 1px solid var(--border);
   font-size: 11px;
   color: var(--muted-foreground);
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .ops-qr-burn-tag {
-  display: inline-block;
+  display: block;
   margin-top: 4px;
   font-size: 11.5px;
   color: var(--vf-success, #047857);
   font-weight: 560;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 
 .ops-qr-close-btn {
   padding: 5px;
   border-radius: 7px;
   color: var(--muted-foreground);
+  flex-shrink: 0;
 }
 
 .ops-qr-close-btn:hover {
@@ -453,22 +541,27 @@
 
 .ops-qr-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .ops-qr-preview-wrap {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 8px;
   padding: 12px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--sidebar);
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .ops-qr-image {
   max-width: 100%;
-  max-height: 440px;
+  max-height: 420px;
   width: auto;
   height: auto;
   border-radius: 8px;
@@ -481,23 +574,38 @@
   font-size: 11.5px;
   color: var(--muted-foreground);
   text-align: center;
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
+  max-width: 100%;
 }
 
 .ops-qr-waiting {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   text-align: center;
   gap: 8px;
-  padding: 44px 20px;
+  padding: 36px 16px;
   border-radius: 10px;
   border: 1px dashed var(--border);
   background: var(--sidebar);
   color: var(--foreground);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ops-qr-waiting.is-error {
+  border-color: var(--vf-danger-border, #fca5a5);
+  background: var(--vf-danger-soft, #fef2f2);
+  color: var(--vf-danger, #b91c1c);
 }
 
 .ops-qr-waiting strong {
   font-size: 13.5px;
   font-weight: 620;
+  overflow-wrap: anywhere;
 }
 
 .ops-qr-waiting small {
@@ -505,6 +613,7 @@
   color: var(--muted-foreground);
   max-width: 460px;
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .ops-qr-feedback {
@@ -514,6 +623,8 @@
   background: var(--sidebar);
   font-size: 12.5px;
   color: var(--foreground);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ops-qr-feedback.is-ok {
@@ -527,10 +638,18 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding-top: 4px;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.ops-qr-foot button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 32px;
 }
 
 .ops-qr-foot-right {
@@ -538,11 +657,13 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ops-monitor-overview {
   display: grid;
-  grid-template-columns: minmax(210px, 0.75fr) minmax(220px, 0.85fr) minmax(340px, 1.5fr);
+  grid-template-columns: minmax(195px, 0.65fr) minmax(205px, 0.72fr) minmax(380px, 1.75fr);
   gap: 14px;
   align-items: stretch;
 }
@@ -645,18 +766,19 @@
 
 .ops-monitor-lamps {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
   gap: 10px;
 }
 
 .ops-platform-pill {
-  padding: 10px 12px;
+  padding: 10px 11px;
   border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--sidebar);
   display: grid;
   gap: 5px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .ops-platform-pill.is-green {
@@ -677,7 +799,8 @@
 .ops-platform-pill-top {
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   min-width: 0;
 }
 
@@ -685,6 +808,7 @@
   font-size: 13px;
   font-weight: 640;
   color: var(--foreground);
+  min-width: 0;
 }
 
 .ops-platform-status-text {
@@ -692,7 +816,15 @@
   font-size: 11px;
   font-weight: 580;
   color: var(--muted-foreground);
-  white-space: nowrap;
+  white-space: normal;
+  word-break: keep-all;
+  text-align: right;
+  max-width: 100%;
+}
+
+.ops-platform-pill-meta {
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 
 .ops-platform-pill.is-green .ops-platform-status-text {
@@ -1556,6 +1688,23 @@
 }
 
 @media (max-width: 720px) {
+  .ops-node-metrics-panel,
+  .ops-accounts-control-panel,
+  .ops-commands-log-panel {
+    padding: 12px 13px;
+  }
+  .ops-qr-dialog {
+    padding: 13px 14px;
+  }
+  .ops-qr-foot,
+  .ops-qr-foot-right {
+    width: 100%;
+  }
+  .ops-qr-foot > button,
+  .ops-qr-foot-right > button {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
   .ops-monitor-overview {
     grid-template-columns: 1fr;
   }

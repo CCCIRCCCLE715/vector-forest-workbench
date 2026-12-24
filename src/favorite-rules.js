@@ -25,7 +25,7 @@ export function favoriteKey(item) {
 
 export function instagramCode(url) {
   if (typeof url !== 'string' || !url) return undefined
-  return url.match(/^https?:\/\/(?:(?:www|m)\.)?instagram\.com\/(?:[\w.]+\/)?(?:reels?|p)\/([\w-]{5,24})(?:[/?#]|$)/i)?.[1]
+  return url.match(/^https?:\/\/(?:(?:www|m)\.)?instagram\.com\/(?:[\w.]+\/)?(?:reels?|p|tv)\/([\w-]{5,24})(?:[/?#]|$)/i)?.[1]
 }
 
 function normalizeBilibiliVideoId(rawId) {
@@ -98,12 +98,15 @@ export function canonicalPostKey(input) {
       if (id) return 'x:' + id
     }
     if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
-      const id = url.pathname.match(/\/@[\w.-]+\/video\/(\d{15,22})(?:\/|$)/)?.[1]
+      const id = url.pathname.match(/\/(?:@[\w.-]+\/)?(?:video|photo)\/(\d{15,24})(?:\/|$)/)?.[1]
       if (id) return 'tiktok:' + id
     }
   }
-  if (typeof item.sourcePostId === 'string' && item.sourcePostId.trim()) {
-    const rawId = item.sourcePostId.trim()
+  const fallbackIdRaw = (typeof item.sourcePostId === 'string' && item.sourcePostId.trim())
+    ? item.sourcePostId.trim()
+    : ((typeof item.postId === 'string' && item.postId.trim()) ? item.postId.trim() : '')
+  if (fallbackIdRaw) {
+    const rawId = fallbackIdRaw
     const plat = normalizePlatformAlias(item.platform)
     if ((plat === 'xiaohongshu' || !plat) && /^[a-f0-9]{24}$/i.test(rawId)) {
       return 'xiaohongshu:' + rawId.toLowerCase()
@@ -147,9 +150,38 @@ const baseOwnAuthorNames = [
   '黄白ai',
   '黃白ai',
   'huangbaiaigc',
+]
+
+// 海外平台（X / TikTok / Instagram）本人 handle 集合，避免在国内平台（如 B站）误拦拼音同名 UP 主
+const baseOverseasOwnHandles = new Set([
   'huangbai_',
   'huangbai',
-]
+  'huangbaiaigc',
+])
+
+export function extractUrlHandle(url) {
+  if (typeof url !== 'string' || !url) return { platform: '', handle: '' }
+  try {
+    const u = new URL(url)
+    const host = u.hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'x.com' || host === 'twitter.com') {
+      const h = u.pathname.match(/^\/([\w]+)\/status\/\d+/i)?.[1] || ''
+      return { platform: 'x', handle: h && h.toLowerCase() !== 'i' ? h.toLowerCase() : '' }
+    }
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
+      const h = u.pathname.match(/^\/@([\w.-]+)\/(?:video|photo)\/\d+/i)?.[1] || ''
+      return { platform: 'tiktok', handle: h.toLowerCase() }
+    }
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
+      const h = u.pathname.match(/^\/([\w.]+)\/(?:reels?|p|tv)\/[\w-]+/i)?.[1] || ''
+      if (h && !['reel', 'reels', 'p', 'tv', 'explore', 'stories'].includes(h.toLowerCase())) {
+        return { platform: 'instagram', handle: h.toLowerCase() }
+      }
+      return { platform: 'instagram', handle: '' }
+    }
+  } catch {}
+  return { platform: '', handle: '' }
+}
 
 export function isOwnAuthor(author, authorId, platform) {
   const env = globalThis.process?.env || {}
@@ -162,18 +194,25 @@ export function isOwnAuthor(author, authorId, platform) {
     ? [...new Set([...authorHandles, ...splitEnvList(env.WORKBENCH_AUTHOR_HANDLE).map(s => s.toLowerCase().replace(/^[@＠]+\s*/, '')).filter(Boolean)])]
     : authorHandles
   const normPlatform = normalizePlatformAlias(platform)
+  const isOverseasPlat = normPlatform === 'x' || normPlatform === 'tiktok' || normPlatform === 'instagram'
+
   const cleanId = authorId !== null && authorId !== undefined ? String(authorId).trim() : ''
+  const normIdHandle = cleanId.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '').trim().replace(/^[@＠]+\s*/, '').toLowerCase()
   if (cleanId) {
     if ((!normPlatform || normPlatform === 'douyin') && activeDouyinIds.includes(cleanId)) return true
     if ((!normPlatform || normPlatform === 'xiaohongshu') && activeRedUids.includes(cleanId)) return true
     if ((!normPlatform || normPlatform === 'bilibili') && activeBiliUids.includes(cleanId)) return true
-    if (activeHandles.includes(cleanId.toLowerCase())) return true
+    if (normIdHandle && activeHandles.includes(normIdHandle)) return true
+    if (normIdHandle && (isOverseasPlat || !normPlatform) && baseOverseasOwnHandles.has(normIdHandle)) return true
+    if (normIdHandle && baseOwnAuthorNames.includes(normIdHandle)) return true
   }
   const name = typeof author === 'string'
     ? author.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '').trim().replace(/^[@＠]+\s*/, '').toLowerCase()
     : ''
   if (!name) return false
-  return baseOwnAuthorNames.includes(name) || activeHandles.includes(name)
+  if (baseOwnAuthorNames.includes(name) || activeHandles.includes(name)) return true
+  if ((isOverseasPlat || !normPlatform) && baseOverseasOwnHandles.has(name)) return true
+  return false
 }
 
 const themes = [

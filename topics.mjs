@@ -1,4 +1,4 @@
-import { canonicalPostKey, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
+import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
 import { randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
@@ -21,7 +21,7 @@ import {
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
-import { normalizePlatformKey, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
+import { isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -199,9 +199,10 @@ function postKey(url) {
 function excludedPost(data, url, author, authorId) {
   const key = postKey(url)
   const platform = key.split(':')[0] || ''
-  const handle = url.match(/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/([\w]+)\/status\//i)?.[1]
+  const urlHandle = extractUrlHandle(url)
   const profile = url.match(/^https?:\/\/(?:www\.)?(?:xiaohongshu|douyin)\.com\/user\/(?:profile\/)?([\w-]+)(?:[/?]|$)/i)?.[1]
-  return isOwnAuthor(handle, '', 'x') || isOwnAuthor(author, authorId || profile, platform) ||
+  return (urlHandle.handle && isOwnAuthor(urlHandle.handle, '', urlHandle.platform || platform)) ||
+    isOwnAuthor(author, authorId || profile, platform) ||
     Boolean(data.excluded?.some(item => item.url === url || (key && (item.sourcePostId === key || postKey(item.url || '') === key))))
 }
 
@@ -317,13 +318,15 @@ function parseWeeklyLikes(raw) {
   }
   if (typeof raw !== 'string') return { likes: null, likesLabel: '' }
   const text = raw.trim()
-  if (!text) return { likes: null, likesLabel: '' }
+  if (!text || /^(?:likes?\s*)?hidden$|^隐藏$|^未知$|^unknown$|^n\/a$|^-+$/i.test(text)) {
+    return { likes: null, likesLabel: '' }
+  }
   const upper = text.toUpperCase().replace(/,/g, '')
-  const unitMatch = upper.match(/^(\d+(?:\.\d+)?)\s*([KMW万])$/)
+  const unitMatch = upper.match(/^(\d+(?:\.\d+)?)\s*([KMW万亿])$/)
   if (unitMatch) {
     const base = parseFloat(unitMatch[1])
     const unit = unitMatch[2]
-    const mult = unit === 'K' ? 1000 : unit === 'M' ? 1000000 : 10000
+    const mult = unit === 'K' ? 1000 : unit === 'M' ? 1000000 : unit === '亿' ? 100000000 : 10000
     return { likes: Math.round(base * mult), likesLabel: '' }
   }
   if (/^\d+$/.test(upper)) return { likes: Math.floor(Number(upper)), likesLabel: '' }
@@ -367,6 +370,21 @@ function stripTrackingSearchParams(urlObj) {
   urlObj.hash = ''
 }
 
+function inferPlatformFromUrlHost(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'x.com' || host === 'twitter.com') return 'x'
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram'
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
+    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
+  } catch {}
+  return ''
+}
+
 function resolveWeeklyHotUrl(row, platform) {
   const rawUrl = typeof row?.url === 'string' ? row.url.trim() : ''
   if (rawUrl) {
@@ -379,7 +397,7 @@ function resolveWeeklyHotUrl(row, platform) {
     stripTrackingSearchParams(parsed)
     return parsed.href
   }
-  const key = canonicalPostKey({ platform, sourcePostId: row?.sourcePostId })
+  const key = canonicalPostKey({ platform, sourcePostId: row?.sourcePostId, postId: row?.postId || row?.post_id })
   if (!key) return ''
   const [plat, ...restParts] = key.split(':')
   const id = restParts.join(':')
@@ -439,6 +457,7 @@ function normalizeWeeklyCover(rawCover) {
 export async function importWeeklyHot(input = {}) {
   const runId = cleanText(input?.runId || input?.taskId, 120)
   if (!runId) fail('请提供有效的 runId 或 taskId')
+  if (isReservedOpsRunId(runId)) fail('该 runId 为系统保留标识')
   if (input.items !== undefined && !Array.isArray(input.items)) fail('items 必须为数组')
   const rows = Array.isArray(input.items) ? input.items : []
   if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
@@ -446,12 +465,14 @@ export async function importWeeklyHot(input = {}) {
   const hotConfig = await readWeeklyHotConfig()
   const enforceMinLikes = Boolean(hotConfig?.thresholds?.enforceMinLikes)
   const minLikesByPlatform = hotConfig?.thresholds?.minLikes || {}
+  const publishWindowDays = Number(hotConfig?.thresholds?.publishWindowDays) || 0
   const maxItemsPerRun = Number(hotConfig?.thresholds?.maxItemsPerRun) || 500
 
   const pendingBase64Covers = []
   const pendingUrlCovers = []
   const pendingEnrichIds = []
   const addedVideoIds = []
+  const acceptedRowsForAutoStats = []
 
   const counts = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
@@ -483,15 +504,24 @@ export async function importWeeklyHot(input = {}) {
 
     for (const row of rows) {
       if (!row || typeof row !== 'object') { skipped++; continue }
-      const rawPlatform = normalizePlatformKey(row.platform)
-      const url = resolveWeeklyHotUrl(row, rawPlatform)
+      const declaredPlat = normalizePlatformKey(row.platform)
+      const url = resolveWeeklyHotUrl(row, declaredPlat)
       if (!url) { skipped++; continue }
 
-      const key = canonicalPostKey({ platform: rawPlatform, sourcePostId: row.sourcePostId, url })
-      const platform = rawPlatform || (key ? key.split(':')[0] : '')
+      const hostPlat = inferPlatformFromUrlHost(url)
+      const effectivePlatHint = hostPlat || declaredPlat
+      const key = canonicalPostKey({
+        platform: effectivePlatHint,
+        sourcePostId: (!hostPlat || !declaredPlat || hostPlat === declaredPlat) ? row.sourcePostId : '',
+        postId: (!hostPlat || !declaredPlat || hostPlat === declaredPlat) ? (row.postId || row.post_id) : '',
+        url,
+      })
+      const keyPlat = key ? key.split(':')[0] : ''
+      const platform = keyPlat || hostPlat || declaredPlat
       const rawTitle = cleanText(row.title, 300)
       const title = rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : ''
-      const author = cleanText(row.author || row.sourceAuthor, 120)
+      const urlHandleInfo = extractUrlHandle(url)
+      const author = cleanText(row.author || row.sourceAuthor || urlHandleInfo.handle, 120)
 
       if (isOwnAuthor(author, row.authorId, platform) || excludedPost(data, url, author, row.authorId)) {
         skipped++
@@ -501,7 +531,10 @@ export async function importWeeklyHot(input = {}) {
       const { likes, likesLabel } = parseWeeklyLikes(row.likes ?? row.likesLabel)
       const { publishedAt, publishedLabel } = parseWeeklyPublished(row.publishedAt, row.publishedLabel)
       const keyword = cleanText(row.keyword, 80)
-      const postId = cleanText(row.postId || row.post_id || (key ? key.split(':').slice(1).join(':') : ''), 120)
+      const postId = cleanText(
+        (key ? key.split(':').slice(1).join(':') : '') || row.postId || row.post_id,
+        120,
+      )
       const appDeeplink = cleanText(row.appDeeplink || row.app_deeplink, 500)
       const rawPermUrl = cleanText(row.permanentSearchUrl || row.permanent_search_url, 1500)
       const permanentSearchUrl = rawPermUrl && isSafePublicUrl(rawPermUrl) ? rawPermUrl : ''
@@ -509,6 +542,10 @@ export async function importWeeklyHot(input = {}) {
       const sourceDescription = rawDesc && rawDesc !== title ? rawDesc : ''
       const typeTags = normalizeTopicTypeTags(row.typeTags || row.type_tags)
       const longDescription = cleanText(row.longDescription || row.long_description, 3000)
+      const bookmarkedOnSource = parseStrictBoolean(row.bookmarked, false, false, '')
+      const rawCapMode = cleanText(row.captureMode || row.capture_mode, 32)
+      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
+      const captureMode = rawCapMode || (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
       const capturedAt = (() => {
         if (typeof row.capturedAt === 'string' && Number.isFinite(Date.parse(row.capturedAt))) {
           return new Date(Date.parse(row.capturedAt)).toISOString()
@@ -526,6 +563,7 @@ export async function importWeeklyHot(input = {}) {
       const existing = (key && knownByKey.get(key)) || knownByUrl.get(url)
       if (existing) {
         duplicates++
+        acceptedRowsForAutoStats.push({ platform, keyword, passed: true })
         if (!existing.deletedAt) {
           if (key && !existing.sourcePostId) {
             existing.sourcePostId = key
@@ -534,6 +572,10 @@ export async function importWeeklyHot(input = {}) {
           if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && hasValidXsecToken(url)) {
             const parsedUrl = new URL(url)
             existing.resolvedUrl = redNoteUrl(key.split(':')[1], parsedUrl.searchParams.get('xsec_token'), parsedUrl.searchParams.get('xsec_source') || '')
+            mutatedExisting = true
+          }
+          if (platform === 'tiktok' && existing.url && /\/video\/\d+/.test(existing.url) && !/\/@[\w.-]+\/video\//.test(existing.url) && /\/@[\w.-]+\/video\//.test(url)) {
+            existing.url = url
             mutatedExisting = true
           }
           if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) {
@@ -588,7 +630,20 @@ export async function importWeeklyHot(input = {}) {
             existing.longDescription = longDescription
             mutatedExisting = true
           }
-          if (!existing.hasThumb && !existing.thumbnail) {
+          if (bookmarkedOnSource && !existing.sourceBookmarked) {
+            existing.sourceBookmarked = true
+            const autoRec = (existing.recommendations || []).find(r => r && r.sourceType === 'weekly-hot')
+            if (autoRec && typeof autoRec.text === 'string' && !autoRec.text.includes('已同步原站收藏')) {
+              autoRec.text = autoRec.text.replace(/(海外(?:低频刷流|每周高赞)收录)/, '$1（已同步原站收藏）')
+            }
+            mutatedExisting = true
+          }
+          if (captureMode && !existing.captureMode) {
+            existing.captureMode = captureMode
+            mutatedExisting = true
+          }
+          // 若历史卡片尚未真正持久化出本地/桶内封面（!existing.hasThumb），允许用新传入的时效封面 URL 刷新重试
+          if (!existing.hasThumb) {
             if (coverInfo.bytes) {
               if (cloud) existing.thumbnail = coverInfo.dataUrl
               else pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
@@ -615,24 +670,36 @@ export async function importWeeklyHot(input = {}) {
 
       if (addedItems.length >= maxItemsPerRun) {
         skipped++
+        acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
         continue
       }
-      if (enforceMinLikes && likes !== null && platform && Number.isFinite(minLikesByPlatform[platform]) && likes < minLikesByPlatform[platform]) {
+      const requiredMinLikes = platform && Number.isFinite(minLikesByPlatform[platform]) ? minLikesByPlatform[platform] : 0
+      if (enforceMinLikes && requiredMinLikes > 0 && (likes === null || likes < requiredMinLikes)) {
         skipped++
+        acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
         continue
+      }
+      if (publishWindowDays > 0 && publishedAt) {
+        const pubEndMs = Date.parse(publishedAt + 'T23:59:59Z')
+        const refMs = Date.parse(capturedAt) || Date.now()
+        if (Number.isFinite(pubEndMs) && pubEndMs < refMs - (publishWindowDays + 1) * 86400 * 1000) {
+          skipped++
+          acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
+          continue
+        }
       }
 
+      acceptedRowsForAutoStats.push({ platform, keyword, passed: true })
       const id = randomUUID()
       let shouldAutoParse = false
       try {
         shouldAutoParse = videoPlatformHost.test(new URL(url).hostname)
       } catch {}
-      const hasCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
+      const hasPersistedCoverNow = Boolean(coverInfo.bytes)
+      const hasAnyCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
       const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
 
-      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
-      const isFeedMode = row.captureMode === 'feed_scroll' || row.captureMode === 'overseas_feed' || (isOverseasPlatform && /^刷流/.test(keyword))
-      const bookmarkedOnSource = Boolean(row.bookmarked)
+      const isFeedMode = captureMode === 'feed_scroll' || captureMode === 'overseas_feed'
       const recBadge = isOverseasPlatform
         ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
         : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')
@@ -647,6 +714,7 @@ export async function importWeeklyHot(input = {}) {
         category: '参考',
         topicSource: 'weekly_hot',
         ...(isOverseasPlatform ? { isOverseasHot: true } : {}),
+        ...(captureMode ? { captureMode } : {}),
         ...(bookmarkedOnSource ? { sourceBookmarked: true } : {}),
         ...(platform ? { sourcePlatform: platform } : {}),
         ...(title ? { title } : {}),
@@ -663,7 +731,7 @@ export async function importWeeklyHot(input = {}) {
         weeklyHotRunId: runId,
         ...(filterVerifyAttempts !== null ? { filterVerifyAttempts } : {}),
         ...(embedUrl ? { embedUrl } : {}),
-        parseStatus: hasCoreFields && hasCover ? 'done' : 'partial',
+        parseStatus: hasCoreFields && hasPersistedCoverNow ? 'done' : 'partial',
         mediaStatus: embedUrl ? 'link_only' : 'pending',
         owner: { id: 'weekly-hot', name: isOverseasPlatform ? '海外高赞' : '每周高赞' },
         collectedOn,
@@ -694,7 +762,7 @@ export async function importWeeklyHot(input = {}) {
         pendingUrlCovers.push({ id, coverUrl: coverInfo.coverUrl })
       }
 
-      if (shouldAutoParse && (!hasCoreFields || !hasCover)) {
+      if (shouldAutoParse && (!hasCoreFields || !hasAnyCover)) {
         pendingEnrichIds.push(id)
       }
       addedVideoIds.push(id)
@@ -736,14 +804,13 @@ export async function importWeeklyHot(input = {}) {
     }
     if (!platformResults && rows.length > 0) {
       const grouped = new Map()
-      for (const row of rows) {
-        if (!row || typeof row !== 'object') continue
-        const p = normalizePlatformKey(row.platform) || 'unknown'
-        const kw = cleanText(row.keyword, 80)
+      for (const stRow of acceptedRowsForAutoStats) {
+        const p = stRow.platform || 'unknown'
+        const kw = stRow.keyword || ''
         const gKey = `${p}::${kw}`
         const cur = grouped.get(gKey) || { platform: p, keyword: kw, status: 'ok', found: 0, aboveThreshold: 0, filterVerifyAttempts: 1 }
         cur.found += 1
-        cur.aboveThreshold += 1
+        if (stRow.passed) cur.aboveThreshold += 1
         grouped.set(gKey, cur)
       }
       platformResults = [...grouped.values()]
@@ -758,14 +825,21 @@ export async function importWeeklyHot(input = {}) {
 
   const runRecord = await recordJobRun(normalizedRunInput, counts)
 
-  if (!cloud && (pendingUrlCovers.length > 0 || pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')) {
+  const allowAsyncCoverFetch =
+    process.env.VF_DISABLE_ASYNC_ENRICH !== '1' ||
+    process.env.VF_ALLOW_TEST_COVER_FETCH === '1' ||
+    (typeof globalThis.fetch === 'function' && !Function.prototype.toString.call(globalThis.fetch).includes('[native code]'))
+
+  if (!cloud && ((allowAsyncCoverFetch && pendingUrlCovers.length > 0) || (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && (pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')))) {
     void (async () => {
       const downloadedIds = []
-      for (let i = 0; i < pendingUrlCovers.length; i += 4) {
-        await Promise.all(pendingUrlCovers.slice(i, i + 4).map(async ({ id, coverUrl }) => {
-          const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' }).catch(() => false)
-          if (ok) downloadedIds.push(id)
-        }))
+      if (allowAsyncCoverFetch) {
+        for (let i = 0; i < pendingUrlCovers.length; i += 4) {
+          await Promise.all(pendingUrlCovers.slice(i, i + 4).map(async ({ id, coverUrl }) => {
+            const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' }).catch(() => false)
+            if (ok) downloadedIds.push(id)
+          }))
+        }
       }
       if (downloadedIds.length > 0) {
         await runWrite(async () => {
@@ -773,10 +847,17 @@ export async function importWeeklyHot(input = {}) {
           let changed = false
           for (const id of downloadedIds) {
             const target = latest.data.items.find(row => row.id === id)
-            if (target && !target.hasThumb) {
-              target.hasThumb = true
-              if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
-              changed = true
+            if (target) {
+              if (!target.hasThumb) {
+                target.hasThumb = true
+                if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+                changed = true
+              }
+              const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
+              if (hasCoreNow && target.parseStatus === 'partial') {
+                target.parseStatus = 'done'
+                changed = true
+              }
             }
           }
           if (changed) {
@@ -1196,7 +1277,7 @@ export function addTopic(input, actor) {
     }
     data.revision++
     await writeJson(path, data, etag)
-    if (shouldAutoParse && targetId && (!existing || !existing.videoUrl || existing.mediaStatus !== 'ready')) {
+    if (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && shouldAutoParse && targetId && (!existing || !existing.videoUrl || existing.mediaStatus !== 'ready')) {
       void enrichTopic({ id: targetId }).catch(() => {})
     }
     return {

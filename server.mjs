@@ -42,8 +42,9 @@ import {
 } from './topics.mjs'
 import {
   acknowledgeOpsErrors, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
-  pollWorkerCommands, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig, reportJobRun,
-  reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig,
+  releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand,
+  updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -523,7 +524,13 @@ export async function api(request, response) {
         return json(response, 200, readQrSnapshot({
           platform: query.get('platform') || '',
           slot: query.get('slot') || 'default',
+          commandId: query.get('commandId') || '',
+          qrSessionId: query.get('qrSessionId') || '',
         }, user))
+      }
+      if (query.has('opsCommand')) {
+        const user = await currentAccount(request)
+        return json(response, 200, await readControlCommand(query.get('opsCommand') || '', user))
       }
       actor = await currentAccount(request)
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
@@ -540,7 +547,7 @@ export async function api(request, response) {
       if (query.has('skillDetail')) return json(response, 200, await readSkillDetail(query.get('skillDetail')))
       if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
-      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor())
+      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id }))
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) {
@@ -735,14 +742,25 @@ export async function api(request, response) {
       const payload = body.input && typeof body.input === 'object' ? body.input : body
       if (body.action === 'ops.pollWorkerCommands') {
         const ac = new AbortController()
-        const onClose = () => ac.abort()
-        request.on('close', onClose)
+        if (request.socket?.destroyed || response.destroyed) {
+          ac.abort()
+        }
+        const onDisconnect = () => {
+          if (!response.writableEnded) ac.abort()
+        }
+        response.on('close', onDisconnect)
         try {
           const result = await pollWorkerCommands(payload, { signal: ac.signal })
-          if (response.writableEnded || response.destroyed) return
+          const lostBeforeSend = ac.signal.aborted || response.writableEnded || response.destroyed || request.socket?.destroyed
+          if (lostBeforeSend) {
+            if (result?.commands?.length) {
+              await releaseClaimedControlCommands(result.commands.map(c => c.id)).catch(() => {})
+            }
+            return
+          }
           return json(response, 200, result)
         } finally {
-          request.off('close', onClose)
+          response.off('close', onDisconnect)
         }
       }
       const result = await reportWorkerCommand(payload)
@@ -1285,7 +1303,8 @@ export async function api(request, response) {
       return await success(result)
     }
     if (body.action === 'ops.clearQrSnapshot') {
-      return json(response, 200, clearQrSnapshot(body.input, actor))
+      activityTarget = [body.input?.platform, body.input?.slot].filter(Boolean).join(':') || (body.input?.all ? 'all' : '')
+      return await success(await clearQrSnapshot(body.input, actor))
     }
     if (body.action === 'skills.save') {
       try {

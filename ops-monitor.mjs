@@ -11,6 +11,7 @@ const emptyMonitor = () => ({
   workerOfflineAck: null,
   xhsDualBlockedAck: null,
   douyinOfflineAck: null,
+  bilibiliOfflineAck: null,
   xOfflineAck: null,
   tiktokOfflineAck: null,
   instagramOfflineAck: null,
@@ -19,17 +20,36 @@ const emptyMonitor = () => ({
 })
 const MAX_STORED_RUNS = 200
 const MAX_STORED_QUEUE_TASKS = 80
-const MAX_STORED_CONTROL_COMMANDS = 30
+const MAX_ACTIVE_CONTROL_COMMANDS = 12
+const MAX_FINISHED_CONTROL_COMMANDS = 30
+const MAX_STORED_CONTROL_COMMANDS = MAX_ACTIVE_CONTROL_COMMANDS + MAX_FINISHED_CONTROL_COMMANDS
 const CONTROL_COMMAND_TTL_MS = 10 * 60 * 1000
+const CONTROL_CLAIM_LEASE_MS = 75 * 1000
 const DEFAULT_Returned_RUNS = 60
 const DEFAULT_OVERDUE_DAYS = 8
 const OVERDUE_RUN_ID = 'overdue:weekly_hot_topics'
 export const WORKER_OFFLINE_RUN_ID = 'worker_offline:macmini'
 export const XHS_DUAL_BLOCKED_RUN_ID = 'xhs_accounts:all_blocked'
 export const DOUYIN_OFFLINE_RUN_ID = 'douyin_account:offline'
+export const BILIBILI_OFFLINE_RUN_ID = 'bilibili_account:offline'
 export const X_OFFLINE_RUN_ID = 'x_account:offline'
 export const TIKTOK_OFFLINE_RUN_ID = 'tiktok_account:offline'
 export const INSTAGRAM_OFFLINE_RUN_ID = 'instagram_account:offline'
+export const RESERVED_OPS_RUN_IDS = new Set([
+  OVERDUE_RUN_ID,
+  WORKER_OFFLINE_RUN_ID,
+  XHS_DUAL_BLOCKED_RUN_ID,
+  DOUYIN_OFFLINE_RUN_ID,
+  BILIBILI_OFFLINE_RUN_ID,
+  X_OFFLINE_RUN_ID,
+  TIKTOK_OFFLINE_RUN_ID,
+  INSTAGRAM_OFFLINE_RUN_ID,
+])
+
+export function isReservedOpsRunId(rawId) {
+  const clean = cleanIdentifier(rawId, 120, '')
+  return RESERVED_OPS_RUN_IDS.has(clean)
+}
 const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
@@ -101,39 +121,160 @@ export const PLATFORM_LOGIN_URLS = {
 
 const VALID_EGO_SLOTS = new Set(['default', 'xhs-backup'])
 const QR_SNAPSHOT_TTL_MS = 3 * 60 * 1000
+const MAX_QR_IMAGE_CHARS = 750_000
+const MAX_QR_CACHE_ENTRIES = 8
+const MAX_QR_CACHE_TOTAL_CHARS = 3_500_000
+const MAX_BURNED_QR_IDS = 200
 const commandWaiters = new Set()
-// 内存级「用完即焚」远程扫码截图暂存表：严禁写入磁盘 JSON 或日志，3 分钟自动销毁
+// 内存级「用完即焚」远程扫码截图暂存表（按 commandId 精确隔离，绑定发起人）：严禁写入磁盘 JSON 或日志，3 分钟自动销毁
 const ephemeralQrSnapshots = new Map()
+const latestQrCommandBySlot = new Map()
+const burnedQrIds = new Map()
+
+function recordBurnedQrId(id, nowMs = Date.now()) {
+  if (!id || typeof id !== 'string') return
+  burnedQrIds.set(id, nowMs)
+  while (burnedQrIds.size > MAX_BURNED_QR_IDS) {
+    const oldest = burnedQrIds.keys().next().value
+    if (!oldest) break
+    burnedQrIds.delete(oldest)
+  }
+}
+
+function isQrIdBurned(id) {
+  return Boolean(id && burnedQrIds.has(id))
+}
 
 function pruneExpiredQrSnapshots(nowMs = Date.now()) {
-  for (const [key, entry] of ephemeralQrSnapshots.entries()) {
-    if (!entry || entry.expiresAt <= nowMs) {
-      ephemeralQrSnapshots.delete(key)
+  for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
+    if (!entry || entry.expiresAt <= nowMs || isQrIdBurned(cmdId) || isQrIdBurned(entry.qrSessionId)) {
+      ephemeralQrSnapshots.delete(cmdId)
+      const slotKey = `${entry?.platform}:${entry?.slot}`
+      if (latestQrCommandBySlot.get(slotKey) === cmdId) {
+        latestQrCommandBySlot.delete(slotKey)
+      }
+    }
+  }
+  for (const [slotKey, cmdId] of latestQrCommandBySlot.entries()) {
+    if (!ephemeralQrSnapshots.has(cmdId)) {
+      latestQrCommandBySlot.delete(slotKey)
+    }
+  }
+  for (const [bId, ts] of burnedQrIds.entries()) {
+    if (nowMs - ts > CONTROL_COMMAND_TTL_MS) burnedQrIds.delete(bId)
+  }
+}
+
+setInterval(() => pruneExpiredQrSnapshots(), 30_000).unref()
+
+function storeEphemeralQrSnapshot(entry, nowMs = Date.now()) {
+  pruneExpiredQrSnapshots(nowMs)
+  const slotKey = `${entry.platform}:${entry.slot}`
+  // 先移除同槽位旧图，确保同一槽位只保留最新一次有效截图
+  for (const [existingId, prev] of ephemeralQrSnapshots.entries()) {
+    if (prev.platform === entry.platform && prev.slot === entry.slot && existingId !== entry.commandId) {
+      recordBurnedQrId(existingId, nowMs)
+      ephemeralQrSnapshots.delete(existingId)
+    }
+  }
+  ephemeralQrSnapshots.set(entry.commandId, entry)
+  latestQrCommandBySlot.set(slotKey, entry.commandId)
+
+  // 容量与总字节数硬上限淘汰（FIFO）
+  const totalChars = () => {
+    let sum = 0
+    for (const item of ephemeralQrSnapshots.values()) sum += (item.imageDataUrl?.length || 0)
+    return sum
+  }
+  while (
+    ephemeralQrSnapshots.size > MAX_QR_CACHE_ENTRIES ||
+    (ephemeralQrSnapshots.size > 1 && totalChars() > MAX_QR_CACHE_TOTAL_CHARS)
+  ) {
+    const oldestKey = ephemeralQrSnapshots.keys().next().value
+    if (!oldestKey || oldestKey === entry.commandId) break
+    const victim = ephemeralQrSnapshots.get(oldestKey)
+    ephemeralQrSnapshots.delete(oldestKey)
+    if (victim && latestQrCommandBySlot.get(`${victim.platform}:${victim.slot}`) === oldestKey) {
+      latestQrCommandBySlot.delete(`${victim.platform}:${victim.slot}`)
     }
   }
 }
 
-function listActiveQrSnapshotMeta(nowMs = Date.now()) {
+function burnSlotQrSnapshots(platform, slot, nowMs = Date.now()) {
+  let removed = false
+  for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
+    if (entry.platform === platform && entry.slot === slot) {
+      recordBurnedQrId(cmdId, nowMs)
+      if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+      ephemeralQrSnapshots.delete(cmdId)
+      removed = true
+    }
+  }
+  latestQrCommandBySlot.delete(`${platform}:${slot}`)
+  return removed
+}
+
+export function assertOpsControlAccess(actor) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  const rawAdmins = process.env.VF_OPS_ADMIN_EMAILS?.trim()
+  if (rawAdmins) {
+    const allowed = new Set(rawAdmins.split(/[,;\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean))
+    const email = String(actor.username || '').trim().toLowerCase()
+    if (allowed.size > 0 && (!email || !allowed.has(email))) {
+      fail('你没有 Mac mini 运维远控操作权限', 403)
+    }
+  }
+}
+
+function listActiveQrSnapshotMeta(nowMs = Date.now(), actorId = '') {
   pruneExpiredQrSnapshots(nowMs)
-  return [...ephemeralQrSnapshots.values()].map(entry => ({
-    key: entry.key,
-    platform: entry.platform,
-    slot: entry.slot,
-    commandId: entry.commandId,
-    capturedAt: entry.capturedAt,
-    expiresAt: new Date(entry.expiresAt).toISOString(),
-  }))
+  return [...ephemeralQrSnapshots.values()]
+    .filter(entry => !actorId || !entry.ownerAccountId || entry.ownerAccountId === actorId)
+    .map(entry => ({
+      key: `${entry.platform}:${entry.slot}`,
+      platform: entry.platform,
+      slot: entry.slot,
+      commandId: entry.commandId,
+      qrSessionId: entry.qrSessionId || '',
+      capturedAt: entry.capturedAt,
+      expiresAt: new Date(entry.expiresAt).toISOString(),
+    }))
 }
 
 export function readQrSnapshot(input = {}, actor, nowMs = Date.now()) {
-  if (!actor?.id) fail('请先登录账号', 401)
+  assertOpsControlAccess(actor)
   pruneExpiredQrSnapshots(nowMs)
   const platform = normalizePlatformKey(input.platform)
   const slot = cleanIdentifier(input.slot, 40, 'default')
-  const key = `${platform}:${slot}`
-  const entry = ephemeralQrSnapshots.get(key)
-  if (!entry) {
-    return { ok: true, available: false, platform, slot, imageDataUrl: '', capturedAt: null, expiresAt: null, commandId: '' }
+  const requestedCmdId = cleanIdentifier(input.commandId, 80, '')
+  const requestedSessionId = cleanIdentifier(input.qrSessionId, 80, '')
+
+  let entry = null
+  if (requestedCmdId) {
+    const byCmd = ephemeralQrSnapshots.get(requestedCmdId)
+    if (byCmd && (!platform || byCmd.platform === platform) && (!slot || byCmd.slot === slot)) {
+      entry = byCmd
+    }
+  } else {
+    const latestId = latestQrCommandBySlot.get(`${platform}:${slot}`)
+    if (latestId) entry = ephemeralQrSnapshots.get(latestId) || null
+  }
+
+  if (
+    !entry ||
+    (requestedSessionId && entry.qrSessionId && entry.qrSessionId !== requestedSessionId) ||
+    (entry.ownerAccountId && entry.ownerAccountId !== actor.id)
+  ) {
+    return {
+      ok: true,
+      available: false,
+      platform,
+      slot,
+      imageDataUrl: '',
+      capturedAt: null,
+      expiresAt: null,
+      commandId: requestedCmdId || '',
+    }
   }
   return {
     ok: true,
@@ -141,21 +282,130 @@ export function readQrSnapshot(input = {}, actor, nowMs = Date.now()) {
     platform: entry.platform,
     slot: entry.slot,
     commandId: entry.commandId,
+    qrSessionId: entry.qrSessionId || '',
     imageDataUrl: entry.imageDataUrl,
     capturedAt: entry.capturedAt,
     expiresAt: new Date(entry.expiresAt).toISOString(),
   }
 }
 
-export function clearQrSnapshot(input = {}, actor) {
-  if (!actor?.id) fail('请先登录账号', 401)
+export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
+  assertOpsControlAccess(actor)
+  pruneExpiredQrSnapshots(nowMs)
+
   if (input?.all) {
-    ephemeralQrSnapshots.clear()
-    return { ok: true, burned: true }
+    let cleared = 0
+    for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
+      if (!entry.ownerAccountId || entry.ownerAccountId === actor.id) {
+        recordBurnedQrId(cmdId, nowMs)
+        if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+        ephemeralQrSnapshots.delete(cmdId)
+        cleared++
+      }
+    }
+    pruneExpiredQrSnapshots(nowMs)
+    return { ok: true, burned: true, cleared }
   }
+
   const platform = normalizePlatformKey(input?.platform)
   const slot = cleanIdentifier(input?.slot, 40, 'default')
-  const existed = ephemeralQrSnapshots.delete(`${platform}:${slot}`)
+  const targetCmdId = cleanIdentifier(input?.commandId, 80, '')
+  const targetSessionId = cleanIdentifier(input?.qrSessionId, 80, '')
+  const closeRemoteTab = Boolean(input?.closeRemoteTab)
+
+  if (targetCmdId) recordBurnedQrId(targetCmdId, nowMs)
+  if (targetSessionId) recordBurnedQrId(targetSessionId, nowMs)
+
+  let existed = false
+  if (targetCmdId || targetSessionId) {
+    for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
+      const cmdMatch = targetCmdId && cmdId === targetCmdId
+      const sessMatch = targetSessionId && entry.qrSessionId === targetSessionId
+      if ((cmdMatch || sessMatch) && (!entry.ownerAccountId || entry.ownerAccountId === actor.id)) {
+        recordBurnedQrId(cmdId, nowMs)
+        ephemeralQrSnapshots.delete(cmdId)
+        if (latestQrCommandBySlot.get(`${entry.platform}:${entry.slot}`) === cmdId) {
+          latestQrCommandBySlot.delete(`${entry.platform}:${entry.slot}`)
+        }
+        existed = true
+      }
+    }
+  } else if (platform) {
+    for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
+      if (entry.platform === platform && entry.slot === slot && (!entry.ownerAccountId || entry.ownerAccountId === actor.id)) {
+        recordBurnedQrId(cmdId, nowMs)
+        if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+        ephemeralQrSnapshots.delete(cmdId)
+        latestQrCommandBySlot.delete(`${platform}:${slot}`)
+        existed = true
+      }
+    }
+  }
+
+  // 同步取消尚在等待/执行中的同会话截图请求，并按需下发关闭远端临时扫码页指令
+  let shouldWake = false
+  if (targetCmdId || targetSessionId || (closeRemoteTab && platform)) {
+    const nowIso = new Date(nowMs).toISOString()
+    await queueMonitorWrite(async () => {
+      const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+      const { list, expiredChanged } = ensureControlCommands(data, nowMs)
+      let mutated = expiredChanged
+      for (const cmd of list) {
+        if (!cmd || !['pending', 'executing'].includes(cmd.status)) continue
+        if (cmd.command !== 'capture_login_qr') continue
+        if (cmd.createdBy?.id && cmd.createdBy.id !== actor.id) continue
+        const matched = (targetCmdId && cmd.id === targetCmdId) ||
+          (targetSessionId && cmd.qrSessionId === targetSessionId) ||
+          (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot)
+        if (matched) {
+          recordBurnedQrId(cmd.id, nowMs)
+          cmd.status = 'canceled'
+          cmd.finishedAt = nowIso
+          cmd.error = '扫码弹窗已关闭，本次截图请求已取消并销毁'
+          mutated = true
+        }
+      }
+      if (closeRemoteTab && ALL_ALLOWED_PLATFORMS.includes(platform) && VALID_EGO_SLOTS.has(slot)) {
+        const otherActiveOnSlot = list.some(c =>
+          c &&
+          ['pending', 'executing'].includes(c.status) &&
+          ['capture_login_qr', 'verify_login', 'open_platform'].includes(c.command) &&
+          c.platform === platform &&
+          c.slot === slot
+        )
+        const alreadyClosing = list.some(c =>
+          c && ['pending', 'executing'].includes(c.status) && c.command === 'close_login_tab' && c.platform === platform && c.slot === slot
+        )
+        if (!otherActiveOnSlot && !alreadyClosing) {
+          list.unshift({
+            id: 'cmd-' + randomUUID().slice(0, 8),
+            command: 'close_login_tab',
+            platform,
+            slot,
+            targetUrl: '',
+            title: `关闭 ${platformDisplayName(platform)}（${slot}）临时扫码标签页`,
+            status: 'pending',
+            attempts: 0,
+            resultSummary: '',
+            error: '',
+            createdAt: nowIso,
+            claimedAt: null,
+            finishedAt: null,
+            createdBy: { id: actor.id, name: actor.name },
+          })
+          trimControlCommands(data)
+          mutated = true
+          shouldWake = true
+        }
+      }
+      if (mutated) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+    })
+  }
+  if (shouldWake) wakeCommandWaiters()
+
   return { ok: true, burned: true, existed }
 }
 
@@ -211,15 +461,33 @@ function parseKeywordsList(raw) {
 
 function parseBoundedInt(raw, min, max, label) {
   const num = Number(raw)
-  if (!Number.isFinite(num) || !Number.isInteger(Math.floor(num)) || num < min || num > max) {
-    fail(`${label}需在 ${min} 到 ${max} 之间`)
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < min || num > max) {
+    fail(`${label}需为 ${min} 到 ${max} 之间的整数`)
   }
-  return Math.floor(num)
+  return num
+}
+
+export function parseStrictBoolean(raw, fallback, strict, label) {
+  if (raw === undefined) return Boolean(fallback)
+  if (typeof raw === 'boolean') return raw
+  if (!strict) {
+    if (typeof raw === 'number') {
+      if (raw === 1) return true
+      if (raw === 0) return false
+    }
+    if (typeof raw === 'string') {
+      const clean = raw.trim().toLowerCase()
+      if (clean === 'true' || clean === '1') return true
+      if (clean === 'false' || clean === '0') return false
+    }
+  }
+  if (strict) fail(`${label}必须为布尔值（true 或 false）`)
+  return Boolean(fallback)
 }
 
 export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConfig(), strict = false) {
   const merged = { ...defaultWeeklyHotConfig(), ...base }
-  const enabled = input.enabled !== undefined ? Boolean(input.enabled) : Boolean(merged.enabled)
+  const enabled = parseStrictBoolean(input.enabled, merged.enabled, strict, '自动抓取开关')
 
   const rawFreq = typeof input.frequency === 'string' ? input.frequency.trim() : merged.frequency
   if (strict && !VALID_FREQUENCIES.has(rawFreq)) fail('请选择有效的抓取频率')
@@ -309,20 +577,18 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   const publishWindowDays = resolveNum('publishWindowDays', 1, 365, '发布时间范围（天）')
   const maxItemsPerKeyword = resolveNum('maxItemsPerKeyword', 1, 100, '单关键词抓取上限')
   const maxItemsPerRun = resolveNum('maxItemsPerRun', 1, 500, '单次总入库上限')
-  const enforceMinLikes = inThresh.enforceMinLikes !== undefined
-    ? Boolean(inThresh.enforceMinLikes)
-    : Boolean(baseThresh.enforceMinLikes ?? true)
+  const enforceMinLikes = parseStrictBoolean(inThresh.enforceMinLikes, baseThresh.enforceMinLikes ?? true, strict, '最低赞门槛开关')
 
   const baseOverseas = {
     ...defaultWeeklyHotConfig().overseas,
     ...(merged.overseas && typeof merged.overseas === 'object' ? merged.overseas : {}),
   }
   const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
-  const autoBookmark = inOverseas.autoBookmark !== undefined ? Boolean(inOverseas.autoBookmark) : Boolean(baseOverseas.autoBookmark)
+  const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark, strict, '海外原站自动收藏开关')
   const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : baseOverseas.feedStepsPerPlatform
   const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
     ? parseBoundedInt(rawSteps, 3, 60, '海外单次刷流条数')
-    : (Number.isFinite(Number(rawSteps)) && Number(rawSteps) >= 3 && Number(rawSteps) <= 60 ? Math.floor(Number(rawSteps)) : 16)
+    : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : (baseOverseas.feedStepsPerPlatform || 16))
   const xSearchKeywords = inOverseas.xSearchKeywords !== undefined
     ? parseKeywordsList(inOverseas.xSearchKeywords)
     : parseKeywordsList(baseOverseas.xSearchKeywords)
@@ -449,9 +715,11 @@ export function verifyAutomationKey(request) {
   }
 }
 
-const SENSITIVE_KV_PATTERN = /(?:^|[\s,;?&"'({\[])((?:set-cookie|cookie|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|passport[-_]?csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|websectiga|sec[-_]?poison[-_]?id|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|buvid[34]|mstoken|ttwid|s_v_web_id|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"')}\]]+)/gi
+const SENSITIVE_FIELD_NAMES = '(?:set-cookie|cookie|authorization|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|passport[-_]?csrf[-_]?token|xsec[-_]?token|web[-_]?session|a1|websectiga|sec[-_]?poison[-_]?id|sessionid(?:_ss)?|sid_tt|uid_tt|odin_tt|sessdata|bili_jct|dedeuserid|buvid[34]|mstoken|ttwid|s_v_web_id|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)'
+const SENSITIVE_KV_PATTERN = new RegExp(`(?:^|[\\s,;?&"'({\\[])(${SENSITIVE_FIELD_NAMES}\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;&"')}\\]]+)`, 'gi')
+const SENSITIVE_JSON_KV_PATTERN = new RegExp(`(["']?${SENSITIVE_FIELD_NAMES}["']?\\s*:\\s*)(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]"']+)`, 'gi')
 
-// 严格脱敏：严禁把任何 Cookie、Token、页面 HTML 或隐私凭据存入日志或返回给前端。
+// 严格脱敏：严禁把任何 Cookie、Token、页面 HTML、JSON 凭据字段或隐私凭据存入日志或返回给前端。
 export function sanitizeOpsText(raw, maxLength = 320) {
   if (typeof raw !== 'string') return ''
   let text = raw
@@ -464,13 +732,14 @@ export function sanitizeOpsText(raw, maxLength = 320) {
   text = text.replace(/\b(?:Set-Cookie|Cookie|Authorization|X-VF-Automation-Key)\s*:\s*[^\r\n]+/gi, '[已脱敏凭据]')
   text = text.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi, '[已脱敏凭据]')
   text = text.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[已脱敏凭据]')
+  text = text.replace(SENSITIVE_JSON_KV_PATTERN, '$1"[已脱敏凭据]"')
   text = text.replace(SENSITIVE_KV_PATTERN, match => {
     const trimmed = match.trimStart()
     const lead = match.slice(0, match.length - trimmed.length)
     const punct = /^[,;?&({"\[]$/.test(trimmed[0]) ? trimmed[0] : ''
     return lead + punct + '[已脱敏凭据]'
   })
-  text = text.replace(/([?&])(?:token|access_token|xsec_token|cookie|session|sessionid|key|api_key|secret|sig|signature|sessdata|bili_jct|mstoken)=[^&\s]+/gi, '$1[已脱敏参数]')
+  text = text.replace(/([?&])(?:token|access_token|xsec_token|cookie|session|sessionid|key|api_key|secret|sig|signature|sessdata|bili_jct|mstoken|auth_token|ct0|ds_user_id|csrftoken)=[^&\s]+/gi, '$1[已脱敏参数]')
   text = text.replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[已脱敏凭据]')
   return text.replace(/\s+/g, ' ').trim().slice(0, maxLength)
 }
@@ -567,15 +836,7 @@ function normalizePlatformResults(rawList, topLevel = {}) {
 function buildRunRecord(input = {}, extraStats = {}) {
   const nowIso = new Date().toISOString()
   const runId = cleanIdentifier(input.runId, 120, '') || ('run-' + randomUUID())
-  if ([
-    OVERDUE_RUN_ID,
-    WORKER_OFFLINE_RUN_ID,
-    XHS_DUAL_BLOCKED_RUN_ID,
-    DOUYIN_OFFLINE_RUN_ID,
-    X_OFFLINE_RUN_ID,
-    TIKTOK_OFFLINE_RUN_ID,
-    INSTAGRAM_OFFLINE_RUN_ID,
-  ].includes(runId)) fail('该 runId 为系统保留标识')
+  if (RESERVED_OPS_RUN_IDS.has(runId)) fail('该 runId 为系统保留标识')
   const jobName = cleanIdentifier(input.jobName, 80, 'weekly_hot_topics')
   const triggerSource = input.triggerSource === 'manual' ? 'manual' : 'schedule'
   const startedAt = safeIsoTime(input.startedAt, nowIso)
@@ -684,8 +945,8 @@ export async function recordJobRun(input = {}, extraStats = {}) {
     }
     data.runs.sort((a, b) => (b.finishedAt || b.startedAt || '').localeCompare(a.finishedAt || a.startedAt || ''))
     if (data.runs.length > MAX_STORED_RUNS) data.runs.length = MAX_STORED_RUNS
-    // 一旦有一次完全正常的每周抓取成功上报，自动清除旧的超时确认缓存
-    if (!record.hasError && record.status === 'ok') {
+    // 只有定时任务（schedule）完整正常完成时，才自动清除旧的定时漏跑确认缓存（手动测试/补抓不掩盖定时漏跑）
+    if (!record.hasError && record.status === 'ok' && record.triggerSource === 'schedule') {
       data.overdueAck = null
     }
     data.revision = (data.revision || 0) + 1
@@ -726,8 +987,9 @@ function evaluateOverdueAlert(data, nowMs = Date.now(), config = null) {
 
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const weeklyRuns = runs.filter(r => !r.jobName || r.jobName === 'weekly_hot_topics')
-  const latestSuccess = weeklyRuns.find(r => !r.hasError && r.status === 'ok')
-  const earliestRun = weeklyRuns.at(-1)
+  const scheduledRuns = weeklyRuns.filter(r => r.triggerSource !== 'manual')
+  const latestSuccess = scheduledRuns.find(r => !r.hasError && r.status === 'ok')
+  const earliestRun = scheduledRuns.at(-1) || weeklyRuns.at(-1)
   const envSince = process.env.VF_WEEKLY_MONITOR_SINCE?.trim()
   const envSinceMs = envSince && Number.isFinite(Date.parse(envSince)) ? Date.parse(envSince) : null
 
@@ -776,6 +1038,7 @@ function evaluateOverdueAlert(data, nowMs = Date.now(), config = null) {
 function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null, bilibiliHealth = null, overseasHealth = {}) {
   const singleHealthByKey = {
     douyin: douyinHealth,
+    bilibili: bilibiliHealth,
     x: overseasHealth?.x || null,
     tiktok: overseasHealth?.tiktok || null,
     instagram: overseasHealth?.instagram || null,
@@ -1058,17 +1321,40 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     if (!slotKey || !src || typeof src !== 'object') return
     const cleanSlot = cleanIdentifier(slotKey, 40, '')
     if (!cleanSlot) return
+    const prevSlot = prevMap?.[cleanSlot]
     const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
-    const status = rawStatus === 'blocked' || rawStatus === 'verify_required' || rawStatus === 'error'
+    let status = rawStatus === 'blocked' || rawStatus === 'verify_required' || rawStatus === 'error'
       ? 'blocked'
       : rawStatus === 'ok' || rawStatus === 'healthy' || rawStatus === 'normal'
         ? 'ok'
         : 'idle'
+    const incomingBlockedAt = status === 'blocked'
+      ? ((prevSlot?.status === 'blocked' && prevSlot?.blockedAt)
+        ? prevSlot.blockedAt
+        : safeIsoTime(src.blockedAt || src.checkedAt, ''))
+      : ''
+    // 若管理员刚点击过恢复（status=idle 且带 resetRequestedAt），拦截节点尚未同步前发回的旧 blockedAt 状态防覆盖
+    if (
+      status === 'blocked' &&
+      prevSlot?.status === 'idle' &&
+      prevSlot?.resetRequestedAt &&
+      incomingBlockedAt &&
+      Date.parse(incomingBlockedAt) < Date.parse(prevSlot.resetRequestedAt)
+    ) {
+      status = 'idle'
+    }
     merged[cleanSlot] = {
       status,
+      ...(status === 'idle' && (src.resetRequestedAt || prevSlot?.resetRequestedAt)
+        ? { resetRequestedAt: src.resetRequestedAt || prevSlot.resetRequestedAt }
+        : {}),
       ...(src.lastSuccessAt ? { lastSuccessAt: safeIsoTime(src.lastSuccessAt, '') || undefined } : {}),
-      ...(src.blockedAt ? { blockedAt: safeIsoTime(src.blockedAt, '') || undefined } : {}),
-      ...(src.keyword ? { keyword: sanitizeOpsText(String(src.keyword), 60) } : {}),
+      ...(status === 'blocked'
+        ? {
+          blockedAt: incomingBlockedAt || new Date().toISOString(),
+        }
+        : {}),
+      ...(status === 'blocked' && src.keyword ? { keyword: sanitizeOpsText(String(src.keyword), 60) } : {}),
     }
   }
 
@@ -1203,22 +1489,41 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
   const src = typeof rawInput === 'string' ? { status: rawInput } : (typeof rawInput === 'object' ? rawInput : null)
   if (!src) return prevObj || null
   const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
-  const status = ['blocked', 'offline', 'verify_required', 'login_required', 'error'].includes(rawStatus)
+  let status = ['blocked', 'offline', 'verify_required', 'login_required', 'error'].includes(rawStatus)
     ? 'blocked'
     : ['ok', 'online', 'healthy', 'normal'].includes(rawStatus)
       ? 'ok'
       : 'idle'
   const slot = cleanIdentifier(src.slot || prevObj?.slot || 'default', 40, 'default')
+  const explicitBlockedIso = safeIsoTime(src.blockedAt || src.checkedAt, '')
+  if (
+    status === 'blocked' &&
+    prevObj?.status === 'idle' &&
+    prevObj?.resetRequestedAt &&
+    explicitBlockedIso &&
+    Date.parse(explicitBlockedIso) < Date.parse(prevObj.resetRequestedAt)
+  ) {
+    status = 'idle'
+  }
+  // 同一连续掉线事件保持首次 blockedAt 不变，避免每次心跳 checkedAt 更新改变确认指纹导致已消红告警反复重亮
+  const preservedBlockedAt = (status === 'blocked' && prevObj?.status === 'blocked' && prevObj?.blockedAt)
+    ? prevObj.blockedAt
+    : (explicitBlockedIso || new Date().toISOString())
   return {
     status,
     slot,
+    ...(status === 'idle' && (src.resetRequestedAt || prevObj?.resetRequestedAt)
+      ? { resetRequestedAt: src.resetRequestedAt || prevObj.resetRequestedAt }
+      : {}),
     ...(src.checkedAt || src.lastSuccessAt
       ? { lastCheckedAt: safeIsoTime(src.checkedAt || src.lastSuccessAt, '') || prevObj?.lastCheckedAt || undefined }
       : (prevObj?.lastCheckedAt ? { lastCheckedAt: prevObj.lastCheckedAt } : {})),
     ...(status === 'blocked'
       ? {
-        blockedAt: safeIsoTime(src.blockedAt || src.checkedAt, new Date().toISOString()),
-        ...(src.reason || src.keyword ? { reason: sanitizeOpsText(String(src.reason || src.keyword), 100) } : {}),
+        blockedAt: preservedBlockedAt,
+        ...(src.reason || src.keyword
+          ? { reason: sanitizeOpsText(String(src.reason || src.keyword), 100) }
+          : (prevObj?.reason ? { reason: prevObj.reason } : {})),
       }
       : {}),
   }
@@ -1226,6 +1531,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
 
 const SINGLE_ACCOUNT_META = {
   douyin: { label: '抖音小号', runId: DOUYIN_OFFLINE_RUN_ID, ackField: 'douyinOfflineAck', workerField: 'douyinAccount' },
+  bilibili: { label: 'B站通道', runId: BILIBILI_OFFLINE_RUN_ID, ackField: 'bilibiliOfflineAck', workerField: 'bilibiliAccount' },
   x: { label: 'X 账号', runId: X_OFFLINE_RUN_ID, ackField: 'xOfflineAck', workerField: 'xAccount' },
   tiktok: { label: 'TikTok 账号', runId: TIKTOK_OFFLINE_RUN_ID, ackField: 'tiktokOfflineAck', workerField: 'tiktokAccount' },
   instagram: { label: 'Instagram 账号', runId: INSTAGRAM_OFFLINE_RUN_ID, ackField: 'instagramOfflineAck', workerField: 'instagramAccount' },
@@ -1291,14 +1597,8 @@ function evaluateDouyinAccount(rawDy, data = null) {
   return evaluateSinglePlatformAccount('douyin', rawDy, data)
 }
 
-function evaluateBilibiliAccount(rawBili) {
-  if (!rawBili || !rawBili.status || rawBili.status === 'idle') {
-    return { level: 'idle', lamp: 'idle', status: 'idle', summary: '待检测', lastCheckedAt: null }
-  }
-  if (rawBili.status === 'blocked') {
-    return { level: 'error', lamp: 'red', status: 'blocked', summary: '需验证', lastCheckedAt: rawBili.lastCheckedAt || null }
-  }
-  return { level: 'ok', lamp: 'green', status: 'ok', summary: '在线正常', lastCheckedAt: rawBili.lastCheckedAt || null }
+function evaluateBilibiliAccount(rawBili, data = null) {
+  return evaluateSinglePlatformAccount('bilibili', rawBili, data)
 }
 
 function safeMetricFloat(raw, min, max, digits = 1) {
@@ -1312,32 +1612,63 @@ function safeMetricFloat(raw, min, max, digits = 1) {
 
 export function normalizeSystemMetrics(rawInput, prevObj = null) {
   if (!rawInput || typeof rawInput !== 'object') return prevObj || null
+  // 时间单调性保护：若新到指标明确带有更早的 collectedAt，不覆盖已保存的更新样本
+  if (prevObj?.collectedAt && typeof rawInput.collectedAt === 'string' && rawInput.collectedAt.trim()) {
+    const incomingMs = Date.parse(rawInput.collectedAt.trim())
+    const prevMs = Date.parse(prevObj.collectedAt)
+    if (Number.isFinite(incomingMs) && Number.isFinite(prevMs) && incomingMs < prevMs) {
+      return prevObj
+    }
+  }
   const cpuPercent = safeMetricFloat(rawInput.cpuPercent, 0, 100, 1)
   const loadAvg1m = safeMetricFloat(rawInput.loadAvg1m, 0, 999, 2)
   const loadAvg5m = safeMetricFloat(rawInput.loadAvg5m, 0, 999, 2)
   const loadAvg15m = safeMetricFloat(rawInput.loadAvg15m, 0, 999, 2)
   const cpuCores = safeMetricFloat(rawInput.cpuCores, 1, 512, 0)
-  const memUsedGb = safeMetricFloat(rawInput.memUsedGb, 0, 4096, 2)
+  const rawMemUsed = safeMetricFloat(rawInput.memUsedGb, 0, 4096, 2)
   const memTotalGb = safeMetricFloat(rawInput.memTotalGb, 0.1, 4096, 2)
+  const memUsedGb = (rawMemUsed !== null && memTotalGb !== null) ? Math.min(rawMemUsed, memTotalGb) : rawMemUsed
   const explicitMemPct = safeMetricFloat(rawInput.memPercent, 0, 100, 1)
   const memPercent = explicitMemPct !== null
     ? explicitMemPct
-    : (memUsedGb !== null && memTotalGb ? Math.round((memUsedGb / memTotalGb) * 1000) / 10 : null)
-  const diskFreeGb = safeMetricFloat(rawInput.diskFreeGb, 0, 1000000, 1)
+    : (memUsedGb !== null && memTotalGb ? Math.max(0, Math.min(100, Math.round((memUsedGb / memTotalGb) * 1000) / 10)) : null)
+  const rawDiskFree = safeMetricFloat(rawInput.diskFreeGb, 0, 1000000, 1)
   const diskTotalGb = safeMetricFloat(rawInput.diskTotalGb, 0.1, 1000000, 1)
+  const diskFreeGb = (rawDiskFree !== null && diskTotalGb !== null) ? Math.min(rawDiskFree, diskTotalGb) : rawDiskFree
   const explicitDiskPct = safeMetricFloat(rawInput.diskUsedPercent ?? rawInput.diskPercent, 0, 100, 1)
   const diskUsedPercent = explicitDiskPct !== null
     ? explicitDiskPct
-    : (diskFreeGb !== null && diskTotalGb ? Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 1000) / 10 : null)
-  const nasMounted = rawInput.nasMounted !== undefined
-    ? Boolean(rawInput.nasMounted)
-    : (prevObj?.nasMounted ?? null)
+    : (diskFreeGb !== null && diskTotalGb ? Math.max(0, Math.min(100, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 1000) / 10)) : null)
+  const nasMounted = typeof rawInput.nasMounted === 'boolean'
+    ? rawInput.nasMounted
+    : rawInput.nasMounted === 1
+      ? true
+      : rawInput.nasMounted === 0
+        ? false
+        : (prevObj?.nasMounted ?? null)
+  const rawNasStatus = typeof rawInput.nasStatus === 'string' ? rawInput.nasStatus.trim().toLowerCase() : ''
+  const nasStatus = ['mounted', 'unmounted', 'timeout'].includes(rawNasStatus)
+    ? rawNasStatus
+    : (nasMounted === true ? 'mounted' : nasMounted === false ? 'unmounted' : (prevObj?.nasStatus || 'unknown'))
   const nasName = sanitizeOpsText(String(rawInput.nasName || prevObj?.nasName || 'SANDISK ELE'), 60) || 'SANDISK ELE'
-  const nasFreeGb = nasMounted === false ? null : safeMetricFloat(rawInput.nasFreeGb, 0, 1000000, 1)
+  const rawNasFree = nasMounted === false ? null : safeMetricFloat(rawInput.nasFreeGb, 0, 1000000, 1)
   const nasTotalGb = nasMounted === false ? null : safeMetricFloat(rawInput.nasTotalGb, 0.1, 1000000, 1)
-  const uptimeSeconds = rawInput.uptimeSeconds !== undefined ? safeNonNegInt(rawInput.uptimeSeconds, 0) : (prevObj?.uptimeSeconds ?? null)
-  const egoProcessCount = rawInput.egoProcessCount !== undefined ? safeNonNegInt(rawInput.egoProcessCount, 0) : (prevObj?.egoProcessCount ?? null)
-  const egoMemMb = rawInput.egoMemMb !== undefined ? safeNonNegInt(rawInput.egoMemMb, 0) : (prevObj?.egoMemMb ?? null)
+  const nasFreeGb = (rawNasFree !== null && nasTotalGb !== null) ? Math.min(rawNasFree, nasTotalGb) : rawNasFree
+  const uptimeSeconds = (rawInput.uptimeSeconds !== undefined && rawInput.uptimeSeconds !== null)
+    ? safeNonNegInt(rawInput.uptimeSeconds, 0)
+    : (prevObj?.uptimeSeconds ?? null)
+  const egoProcessCount = (rawInput.egoProcessCount !== undefined && rawInput.egoProcessCount !== null)
+    ? safeNonNegInt(rawInput.egoProcessCount, 0)
+    : (prevObj?.egoProcessCount ?? null)
+  const egoMemMb = (rawInput.egoMemMb !== undefined && rawInput.egoMemMb !== null)
+    ? safeNonNegInt(rawInput.egoMemMb, 0)
+    : (prevObj?.egoMemMb ?? null)
+
+  const hasAnyValidMetric = [
+    cpuPercent, loadAvg1m, memUsedGb, memTotalGb, memPercent, diskFreeGb, diskTotalGb, nasMounted, uptimeSeconds, egoProcessCount,
+  ].some(v => v !== null)
+  if (!hasAnyValidMetric) return prevObj || null
+
   const collectedAt = safeIsoTime(rawInput.collectedAt, new Date().toISOString())
 
   return {
@@ -1353,6 +1684,7 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
     diskTotalGb,
     diskUsedPercent,
     nasMounted,
+    nasStatus,
     nasName,
     nasFreeGb,
     nasTotalGb,
@@ -1365,6 +1697,13 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
 
 export function evaluateSystemMetrics(rawMetrics) {
   if (!rawMetrics || typeof rawMetrics !== 'object') return null
+  const hasCoreData = [
+    rawMetrics.cpuPercent, rawMetrics.loadAvg1m, rawMetrics.memPercent, rawMetrics.diskFreeGb, rawMetrics.nasMounted,
+  ].some(v => v !== null && v !== undefined)
+  if (!hasCoreData) {
+    return { ...rawMetrics, level: 'unknown', lamp: 'idle', warnings: [] }
+  }
+
   const warnings = []
   let level = 'normal'
 
@@ -1372,23 +1711,28 @@ export function evaluateSystemMetrics(rawMetrics) {
     if (rawMetrics.cpuPercent >= 85) {
       level = 'high'
       warnings.push(`CPU 占用偏高（${Math.round(rawMetrics.cpuPercent)}%）`)
-    } else if (rawMetrics.cpuPercent >= 70 && level === 'normal') {
-      level = 'warning'
+    } else if (rawMetrics.cpuPercent >= 70) {
+      if (level === 'normal') level = 'warning'
+      warnings.push(`CPU 占用较高（${Math.round(rawMetrics.cpuPercent)}%）`)
     }
   }
   if (typeof rawMetrics.memPercent === 'number') {
     if (rawMetrics.memPercent >= 88) {
       level = 'high'
       warnings.push(`内存占用偏高（${Math.round(rawMetrics.memPercent)}%）`)
-    } else if (rawMetrics.memPercent >= 78 && level === 'normal') {
-      level = 'warning'
+    } else if (rawMetrics.memPercent >= 78) {
+      if (level === 'normal') level = 'warning'
+      warnings.push(`内存占用较高（${Math.round(rawMetrics.memPercent)}%）`)
     }
   }
   if (typeof rawMetrics.diskFreeGb === 'number' && rawMetrics.diskFreeGb < 10) {
     level = 'high'
     warnings.push(`本机磁盘空间不足（仅剩 ${rawMetrics.diskFreeGb} GB）`)
   }
-  if (rawMetrics.nasMounted === false) {
+  if (rawMetrics.nasStatus === 'timeout') {
+    if (level === 'normal') level = 'warning'
+    warnings.push(`外接素材盘 ${rawMetrics.nasName || 'SANDISK ELE'} 访问超时`)
+  } else if (rawMetrics.nasMounted === false) {
     if (level === 'normal') level = 'warning'
     warnings.push(`外接素材盘 ${rawMetrics.nasName || 'SANDISK ELE'} 未挂载`)
   }
@@ -1409,7 +1753,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const queueView = formatQueueView(data?.queue)
   const xhsAccounts = evaluateXhsAccounts(rawWorker?.xhsAccounts, data)
   const douyinAccount = evaluateSinglePlatformAccount('douyin', rawWorker?.douyinAccount, data)
-  const bilibiliAccount = evaluateBilibiliAccount(rawWorker?.bilibiliAccount)
+  const bilibiliAccount = evaluateBilibiliAccount(rawWorker?.bilibiliAccount, data)
   const xAccount = evaluateSinglePlatformAccount('x', rawWorker?.xAccount, data)
   const tiktokAccount = evaluateSinglePlatformAccount('tiktok', rawWorker?.tiktokAccount, data)
   const instagramAccount = evaluateSinglePlatformAccount('instagram', rawWorker?.instagramAccount, data)
@@ -1492,7 +1836,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
     }
   }
 
-  const anySingleError = [douyinAccount, xAccount, tiktokAccount, instagramAccount].some(a => a.level === 'error')
+  const anySingleError = [douyinAccount, bilibiliAccount, xAccount, tiktokAccount, instagramAccount].some(a => a.level === 'error')
   const activeTask = queueView.activeTask
   const isBusy = !isOffline && (Boolean(activeTask) || rawWorker.state === 'busy')
   const status = isOffline ? 'offline' : (isBusy ? 'online_busy' : 'online_idle')
@@ -1544,12 +1888,40 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   }
 }
 
-function claimFirstQueuedTask(queue, worker, nowIso) {
+function isPlatformBlockedOnWorker(plat, worker, data = null) {
+  if (!worker) return false
+  if (plat === 'xiaohongshu') {
+    return evaluateXhsAccounts(worker.xhsAccounts, data).level === 'error'
+  }
+  const meta = SINGLE_ACCOUNT_META[plat]
+  if (meta) {
+    return evaluateSinglePlatformAccount(plat, worker[meta.workerField], data).level === 'error'
+  }
+  return false
+}
+
+function claimFirstQueuedTask(queue, worker, nowIso, data = null) {
   if (queue.paused) return null
   const alreadyRunning = queue.tasks.find(t => t && t.status === 'running')
   if (alreadyRunning) return null
+  // 与「释放空闲浏览器内存」严格互斥：有待执行或正在执行的释压指令时暂缓领单，等释压回执后再领
+  const activeRecycle = Array.isArray(data?.controlCommands) && data.controlCommands.some(c =>
+    c && (c.status === 'pending' || c.status === 'executing') && c.command === 'recycle_browsers'
+  )
+  if (activeRecycle) return null
   const candidates = orderedQueuedCandidates(queue.tasks)
-  const next = candidates[0]
+  let next = null
+  for (const cand of candidates) {
+    const reqPlats = Array.isArray(cand.platforms) ? cand.platforms : []
+    const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, worker, data))
+    if (reqPlats.length > 0 && blockedPlats.length >= reqPlats.length) {
+      const names = blockedPlats.map(platformDisplayName).join(' / ')
+      cand.progress = `暂停领单：${names} 当前处于掉线/需验证状态，恢复登录后将自动解锁执行`
+      continue
+    }
+    next = cand
+    break
+  }
   if (!next) return null
   next.status = 'running'
   next.startedAt = nowIso
@@ -1606,7 +1978,9 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const nextExpectedHeartbeatAt = input.nextHeartbeatInSeconds !== undefined || !data.worker?.nextExpectedHeartbeatAt
       ? new Date(nowMs + nextSec * 1000).toISOString()
       : data.worker.nextExpectedHeartbeatAt
-    const nextScheduledRunAt = input.nextScheduledRunAt ? safeIsoTime(input.nextScheduledRunAt, '') || null : (data.worker?.nextScheduledRunAt || null)
+    const nextScheduledRunAt = input.nextScheduledRunAt === undefined
+      ? (data.worker?.nextScheduledRunAt || null)
+      : (input.nextScheduledRunAt ? (safeIsoTime(input.nextScheduledRunAt, '') || null) : null)
 
     data.worker = {
       workerId,
@@ -1634,11 +2008,12 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       data.xhsDualBlockedAck = null
     }
     if (evaluateSinglePlatformAccount('douyin', douyinAccount, data).level !== 'error') data.douyinOfflineAck = null
+    if (evaluateSinglePlatformAccount('bilibili', bilibiliAccount, data).level !== 'error') data.bilibiliOfflineAck = null
     if (evaluateSinglePlatformAccount('x', xAccount, data).level !== 'error') data.xOfflineAck = null
     if (evaluateSinglePlatformAccount('tiktok', tiktokAccount, data).level !== 'error') data.tiktokOfflineAck = null
     if (evaluateSinglePlatformAccount('instagram', instagramAccount, data).level !== 'error') data.instagramOfflineAck = null
 
-    // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（error 上报时不误杀正在收尾的任务）
+    // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（error 上报或爬虫收尾子进程心跳时不误杀正在收尾的任务）
     const runningTask = queue.tasks.find(t => t && t.status === 'running')
     if (runningTask && !isErrorReport) {
       if (reportedTaskId === runningTask.id) {
@@ -1649,7 +2024,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
         runningTask.updatedAt = nowIso
         data.worker.state = 'busy'
         data.worker.currentTaskId = runningTask.id
-      } else if (rawState === 'idle' && !reportedTaskId) {
+      } else if (rawState === 'idle' && !reportedTaskId && input.claimNext !== false) {
         runningTask.status = 'failed'
         runningTask.finishedAt = nowIso
         runningTask.updatedAt = nowIso
@@ -1660,7 +2035,14 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
 
     let claimedTask = null
     if (!isErrorReport && input.claimNext !== false && rawState === 'idle') {
-      claimedTask = claimFirstQueuedTask(queue, data.worker, nowIso)
+      claimedTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
+    }
+
+    const accountResets = Array.isArray(data.pendingAccountResets) && data.pendingAccountResets.length > 0
+      ? [...data.pendingAccountResets]
+      : []
+    if (accountResets.length > 0) {
+      data.pendingAccountResets = []
     }
 
     data.revision = (data.revision || 0) + 1
@@ -1673,6 +2055,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       queuePaused: queue.paused,
       config,
       claimedTask,
+      ...(accountResets.length > 0 ? { accountResets } : {}),
       worker: view.worker,
     }
   })
@@ -1730,18 +2113,42 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       fail('任务状态无效')
     }
 
+    // 终态锁（尤其是人工已取消 canceled，或已结单 succeeded/failed）：拒绝迟到的旧回报覆盖终态
+    if (['canceled', 'succeeded', 'failed'].includes(task.status)) {
+      let nextTask = null
+      if (input.claimNext === true && data.worker) {
+        if (data.worker.currentTaskId === task.id) {
+          data.worker.currentTaskId = null
+          data.worker.state = 'idle'
+          data.worker.currentStep = ''
+        }
+        nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
+      }
+      data.revision = (data.revision || 0) + 1
+      await writeJson(monitorPath, data, etag)
+      return {
+        ok: true,
+        ignoredTerminalUpdate: true,
+        canceled: task.status === 'canceled',
+        task,
+        nextTask,
+        queuePaused: queue.paused,
+      }
+    }
+
     const progress = sanitizeOpsText(input.progress || '', 220)
     const resultSummary = sanitizeOpsText(input.resultSummary || '', 260)
     const errorText = sanitizeOpsText(input.error || '', 300)
     const linkedRunId = cleanIdentifier(input.linkedRunId || input.runId, 120, '')
 
-    // 判断是否为「单小红书小号遇验证但已成功切另一健康小号兜底」（此时亮黄点提醒，不误报红点崩溃）
+    // 判断是否为「纯单小红书小号遇验证但已成功切另一健康小号兜底」（严禁混有其他国内或海外平台报错时误转为成功）
     const xhsEvalNow = evaluateXhsAccounts(data.worker?.xhsAccounts, data)
+    const otherPlatformMentioned = /\[(?:douyin|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:抖音|B站|TikTok|Instagram|X\s*账号)/i.test(errorText)
     const isSingleXhsFailover =
       rawStatus === 'failed' &&
       xhsEvalNow.level === 'warning' &&
       /\[xiaohongshu:[^\]]+\]/.test(errorText) &&
-      !/\[(?:douyin|bilibili)\]/.test(errorText) &&
+      !otherPlatformMentioned &&
       !errorText.includes('均处于需验证')
 
     const effectiveStatus = isSingleXhsFailover ? 'succeeded' : rawStatus
@@ -1780,10 +2187,18 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       } else if (effectiveStatus === 'failed') {
         task.error = errorText || '任务执行失败'
         if (!progress) task.progress = task.error
-        const isDualXhsErrorOnly = xhsEvalNow.level === 'error' && /xiaohongshu/.test(task.error) && !/douyin|bilibili/.test(task.error)
-        if (!linkedRunId && input.reportRunError !== false && !isDualXhsErrorOnly) {
+        const anyPlatformAccountBlocked =
+          (xhsEvalNow.level === 'error' && /xiaohongshu/.test(task.error)) ||
+          Object.entries(SINGLE_ACCOUNT_META).some(([pKey, meta]) =>
+            evaluateSinglePlatformAccount(pKey, data.worker?.[meta.workerField], data).level === 'error' &&
+            new RegExp(`\\[${pKey}(?::|\\])`, 'i').test(task.error)
+          )
+        const alreadyRecordedForTask = data.runs.some(r =>
+          r && (r.runId === task.id || (linkedRunId && r.runId === linkedRunId))
+        )
+        if (!linkedRunId && !alreadyRecordedForTask && input.reportRunError !== false && !anyPlatformAccountBlocked) {
           const errRun = buildRunRecord({
-            runId: `qfail-${task.id}-${Date.now()}`,
+            runId: task.id,
             triggerSource: task.triggerSource || 'manual',
             startedAt: task.startedAt,
             finishedAt: nowIso,
@@ -1800,9 +2215,9 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
         data.worker.state = 'idle'
         data.worker.currentStep = ''
       }
-      // 串行续领：当前任务跑完后如队列还有等待任务，直接接着领下一条，全部跑完再进入 1 小时休眠
+      // 串行续领：当前任务跑完后如队列还有等待任务，直接接着领下一条（跳过处于被拦状态的平台任务）
       if (input.claimNext === true) {
-        nextTask = claimFirstQueuedTask(queue, data.worker, nowIso)
+        nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
       }
     }
 
@@ -1835,12 +2250,29 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
   }
 
   const hasDomesticPlat = platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
-  const keywords = input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim())
+  const hasExplicitKeywords = input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim())
+  const keywords = hasExplicitKeywords
     ? parseKeywordsList(input.keywords)
     : config.keywords
   if (kind === 'weekly_hot' && hasDomesticPlat && keywords.length === 0) {
     fail('包含国内搜索平台时，请至少配置一个搜索关键词')
   }
+
+  // 对入队的 thresholds / overseas 覆盖项执行与保存规则一致的归一化校验，杜绝字符串 "false" 变 true 或越界步数
+  const taskOverseasBase = { ...config.overseas }
+  if (hasExplicitKeywords && platforms.includes('x') && (!input.overseas || input.overseas.xSearchKeywords === undefined)) {
+    taskOverseasBase.xSearchKeywords = keywords
+  }
+  const normalizedTaskCfg = normalizeWeeklyHotConfig({
+    enabled: false,
+    platforms,
+    keywords,
+    ...(input.thresholds && typeof input.thresholds === 'object' ? { thresholds: input.thresholds } : {}),
+    overseas: {
+      ...taskOverseasBase,
+      ...(input.overseas && typeof input.overseas === 'object' ? input.overseas : {}),
+    },
+  }, { ...config, overseas: taskOverseasBase }, false)
 
   const allOverseasOnly = platforms.length > 0 && platforms.every(p => OVERSEAS_PLATFORMS.has(p))
   const platText = platforms.map(platformDisplayName).join(' / ')
@@ -1867,11 +2299,8 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       triggerSource: input.triggerSource === 'schedule' ? 'schedule' : 'manual',
       platforms,
       keywords,
-      thresholds: config.thresholds,
-      overseas: {
-        ...config.overseas,
-        ...(input.overseas && typeof input.overseas === 'object' ? input.overseas : {}),
-      },
+      thresholds: normalizedTaskCfg.thresholds,
+      overseas: normalizedTaskCfg.overseas,
       priority,
       status: 'queued',
       progress: queue.paused ? '已入队（当前队列已暂停接单）' : '排队等待 Mac mini 领单',
@@ -1893,6 +2322,9 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
 
     const monitor = formatMonitorView(data, { nowMs, config })
     const queuedView = monitor.queue.tasks.find(t => t.id === task.id) || task
+    if (!queue.paused) {
+      queueMicrotask(() => wakeCommandWaiters())
+    }
     return {
       ok: true,
       task: queuedView,
@@ -1911,7 +2343,8 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString()
   const config = await readWeeklyHotConfig()
 
-  return queueMonitorWrite(async () => {
+  let shouldWakeWaiters = false
+  const result = await queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
     const queue = ensureQueueStruct(data)
 
@@ -1919,22 +2352,33 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
       queue.paused = true
     } else if (op === 'resume') {
       queue.paused = false
+      if (queue.tasks.some(t => t && t.status === 'queued')) shouldWakeWaiters = true
     } else if (op === 'clearFinished') {
       queue.tasks = queue.tasks.filter(t => t && (t.status === 'running' || t.status === 'queued'))
     } else if (op === 'resetDouyinAccount' || op === 'resetPlatformAccount') {
       const targetPlat = op === 'resetDouyinAccount' ? 'douyin' : normalizePlatformKey(input.platform)
       const meta = SINGLE_ACCOUNT_META[targetPlat]
       if (!meta) fail('不支持重置该平台账号状态')
+      const targetSlot = cleanIdentifier(input.slot || data.worker?.[meta.workerField]?.slot || 'default', 40, 'default')
       if (data.worker) {
+        // 先置为 idle（待节点核验），记录 resetRequestedAt 防旧状态覆盖，并通过轻量 accountResets 通道唤醒节点同步清理本地状态
         data.worker[meta.workerField] = {
-          ...(data.worker[meta.workerField] || { slot: 'default' }),
-          status: 'ok',
+          ...(data.worker[meta.workerField] || { slot: targetSlot }),
+          status: 'idle',
+          slot: targetSlot,
+          resetRequestedAt: nowIso,
           lastCheckedAt: nowIso,
         }
         delete data.worker[meta.workerField].blockedAt
         delete data.worker[meta.workerField].reason
         data[meta.ackField] = null
       }
+      if (!Array.isArray(data.pendingAccountResets)) data.pendingAccountResets = []
+      data.pendingAccountResets = [
+        ...data.pendingAccountResets.filter(r => !(r.platform === targetPlat && r.slot === targetSlot)),
+        { platform: targetPlat, slot: targetSlot, requestedAt: nowIso },
+      ].slice(-16)
+      shouldWakeWaiters = true
     } else if (op === 'resetXhsSlot') {
       const targetSlot = cleanIdentifier(input.slot, 40, 'all')
       if (data.worker && data.worker.xhsAccounts && typeof data.worker.xhsAccounts === 'object') {
@@ -1942,15 +2386,25 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
           if (targetSlot === 'all' || slotKey === targetSlot) {
             data.worker.xhsAccounts[slotKey] = {
               ...(val && typeof val === 'object' ? val : {}),
-              status: 'ok',
-              lastSuccessAt: nowIso,
+              status: 'idle',
+              resetRequestedAt: nowIso,
             }
             delete data.worker.xhsAccounts[slotKey].blockedAt
             delete data.worker.xhsAccounts[slotKey].keyword
+            delete data.worker.xhsAccounts[slotKey].lastSuccessAt
           }
         }
         data.xhsDualBlockedAck = null
       }
+      if (!Array.isArray(data.pendingAccountResets)) data.pendingAccountResets = []
+      const slotsToReset = targetSlot === 'all' ? ['default', 'xhs-backup'] : [targetSlot]
+      for (const sl of slotsToReset) {
+        data.pendingAccountResets = [
+          ...data.pendingAccountResets.filter(r => !(r.platform === 'xiaohongshu' && r.slot === sl)),
+          { platform: 'xiaohongshu', slot: sl, requestedAt: nowIso },
+        ].slice(-16)
+      }
+      shouldWakeWaiters = true
     } else {
       if (!taskId) fail('请指定要操作的队列任务')
       const task = queue.tasks.find(t => t && t.id === taskId)
@@ -1989,37 +2443,101 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
         task.linkedRunId = ''
         task.progressPercent = 0
         task.progress = `已由 ${actor.name} 重新加入排队`
+        if (!queue.paused) shouldWakeWaiters = true
       }
     }
 
     trimQueueTasks(queue)
+    trimControlCommands(data)
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
     return formatMonitorView(data, { nowMs, config })
   })
+  if (shouldWakeWaiters) wakeCommandWaiters()
+  return result
+}
+
+function trimControlCommands(data) {
+  if (!Array.isArray(data.controlCommands)) {
+    data.controlCommands = []
+    return
+  }
+  const active = data.controlCommands.filter(c => c && (c.status === 'pending' || c.status === 'executing'))
+  const finished = data.controlCommands
+    .filter(c => c && c.status !== 'pending' && c.status !== 'executing')
+    .slice(0, MAX_FINISHED_CONTROL_COMMANDS)
+  data.controlCommands = [...active, ...finished]
+}
+
+function projectControlCommand(cmd, nowMs = Date.now()) {
+  if (!cmd || typeof cmd !== 'object') return cmd
+  if (cmd.status === 'pending' || cmd.status === 'executing') {
+    const createdMs = Date.parse(cmd.createdAt || '')
+    const leaseMs = cmd.status === 'executing' && cmd.leaseExpiresAt ? Date.parse(cmd.leaseExpiresAt) : NaN
+    const ttlExpired = Number.isFinite(createdMs) && (nowMs - createdMs > CONTROL_COMMAND_TTL_MS)
+    const leaseExpiredTerminal = Number.isFinite(leaseMs) && nowMs > leaseMs && (cmd.command === 'recycle_browsers' || (cmd.attempts || 1) >= 2)
+    if (ttlExpired || leaseExpiredTerminal) {
+      return {
+        ...cmd,
+        status: 'expired',
+        finishedAt: cmd.finishedAt || new Date(nowMs).toISOString(),
+        error: cmd.error || 'Mac mini 超时未响应，请检查节点是否在线',
+      }
+    }
+  }
+  return { ...cmd }
 }
 
 function ensureControlCommands(data, nowMs = Date.now()) {
   if (!Array.isArray(data.controlCommands)) data.controlCommands = []
   let expiredChanged = false
+  const nowIso = new Date(nowMs).toISOString()
   for (const cmd of data.controlCommands) {
     if (!cmd || (cmd.status !== 'pending' && cmd.status !== 'executing')) continue
-    const refMs = Date.parse(cmd.claimedAt || cmd.createdAt || '')
-    if (Number.isFinite(refMs) && nowMs - refMs > CONTROL_COMMAND_TTL_MS) {
+    const createdMs = Date.parse(cmd.createdAt || '')
+    if (Number.isFinite(createdMs) && nowMs - createdMs > CONTROL_COMMAND_TTL_MS) {
       cmd.status = 'expired'
-      cmd.finishedAt = new Date(nowMs).toISOString()
+      cmd.finishedAt = nowIso
       cmd.error = 'Mac mini 超时未响应，请检查节点是否在线'
       expiredChanged = true
+      continue
+    }
+    if (cmd.status === 'executing' && cmd.leaseExpiresAt) {
+      const leaseMs = Date.parse(cmd.leaseExpiresAt)
+      if (Number.isFinite(leaseMs) && nowMs > leaseMs) {
+        if (cmd.command !== 'recycle_browsers' && (cmd.attempts || 1) < 2) {
+          cmd.status = 'pending'
+          cmd.claimedAt = null
+          cmd.leaseExpiresAt = null
+        } else {
+          cmd.status = 'expired'
+          cmd.finishedAt = nowIso
+          cmd.error = 'Mac mini 执行回执超时，已中止重试'
+        }
+        expiredChanged = true
+      }
     }
   }
+  trimControlCommands(data)
   return { list: data.controlCommands, expiredChanged }
 }
 
+export async function readControlCommand(commandId, actor, nowMs = Date.now()) {
+  assertOpsControlAccess(actor)
+  const cleanId = cleanIdentifier(commandId, 80, '')
+  if (!cleanId) fail('缺少 commandId')
+  const { data } = await readJson(monitorPath, emptyMonitor)
+  const rawList = Array.isArray(data?.controlCommands) ? data.controlCommands : []
+  const found = rawList.find(c => c && c.id === cleanId)
+  if (!found) fail('找不到对应的远程控制指令', 404)
+  return { ok: true, command: projectControlCommand(found, nowMs) }
+}
+
 export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
-  if (!actor?.id) fail('请先登录账号', 401)
+  assertOpsControlAccess(actor)
   if (!input || typeof input !== 'object') fail('请提供有效的控制指令参数')
   const rawCmd = typeof input.command === 'string' ? input.command.trim() : ''
-  if (!['open_platform', 'capture_login_qr', 'verify_login', 'recycle_browsers', 'refresh_metrics'].includes(rawCmd)) {
+  if (!['open_platform', 'capture_login_qr', 'verify_login', 'close_login_tab', 'recycle_browsers', 'refresh_metrics'].includes(rawCmd)) {
     fail('不支持的远程控制指令')
   }
 
@@ -2027,9 +2545,11 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
   let slot = ''
   let targetUrl = ''
   let title = '立即刷新 Mac mini 负载与全平台登录态'
-  let dedupWindowMs = 6_000
+  let dedupWindowMs = 5_000
+  const qrSessionId = cleanIdentifier(input.qrSessionId, 80, '')
+  const captureCommandId = cleanIdentifier(input.captureCommandId, 80, '')
 
-  if (rawCmd === 'open_platform' || rawCmd === 'capture_login_qr' || rawCmd === 'verify_login') {
+  if (['open_platform', 'capture_login_qr', 'verify_login', 'close_login_tab'].includes(rawCmd)) {
     platform = normalizePlatformKey(input.platform)
     if (!ALL_ALLOWED_PLATFORMS.includes(platform)) {
       fail('请选择有效的目标平台')
@@ -2041,15 +2561,18 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
     const slotLabel = slot === 'xhs-backup'
       ? '小号2 · 备用槽'
       : (platform === 'xiaohongshu' ? '小号1 · 默认槽' : '默认槽')
-    targetUrl = PLATFORM_LOGIN_URLS[platform]
+    targetUrl = rawCmd === 'close_login_tab' ? '' : PLATFORM_LOGIN_URLS[platform]
     if (rawCmd === 'open_platform') {
       title = `在 Mac mini 打开${platformDisplayName(platform)}（${slotLabel}）`
       dedupWindowMs = 30_000
     } else if (rawCmd === 'capture_login_qr') {
       title = `获取${platformDisplayName(platform)}（${slotLabel}）远程扫码截图`
       dedupWindowMs = 4_000
-    } else {
+    } else if (rawCmd === 'verify_login') {
       title = `核验${platformDisplayName(platform)}（${slotLabel}）扫码登录状态`
+      dedupWindowMs = 4_000
+    } else {
+      title = `关闭${platformDisplayName(platform)}（${slotLabel}）临时扫码标签页`
       dedupWindowMs = 4_000
     }
   } else if (rawCmd === 'recycle_browsers') {
@@ -2063,23 +2586,39 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
   const result = await queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
     const queue = ensureQueueStruct(data)
-    if (rawCmd === 'recycle_browsers' && !input.force) {
+    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
+
+    if (rawCmd === 'recycle_browsers') {
       const hasRunningTask = queue.tasks.some(t => t && t.status === 'running') || data.worker?.state === 'busy'
       if (hasRunningTask) {
         fail('Mac mini 当前正在执行抓取任务，请等当前任务完成后再释放浏览器内存', 409)
       }
+      const hasActiveLoginFlow =
+        listActiveQrSnapshotMeta(nowMs).length > 0 ||
+        list.some(c => c && ['pending', 'executing'].includes(c.status) && ['open_platform', 'capture_login_qr', 'verify_login'].includes(c.command))
+      if (hasActiveLoginFlow) {
+        fail('当前有正在进行的远程扫码或打开登录页操作，请完成后再释放浏览器内存', 409)
+      }
     }
-    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
 
-    const duplicate = list.find(c =>
-      c &&
-      (c.status === 'pending' || c.status === 'executing') &&
-      c.command === rawCmd &&
-      (c.platform || '') === platform &&
-      (c.slot || '') === slot &&
-      Number.isFinite(Date.parse(c.createdAt)) &&
-      (nowMs - Date.parse(c.createdAt)) < dedupWindowMs
-    )
+    // 刷新二维码时：立即销毁该槽位旧截图并作废同槽位更早的在途截图请求，防止旧图复现或乱序覆盖
+    if (rawCmd === 'capture_login_qr') {
+      burnSlotQrSnapshots(platform, slot, nowMs)
+    }
+
+    const duplicate = list.find(c => {
+      if (!c || (c.status !== 'pending' && c.status !== 'executing')) return false
+      if (c.command !== rawCmd || (c.platform || '') !== platform || (c.slot || '') !== slot) return false
+      if (c.createdBy?.id && c.createdBy.id !== actor.id) return false
+      if (rawCmd === 'capture_login_qr') {
+        if (isQrIdBurned(c.id) || (c.qrSessionId && isQrIdBurned(c.qrSessionId))) return false
+        if (qrSessionId && c.qrSessionId !== qrSessionId) return false
+      }
+      if (rawCmd === 'verify_login' && captureCommandId && c.captureCommandId && c.captureCommandId !== captureCommandId) {
+        return false
+      }
+      return Number.isFinite(Date.parse(c.createdAt)) && (nowMs - Date.parse(c.createdAt)) < dedupWindowMs
+    })
 
     if (duplicate) {
       if (expiredChanged) {
@@ -2089,9 +2628,31 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       return {
         ok: true,
         deduplicated: true,
-        command: duplicate,
-        monitor: formatMonitorView(data, { nowMs, config }),
+        command: projectControlCommand(duplicate, nowMs),
+        monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id }),
       }
+    }
+
+    if (rawCmd === 'capture_login_qr') {
+      for (const prev of list) {
+        if (
+          prev &&
+          (prev.status === 'pending' || prev.status === 'executing') &&
+          prev.command === 'capture_login_qr' &&
+          prev.platform === platform &&
+          prev.slot === slot
+        ) {
+          recordBurnedQrId(prev.id, nowMs)
+          prev.status = 'canceled'
+          prev.finishedAt = nowIso
+          prev.error = '已被新的二维码刷新请求取代'
+        }
+      }
+    }
+
+    const activeCount = list.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
+    if (activeCount >= MAX_ACTIVE_CONTROL_COMMANDS) {
+      fail('当前排队中的远程控制指令较多，请等待节点响应后再试', 429)
     }
 
     const commandRecord = {
@@ -2101,16 +2662,20 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       slot,
       targetUrl,
       title,
+      ...(qrSessionId ? { qrSessionId } : {}),
+      ...(captureCommandId ? { captureCommandId } : {}),
       status: 'pending',
+      attempts: 0,
       resultSummary: '',
       error: '',
       createdAt: nowIso,
       claimedAt: null,
+      leaseExpiresAt: null,
       finishedAt: null,
       createdBy: { id: actor.id, name: actor.name },
     }
     list.unshift(commandRecord)
-    if (list.length > MAX_STORED_CONTROL_COMMANDS) list.length = MAX_STORED_CONTROL_COMMANDS
+    trimControlCommands(data)
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
@@ -2118,7 +2683,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       ok: true,
       deduplicated: false,
       command: commandRecord,
-      monitor: formatMonitorView(data, { nowMs, config }),
+      monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id }),
     }
   })
 
@@ -2126,37 +2691,117 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
   return result
 }
 
-async function claimPendingControlCommands(nowMs = Date.now()) {
-  return queueMonitorWrite(async () => {
-    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
-    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
-    const pending = list.filter(c => c && c.status === 'pending').reverse()
-    if (pending.length === 0) {
-      if (expiredChanged) {
-        data.revision = (data.revision || 0) + 1
-        await writeJson(monitorPath, data, etag)
-      }
-      return []
-    }
-    const nowIso = new Date(nowMs).toISOString()
-    for (const cmd of pending) {
-      cmd.status = 'executing'
-      cmd.claimedAt = nowIso
-    }
-    data.revision = (data.revision || 0) + 1
-    await writeJson(monitorPath, data, etag)
-    return pending.map(cmd => ({ ...cmd }))
+function hasClaimableQueuedScrapingTask(data) {
+  const queue = data?.queue
+  if (!queue || queue.paused) return false
+  if ((queue.tasks || []).some(t => t && t.status === 'running')) return false
+  const candidates = orderedQueuedCandidates(queue.tasks || [])
+  return candidates.some(cand => {
+    const reqPlats = Array.isArray(cand.platforms) ? cand.platforms : []
+    const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, data?.worker, data))
+    return !(reqPlats.length > 0 && blockedPlats.length >= reqPlats.length)
   })
 }
 
+async function claimPendingControlCommands(nowMs = Date.now(), signal = null) {
+  if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
+  return queueMonitorWrite(async () => {
+    if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
+    const queue = ensureQueueStruct(data)
+    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
+    const hasQueuedTask = hasClaimableQueuedScrapingTask(data)
+    const accountResets = Array.isArray(data.pendingAccountResets) && data.pendingAccountResets.length > 0
+      ? [...data.pendingAccountResets]
+      : []
+    const nowIso = new Date(nowMs).toISOString()
+    let mutated = expiredChanged
+    if (accountResets.length > 0) {
+      data.pendingAccountResets = []
+      mutated = true
+    }
+
+    // 按创建先后顺序逐条检查，单次最多认领 1 条，确保串行节点确认一条再领下一条且断线不会卷走整批指令
+    const pendingOrdered = list.filter(c => c && c.status === 'pending').reverse()
+    let chosen = null
+    for (const cand of pendingOrdered) {
+      if (cand.command === 'recycle_browsers') {
+        const isBusyNow = queue.tasks.some(t => t && t.status === 'running') || data.worker?.state === 'busy'
+        const hasLoginFlowNow =
+          listActiveQrSnapshotMeta(nowMs).length > 0 ||
+          list.some(c => c && c.id !== cand.id && ['pending', 'executing'].includes(c.status) && ['open_platform', 'capture_login_qr', 'verify_login'].includes(c.command))
+        if (isBusyNow || hasLoginFlowNow) {
+          cand.status = 'canceled'
+          cand.finishedAt = nowIso
+          cand.error = '节点正处于任务执行或扫码登录中，已自动跳过本次释放浏览器内存'
+          mutated = true
+          continue
+        }
+      }
+      chosen = cand
+      break
+    }
+
+    if (!chosen) {
+      if (mutated) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+      return { commands: [], hasQueuedTask, accountResets }
+    }
+
+    chosen.status = 'executing'
+    chosen.claimedAt = nowIso
+    chosen.leaseExpiresAt = new Date(nowMs + CONTROL_CLAIM_LEASE_MS).toISOString()
+    chosen.attempts = (chosen.attempts || 0) + 1
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+    return { commands: [{ ...chosen }], hasQueuedTask, accountResets }
+  })
+}
+
+export async function releaseClaimedControlCommands(commandIds = [], nowMs = Date.now()) {
+  const ids = new Set((Array.isArray(commandIds) ? commandIds : []).map(id => cleanIdentifier(id, 80, '')).filter(Boolean))
+  if (ids.size === 0) return { ok: true, released: 0 }
+  let released = 0
+  await queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    const { list } = ensureControlCommands(data, nowMs)
+    for (const cmd of list) {
+      if (cmd && ids.has(cmd.id) && cmd.status === 'executing') {
+        cmd.status = 'pending'
+        cmd.claimedAt = null
+        cmd.leaseExpiresAt = null
+        cmd.attempts = Math.max(0, (cmd.attempts || 1) - 1)
+        released++
+      }
+    }
+    if (released > 0) {
+      data.revision = (data.revision || 0) + 1
+      await writeJson(monitorPath, data, etag)
+    }
+  })
+  if (released > 0) wakeCommandWaiters()
+  return { ok: true, released }
+}
+
 export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Date.now() } = {}) {
-  const firstClaim = await claimPendingControlCommands(nowMs)
-  if (firstClaim.length > 0) {
-    return { ok: true, commands: firstClaim }
+  if (signal?.aborted) {
+    return { ok: true, commands: [], hasQueuedTask: false, accountResets: [] }
+  }
+  const firstClaim = await claimPendingControlCommands(nowMs, signal)
+  if (firstClaim.commands.length > 0 || firstClaim.hasQueuedTask || firstClaim.accountResets.length > 0) {
+    return {
+      ok: true,
+      commands: firstClaim.commands,
+      hasQueuedTask: firstClaim.hasQueuedTask,
+      ...(firstClaim.accountResets.length > 0 ? { accountResets: firstClaim.accountResets } : {}),
+    }
   }
   const waitMs = Math.max(0, Math.min(25000, safeNonNegInt(input?.waitMs, 0)))
   if (waitMs <= 0 || signal?.aborted) {
-    return { ok: true, commands: [] }
+    return { ok: true, commands: [], hasQueuedTask: firstClaim.hasQueuedTask, accountResets: [] }
   }
 
   await new Promise(resolve => {
@@ -2175,10 +2820,15 @@ export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Da
   })
 
   if (signal?.aborted) {
-    return { ok: true, commands: [] }
+    return { ok: true, commands: [], hasQueuedTask: false, accountResets: [] }
   }
-  const secondClaim = await claimPendingControlCommands(Date.now())
-  return { ok: true, commands: secondClaim }
+  const secondClaim = await claimPendingControlCommands(Date.now(), signal)
+  return {
+    ok: true,
+    commands: secondClaim.commands,
+    hasQueuedTask: secondClaim.hasQueuedTask,
+    ...(secondClaim.accountResets.length > 0 ? { accountResets: secondClaim.accountResets } : {}),
+  }
 }
 
 export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
@@ -2193,34 +2843,99 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
 
   return queueMonitorWrite(async () => {
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
-    const { list } = ensureControlCommands(data, nowMs)
+    const { list, expiredChanged } = ensureControlCommands(data, nowMs)
     const cmd = list.find(c => c && c.id === commandId)
     if (!cmd) fail('找不到对应的远程控制指令', 404)
 
-    cmd.status = rawStatus
-    cmd.finishedAt = nowIso
-    cmd.resultSummary = sanitizeOpsText(input.resultSummary || input.message || '', 240)
-    cmd.error = rawStatus === 'failed'
+    // 严格终态状态机保护：已进入终态（succeeded / failed / expired / canceled）的指令不允许被迟到回执篡改状态或覆盖新指标
+    if (['succeeded', 'failed', 'expired', 'canceled'].includes(cmd.status)) {
+      if (expiredChanged) {
+        data.revision = (data.revision || 0) + 1
+        await writeJson(monitorPath, data, etag)
+      }
+      return {
+        ok: true,
+        ...(cmd.status === rawStatus ? { idempotent: true } : { ignoredTerminalUpdate: true }),
+        command: projectControlCommand(cmd, nowMs),
+      }
+    }
+
+    const qrPlat = normalizePlatformKey(cmd.platform || input.platform)
+    const qrSlot = cleanIdentifier(cmd.slot || input.slot, 40, 'default')
+    const rawQr = typeof input.qrImageDataUrl === 'string' ? input.qrImageDataUrl.trim() : ''
+    let pendingQrSnapshotToPublish = null
+
+    let effectiveStatus = rawStatus
+    let resultSummary = sanitizeOpsText(input.resultSummary || input.message || '', 240)
+    let errorText = rawStatus === 'failed'
       ? sanitizeOpsText(input.error || input.message || 'Mac mini 执行远程指令失败', 240)
       : ''
 
-    // 若携带远程扫码截图：仅存入内存级「用完即焚」Map（3 分钟 TTL），绝不落盘写入 ops-monitor.json
-    const rawQr = typeof input.qrImageDataUrl === 'string' ? input.qrImageDataUrl.trim() : ''
-    const qrPlat = normalizePlatformKey(cmd.platform || input.platform)
-    const qrSlot = cleanIdentifier(cmd.slot || input.slot, 40, 'default')
-    pruneExpiredQrSnapshots(nowMs)
-    if (rawQr && qrPlat && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{20,900000}$/.test(rawQr)) {
-      const qrKey = `${qrPlat}:${qrSlot}`
-      ephemeralQrSnapshots.set(qrKey, {
-        key: qrKey,
-        commandId: cmd.id,
-        platform: qrPlat,
-        slot: qrSlot,
-        imageDataUrl: rawQr,
-        capturedAt: nowIso,
-        expiresAt: nowMs + QR_SNAPSHOT_TTL_MS,
-      })
-      cmd.hasQrSnapshot = true
+    if (cmd.command === 'capture_login_qr') {
+      const wasBurned = isQrIdBurned(cmd.id) || (cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId))
+      if (wasBurned) {
+        effectiveStatus = 'canceled'
+        resultSummary = ''
+        errorText = '扫码窗口已关闭或已刷新，迟到截图已直接丢弃'
+      } else if (effectiveStatus === 'succeeded') {
+        if (!rawQr) {
+          if (input.alreadyLoggedIn === true) {
+            cmd.alreadyLoggedIn = true
+          } else {
+            effectiveStatus = 'failed'
+            errorText = resultSummary || '未获取到有效的二维码截图画面'
+          }
+        } else if (rawQr.length > MAX_QR_IMAGE_CHARS) {
+          effectiveStatus = 'failed'
+          errorText = `远程截图体积超出安全上限（${Math.round(rawQr.length / 1024)} KB），请重新截取`
+        } else if (!/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{20,}$/.test(rawQr)) {
+          effectiveStatus = 'failed'
+          errorText = '远程截图格式校验未通过'
+        } else if (qrPlat) {
+          pendingQrSnapshotToPublish = {
+            key: `${qrPlat}:${qrSlot}`,
+            commandId: cmd.id,
+            qrSessionId: cmd.qrSessionId || '',
+            ownerAccountId: cmd.createdBy?.id || '',
+            platform: qrPlat,
+            slot: qrSlot,
+            imageDataUrl: rawQr,
+            capturedAt: nowIso,
+            expiresAt: nowMs + QR_SNAPSHOT_TTL_MS,
+          }
+          cmd.hasQrSnapshot = true
+        }
+      }
+    }
+
+    const isVerifiedLogin = cmd.command === 'verify_login'
+      ? (
+        effectiveStatus === 'succeeded' &&
+        (
+          input.verified === true ||
+          (
+            input.verified === undefined &&
+            qrPlat &&
+            (
+              qrPlat === 'xiaohongshu'
+                ? input.xhsAccounts?.[qrSlot]?.status === 'ok'
+                : qrPlat === 'bilibili'
+                  ? input.bilibiliAccount?.status === 'ok' && (!input.bilibiliAccount?.slot || input.bilibiliAccount.slot === qrSlot)
+                  : input[SINGLE_ACCOUNT_META[qrPlat]?.workerField]?.status === 'ok' &&
+                    (!input[SINGLE_ACCOUNT_META[qrPlat]?.workerField]?.slot || input[SINGLE_ACCOUNT_META[qrPlat]?.workerField].slot === qrSlot)
+            )
+          )
+        )
+      )
+      : undefined
+
+    cmd.status = effectiveStatus
+    cmd.leaseExpiresAt = null
+    cmd.finishedAt = nowIso
+    cmd.resultSummary = resultSummary
+    cmd.error = errorText
+    if (isVerifiedLogin !== undefined) {
+      cmd.verified = isVerifiedLogin
     }
 
     if (!data.worker && (input.systemMetrics || input.xhsAccounts || input.host)) {
@@ -2246,50 +2961,49 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
       }
       if (input.xhsAccounts) {
-        data.worker.xhsAccounts = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
+        const nextXhs = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
+        // 若本次是针对特定槽位的 verify_login 且明确 verified === false，禁止因历史缓存或其他状态把目标槽误刷成 ok
+        if (cmd.command === 'verify_login' && qrPlat === 'xiaohongshu' && input.verified === false && data.worker.xhsAccounts?.[qrSlot]?.status === 'blocked') {
+          nextXhs[qrSlot] = data.worker.xhsAccounts[qrSlot]
+        }
+        data.worker.xhsAccounts = nextXhs
         if (evaluateXhsAccounts(data.worker.xhsAccounts, data).level !== 'error') {
           data.xhsDualBlockedAck = null
         }
       }
-      if (input.douyinAccount) {
-        data.worker.douyinAccount = normalizeSinglePlatformAccount(input.douyinAccount, data.worker.douyinAccount)
-        if (evaluateDouyinAccount(data.worker.douyinAccount, data).level !== 'error') {
-          data.douyinOfflineAck = null
-        }
-      }
-      if (input.bilibiliAccount) {
-        data.worker.bilibiliAccount = normalizeSinglePlatformAccount(input.bilibiliAccount, data.worker.bilibiliAccount)
-      }
       for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
-        if (pKey === 'douyin') continue
         if (input[meta.workerField]) {
-          data.worker[meta.workerField] = normalizeSinglePlatformAccount(input[meta.workerField], data.worker[meta.workerField])
+          const prevAcc = data.worker[meta.workerField]
+          const nextAcc = normalizeSinglePlatformAccount(input[meta.workerField], prevAcc)
+          if (cmd.command === 'verify_login' && qrPlat === pKey && input.verified === false && prevAcc?.status === 'blocked') {
+            data.worker[meta.workerField] = prevAcc
+          } else {
+            data.worker[meta.workerField] = nextAcc
+          }
           if (evaluateSinglePlatformAccount(pKey, data.worker[meta.workerField], data).level !== 'error') {
             data[meta.ackField] = null
           }
         }
       }
-
-      // 用完即焚：若核验后目标账号槽位已恢复在线（status === 'ok'），立即销毁内存中的扫码截图
-      if (qrPlat) {
-        const isNowOk = qrPlat === 'xiaohongshu'
-          ? data.worker.xhsAccounts?.[qrSlot]?.status === 'ok'
-          : qrPlat === 'bilibili'
-            ? data.worker.bilibiliAccount?.status === 'ok'
-            : data.worker[SINGLE_ACCOUNT_META[qrPlat]?.workerField]?.status === 'ok'
-        if (cmd.command === 'verify_login' && isNowOk) {
-          ephemeralQrSnapshots.delete(`${qrPlat}:${qrSlot}`)
-        }
-      }
     }
 
+    trimControlCommands(data)
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
-    return { ok: true, command: cmd }
+
+    // 待持久化成功后再发布或销毁内存截图
+    if (pendingQrSnapshotToPublish) {
+      storeEphemeralQrSnapshot(pendingQrSnapshotToPublish, nowMs)
+    }
+    if (cmd.command === 'verify_login' && isVerifiedLogin === true && qrPlat) {
+      burnSlotQrSnapshots(qrPlat, qrSlot, nowMs)
+    }
+
+    return { ok: true, command: projectControlCommand(cmd, nowMs) }
   })
 }
 
-function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null } = {}) {
+function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '' } = {}) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const workerState = evaluateWorkerStatus(data, nowMs, config)
@@ -2306,6 +3020,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     (workerState.offlineAlert.unresolved ? 1 : 0) +
     (xhsHealth.unresolved ? 1 : 0) +
     (douyinHealth.unresolved ? 1 : 0) +
+    (bilibiliHealth.unresolved ? 1 : 0) +
     (xHealth.unresolved ? 1 : 0) +
     (tiktokHealth.unresolved ? 1 : 0) +
     (instagramHealth.unresolved ? 1 : 0)
@@ -2327,13 +3042,16 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     workerOfflineAlert: workerState.offlineAlert,
     xhsAccountsAlert: xhsHealth,
     douyinAccountAlert: douyinHealth,
+    bilibiliAccountAlert: bilibiliHealth,
     xAccountAlert: xHealth,
     tiktokAccountAlert: tiktokHealth,
     instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
     queue: workerState.queue,
-    controlCommands: (Array.isArray(data?.controlCommands) ? data.controlCommands : []).slice(0, 12),
-    activeQrSnapshots: listActiveQrSnapshotMeta(nowMs),
+    controlCommands: (Array.isArray(data?.controlCommands) ? data.controlCommands : [])
+      .slice(0, 16)
+      .map(cmd => projectControlCommand(cmd, nowMs)),
+    activeQrSnapshots: listActiveQrSnapshotMeta(nowMs, actorId),
     ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
     jobs: buildJobsSummary(runs, overdueAlert),
@@ -2359,6 +3077,7 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
   const workerState = evaluateWorkerStatus(data, nowMs, config)
   const xhsHealth = workerState.xhsAccounts
   const douyinHealth = workerState.douyinAccount
+  const bilibiliHealth = workerState.bilibiliAccount
   const xHealth = workerState.xAccount
   const tiktokHealth = workerState.tiktokAccount
   const instagramHealth = workerState.instagramAccount
@@ -2369,6 +3088,7 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
     (workerState.offlineAlert.unresolved ? 1 : 0) +
     (xhsHealth.unresolved ? 1 : 0) +
     (douyinHealth.unresolved ? 1 : 0) +
+    (bilibiliHealth.unresolved ? 1 : 0) +
     (xHealth.unresolved ? 1 : 0) +
     (tiktokHealth.unresolved ? 1 : 0) +
     (instagramHealth.unresolved ? 1 : 0)

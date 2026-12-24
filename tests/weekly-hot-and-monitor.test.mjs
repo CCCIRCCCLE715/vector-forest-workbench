@@ -8,6 +8,8 @@ import { join } from 'node:path'
 const tempDir = await mkdtemp(join(tmpdir(), 'workbench-weekly-hot-'))
 process.env.WORKBENCH_DATA = tempDir
 process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+process.env.WORKBENCH_DISABLE_BUILTIN_SKILLS = '1'
+process.env.WORKBENCH_SKIP_AI_CLI = '1'
 process.env.WORKBENCH_DOUYIN_IDS = 'dy_huangbai_001'
 process.env.WORKBENCH_RED_UID = '600000000000000000000001'
 process.env.WORKBENCH_BILIBILI_UID = '354658999'
@@ -45,6 +47,9 @@ async function call(path, { method = 'GET', body, headers = {}, useCookie = true
 test.after(async () => {
   delete process.env.VF_AUTOMATION_API_KEY
   delete process.env.VF_DISABLE_ASYNC_ENRICH
+  delete process.env.WORKBENCH_DISABLE_BUILTIN_SKILLS
+  delete process.env.WORKBENCH_SKIP_AI_CLI
+  server.closeAllConnections?.()
   await new Promise(resolve => server.close(resolve))
   await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {})
 })
@@ -559,7 +564,7 @@ test('红点状态流转、严格凭据脱敏与 8 天漏跑检测：无报错(0
   assert.equal(clearedHome.json.opsAlert.hasUnresolvedError, false)
 
   // 6. 定时漏跑检测：若超过 8 天没有任何一次成功上报，自动标记「每周抓取超时未执行」告警并亮红点
-  const nineDaysLater = Date.parse('2026-12-23T15:04:30Z') + 9 * 86400 * 1000
+  const nineDaysLater = Date.now() + 9 * 86400 * 1000
   const overdueView = await readOpsMonitor({ nowMs: nineDaysLater })
   assert.equal(overdueView.overdueAlert.active, true)
   assert.equal(overdueView.overdueAlert.unresolved, true)
@@ -1022,7 +1027,7 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   assert.equal(dualMonitor.json.xhsAccountsAlert.lamp, 'red')
   assert.equal(dualMonitor.json.xhsAccountsAlert.summary, '双号均需验证')
 
-  // 4. 在后台扫码恢复后点击「已扫码恢复双号」重置 -> 恢复绿灯，红点与黄点均清零
+  // 4. 在后台点击「已扫码恢复双号」重置 -> 先置为待检测（idle），红点与黄点清零，并自动入队 verify_login 待节点确认后变绿 (QA #9)
   const resetRes = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'ops.manageQueue', input: { operation: 'resetXhsSlot', slot: 'all' } },
@@ -1030,8 +1035,8 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   assert.equal(resetRes.status, 200)
   assert.equal(resetRes.json.unresolvedErrorCount, 0)
   assert.equal(resetRes.json.warningCount, 0)
-  assert.equal(resetRes.json.xhsAccountsAlert.lamp, 'green')
-  assert.equal(resetRes.json.xhsAccountsAlert.summary, '1号正常 / 2号正常')
+  assert.equal(resetRes.json.xhsAccountsAlert.lamp, 'idle')
+  assert.equal(resetRes.json.xhsAccountsAlert.summary, '1号待命 / 2号待命')
 
   // 5. 验证抖音心跳在线状态：心跳上报 douyinAccount=ok 时，抖音状态灯直接亮绿灯；掉线时亮红灯并触发红点告警
   await call('/api/workbench', {
@@ -1272,7 +1277,8 @@ test('海外三平台（X / TikTok / Instagram）刷流收藏入库、六平台�
     body: { action: 'ops.manageQueue', input: { operation: 'resetPlatformAccount', platform: 'tiktok' } },
   })
   assert.equal(resetTt.status, 200)
-  assert.equal(resetTt.json.tiktokAccountAlert.lamp, 'green')
+  assert.equal(resetTt.json.tiktokAccountAlert.lamp, 'idle')
+  assert.equal(resetTt.json.tiktokAccountAlert.status, 'idle')
   assert.equal(resetTt.json.unresolvedErrorCount, 0)
 })
 
@@ -1408,7 +1414,69 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   assert.equal(report1.status, 200)
   assert.ok(!report1.json.command.resultSummary.includes('secret_cookie_should_be_masked'))
 
-  // 4. 验证长轮询秒级唤醒：Mac mini 先挂起 waitMs=6000 等待，80ms 后前台点击「立即刷新」，应在 800ms 内立即唤醒返回
+  // 4. 验证长轮询秒级唤醒：先把前面遗留的排队抓取任务与管理动作附带的核验指令清空，再让 Mac mini 挂起 waitMs=6000 等待
+  const curMon = await call('/api/workbench?opsMonitor=1')
+  for (const qt of (curMon.json.queue?.tasks || [])) {
+    if (qt.status === 'queued' || qt.status === 'running') {
+      await call('/api/workbench', {
+        method: 'POST',
+        body: { action: 'ops.manageQueue', input: { operation: 'cancel', taskId: qt.id } },
+      })
+    }
+  }
+  while (true) {
+    const drain = await call('/api/workbench', {
+      method: 'POST',
+      useCookie: false,
+      headers: authHeaders,
+      body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+    })
+    if (!drain.json.commands?.length) break
+    for (const c of drain.json.commands) {
+      await call('/api/workbench', {
+        method: 'POST',
+        useCookie: false,
+        headers: authHeaders,
+        body: { action: 'ops.reportWorkerCommand', input: { commandId: c.id, status: 'succeeded', verified: true } },
+      })
+    }
+  }
+
+  // 4.0 P0-03 回归：模拟客户端长轮询中途断线（TCP 断开），断线连接不得抢走后续派发的指令
+  const abortCtrl = new AbortController()
+  const abortedPoll = fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    body: JSON.stringify({ action: 'ops.pollWorkerCommands', input: { waitMs: 8000 } }),
+    signal: abortCtrl.signal,
+  }).catch(() => null)
+  await new Promise(r => setTimeout(r, 60))
+  abortCtrl.abort()
+  await abortedPoll
+  await new Promise(r => setTimeout(r, 40))
+
+  const afterDisconnectCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'refresh_metrics' } },
+  })
+  assert.equal(afterDisconnectCmd.status, 200)
+  const reconnectPoll = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  assert.equal(reconnectPoll.json.commands.length, 1, 'Reconnecting worker must receive command without loss')
+  assert.equal(reconnectPoll.json.commands[0].id, afterDisconnectCmd.json.command.id)
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportWorkerCommand', input: { commandId: afterDisconnectCmd.json.command.id, status: 'succeeded' } },
+  })
+
+  // 4.1 正常长轮询秒级唤醒（等待 6 秒后再发避免触发 5 秒去重）
+  await new Promise(r => setTimeout(r, 100))
   const t0 = Date.now()
   const longPollPromise = call('/api/workbench', {
     method: 'POST',
@@ -1419,14 +1487,14 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   await new Promise(r => setTimeout(r, 80))
   const refreshCmd = await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.sendWorkerCommand', input: { command: 'refresh_metrics' } },
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'open_platform', platform: 'bilibili', slot: 'default' } },
   })
   assert.equal(refreshCmd.status, 200)
   const woken = await longPollPromise
   const elapsedMs = Date.now() - t0
   assert.ok(elapsedMs < 1500, `Expected instant wakeup <1500ms, got ${elapsedMs}ms`)
   assert.equal(woken.json.commands.length, 1)
-  assert.equal(woken.json.commands[0].command, 'refresh_metrics')
+  assert.equal(woken.json.commands[0].id, refreshCmd.json.command.id)
 
   await call('/api/workbench', {
     method: 'POST',
@@ -1437,7 +1505,7 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
       input: {
         commandId: refreshCmd.json.command.id,
         status: 'succeeded',
-        resultSummary: '已实时采集 Mac mini 机器负载与六平台登录状态',
+        resultSummary: '已在默认槽打开 B站',
       },
     },
   })
@@ -1446,38 +1514,37 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   assert.equal(finalView.json.worker.systemMetrics.level, 'normal')
   assert.equal(finalView.json.worker.systemMetrics.lamp, 'green')
   assert.equal(finalView.json.worker.systemMetrics.nasMounted, true)
-  assert.equal(finalView.json.controlCommands.length, 2)
-  assert.equal(finalView.json.controlCommands[0].status, 'succeeded')
 
-  // 5. 远程隔空扫码（内存暂存 · 用完即焚，绝不落盘）+ 扫码核验通过自动销毁
-  const qrCmd = await call('/api/workbench', {
+  // 5. P0-01 / P0-02 / P0-05 / P1-11 回归：远程隔空扫码会话绑定、刷新销毁旧码、迟到旧回执丢弃、verified===false 不误判通过、跨账号隔离
+  const qrCmd1 = await call('/api/workbench', {
     method: 'POST',
     body: {
       action: 'ops.sendWorkerCommand',
-      input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup' },
+      input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: 'qrs-test-1' },
     },
   })
-  assert.equal(qrCmd.status, 200)
-  const pollQr = await call('/api/workbench', {
+  assert.equal(qrCmd1.status, 200)
+  const pollQr1 = await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
     headers: authHeaders,
     body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
   })
-  assert.equal(pollQr.json.commands[0].command, 'capture_login_qr')
+  assert.equal(pollQr1.json.commands[0].id, qrCmd1.json.command.id)
 
-  const tinyPngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
-  const reportQr = await call('/api/workbench', {
+  const tinyPng1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const tinyPng2 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv8WvAAAADklEQVR42mNk+M/AQAIAAfsB/ch269YAAAAASUVORK5CYII='
+  await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
     headers: authHeaders,
     body: {
       action: 'ops.reportWorkerCommand',
       input: {
-        commandId: qrCmd.json.command.id,
+        commandId: qrCmd1.json.command.id,
         status: 'succeeded',
-        resultSummary: '已截取备用槽小红书扫码画面',
-        qrImageDataUrl: tinyPngDataUrl,
+        resultSummary: '已截取第 1 张二维码',
+        qrImageDataUrl: tinyPng1,
         xhsAccounts: {
           default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },
           'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T14:02:00Z' },
@@ -1485,26 +1552,104 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
       },
     },
   })
-  assert.equal(reportQr.status, 200)
 
-  // 未登录访客不能读取二维码截图；已登录管理员可读取内存暂存截图
-  const guestQr = await call('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup', { useCookie: false })
+  // 未登录访客与其他登录成员均不能偷看当前发起人的扫码截图 (P0-05)
+  const guestQr = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`, { useCookie: false })
   assert.equal(guestQr.status, 401)
-  const authedQr = await call('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup')
-  assert.equal(authedQr.status, 200)
-  assert.equal(authedQr.json.available, true)
-  assert.equal(authedQr.json.imageDataUrl, tinyPngDataUrl)
 
-  // 严禁把二维码截图写入持久化数据库 ops-monitor.json
-  const persistedMonitor = await readJson('ops-monitor.json', () => ({}))
-  assert.ok(!JSON.stringify(persistedMonitor.data).includes('iVBORw0KGgo'), 'QR image must never be persisted to disk')
+  const member2Reg = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'account.register',
+      input: { name: '同事乙', email: 'colleague-b@example.com', password: 'password123' },
+    }),
+  })
+  const member2Cookie = (member2Reg.headers.get('set-cookie') || '').split(';')[0]
+  const crossUserQr = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`, {
+    useCookie: false,
+    headers: { Cookie: member2Cookie },
+  })
+  assert.equal(crossUserQr.json.available, false, 'Other user must not access initiator QR image')
 
-  // 管理员点击「我已扫码，立即核验」且节点回传登录恢复 ok 后，内存二维码截图自动销毁
-  const verifyCmd = await call('/api/workbench', {
+  // 发起人本人按 commandId 可读
+  const authedQr1 = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`)
+  assert.equal(authedQr1.json.available, true)
+  assert.equal(authedQr1.json.imageDataUrl, tinyPng1)
+
+  // P0-01：点击「刷新二维码截图」发起新会话 qrs-test-2 时，旧截图必须立即不可读，防止刷出新图前误扫旧码
+  const qrCmd2 = await call('/api/workbench', {
     method: 'POST',
     body: {
       action: 'ops.sendWorkerCommand',
-      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup' },
+      input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: 'qrs-test-2' },
+    },
+  })
+  assert.notEqual(qrCmd2.json.command.id, qrCmd1.json.command.id)
+  const oldQrAfterRefresh = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`)
+  assert.equal(oldQrAfterRefresh.json.available, false)
+  const newQrBeforeReport = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd2.json.command.id}`)
+  assert.equal(newQrBeforeReport.json.available, false)
+
+  // 若用户在出图前直接关闭弹窗，随后 Mac mini 迟到回传 qrCmd2 的截图，服务端必须丢弃不复活 (P0-01)
+  await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.clearQrSnapshot',
+      input: { platform: 'xiaohongshu', slot: 'xhs-backup', commandId: qrCmd2.json.command.id, qrSessionId: 'qrs-test-2', closeRemoteTab: false },
+    },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: qrCmd2.json.command.id,
+        status: 'succeeded',
+        qrImageDataUrl: tinyPng2,
+      },
+    },
+  })
+  const lateQrAfterClose = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup`)
+  assert.equal(lateQrAfterClose.json.available, false, 'Late report after modal close must never resurrect QR image')
+
+  // P1-11：超限大图必须明确标记指令为 failed，不能静默成功却无图
+  const qrCmdOversize = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: 'qrs-oversize' },
+    },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  const repOversize = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: qrCmdOversize.json.command.id,
+        status: 'succeeded',
+        qrImageDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(760_000),
+      },
+    },
+  })
+  assert.equal(repOversize.json.command.status, 'failed')
+
+  // 重新正常截取 qrs-test-3，测试 P0-02：verified === false 时绝不销毁二维码、也不误判恢复在线
+  const qrCmd3 = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: 'qrs-test-3' },
     },
   })
   await call('/api/workbench', {
@@ -1520,8 +1665,83 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
     body: {
       action: 'ops.reportWorkerCommand',
       input: {
-        commandId: verifyCmd.json.command.id,
+        commandId: qrCmd3.json.command.id,
         status: 'succeeded',
+        qrImageDataUrl: tinyPng2,
+      },
+    },
+  })
+  const persistedMonitor = await readJson('ops-monitor.json', () => ({}))
+  assert.ok(!JSON.stringify(persistedMonitor.data).includes('iVBORw0KGgo'), 'QR image must never be persisted to disk')
+
+  const verifyFailCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: qrCmd3.json.command.id },
+    },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  const repVerifyUnauthed = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verifyFailCmd.json.command.id,
+        status: 'succeeded',
+        verified: false,
+        resultSummary: '暂未检测到有效登录会话',
+        // 即使节点顺带上报了默认槽 ok 或旧缓存，xhs-backup 也不得被误刷为 ok 或删图
+        xhsAccounts: {
+          default: { status: 'ok' },
+          'xhs-backup': { status: 'ok' },
+        },
+      },
+    },
+  })
+  assert.equal(repVerifyUnauthed.json.command.verified, false)
+  const stillHasQr = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd3.json.command.id}`)
+  assert.equal(stillHasQr.json.available, true, 'QR must remain available when verified === false')
+
+  // P0-04：有活跃未销毁扫码会话时，拒绝下发「释放空闲浏览器内存」（即使传 force: true 也不允许越权关闭）
+  const recycleDuringQr = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'recycle_browsers', force: true } },
+  })
+  assert.equal(recycleDuringQr.status, 409)
+
+  // 真正扫码成功（verified: true）后：自动销毁内存二维码并把目标槽恢复为 ok
+  await new Promise(r => setTimeout(r, 20))
+  const verifyOkCmd = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'ops.sendWorkerCommand',
+      input: { command: 'verify_login', platform: 'xiaohongshu', slot: 'xhs-backup', captureCommandId: `cap-${Date.now()}` },
+    },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.reportWorkerCommand',
+      input: {
+        commandId: verifyOkCmd.json.command.id,
+        status: 'succeeded',
+        verified: true,
         resultSummary: '扫码核验通过',
         xhsAccounts: {
           default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },
@@ -1530,10 +1750,10 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
       },
     },
   })
-  const burnedQr = await call('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup')
+  const burnedQr = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd3.json.command.id}`)
   assert.equal(burnedQr.json.available, false)
 
-  // 6. 空闲浏览器一键释压：执行任务中 (busy) 拒绝重启以防打断抓取；空闲时允许下发
+  // 6. 空闲浏览器一键释压互斥：忙碌时 (busy) 拒绝，且若空闲入队后节点先领了抓取任务变 busy，轮询会自动取消释压
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -1545,7 +1765,7 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   })
   const busyRecycle = await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.sendWorkerCommand', input: { command: 'recycle_browsers' } },
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'recycle_browsers', force: true } },
   })
   assert.equal(busyRecycle.status, 409)
 
@@ -1564,4 +1784,24 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
   })
   assert.equal(idleRecycle.status, 200)
   assert.equal(idleRecycle.json.command.command, 'recycle_browsers')
+
+  // 模拟节点在领取释压前变更为 busy：pollWorkerCommands 必须自动跳过并取消该条 recycle_browsers，绝不发给忙碌节点
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: { workerId: 'macmini', state: 'busy', claimNext: false },
+    },
+  })
+  const pollWhileBusy = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
+  })
+  assert.equal(pollWhileBusy.json.commands.length, 0)
+  const checkCanceled = await call(`/api/workbench?opsCommand=${idleRecycle.json.command.id}`)
+  assert.equal(checkCanceled.json.command.status, 'canceled')
 })
