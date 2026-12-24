@@ -7,7 +7,7 @@ import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { BrandMark, BrandWordmark } from './components/BrandMark.jsx'
 import React, { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { coldResource, preparePage } from './page-data.js'
+import { coldResource, preloadPage, preparePage, resourceKeyForPage, scheduleIdlePreload } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
@@ -19,7 +19,7 @@ import VideoReview, { VideoDropButton } from './VideoReview.jsx'
 import { CoverWorkspace } from './Creation.jsx'
 import TopicLibrary from './TopicLibrary.jsx'
 import ReviewWorkspace from './ReviewWorkspace.jsx'
-import { AccountControl, AccountProvider, ThemeQuickToggle, useAccount } from './Account.jsx'
+import { AccountControl, AccountProvider, ThemeQuickToggle, consumeInitialWorkbenchPrefetch, useAccount } from './Account.jsx'
 import Analytics from './Analytics.jsx'
 import ProjectStudio from './ProjectStudio.jsx'
 import { isStudioStepChange } from './studio-navigation.js'
@@ -222,21 +222,58 @@ function App() {
     setData(current => current && current.revision > next.revision ? current : next)
   }
 
+  const dataRef = useRef(null)
+  dataRef.current = data
+
   async function refresh(signal, forceReplace = false) {
-    const response = await fetch('/api/workbench', { signal })
-    if (response.status === 401 || response.status === 403) {
-      setEditor(null)
-      setData(null)
-      setUser(null)
-      return null
+    let next = null
+    const prefetched = !forceReplace && !dataRef.current ? consumeInitialWorkbenchPrefetch() : null
+    if (prefetched) {
+      const preRes = await prefetched
+      if (signal?.aborted) return null
+      if (preRes?.status === 401 || preRes?.status === 403) {
+        setEditor(null)
+        setData(null)
+        setUser(null)
+        return null
+      }
+      if (preRes?.status === 200 && preRes.data) {
+        next = preRes.data
+      }
     }
-    if (!response.ok) throw new Error('暂时无法读取工作台')
-    const next = await response.json()
+    if (!next) {
+      const curData = dataRef.current
+      const curActor = lastUserIdRef.current
+      const headers = !forceReplace && curData && Number.isFinite(curData.revision) && curActor
+        ? { 'X-VF-Since-Revision': String(curData.revision), 'X-VF-Since-Actor': curActor }
+        : undefined
+      const response = await fetch('/api/workbench', { signal, ...(headers ? { headers } : {}) })
+      if (response.status === 401 || response.status === 403) {
+        setEditor(null)
+        setData(null)
+        setUser(null)
+        return null
+      }
+      if (!response.ok) throw new Error('暂时无法读取工作台')
+      next = await response.json()
+    }
     const account = next.currentAccount
-    setUser(current => current?.id === account.id && current.name === account.name && current.username === account.username && current.role === account.role ? current : account)
-    setOpsAlertCount(Number(next.opsAlert?.unresolvedErrorCount) || 0)
-    setOpsWarningCount(Number(next.opsAlert?.warningCount) || 0)
-    setOpsWarningSummary(next.opsAlert?.warningSummary || '')
+    if (account) {
+      setUser(current => current?.id === account.id && current.name === account.name && current.username === account.username && current.role === account.role ? current : account)
+    }
+    if (next.opsAlert) {
+      setOpsAlertCount(Number(next.opsAlert?.unresolvedErrorCount) || 0)
+      setOpsWarningCount(Number(next.opsAlert?.warningCount) || 0)
+      setOpsWarningSummary(next.opsAlert?.warningSummary || '')
+    } else if (!next.unchanged) {
+      setOpsAlertCount(0)
+      setOpsWarningCount(0)
+      setOpsWarningSummary('')
+    }
+    if (next.unchanged && dataRef.current) {
+      setProblem('')
+      return dataRef.current
+    }
     setData(current => {
       if (forceReplace || !current) return next
       // 若另一标签页切换了登录账号，即使 revision 未变也必须替换以刷新 canDelete 权限标记
@@ -244,7 +281,7 @@ function App() {
       return current.revision >= next.revision ? current : next
     })
     lastUserIdRef.current = account?.id || null
-    if (!monthOnce.current) {
+    if (!monthOnce.current && Array.isArray(next.projects)) {
       const current = todayDate().slice(0, 7)
       const months = [...new Set(next.projects.map(project => project.month))].sort()
       monthOnce.current = months.includes(current) ? current : months.at(-1) || current
@@ -292,10 +329,22 @@ function App() {
     setMobileNavOpen(false)
   }
 
+  function warmDestination(destination) {
+    if (!user || !data) return
+    const key = resourceKeyForPage(destination)
+    if (!key) return
+    const entry = store(key)
+    if (!entry.preloaded && !entry.prepared && !entry.inflight) {
+      void preloadPage(store, key)
+    }
+  }
+
   async function navigate(next) {
     cancelOpen()
     const destination = next.split('/')[0]
     const key = user && data && coldResource(store, destination)
+    // 命中本机 IndexedDB 暂存、后台空闲预加载或悬停预热时 key 为 null，0ms 同步秒切；
+    // 仅在全新冷启动首包仍在途中时复用飞行中请求完成后切入，确保不闪空态且慢响应不抢回已改点的页面。
     if (key) {
       const controller = new AbortController()
       pending.current = controller
@@ -480,6 +529,14 @@ function App() {
       }
     }
   }, [user?.id ?? user])
+
+  const hasHomeData = Boolean(data)
+  useEffect(() => {
+    if (!user?.id || !hasHomeData) return
+    const controller = new AbortController()
+    scheduleIdlePreload(store, { activePage: page, signal: controller.signal })
+    return () => controller.abort()
+  }, [user?.id, hasHomeData, store])
 
   const reviewing = page === 'review'
   useEffect(() => {
@@ -852,6 +909,7 @@ function App() {
                 : (compactNav ? label : undefined)
             return <a key={key}
               href={navHref(key)} aria-busy={opening === key || undefined} title={navTitle} aria-label={label}
+              onPointerEnter={() => warmDestination(key)} onFocus={() => warmDestination(key)}
               aria-current={page === key ? 'page' : undefined} className={'navitem' + (page === key ? ' active' : '')}>
               <Icon size={17}/><span>{label}</span>
               {key === 'review' && pendingReviewCount > 0 && <em className="nav-badge">{pendingReviewCount}</em>}
@@ -1049,6 +1107,7 @@ function App() {
             <div className="mobile-sheet-grid">
               {pages.filter(([key]) => keys.includes(key)).map(([key, label, Icon]) => (
                 <a key={key} href={navHref(key)} aria-busy={opening === key || undefined}
+                  onPointerEnter={() => warmDestination(key)} onTouchStart={() => warmDestination(key)}
                   className={'mobile-app-tile' + (page === key ? ' active' : '')}>
                   <span className="mobile-app-tile-icon">
                     <Icon size={20}/>
@@ -1088,6 +1147,7 @@ function App() {
     <nav className="mobile-bottom-nav" aria-label="手机快捷导航">
       {mobilePrimaryTabs.map(([key, label, Icon]) => (
         <a key={key} href={navHref(key)} aria-current={page === key ? 'page' : undefined}
+          onPointerEnter={() => warmDestination(key)} onTouchStart={() => warmDestination(key)}
           className={'mobile-tab' + (page === key ? ' active' : '')}
           aria-busy={opening === key || undefined}>
           <span className="mobile-tab-icon">

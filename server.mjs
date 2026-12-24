@@ -1,9 +1,9 @@
 import { createServer } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gzipSync } from 'node:zlib'
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import {
   adaptHorizontalCovers, cleanupExpiredCoverHistory, finalizeCover, generateCover,
   getCoverCapabilities, listCoverHistory, normalizeDocKey, prepareCoverPrompt,
@@ -11,7 +11,7 @@ import {
   switchHorizontalVariant, verifyProjectCoverArtifact,
 } from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { createDatabaseBackupSnapshot } from './db.mjs'
+import { createDatabaseBackupSnapshot, kvReadRevision, resolveDataDirectory } from './db.mjs'
 import { tosStorageAdapter } from './volc-tos.mjs'
 import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
@@ -419,11 +419,13 @@ function changeData(data, { action, id, input, revision }, actor, source) {
   return data
 }
 
-function json(response, status, value) {
-  const raw = JSON.stringify(value)
+const topicsPayloadCache = new Map()
+const MAX_TOPICS_CACHE_DIRS = 4
+
+function sendRawOrGzipJson(response, status, rawStr, prebuiltGzip = null) {
   const acceptEnc = String(response?._req?.headers?.['accept-encoding'] || '')
-  if (raw.length >= 2048 && /\bgzip\b/i.test(acceptEnc)) {
-    const compressed = gzipSync(Buffer.from(raw, 'utf8'), { level: 5 })
+  if (rawStr.length >= 1024 && /\bgzip\b/i.test(acceptEnc)) {
+    const compressed = prebuiltGzip || gzipSync(Buffer.from(rawStr, 'utf8'), { level: 5 })
     response.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Encoding': 'gzip',
@@ -435,7 +437,11 @@ function json(response, status, value) {
     return
   }
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-  response.end(raw)
+  response.end(response?._req?.method === 'HEAD' ? undefined : rawStr)
+}
+
+function json(response, status, value) {
+  sendRawOrGzipJson(response, status, JSON.stringify(value))
 }
 
 async function authenticateTopicsAgentRequest(request) {
@@ -520,7 +526,17 @@ export async function api(request, response) {
       }
       actor = await currentAccount(request)
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
-      if (query.has('deals')) return json(response, 200, await readDeals())
+      if (query.has('deals')) {
+        const sinceDealRev = query.get('sinceRevision')
+        if (!cloud && sinceDealRev !== null && sinceDealRev !== '') {
+          const dealMeta = kvReadRevision(storagePrefix + 'deals.json')
+          const curDealRev = dealMeta.exists ? dealMeta.revision : 0
+          if (Number(sinceDealRev) === curDealRev) {
+            return json(response, 200, { unchanged: true, revision: curDealRev })
+          }
+        }
+        return json(response, 200, await readDeals())
+      }
       if (query.has('agents')) return json(response, 200, await getAgentState(actor))
       if (query.has('activity')) return json(response, 200, await readActivity(query, actor))
       if (query.has('skills')) {
@@ -538,24 +554,61 @@ export async function api(request, response) {
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) {
         const sinceRevRaw = query.get('sinceRevision')
+        const topicsMeta = !cloud ? kvReadRevision(storagePrefix + 'topics.json') : null
+        const [curRev, weeklyHotConfig] = await Promise.all([
+          topicsMeta ? Promise.resolve(topicsMeta.exists ? topicsMeta.revision : 0) : readTopicsRevision(),
+          readWeeklyHotConfig(),
+        ])
+        const cfgRev = Number(weeklyHotConfig?.revision || 0)
         if (sinceRevRaw !== null && sinceRevRaw !== '') {
-          const [curRev, weeklyHotConfig] = await Promise.all([readTopicsRevision(), readWeeklyHotConfig()])
           const sinceCfgRaw = query.get('sinceConfigRevision')
-          const cfgUnchanged = sinceCfgRaw === null || sinceCfgRaw === '' || Number(sinceCfgRaw) === Number(weeklyHotConfig?.revision || 0)
+          const cfgUnchanged = sinceCfgRaw === null || sinceCfgRaw === '' || Number(sinceCfgRaw) === cfgRev
           if (Number(sinceRevRaw) === curRev && cfgUnchanged) {
             return json(response, 200, {
               unchanged: true,
               revision: curRev,
-              configRevision: Number(weeklyHotConfig?.revision || 0),
+              configRevision: cfgRev,
             })
           }
         }
-        const [topics, weeklyHotConfig] = await Promise.all([readTopics(), readWeeklyHotConfig()])
+        if (!cloud && topicsMeta) {
+          const dataDir = resolveDataDirectory()
+          const dayKey = new Date().toISOString().slice(0, 10)
+          const cached = topicsPayloadCache.get(dataDir)
+          if (cached &&
+              !cached.hasParsing &&
+              cached.etag === topicsMeta.etag &&
+              cached.topicsRev === curRev &&
+              cached.cfgRev === cfgRev &&
+              cached.dayKey === dayKey) {
+            return sendRawOrGzipJson(response, 200, cached.rawStr, cached.gzipBuf)
+          }
+          const topics = await readTopics()
+          const hasParsing = Boolean(topics.items?.some(item => item?.parseStatus === 'parsing'))
+          const rawStr = JSON.stringify({ ...topics, weeklyHotConfig })
+          const gzipBuf = rawStr.length >= 1024 ? gzipSync(Buffer.from(rawStr, 'utf8'), { level: 5 }) : null
+          if (!hasParsing) {
+            if (!topicsPayloadCache.has(dataDir) && topicsPayloadCache.size >= MAX_TOPICS_CACHE_DIRS) {
+              const oldestKey = topicsPayloadCache.keys().next().value
+              if (oldestKey !== undefined) topicsPayloadCache.delete(oldestKey)
+            }
+            topicsPayloadCache.set(dataDir, {
+              etag: topicsMeta.etag,
+              topicsRev: Number(topics.revision) || 0,
+              cfgRev,
+              dayKey,
+              hasParsing,
+              rawStr,
+              gzipBuf,
+            })
+          }
+          return sendRawOrGzipJson(response, 200, rawStr, gzipBuf)
+        }
+        const topics = await readTopics()
         return json(response, 200, { ...topics, weeklyHotConfig })
       }
       if (query.has('topicMedia')) {
-        const topics = await readTopics()
-        const item = topics.items.find(row => row.id === query.get('id') && !row.deletedAt)
+        const item = await findTopicById(query.get('id') || '')
         if (!item) fail('找不到这条选题视频', 404)
         if (await sendCachedTopicVideo(item, request, response)) return
         if (!item.videoUrl) fail('该视频暂未获取到直链，请刷新或拖入本地视频补档', 404)
@@ -564,8 +617,7 @@ export async function api(request, response) {
       if (query.has('topicThumb')) {
         const thumbId = query.get('id') || ''
         if (await sendCachedTopicThumbById(thumbId, response, request.method)) return
-        const topics = await readTopics()
-        const item = topics.items.find(row => row.id === thumbId && !row.deletedAt)
+        const item = await findTopicById(thumbId)
         if (!item) fail('找不到这条选题', 404)
         return await sendTopicThumb(item, response)
       }
@@ -599,6 +651,23 @@ export async function api(request, response) {
           'Cache-Control': 'no-store',
         })
         return response.end(request.method === 'HEAD' ? undefined : csvBody)
+      }
+      const sinceWbHeader = request.headers['x-vf-since-revision']
+      if (!cloud &&
+          request.method === 'GET' &&
+          sinceWbHeader !== undefined &&
+          sinceWbHeader !== '' &&
+          query.size === 0) {
+        const sinceActor = String(request.headers['x-vf-since-actor'] || '')
+        const wbMeta = kvReadRevision(blobPath)
+        if (sinceActor === actor.id && wbMeta.exists && wbMeta.revision > 0 && Number(sinceWbHeader) === wbMeta.revision) {
+          return json(response, 200, {
+            unchanged: true,
+            revision: wbMeta.revision,
+            currentAccount: actor,
+            opsAlert: await readOpsAlertSummary(),
+          })
+        }
       }
       const { data } = await loadData()
       if (query.has('studioFile')) return await downloadStudioFile(response, findStudioProject(data, query.get('projectId')), query.get('studioFile'), request, query.get('preview'))
@@ -1635,40 +1704,108 @@ async function scheduleBackup() {
   setTimeout(scheduleBackup, delay).unref()
 }
 
+const compressibleStaticExts = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest'])
+const staticAssetCache = new Map()
+const MAX_STATIC_CACHE_ENTRIES = 128
+const MAX_STATIC_CACHE_BYTES = 5 * 1024 * 1024
+
+export async function serveStaticAsset(dist, request, response) {
+  try {
+    const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
+    const candidate = resolve(dist, '.' + (pathname === '/' ? '/index.html' : pathname))
+    if (!candidate.startsWith(dist + sep)) fail('找不到该地址', 404)
+    let target = candidate
+    let fileStat
+    try {
+      fileStat = await stat(target)
+      if (!fileStat.isFile()) throw new Error('EISDIR')
+    } catch {
+      if (!extname(pathname)) {
+        target = join(dist, 'index.html')
+        fileStat = await stat(target)
+      } else {
+        throw new Error('ENOENT')
+      }
+    }
+    const ext = extname(target)
+    const relFromDist = target.slice(dist.length).replace(/\\/g, '/')
+    const isHashedAsset = relFromDist.startsWith('/assets/') && /-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(relFromDist)
+    const etag = `W/"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`
+    const cacheControl = isHashedAsset
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache'
+
+    const ifNoneMatch = String(request.headers['if-none-match'] || '')
+    if (ifNoneMatch && ifNoneMatch.split(',').some(token => token.trim() === etag)) {
+      response.writeHead(304, {
+        ETag: etag,
+        'Cache-Control': cacheControl,
+        Vary: 'Accept-Encoding',
+      })
+      response.end()
+      return
+    }
+
+    let entry = staticAssetCache.get(target)
+    if (!entry || entry.mtimeMs !== fileStat.mtimeMs || entry.size !== fileStat.size) {
+      const raw = await readFile(target)
+      if (raw.length <= MAX_STATIC_CACHE_BYTES) {
+        if (!staticAssetCache.has(target) && staticAssetCache.size >= MAX_STATIC_CACHE_ENTRIES) {
+          const oldest = staticAssetCache.keys().next().value
+          if (oldest !== undefined) staticAssetCache.delete(oldest)
+        }
+        entry = { mtimeMs: fileStat.mtimeMs, size: fileStat.size, etag, raw, gzip: null, br: null }
+        staticAssetCache.set(target, entry)
+      } else {
+        entry = { mtimeMs: fileStat.mtimeMs, size: fileStat.size, etag, raw, gzip: null, br: null, uncached: true }
+      }
+    }
+
+    let body = entry.raw
+    let encoding = ''
+    const acceptEnc = String(request.headers['accept-encoding'] || '')
+    if (compressibleStaticExts.has(ext) && entry.raw.length >= 1024 && !entry.uncached) {
+      if (/\bbr\b/i.test(acceptEnc)) {
+        if (!entry.br) {
+          entry.br = brotliCompressSync(entry.raw, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+          })
+        }
+        body = entry.br
+        encoding = 'br'
+      } else if (/\bgzip\b/i.test(acceptEnc)) {
+        if (!entry.gzip) {
+          entry.gzip = gzipSync(entry.raw, { level: 6 })
+        }
+        body = entry.gzip
+        encoding = 'gzip'
+      }
+    }
+
+    const headers = {
+      'Content-Type': mime[ext] || 'application/octet-stream',
+      'Content-Length': body.length,
+      'Cache-Control': cacheControl,
+      ETag: etag,
+      'X-Content-Type-Options': 'nosniff',
+    }
+    if (compressibleStaticExts.has(ext)) headers.Vary = 'Accept-Encoding'
+    if (encoding) headers['Content-Encoding'] = encoding
+    if (ext === '.apk') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.apk"'
+    if (ext === '.dmg') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.dmg"'
+    response.writeHead(200, headers)
+    response.end(request.method === 'HEAD' ? undefined : body)
+  } catch {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+    response.end('页面未找到')
+  }
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const dist = join(root, 'dist')
   createServer(async (request, response) => {
     if (request.url?.startsWith('/api/')) return api(request, response)
-    try {
-      const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
-      const file = resolve(dist, '.' + (path === '/' ? '/index.html' : path))
-      if (!file.startsWith(dist + sep)) fail('找不到该地址', 404)
-      let body
-      let target = file
-      try {
-        body = await readFile(file)
-      } catch {
-        if (!extname(path)) {
-          target = join(dist, 'index.html')
-          body = await readFile(target)
-        } else {
-          throw new Error('ENOENT')
-        }
-      }
-      const ext = extname(target)
-      const headers = {
-        'Content-Type': mime[ext] || 'application/octet-stream',
-        'Content-Length': body.length,
-        'X-Content-Type-Options': 'nosniff',
-      }
-      if (ext === '.apk') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.apk"'
-      if (ext === '.dmg') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.dmg"'
-      response.writeHead(200, headers)
-      response.end(request.method === 'HEAD' ? undefined : body)
-    } catch {
-      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-      response.end('页面未找到')
-    }
+    return serveStaticAsset(dist, request, response)
   }).listen(Number(process.env.PORT || 4173), process.env.HOST || '127.0.0.1', () => {
     console.log('项目工作台已启动')
     void runMediaCleanup()

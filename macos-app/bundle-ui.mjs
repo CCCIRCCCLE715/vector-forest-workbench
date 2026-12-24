@@ -11,6 +11,7 @@ if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password 
   throw new Error('请使用工作台服务的根地址，不带账号、查询参数或片段')
 }
 
+process.env.WORKBENCH_SINGLE_ENTRY = '1'
 const { output } = await build({
   root: fileURLToPath(new URL('../', import.meta.url)),
   publicDir: false,

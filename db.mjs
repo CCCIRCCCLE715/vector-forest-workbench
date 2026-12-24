@@ -485,11 +485,11 @@ export function getIndexedTopicThumbKey(topicId, customDir) {
 
 export function kvReadRevision(key, customDir) {
   const dataDir = resolveDataDirectory(customDir)
-  if (!hasDatabaseOrLegacyJson(dataDir)) return { exists: false, revision: 0 }
+  if (!hasDatabaseOrLegacyJson(dataDir)) return { exists: false, revision: 0, etag: '' }
   const db = getDb(dataDir)
-  const row = db.prepare('SELECT revision FROM kv_documents WHERE key = ?').get(key)
-  if (!row) return { exists: false, revision: 0 }
-  return { exists: true, revision: Number(row.revision) || 0 }
+  const row = db.prepare('SELECT revision, etag FROM kv_documents WHERE key = ?').get(key)
+  if (!row) return { exists: false, revision: 0, etag: '' }
+  return { exists: true, revision: Number(row.revision) || 0, etag: row.etag || '' }
 }
 
 export function kvRead(key, { forWrite = false, customDir } = {}) {

@@ -42,6 +42,9 @@ function useOpsData(refreshAuth) {
   const [records, setRecords, refreshOnShow] = usePageState('ops', null)
   const data = records ?? { expenses: [], attendance: [] }
   const [loading, setLoading] = useState(!records)
+  useEffect(() => {
+    if (records !== null) setLoading(false)
+  }, [records])
   const [error, setError] = useState('')
   const [loadError, setLoadError] = useState('')
   const readVersion = useRef(0)

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { AlertTriangle, ArrowUpRight, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, FolderKanban, ListFilter, Pencil, Plus, Search, Trash2, UserRound, Users, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
@@ -44,12 +44,28 @@ export default function DealsBoard({ projects = [], members = [], onWorkspaceUpd
   const [dialogError, setDialogError] = useState('')
   const [notice, setNotice] = useState('')
 
+  const dealRevRef = useRef(-1)
+  useEffect(() => {
+    if (dealsData && Array.isArray(dealsData.items) && Number.isFinite(dealsData.revision)) {
+      dealRevRef.current = dealsData.revision
+    } else {
+      dealRevRef.current = -1
+    }
+  }, [dealsData])
+
   async function refresh(signal) {
     try {
-      const response = await fetch('/api/workbench?deals=1', { signal })
+      const url = dealRevRef.current >= 0
+        ? `/api/workbench?deals=1&sinceRevision=${dealRevRef.current}`
+        : '/api/workbench?deals=1'
+      const response = await fetch(url, { signal })
       if (response.status === 401) { await refreshAuth?.(); return }
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || '暂时无法读取商务排期')
+      if (result.unchanged) {
+        setPageProblem('')
+        return
+      }
       setDealsData(current => current && current.revision >= result.revision ? current : result)
       setPageProblem('')
     } catch (error) {

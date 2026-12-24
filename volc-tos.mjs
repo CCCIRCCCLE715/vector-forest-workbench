@@ -263,7 +263,7 @@ export function presignGetUrl(key, {
   return presignS3V4Url({ method: 'GET', key, expiresIn, query, useInternal, ...(now ? { now } : {}) })
 }
 
-export function presignDailyCachedThumbUrl(key) {
+export function presignDailyCachedThumbUrl(key, versionTag = '') {
   const cfg = tosConfig()
   if (!cfg || !key) return ''
   const now = new Date()
@@ -273,13 +273,18 @@ export function presignDailyCachedThumbUrl(key) {
     dailyThumbUrlCache.clear()
     dailyThumbCacheStamp = stamp
   }
-  const hit = dailyThumbUrlCache.get(key)
+  const verNum = Number(versionTag)
+  const freshCustomSignTime = Number.isFinite(verNum) && verNum > 0 && Math.abs(now.getTime() - verNum) < 86400_000
+    ? new Date(Math.floor(verNum / 1000) * 1000)
+    : null
+  const cacheKey = freshCustomSignTime ? `${key}@${freshCustomSignTime.getTime()}` : key
+  const hit = dailyThumbUrlCache.get(cacheKey)
   if (hit) return hit
   const url = presignGetUrl(key, {
-    expiresIn: 172800, // 48 小时有效期，确保当天任意时刻访问均有效且 URL 整天恒定可命中浏览器缓存
-    now: utcMidnight,
+    expiresIn: 172800, // 48 小时有效期，确保当天任意时刻访问均有效且 URL 整天恒定可命中浏览器缓存；24h 内重抓封面时随时间戳即时刷新
+    now: freshCustomSignTime || utcMidnight,
   })
-  if (dailyThumbUrlCache.size < 10000) dailyThumbUrlCache.set(key, url)
+  if (dailyThumbUrlCache.size < 10000) dailyThumbUrlCache.set(cacheKey, url)
   return url
 }
 

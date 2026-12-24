@@ -236,6 +236,9 @@ export default function SkillLibrary({ refreshAuth }) {
   const deletedBuiltinCount = meta?.deletedBuiltinCount || 0
 
   const [loading, setLoading] = useState(!records)
+  useEffect(() => {
+    if (records !== null) setLoading(false)
+  }, [records])
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')

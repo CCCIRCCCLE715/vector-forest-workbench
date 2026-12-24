@@ -166,22 +166,29 @@ function sanitizeStaleParsing(items = []) {
   return { items: healed ? next : items, healed }
 }
 
-// 仅对各分库首屏前 60 条直接内联按天恒定的 TOS 封面直链（首屏 0 跳转秒出，且避免 2000 条签名串膨胀 JSON 体积）；后续翻页走免 HEAD 的 0ms 302 强缓存。
+// 对各分库前 120 条直接内联按天恒定（且随封面更新时间戳自动刷新）的 TOS 封面直链，首屏与前 3 页 0 跳转秒出；同时剥离已有落盘封面条目上的冗余内嵌 base64 图。
 function attachDirectThumbUrls(items = []) {
-  if (cloud || !isTosEnabled() || !Array.isArray(items) || !items.length) return items
+  if (cloud || !Array.isArray(items) || !items.length) return items
+  const tosActive = isTosEnabled()
   let topicSigned = 0
   let refSigned = 0
   return items.map(item => {
-    if (!item || item.deletedAt || typeof item.thumbKey !== 'string' || !item.thumbKey.startsWith('topic-media/thumbs/')) {
-      return item
+    if (!item) return item
+    let out = item
+    if ((item.hasThumb || item.thumbKey) && typeof item.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')) {
+      const { thumbnail: _inlineThumb, ...rest } = out
+      out = { ...rest, hasThumb: true }
     }
-    const isTopic = item.category === '选题'
-    if (isTopic ? topicSigned >= 60 : refSigned >= 60) return item
-    const url = presignDailyCachedThumbUrl(item.thumbKey)
-    if (!url) return item
+    if (!tosActive || out.deletedAt || typeof out.thumbKey !== 'string' || !out.thumbKey.startsWith('topic-media/thumbs/')) {
+      return out
+    }
+    const isTopic = out.category === '选题'
+    if (isTopic ? topicSigned >= 120 : refSigned >= 120) return out
+    const url = presignDailyCachedThumbUrl(out.thumbKey, out.thumbUpdatedAt)
+    if (!url) return out
     if (isTopic) topicSigned++
     else refSigned++
-    return { ...item, thumbUrl: url }
+    return { ...out, thumbUrl: url }
   })
 }
 
@@ -291,7 +298,31 @@ export function cleanupTopicMedia() {
   })
 }
 
+const topicItemLookupCache = new Map()
+const MAX_TOPIC_LOOKUP_DIRS = 4
+
 export async function findTopicById(topicId) {
+  if (!topicId) return null
+  if (!cloud) {
+    const dataDir = getDataDirectory()
+    const meta = kvReadRevision(path)
+    if (!meta.exists) return null
+    let cached = topicItemLookupCache.get(dataDir)
+    if (!cached || cached.etag !== meta.etag) {
+      const { data } = await readJson(path, empty)
+      const byId = new Map()
+      for (const item of data.items || []) {
+        if (item?.id && !item.deletedAt) byId.set(item.id, item)
+      }
+      if (!topicItemLookupCache.has(dataDir) && topicItemLookupCache.size >= MAX_TOPIC_LOOKUP_DIRS) {
+        const oldest = topicItemLookupCache.keys().next().value
+        if (oldest !== undefined) topicItemLookupCache.delete(oldest)
+      }
+      cached = { etag: meta.etag, byId }
+      topicItemLookupCache.set(dataDir, cached)
+    }
+    return cached.byId.get(topicId) || null
+  }
   const { data } = await readJson(path, empty)
   return (data.items || []).find(item => item.id === topicId && !item.deletedAt) || null
 }

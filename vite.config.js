@@ -6,10 +6,12 @@ export default defineConfig({
     target: 'es2020',
     cssTarget: 'safari15',
     rolldownOptions: {
-      input: {
-        main: 'index.html',
-        design: 'src/design/index.html',
-      },
+      input: process.env.WORKBENCH_SINGLE_ENTRY === '1'
+        ? 'index.html'
+        : {
+            main: 'index.html',
+            design: 'src/design/index.html',
+          },
       onLog(level, log, handler) {
         if (log.code !== 'MODULE_LEVEL_DIRECTIVE') handler(level, log)
       },

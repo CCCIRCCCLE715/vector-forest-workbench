@@ -194,6 +194,43 @@ function linkedPromotedProjects(item, projects = []) {
 }
 
 const thumbAspectCache = new Map()
+const topicSearchHayCache = new WeakMap()
+
+function getTopicSearchHaystack(item) {
+  let hay = topicSearchHayCache.get(item)
+  if (hay !== undefined) return hay
+  hay = [
+    item.title || '',
+    item.description || '',
+    item.longDescription || '',
+    item.whatItDoes || '',
+    item.whatItTeaches || '',
+    item.whyItsGood || '',
+    item.spokenAndVisualNotes || '',
+    item.teamTopicSuggestion || '',
+    item.sourceAuthor || '',
+    item.sourceDescription || '',
+    item.url || '',
+    item.postId || '',
+    item.angle || '',
+    item.meetingDecision || '',
+    item.meetingNote || '',
+    item.publishedLabel || '',
+    isWeeklyHotTopic(item) ? '每周高赞' : '',
+    ...topicWeeklyKeywords(item),
+    ...(item.typeTags || []),
+    ...(item.toolsMentioned || []),
+    ...(item.tags || []),
+    ...(item.hashtags || []),
+    ...(item.contributors || []),
+    sourceLabel(item.url, item),
+    primaryOwner(item),
+    ...(item.recommendations || []).flatMap(entry => [entry.text, entry.author]),
+    ...(item.comments || []).map(c => c.text),
+  ].join(' ').toLowerCase()
+  topicSearchHayCache.set(item, hay)
+  return hay
+}
 
 function inferDefaultCoverAspect(item) {
   if (!item) return 'portrait'
@@ -218,7 +255,7 @@ function classifyNaturalAspect(width, height) {
 function TopicThumbBox({ item, isTopic, isImageNote, hasPreview }) {
   const [aspect, setAspect] = useState(() => inferDefaultCoverAspect(item))
   const fallbackSrc = '/api/workbench?topicThumb=1&id=' + encodeURIComponent(item.id) + (item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : '')
-  const directSrc = item.thumbUrl && !item.thumbUpdatedAt ? item.thumbUrl : ''
+  const directSrc = item.thumbUrl || ''
   const [useFallback, setUseFallback] = useState(false)
   const [failed, setFailed] = useState(false)
   const activeSrc = (!useFallback && directSrc) ? directSrc : fallbackSrc
@@ -877,35 +914,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         }
       }
       if (!qTokens.length) return true
-      const hay = [
-        item.title || '',
-        item.description || '',
-        item.longDescription || '',
-        item.whatItDoes || '',
-        item.whatItTeaches || '',
-        item.whyItsGood || '',
-        item.spokenAndVisualNotes || '',
-        item.teamTopicSuggestion || '',
-        item.sourceAuthor || '',
-        item.sourceDescription || '',
-        item.url || '',
-        item.postId || '',
-        item.angle || '',
-        item.meetingDecision || '',
-        item.meetingNote || '',
-        item.publishedLabel || '',
-        isWeeklyHotTopic(item) ? '每周高赞' : '',
-        ...topicWeeklyKeywords(item),
-        ...(item.typeTags || []),
-        ...(item.toolsMentioned || []),
-        ...(item.tags || []),
-        ...(item.hashtags || []),
-        ...(item.contributors || []),
-        sourceLabel(item.url, item),
-        primaryOwner(item),
-        ...(item.recommendations || []).flatMap(entry => [entry.text, entry.author]),
-        ...(item.comments || []).map(c => c.text),
-      ].join(' ').toLowerCase()
+      const hay = getTopicSearchHaystack(item)
       return qTokens.every(tok => hay.includes(tok))
     })
 
@@ -1715,25 +1724,41 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             </div>
           )}
 
-          {!shown.length && <div className="topic-empty">
-            <span className="topic-empty-icon"><Bookmark size={28} strokeWidth={1.3}/></span>
-            <h2>{agentResult ? '选题中台没有匹配的记录' : !library ? '正在读取选题…' : `当前${activePartition === '选题' ? '「选题库」' : activePartition === '参考' ? '「参考视频库」' : '筛选'}下暂无记录`}</h2>
-            <p>{agentResult
-              ? '可以换个关键词，或补充作者、平台和画面细节。'
-              : activePartition === '选题' && totalRefsCount > 0
-                ? `「参考视频库」中有 ${totalRefsCount} 条素材，可切过去挑好内容点击「转为选题」并填写选题描述，或直接点击上方「＋提交选题」。`
-                : hideAutoSynced && autoSyncedInScopeCount > 0
-                  ? `当前隐藏了 ${autoSyncedInScopeCount} 条收藏夹自动同步的内容，点击上方按钮即可恢复显示。`
-                  : periodMode === 'week' && selectedWeek !== 'all'
-                    ? `${topicWeekLabel(selectedWeek)} 暂无符合条件的内容，试试切换左侧周表或调整筛选。`
-                    : '换个成员、日期或关键词试试。'}</p>
-            {!agentResult && activePartition === '选题' && totalRefsCount > 0 && (
-              <div className="topic-empty-actions">
-                <Button type="button" size="sm" onClick={startNewTopicForm}><Plus size={14}/>新建正式选题</Button>
-                <Button type="button" size="sm" variant="outline" onClick={() => setPartitionPref('参考')}>浏览参考视频库（{totalRefsCount}）<ArrowRight size={14}/></Button>
-              </div>
-            )}
-          </div>}
+          {!shown.length && (!library && !agentResult ? (
+            <div className="topic-skeleton-list" role="status" aria-label="正在读取选题…">
+              {[0, 1, 2, 3].map(idx => (
+                <Card key={idx} className="topic-row panel topic-skeleton-row" aria-hidden="true">
+                  <div className="topic-row-thumb is-portrait topic-skeleton-block"/>
+                  <div className="topic-row-main">
+                    <div className="topic-skeleton-line is-short"/>
+                    <div className="topic-skeleton-line is-title"/>
+                    <div className="topic-skeleton-line is-body"/>
+                  </div>
+                </Card>
+              ))}
+              <p className="topic-skeleton-caption">正在读取选题…</p>
+            </div>
+          ) : (
+            <div className="topic-empty">
+              <span className="topic-empty-icon"><Bookmark size={28} strokeWidth={1.3}/></span>
+              <h2>{agentResult ? '选题中台没有匹配的记录' : `当前${activePartition === '选题' ? '「选题库」' : activePartition === '参考' ? '「参考视频库」' : '筛选'}下暂无记录`}</h2>
+              <p>{agentResult
+                ? '可以换个关键词，或补充作者、平台和画面细节。'
+                : activePartition === '选题' && totalRefsCount > 0
+                  ? `「参考视频库」中有 ${totalRefsCount} 条素材，可切过去挑好内容点击「转为选题」并填写选题描述，或直接点击上方「＋提交选题」。`
+                  : hideAutoSynced && autoSyncedInScopeCount > 0
+                    ? `当前隐藏了 ${autoSyncedInScopeCount} 条收藏夹自动同步的内容，点击上方按钮即可恢复显示。`
+                    : periodMode === 'week' && selectedWeek !== 'all'
+                      ? `${topicWeekLabel(selectedWeek)} 暂无符合条件的内容，试试切换左侧周表或调整筛选。`
+                      : '换个成员、日期或关键词试试。'}</p>
+              {!agentResult && activePartition === '选题' && totalRefsCount > 0 && (
+                <div className="topic-empty-actions">
+                  <Button type="button" size="sm" onClick={startNewTopicForm}><Plus size={14}/>新建正式选题</Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setPartitionPref('参考')}>浏览参考视频库（{totalRefsCount}）<ArrowRight size={14}/></Button>
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       </div>
     </div>

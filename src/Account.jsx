@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPageStore } from './page-data.js'
+import { bindPageStorePersistence, clearUserPageCache, hydratePageStore } from './page-cache.js'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowLeft, ArrowUpRight, Check, ChevronUp, Copy, History, KeyRound, LogIn, LogOut, Monitor, Moon, Pencil, ShieldCheck, Sun, Trash2, UserRound, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
@@ -10,6 +11,30 @@ const AccountContext = createContext(null)
 export const useAccount = () => useContext(AccountContext)
 
 const THEME_STORAGE_KEY = 'workbench-theme'
+const SESSION_HINT_KEY = 'vf-has-session'
+
+let initialWorkbenchPrefetch = null
+
+export function consumeInitialWorkbenchPrefetch() {
+  const pending = initialWorkbenchPrefetch
+  initialWorkbenchPrefetch = null
+  return pending
+}
+
+function setSessionHint(active) {
+  try {
+    if (active) localStorage.setItem(SESSION_HINT_KEY, '1')
+    else localStorage.removeItem(SESSION_HINT_KEY)
+  } catch {}
+}
+
+function hasSessionHint() {
+  try {
+    return localStorage.getItem(SESSION_HINT_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 function readInitialTheme() {
   try {
@@ -43,8 +68,17 @@ export function usePageState(key, initial) {
   const entry = pages(key, initial)
   const value = useSyncExternalStore(entry.subscribe, entry.read)
   function refreshOnShow(load) {
-    if (!entry.prepared) load()
-    entry.prepared = false
+    if (entry.prepared) {
+      entry.prepared = false
+      return
+    }
+    if (entry.inflight) {
+      entry.inflight.then(status => {
+        if (status) load()
+      })
+      return
+    }
+    load()
   }
   return [value, entry.write, refreshOnShow]
 }
@@ -118,23 +152,56 @@ export function AccountProvider({ children }) {
     if (meta) meta.setAttribute('content', isDark ? '#111315' : '#fafafa')
   }, [isDark])
 
-  // 首次即从轻量接口同步登录态与策略，避免未登录首屏再去拉全量接口触发 401 闪烁
+  // 首次即从轻量接口同步登录态与策略；若本机已有登录记忆则并行预拉首屏主数据，省去串行等待一趟网络往返
   useEffect(() => {
     const controller = new AbortController()
+    if (hasSessionHint() && !initialWorkbenchPrefetch) {
+      initialWorkbenchPrefetch = fetch('/api/workbench', { signal: controller.signal })
+        .then(async r => {
+          if (r.status === 401 || r.status === 403) {
+            setSessionHint(false)
+            setUser(current => current === undefined ? null : current)
+            return { status: r.status, data: null }
+          }
+          if (!r.ok) return { status: r.status, data: null }
+          const json = await r.json()
+          if (json?.currentAccount) {
+            setSessionHint(true)
+            setUser(current => current === undefined ? json.currentAccount : current)
+          }
+          return { status: 200, data: json }
+        })
+        .catch(() => null)
+    }
     fetch('/api/workbench?account=1&policy=1', { signal: controller.signal })
       .then(r => r.ok ? r.json() : null)
       .then(res => {
         if (!res) return
         if (res.policy) setPolicy(res.policy)
         if ('user' in res) {
+          setSessionHint(Boolean(res.user))
           setUser(current => current === undefined ? (res.user ?? null) : current)
         }
       })
       .catch(() => {
         setUser(current => current === undefined ? null : current)
       })
-    return () => controller.abort()
+    return () => {
+      initialWorkbenchPrefetch = null
+      controller.abort()
+    }
   }, [])
+
+  // 登录账号确认后立即从本机 IndexedDB 恢复各栏目快照（点选题中台 0ms 秒出），并自动持久化后续更新
+  useEffect(() => {
+    if (!user?.id) {
+      if (user === null) setSessionHint(false)
+      return
+    }
+    setSessionHint(true)
+    pages._hydratedPromise = hydratePageStore(user.id, pages)
+    return bindPageStorePersistence(user.id, pages)
+  }, [user?.id, pages])
 
   useEffect(() => {
     if (!open) return
@@ -199,8 +266,8 @@ export function AccountProvider({ children }) {
           {mode === 'activity' && user ? <ActivityLog onBack={() => setMode('profile')}/>
             : mode === 'team' && user ? <TeamAccessPanel currentUser={user} onCanManageChange={setCanManageTeamState} onBack={() => setMode('profile')}/>
             : mode === 'editProfile' && user ? <EditProfileForm user={user} onBack={() => setMode('profile')} onUpdated={nextUser => { setUser(nextUser); setMode('profile') }}/>
-            : user ? <Profile user={user} theme={theme} setTheme={setTheme} showEdit={() => setMode('editProfile')} showActivity={() => setMode('activity')} showTeam={() => setMode('team')} onSignedOut={() => { setUser(null); setOpen(false) }}/>
-            : <AccountForm key={mode} register={mode === 'register'} policy={policy} changeMode={() => setMode(mode === 'register' ? 'login' : 'register')} onSignedIn={account => { setUser(account); setOpen(false) }}/>}
+            : user ? <Profile user={user} theme={theme} setTheme={setTheme} showEdit={() => setMode('editProfile')} showActivity={() => setMode('activity')} showTeam={() => setMode('team')} onSignedOut={() => { const prevId = user?.id; setSessionHint(false); if (prevId) void clearUserPageCache(prevId); setUser(null); setOpen(false) }}/>
+            : <AccountForm key={mode} register={mode === 'register'} policy={policy} changeMode={() => setMode(mode === 'register' ? 'login' : 'register')} onSignedIn={account => { setSessionHint(true); setUser(account); setOpen(false) }}/>}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
