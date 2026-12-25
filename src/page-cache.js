@@ -6,6 +6,7 @@ const THUMB_URL_TTL_MS = 20 * 60 * 60 * 1000
 export const PERSISTED_PAGE_KEYS = ['topics', 'deals', 'skills', 'ops', 'analytics', 'opsMonitor']
 
 let dbPromise = null
+let dbHostRef = null
 const userCacheEpochs = new Map()
 
 function getUserEpoch(userId) {
@@ -28,7 +29,8 @@ function hasIndexedDB() {
 
 function openCacheDb() {
   if (!hasIndexedDB()) return Promise.resolve(null)
-  if (dbPromise) return dbPromise
+  if (dbPromise && dbHostRef === indexedDB) return dbPromise
+  dbHostRef = indexedDB
   const pending = new Promise(resolve => {
     try {
       const req = indexedDB.open(DB_NAME, 1)

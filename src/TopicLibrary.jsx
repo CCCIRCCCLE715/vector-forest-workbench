@@ -472,7 +472,7 @@ function TopicCommentsPanel({ item, user, postAction, dark = false }) {
 }
 
 export default function TopicLibrary({ onPanel, members = [], refreshAuth, projects = [], onWorkspaceUpdated }) {
-  const { user } = useAccount()
+  const { user, pages } = useAccount()
   const [nowTick, setNowTick] = useState(() => Date.now())
   const currentWeek = useMemo(() => topicWeekStart(new Date(nowTick)), [nowTick])
   const lastKnownWeekRef = useRef(currentWeek)
@@ -586,8 +586,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   async function refresh(signal) {
     try {
+      const topicsEntry = typeof pages === 'function' ? pages('topics') : null
+      const forceFull = Boolean(topicsEntry?.needsFullRefresh)
       const tracker = revTrackerRef.current
-      const pollQuery = tracker.hasItems && pendingOwnWatchRef.current.size === 0
+      const pollQuery = !forceFull && tracker.hasItems && pendingOwnWatchRef.current.size === 0
         ? `${endpoint}&sinceRevision=${tracker.revision}&sinceConfigRevision=${tracker.cfgRevision}`
         : endpoint
       const response = await fetch(pollQuery, { signal })
@@ -598,6 +600,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         setLoadProblem('')
         return
       }
+      if (topicsEntry) topicsEntry.needsFullRefresh = false
       // D1：短链异步解析后若发现是黄白本人作品被自动剔除，向用户发出明确友好提示
       if (pendingOwnWatchRef.current.size > 0 && Array.isArray(result.items)) {
         for (const watchedId of [...pendingOwnWatchRef.current]) {
@@ -612,7 +615,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       }
       setLibrary(current => {
         if (!current) return result
-        if (current.revision < result.revision) return result
+        if (current.revision < result.revision || (forceFull && current.revision === result.revision)) return result
         if (result.weeklyHotConfig && result.weeklyHotConfig.revision !== current.weeklyHotConfig?.revision) {
           return { ...current, weeklyHotConfig: result.weeklyHotConfig }
         }

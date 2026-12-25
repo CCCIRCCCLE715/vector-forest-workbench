@@ -8,7 +8,7 @@ export function createPageStore() {
       const listeners = new Set()
       let value = initial
       let version = 0
-      entries.set(key, {
+      const record = {
         get version() {
           return version
         },
@@ -21,10 +21,12 @@ export function createPageStore() {
           const next = typeof update === 'function' ? update(value) : update
           if (Object.is(value, next)) return
           value = next
-          version++
+          // 本机 IndexedDB 旧快照回填仅作首屏占位展示，不递增真实写版本号，避免误杀已在飞行中的最新网络请求
+          if (!record.hydrating) version++
           for (const listener of listeners) listener()
         },
-      })
+      }
+      entries.set(key, record)
     }
     return entries.get(key)
   }
@@ -255,7 +257,7 @@ export function scheduleIdlePreload(store, { activePage = '', signal } = {}) {
       if (signal?.aborted) return
       const entry = store(key)
       if (entry.prepared || entry.preloaded || entry.inflight) continue
-      if (key === activeKey && entry.read() !== null) continue
+      if (key === activeKey && entry.read() !== null && !entry.needsFullRefresh) continue
       await waitIdle(first ? 60 : 140, signal)
       first = false
       if (signal?.aborted || entry.prepared || entry.preloaded || entry.inflight) continue

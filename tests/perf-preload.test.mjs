@@ -424,3 +424,116 @@ test('TOS 封面签名拒绝未来异常超前时间戳，避免触发 S3 Reques
   assert.equal(futureSkewedUrl, baseMidnightUrl)
 })
 
+test('R2-1 & R2-2：hydratePageStore 晚于在途 preloadPage 回填时不误杀最新网络响应，且初始停在 #topics 遇超期快照会强制全量刷新直链', async t => {
+  const prevIDB = globalThis.indexedDB
+  t.after(() => {
+    if (prevIDB === undefined) delete globalThis.indexedDB
+    else globalThis.indexedDB = prevIDB
+  })
+
+  let releaseIdbRead
+  const memRows = new Map([
+    ['u-r2:topics', {
+      cacheKey: 'u-r2:topics',
+      userId: 'u-r2',
+      key: 'topics',
+      updatedAt: Date.now() - 28 * 3600 * 1000, // 超 20h 旧缓存
+      value: {
+        revision: 10,
+        items: [{ id: 't1', title: '缓存选题', thumbUrl: 'https://expired.tos/t1.jpg' }],
+      },
+    }],
+  ])
+
+  globalThis.indexedDB = {
+    open() {
+      const req = {}
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            return {
+              objectStore() {
+                return {
+                  get(k) {
+                    const greq = {}
+                    Promise.resolve(releaseIdbRead).then(() => {
+                      greq.result = memRows.get(k)
+                      greq.onsuccess?.()
+                    })
+                    return greq
+                  },
+                }
+              },
+            }
+          },
+        }
+        req.onsuccess?.()
+      })
+      return req
+    },
+  }
+
+  // 场景 A（R2-1）：t=0 启动 preloadPage（startVersion=0），t=10ms IndexedDB 回填 rev=10 旧快照，t=30ms 网络返回最新 rev=15
+  const storeA = createPageStore()
+  let resolveNetwork
+  let resolveIdbGate
+  releaseIdbRead = new Promise(r => { resolveIdbGate = r })
+
+  t.mock.method(globalThis, 'fetch', async () => new Promise(resolve => {
+    resolveNetwork = resolve
+  }))
+
+  const preloadTask = preloadPage(storeA, 'topics')
+  const hydrateTask = hydratePageStore('u-r2', storeA)
+  await Promise.resolve()
+
+  // IndexedDB 先完成回填旧快照 rev=10（hydrating=true 不应递增 version）
+  resolveIdbGate()
+  await hydrateTask
+  assert.equal(storeA('topics').read().revision, 10)
+  assert.equal(storeA('topics').version, 0)
+
+  // 网络返回最新 rev=15，必须正常写入而不被误判过期丢弃
+  resolveNetwork(Response.json({
+    revision: 15,
+    items: [{ id: 't1', title: '最新网络选题', thumbUrl: 'https://fresh.tos/t1.jpg' }],
+  }))
+  await preloadTask
+  assert.equal(storeA('topics').read().revision, 15)
+  assert.equal(storeA('topics').read().items[0].thumbUrl, 'https://fresh.tos/t1.jpg')
+  assert.equal(storeA('topics').version, 1)
+
+  // 场景 B（R2-2）：初始路由直接停在 activePage='topics' 且刚从超 20h 旧快照恢复（needsFullRefresh=true），scheduleIdlePreload 仍会发全量请求刷新直链
+  releaseIdbRead = Promise.resolve()
+  const storeB = createPageStore()
+  storeB._hydratedPromise = hydratePageStore('u-r2', storeB)
+  await storeB._hydratedPromise
+  assert.equal(storeB('topics').needsFullRefresh, true)
+  assert.equal(storeB('topics').read().items[0].thumbUrl, undefined)
+
+  const requestedUrls = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    requestedUrls.push(String(url))
+    return Response.json({
+      revision: 10,
+      items: [{ id: 't1', title: '缓存选题', thumbUrl: 'https://fresh-reissued.tos/t1.jpg' }],
+    })
+  })
+
+  const ctrl = new AbortController()
+  t.after(() => ctrl.abort())
+  scheduleIdlePreload(storeB, { activePage: 'topics', signal: ctrl.signal })
+
+  const deadline = Date.now() + 1500
+  while (!requestedUrls.some(u => u.includes('topics=1')) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 30))
+  }
+  ctrl.abort()
+
+  assert.ok(requestedUrls.includes('/api/workbench?topics=1'), '应发起不带 sinceRevision 的全量刷新请求')
+  assert.equal(storeB('topics').needsFullRefresh, false)
+  assert.equal(storeB('topics').read().items[0].thumbUrl, 'https://fresh-reissued.tos/t1.jpg')
+})
+
+
