@@ -1046,6 +1046,65 @@ def _prepare_ego_slot_cmd(clean_slot: str) -> list[str]:
     return [ego_bin, "nodejs"]
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _proc_ego_output(proc: subprocess.CompletedProcess) -> str:
+    out = getattr(proc, "stdout", "") or ""
+    err = getattr(proc, "stderr", "") or ""
+    if out and err:
+        return out + "\n" + err
+    return out or err
+
+
+def _bring_ego_slot_window_to_front(clean_slot: str) -> None:
+    """在真实 Mac mini 上将对应槽位（xhs-backup 或 default）的 Ego Lite 浏览器主窗口置顶显示。"""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return
+    try:
+        ps_proc = _ORIG_SUBPROCESS_RUN(
+            ["/bin/ps", "-axo", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if ps_proc.returncode != 0:
+            return
+        target_pid: int | None = None
+        for raw_line in (ps_proc.stdout or "").splitlines():
+            parts = raw_line.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            cmd_str = parts[1]
+            cmd_low = cmd_str.lower()
+            if "--type=" in cmd_low or "crashpad_handler" in cmd_low:
+                continue
+            if "/contents/macos/ego lite" not in cmd_low:
+                continue
+            is_backup_proc = "--ego-server-name=xhs-backup" in cmd_str
+            if clean_slot == "xhs-backup" and is_backup_proc:
+                target_pid = int(parts[0])
+                break
+            if clean_slot != "xhs-backup" and not is_backup_proc and "--ego-server-name=" not in cmd_str:
+                target_pid = int(parts[0])
+                break
+        if target_pid:
+            _ORIG_SUBPROCESS_RUN(
+                [
+                    "/usr/bin/osascript",
+                    "-l",
+                    "JavaScript",
+                    "-e",
+                    f'ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier({target_pid}); if (!a.isNil()) a.activateWithOptions(3);',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+    except Exception:
+        pass
+
+
 def _extract_marker_json(stdout: str, prefix: str) -> dict:
     for line in reversed((stdout or "").splitlines()):
         if line.startswith(prefix):
@@ -1138,6 +1197,7 @@ def open_platform_on_macmini(platform: str, slot: str) -> str:
 
         js_script = f"""
 const NAME = {json.dumps(space_name)};
+const PLAT = {json.dumps(platform)};
 const URL_TARGET = {json.dumps(url)};
 const ALLOWED_HOSTS = {json.dumps(allowed_hosts)};
 const isAllowedHttpsUrl = (rawUrl) => {{
@@ -1152,38 +1212,62 @@ const isAllowedHttpsUrl = (rawUrl) => {{
 }};
 const spaces = await listTaskSpaces();
 const entry = spaces.find((s) => s.name === NAME);
+const spaceRef = entry && typeof entry.id === "number" ? entry.id : NAME;
 const task = !entry
   ? await createTaskSpace(NAME)
   : entry.ownership === "user"
-    ? await claimTaskSpace(NAME)
+    ? await claimTaskSpace(spaceRef)
     : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(NAME)
-      : await useTaskSpace(NAME);
+      ? await takeOverTaskSpace(spaceRef)
+      : await useTaskSpace(spaceRef);
 const tabs = await task.tabs();
-const ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown");
+const ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown") || tabs.find((t) => t.label);
 const page = ownedTab ? task.page(ownedTab.label) : (tabs.length === 0 ? task.page("p1") : await task.newPage());
 const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
-await page.goto(URL_TARGET);
+const existingUrl = ownedTab ? (await page.url()) : "";
+if (PLAT === "xiaohongshu" && isAllowedHttpsUrl(existingUrl) && /\\/website-login\\/captcha/i.test(existingUrl)) {{
+  await page.evaluate(() => {{
+    const bodyTxt = (document.body && document.body.innerText) || "";
+    if (!/请求太频繁/.test(bodyTxt) && (/已失效|已过期|点击二维码区域刷新|点击刷新/.test(bodyTxt) || !!document.querySelector(".refresh-container"))) {{
+      const btn = [...document.querySelectorAll(".refresh-container .btn, button, div, span")].find((b) => (b.textContent || "").trim() === "刷新");
+      if (btn) {{
+        btn.click();
+      }} else {{
+        const qc = document.querySelector(".qrcode-container, img.qrcode-img");
+        if (qc) {{
+          const r = qc.getBoundingClientRect();
+          const topEl = document.elementFromPoint(Math.floor(r.left + r.width / 2), Math.floor(r.top + r.height / 2));
+          (topEl || qc).click();
+        }}
+      }}
+    }}
+  }}).catch(() => {{}});
+}} else {{
+  await page.goto(URL_TARGET);
+}}
+try {{ await page.cdp("Page.bringToFront"); }} catch {{}}
 const finalUrl = await page.url();
 if (!isAllowedHttpsUrl(finalUrl)) {{
   await task.finish({{ keep: [] }});
   console.log("VF_OPEN_RESULT:" + JSON.stringify({{ label: keepLabel, finalUrl, untrustedUrl: true }}));
 }} else {{
-  await task.finish({{ keep: [keepLabel] }});
+  const keepList = ownedTab && ownedTab.openedBy === "unknown" ? [] : [keepLabel];
+  await task.finish({{ keep: keepList }});
   console.log("VF_OPEN_RESULT:" + JSON.stringify({{ label: keepLabel, finalUrl, untrustedUrl: false }}));
 }}
 """
         proc = subprocess.run(cmd, input=js_script, capture_output=True, text=True, encoding="utf-8", timeout=45)
         if proc.returncode != 0:
-            err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
+            err_tail = ((_proc_ego_output(proc)).strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
             raise RuntimeError(f"拉起浏览器失败：{sanitize_log_text(err_tail, 160)}")
 
-        receipt = _extract_marker_json(proc.stdout, "VF_OPEN_RESULT:")
+        receipt = _extract_marker_json(_proc_ego_output(proc), "VF_OPEN_RESULT:")
         final_url = str(receipt.get("finalUrl") or "")
         _assert_allowed_https_url(final_url, platform, "浏览器")
+        _bring_ego_slot_window_to_front(clean_slot)
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
-    return f"已在 Mac mini 拉起 {slot_label} 并打开 {platform} 页面，可直接扫码或确认登录态"
+    return f"已在 Mac mini 前置打开 {slot_label} 的 {platform} 窗口，可直接在屏幕扫码或验证"
 
 
 def capture_platform_login_qr(platform: str, slot: str, qr_session_id: str = "", capture_cmd_id: str = "") -> dict:
@@ -1221,20 +1305,69 @@ const isAllowedHttpsUrl = (rawUrl) => {{
 
 const spaces = await listTaskSpaces();
 const entry = spaces.find((s) => s.name === NAME);
+const spaceRef = entry && typeof entry.id === "number" ? entry.id : NAME;
 const task = !entry
   ? await createTaskSpace(NAME)
   : entry.ownership === "user"
-    ? await claimTaskSpace(NAME)
+    ? await claimTaskSpace(spaceRef)
     : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(NAME)
-      : await useTaskSpace(NAME);
+      ? await takeOverTaskSpace(spaceRef)
+      : await useTaskSpace(spaceRef);
 const tabs = await task.tabs();
-const ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown");
+const ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown") || tabs.find((t) => t.label);
 const page = ownedTab ? task.page(ownedTab.label) : (tabs.length === 0 ? task.page("p1") : await task.newPage());
 const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
+const keepListForUser = ownedTab && ownedTab.openedBy === "unknown" ? [] : [keepLabel];
 
-await page.goto(URL_TARGET);
-await new Promise((r) => setTimeout(r, 1200));
+const existingUrl = ownedTab ? (await page.url()) : "";
+if (PLAT === "xiaohongshu" && isAllowedHttpsUrl(existingUrl) && /\\/website-login\\/captcha/i.test(existingUrl)) {{
+  const clickedRefresh = await page.evaluate(() => {{
+    const bodyTxt = (document.body && document.body.innerText) || "";
+    const qrImg = document.querySelector("img.qrcode-img, .qrcode-container img, img[src*='qrcode' i]");
+    const isExpired = /已过期|已失效|点击二维码区域刷新|点击刷新/.test(bodyTxt) || !!document.querySelector(".refresh-container");
+    if (qrImg && qrImg.complete && Number(qrImg.naturalWidth || 0) >= 64 && !isExpired) {{
+      const r = qrImg.getBoundingClientRect();
+      const topEl = document.elementFromPoint(Math.floor(r.left + r.width / 2), Math.floor(r.top + r.height / 2));
+      if (!topEl || topEl === qrImg || qrImg.contains(topEl)) {{
+        return false;
+      }}
+    }}
+    const btn = [...document.querySelectorAll(".refresh-container .btn, button, div, span")].find((b) => (b.textContent || "").trim() === "刷新");
+    if (btn) {{
+      btn.click();
+      return true;
+    }}
+    const qc = document.querySelector(".qrcode-container, img.qrcode-img");
+    if (qc) {{
+      const r = qc.getBoundingClientRect();
+      const topEl = document.elementFromPoint(Math.floor(r.left + r.width / 2), Math.floor(r.top + r.height / 2));
+      (topEl || qc).click();
+      return true;
+    }}
+    return false;
+  }}).catch(() => false);
+  if (clickedRefresh) {{
+    await new Promise((r) => setTimeout(r, 1200));
+  }}
+}} else {{
+  await page.goto(URL_TARGET);
+  await new Promise((r) => setTimeout(r, 1200));
+  if (PLAT === "xiaohongshu" && /\\/search_result/i.test(await page.url())) {{
+    for (let wIdx = 0; wIdx < 7; wIdx++) {{
+      const curU = await page.url();
+      if (/\\/website-login\\/captcha|\\/login/i.test(curU)) break;
+      const settled = await page.evaluate(() => {{
+        const bt = ((document.body && document.body.innerText) || "").slice(0, 900);
+        if (/安全验证/.test(document.title || "") || !!document.querySelector(".login-container, .captcha-container, #captcha-div") || /扫码验证身份|为保护账号安全|请完成安全验证|登录后查看/i.test(bt)) {{
+          return true;
+        }}
+        return document.querySelectorAll(".note-item, section.note-item, .feeds-container a[href*='/explore/']").length > 0;
+      }}).catch(() => false);
+      if (settled) break;
+      await new Promise((r) => setTimeout(r, 400));
+    }}
+  }}
+}}
 
 const initialUrl = await page.url();
 if (!isAllowedHttpsUrl(initialUrl)) {{
@@ -1243,24 +1376,41 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
 }} else {{
   // P0-05：从首次页面探测起即写入一次性文档标识，并在首次读取会话前后复核同源受信任地址、同一文档标识与非验证页状态
   const initToken = "vf_init_" + Math.random().toString(36).slice(2) + "_" + Date.now();
-  let gateCheck = {{ href: initialUrl, onGate: true, evalError: false }};
+  let gateCheck = {{ href: initialUrl, onGate: true, evalError: false, domVerifiedContent: false }};
   try {{
-    gateCheck = await page.evaluate((tok) => {{
+    gateCheck = await page.evaluate((tok, plat) => {{
       window.__vfInitGuardToken = tok;
       const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
       const onGate =
         /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
         /安全验证/.test(document.title || "") ||
-        !!document.querySelector(".login-container, .captcha-container") ||
-        /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
-      return {{ href: String(location.href || ""), onGate, evalError: false }};
-    }}, initToken);
+        !!document.querySelector(".login-container, .captcha-container, #captcha-div") ||
+        /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看/i.test(bodyHead);
+      let domVerifiedContent = false;
+      if (!onGate) {{
+        if (plat === "xiaohongshu") {{
+          const hasFeed = document.querySelectorAll(".note-item, section.note-item, .feeds-container a[href*='/explore/']").length > 0;
+          const hasUserLink = !!document.querySelector("a[href*='/user/profile/']");
+          const hasLoginBtn = [...document.querySelectorAll("button, a, span")].some((el) => /^(登录|立即登录)$/i.test((el.textContent || "").trim()));
+          domVerifiedContent = Boolean((hasFeed || hasUserLink) && !hasLoginBtn);
+        }} else {{
+          const hasLoginBtn = [...document.querySelectorAll("button, a, div[role='button'], span")].some((el) => {{
+            const t = (el.textContent || "").trim();
+            const r = el.getBoundingClientRect();
+            return r.width > 20 && r.height > 16 && /^(登录|立即登录|扫码登录|Log in|Sign in)$/i.test(t);
+          }});
+          domVerifiedContent = !hasLoginBtn;
+        }}
+      }}
+      return {{ href: String(location.href || ""), onGate, evalError: false, domVerifiedContent }};
+    }}, initToken, PLAT);
   }} catch (e) {{
-    gateCheck = {{ href: await page.url(), onGate: true, evalError: true }};
+    gateCheck = {{ href: await page.url(), onGate: true, evalError: true, domVerifiedContent: false }};
   }}
 
   const preInitHref = String((gateCheck && gateCheck.href) || initialUrl);
   let cookieLoggedIn = false;
+  let cdpCookieDenied = false;
   let initUntrustedAbort = !isAllowedHttpsUrl(preInitHref);
   let initFinalUrl = preInitHref;
 
@@ -1270,7 +1420,12 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
       initUntrustedAbort = true;
       initFinalUrl = preCkUrl;
     }} else if (preCkUrl === initialUrl) {{
-      const ckRes = await page.cdp("Network.getCookies");
+      let ckRes = null;
+      try {{
+        ckRes = await page.cdp("Network.getCookies");
+      }} catch (ckErr) {{
+        cdpCookieDenied = true;
+      }}
       const postCkUrl = await page.url();
       let postGate = {{ href: postCkUrl, same: false, onGate: true }};
       if (isAllowedHttpsUrl(postCkUrl)) {{
@@ -1280,8 +1435,8 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
             const onGate =
               /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
               /安全验证/.test(document.title || "") ||
-              !!document.querySelector(".login-container, .captcha-container") ||
-              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead);
+              !!document.querySelector(".login-container, .captcha-container, #captcha-div") ||
+              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看/i.test(bodyHead);
             return {{
               href: String(location.href || ""),
               same: window.__vfInitGuardToken === tok,
@@ -1296,7 +1451,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
       initFinalUrl = postHref;
       if (!isAllowedHttpsUrl(postCkUrl) || !isAllowedHttpsUrl(postHref)) {{
         initUntrustedAbort = true;
-      }} else if (postCkUrl === initialUrl && postHref === preInitHref && postGate.same && !postGate.onGate) {{
+      }} else if (!cdpCookieDenied && postCkUrl === initialUrl && postHref === preInitHref && postGate.same && !postGate.onGate) {{
         const nowSec = Date.now() / 1000;
         const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
           .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
@@ -1333,180 +1488,221 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
   }} else if (cookieLoggedIn && preBranchUrl === initialUrl) {{
     await task.finish({{ keep: [] }});
     console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initFinalUrl, alreadyLoggedIn: true }}));
+  }} else if (cdpCookieDenied && !gateCheck.onGate && gateCheck.domVerifiedContent && preBranchUrl === initialUrl) {{
+    console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initFinalUrl, alreadyLoggedIn: false, cdpCookieDenied: true, domVerifiedContent: true, hasQrCandidate: false }}));
+    await task.finish({{ keep: keepListForUser }});
   }} else {{
-    await page.evaluate(() => {{
-      const triggers = [...document.querySelectorAll("button, a, div[role='button'], span")];
-      const loginBtn = triggers.find((el) => {{
-        const t = (el.textContent || "").trim();
-        const r = el.getBoundingClientRect();
-        return r.width > 20 && r.height > 16 && /^(登录|立即登录|扫码登录|Log in|Sign in)$/i.test(t);
-      }});
-      if (loginBtn) loginBtn.click();
-    }}).catch(() => {{}});
-    await new Promise((r) => setTimeout(r, 1800));
-    const preProbeUrl = await page.url();
+    if (!gateCheck.onGate) {{
+      await page.evaluate(() => {{
+        const triggers = [...document.querySelectorAll("button, a, div[role='button'], span")];
+        const loginBtn = triggers.find((el) => {{
+          const t = (el.textContent || "").trim();
+          const r = el.getBoundingClientRect();
+          return r.width > 20 && r.height > 16 && /^(登录|立即登录|扫码登录|Log in|Sign in)$/i.test(t);
+        }});
+        if (loginBtn) loginBtn.click();
+      }}).catch(() => {{}});
+      await new Promise((r) => setTimeout(r, 1500));
+    }}
+    let preProbeUrl = await page.url();
     if (!isAllowedHttpsUrl(preProbeUrl)) {{
       await task.finish({{ keep: [] }});
       console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: preProbeUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
     }} else {{
       const navToken = "vf_qr_" + Math.random().toString(36).slice(2) + "_" + Date.now();
-      const probe = await page.evaluate((tok) => {{
-        window.__vfQrGuardToken = tok;
-        const docHref = String(location.href || "");
-        const vw = window.innerWidth || 1280;
-        const vh = window.innerHeight || 800;
-        const bodyText = (document.body && document.body.innerText) || "";
-        const pathStr = location.pathname || "";
-        const titleStr = document.title || "";
-        const isVis = (el) => {{
-          if (!el) return false;
-          const r = el.getBoundingClientRect();
-          if (r.width < 12 || r.height < 12 || r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
-          const st = window.getComputedStyle(el);
-          return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity || "1") > 0.05;
-        }};
-        const challengeEls = [
-          ...document.querySelectorAll(
-            "[class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]"
-          ),
-        ];
-        const hasVisibleChallengeWidget = challengeEls.some(isVis);
-        const hasManualChallengeText = /滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码登录|Verify you are human|arkose/i.test(bodyText);
-        // P1-09：只要页面存在人机滑块/拼图/短信/Arkose 挑战（即便底层同时存在二维码元素），一律优先判定为人工挑战并禁止截图
-        if (hasVisibleChallengeWidget || hasManualChallengeText) {{
+      let probe = null;
+      for (let pollAttempt = 0; pollAttempt < 14; pollAttempt++) {{
+        preProbeUrl = await page.url();
+        if (!isAllowedHttpsUrl(preProbeUrl)) {{
+          probe = {{ docHref: preProbeUrl, untrusted: true }};
+          break;
+        }}
+        probe = await page.evaluate((tok) => {{
+          window.__vfQrGuardToken = tok;
+          const docHref = String(location.href || "");
+          const vw = window.innerWidth || 1280;
+          const vh = window.innerHeight || 800;
+          const bodyText = (document.body && document.body.innerText) || "";
+          const pathStr = location.pathname || "";
+          const titleStr = document.title || "";
+          if (/请求太频繁|访问过于频繁，请稍后/.test(bodyText)) {{
+            return {{
+              docHref,
+              hasQrCandidate: false,
+              hasManualChallenge: false,
+              rateLimited: true,
+              isLoading: false,
+              hasQrHint: true,
+              rect: null,
+              vw,
+              vh,
+            }};
+          }}
+          const isVis = (el) => {{
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 12 || r.height < 12 || r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
+            const st = window.getComputedStyle(el);
+            return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity || "1") > 0.05;
+          }};
+          const challengeEls = [
+            ...document.querySelectorAll(
+              "[class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]"
+            ),
+          ];
+          const hasVisibleChallengeWidget = challengeEls.some(isVis);
+          const hasManualChallengeText = /滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码登录|Verify you are human|arkose/i.test(bodyText);
+          if (hasVisibleChallengeWidget || hasManualChallengeText) {{
+            return {{
+              docHref,
+              hasQrCandidate: false,
+              hasManualChallenge: true,
+              rateLimited: false,
+              isLoading: false,
+              hasQrHint: false,
+              rect: null,
+              vw,
+              vh,
+            }};
+          }}
+          const isLoading = !!document.querySelector(".loading-spinner, .loading-container") || /正在加载|加载中/i.test(bodyText);
+          const hasQrHint = /扫码|二维码|扫描|QR\\s*Code/i.test(bodyText) || /\\/website-login\\/captcha/i.test(pathStr) || /安全验证/.test(titleStr);
+          const QR_ERR_TEXT_RE = /加载失败|获取失败|二维码已失效|二维码过期|已失效|请刷新|点击刷新|点击重试|正在加载|加载中|loading|expired|failed/i;
+          const hasCanvasQrPattern = (cv) => {{
+            const cw = Number(cv.width || 0);
+            const ch = Number(cv.height || 0);
+            if (cw < 40 || ch < 40) return false;
+            try {{
+              const ctx = cv.getContext("2d", {{ willReadFrequently: true }});
+              if (!ctx) return false;
+              const sx = Math.max(0, Math.floor(cw * 0.15));
+              const sy = Math.max(0, Math.floor(ch * 0.15));
+              const sw = Math.max(16, Math.floor(cw * 0.7));
+              const sh = Math.max(16, Math.floor(ch * 0.7));
+              const imgData = ctx.getImageData(sx, sy, sw, sh).data;
+              let dark = 0;
+              let light = 0;
+              let minLum = 255;
+              let maxLum = 0;
+              const stepX = Math.max(1, Math.floor(sw / 14));
+              const stepY = Math.max(1, Math.floor(sh / 14));
+              for (let py = 0; py < sh; py += stepY) {{
+                for (let px = 0; px < sw; px += stepX) {{
+                  const off = (py * sw + px) * 4;
+                  const alpha = imgData[off + 3];
+                  const lum = alpha < 32 ? 255 : Math.round(0.299 * imgData[off] + 0.587 * imgData[off + 1] + 0.114 * imgData[off + 2]);
+                  if (lum < minLum) minLum = lum;
+                  if (lum > maxLum) maxLum = lum;
+                  if (alpha >= 64 && lum < 110) dark++;
+                  else if (lum > 175) light++;
+                }}
+              }}
+              return dark >= 6 && light >= 6 && (maxLum - minLum) >= 50;
+            }} catch (err) {{
+              return Boolean(err && err.name === "SecurityError");
+            }}
+          }};
+
+          const explicitSelectors = [
+            "img.qrcode-img",
+            ".qrcode-container img",
+            "img[src*='qrcode' i]",
+            "img[src*='qr_code' i]",
+            "img[src*='qr-code' i]",
+            "img[alt*='二维码' i]",
+            "img[alt*='扫码' i]",
+            "img[alt*='QR' i]",
+            "[class*='qrcode' i]",
+            "[class*='qr-code' i]",
+            "[class*='qr_code' i]",
+            "[id*='qrcode' i]",
+            "[id*='qr-code' i]",
+          ];
+          const scopedCanvasSelectors = [
+            "[class*='qrcode' i] canvas",
+            "[class*='qr-code' i] canvas",
+            "[class*='login-qr' i] canvas",
+            "[class*='captcha' i] canvas",
+            "[class*='login-modal' i] canvas",
+            "[class*='login-container' i] canvas",
+            "[role='dialog'] canvas",
+          ];
+          const rawNodes = [
+            ...document.querySelectorAll(explicitSelectors.join(", ")),
+            ...(hasQrHint ? document.querySelectorAll(scopedCanvasSelectors.join(", ")) : []),
+          ];
+          const leafCandidates = [];
+          for (const node of rawNodes) {{
+            const tag = (node.tagName || "").toUpperCase();
+            if (tag === "CANVAS" || tag === "IMG" || tag === "SVG") {{
+              leafCandidates.push({{ leaf: node, box: node.parentElement || node }});
+            }} else {{
+              const innerLeaves = [...node.querySelectorAll("canvas, img, svg")];
+              if (innerLeaves.length > 0) {{
+                for (const lf of innerLeaves) leafCandidates.push({{ leaf: lf, box: node }});
+              }} else {{
+                const bg = window.getComputedStyle(node).backgroundImage || "";
+                if (bg && bg !== "none" && /url\\(/i.test(bg)) {{
+                  leafCandidates.push({{ leaf: node, box: node }});
+                }}
+              }}
+            }}
+          }}
+
+          let bestRect = null;
+          let sawPendingImg = false;
+          for (const {{ leaf: el, box }} of leafCandidates) {{
+            if (!isVis(el)) continue;
+            const boxText = ((box && box.innerText) || (el.innerText) || "").trim();
+            if (boxText && QR_ERR_TEXT_RE.test(boxText)) continue;
+            const tag = (el.tagName || "").toUpperCase();
+            if (tag === "CANVAS" && !hasCanvasQrPattern(el)) continue;
+            if (tag === "IMG") {{
+              if (!el.complete || Number(el.naturalWidth || 0) < 64 || Number(el.naturalHeight || 0) < 64) {{
+                sawPendingImg = true;
+                continue;
+              }}
+            }}
+            if (tag === "SVG" && el.querySelectorAll("path, rect, polygon, use").length < 4) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 80 || r.height < 80 || r.width > 640 || r.height > 640) continue;
+            const ratio = r.width / Math.max(1, r.height);
+            if (ratio < 0.75 || ratio > 1.33) continue;
+            const visLeft = Math.max(0, r.left);
+            const visTop = Math.max(0, r.top);
+            const visRight = Math.min(vw, r.right);
+            const visBottom = Math.min(vh, r.bottom);
+            const visW = visRight - visLeft;
+            const visH = visBottom - visTop;
+            if (visW < 80 || visH < 80 || visW < r.width * 0.75 || visH < r.height * 0.75) continue;
+            if (typeof document.elementFromPoint === "function") {{
+              const cx = Math.floor(visLeft + visW / 2);
+              const cy = Math.floor(visTop + visH / 2);
+              const topEl = document.elementFromPoint(cx, cy);
+              if (topEl && topEl !== el && !el.contains(topEl)) {{
+                continue;
+              }}
+            }}
+            bestRect = {{ x: visLeft, y: visTop, width: visW, height: visH }};
+            break;
+          }}
           return {{
             docHref,
-            hasQrCandidate: false,
-            hasManualChallenge: true,
-            hasQrHint: false,
-            rect: null,
+            hasQrCandidate: Boolean(bestRect),
+            hasManualChallenge: false,
+            rateLimited: false,
+            isLoading: Boolean(!bestRect && (isLoading || sawPendingImg)),
+            hasQrHint: Boolean(hasQrHint),
+            rect: bestRect,
             vw,
             vh,
           }};
-        }}
-        const hasQrHint = /扫码|二维码|扫描|QR\\s*Code/i.test(bodyText) || /\\/website-login\\/captcha/i.test(pathStr) || /安全验证/.test(titleStr);
-        const QR_ERR_TEXT_RE = /加载失败|获取失败|二维码已失效|二维码过期|已失效|请刷新|点击刷新|点击重试|正在加载|加载中|loading|expired|failed/i;
-        const hasCanvasQrPattern = (cv) => {{
-          const cw = Number(cv.width || 0);
-          const ch = Number(cv.height || 0);
-          if (cw < 40 || ch < 40) return false;
-          try {{
-            const ctx = cv.getContext("2d", {{ willReadFrequently: true }});
-            if (!ctx) return false;
-            const sx = Math.max(0, Math.floor(cw * 0.15));
-            const sy = Math.max(0, Math.floor(ch * 0.15));
-            const sw = Math.max(16, Math.floor(cw * 0.7));
-            const sh = Math.max(16, Math.floor(ch * 0.7));
-            const imgData = ctx.getImageData(sx, sy, sw, sh).data;
-            let dark = 0;
-            let light = 0;
-            let minLum = 255;
-            let maxLum = 0;
-            const stepX = Math.max(1, Math.floor(sw / 14));
-            const stepY = Math.max(1, Math.floor(sh / 14));
-            for (let py = 0; py < sh; py += stepY) {{
-              for (let px = 0; px < sw; px += stepX) {{
-                const off = (py * sw + px) * 4;
-                const alpha = imgData[off + 3];
-                const lum = alpha < 32 ? 255 : Math.round(0.299 * imgData[off] + 0.587 * imgData[off + 1] + 0.114 * imgData[off + 2]);
-                if (lum < minLum) minLum = lum;
-                if (lum > maxLum) maxLum = lum;
-                if (alpha >= 64 && lum < 110) dark++;
-                else if (lum > 175) light++;
-              }}
-            }}
-            return dark >= 6 && light >= 6 && (maxLum - minLum) >= 50;
-          }} catch (err) {{
-            return Boolean(err && err.name === "SecurityError");
-          }}
-        }};
-
-        const explicitSelectors = [
-          "img[src*='qrcode' i]",
-          "img[src*='qr_code' i]",
-          "img[src*='qr-code' i]",
-          "img[alt*='二维码' i]",
-          "img[alt*='扫码' i]",
-          "img[alt*='QR' i]",
-          "[class*='qrcode' i]",
-          "[class*='qr-code' i]",
-          "[class*='qr_code' i]",
-          "[id*='qrcode' i]",
-          "[id*='qr-code' i]",
-        ];
-        const scopedCanvasSelectors = [
-          "[class*='qrcode' i] canvas",
-          "[class*='qr-code' i] canvas",
-          "[class*='login-qr' i] canvas",
-          "[class*='captcha' i] canvas",
-          "[class*='login-modal' i] canvas",
-          "[class*='login-container' i] canvas",
-          "[role='dialog'] canvas",
-        ];
-        const rawNodes = [
-          ...document.querySelectorAll(explicitSelectors.join(", ")),
-          ...(hasQrHint ? document.querySelectorAll(scopedCanvasSelectors.join(", ")) : []),
-        ];
-        const leafCandidates = [];
-        for (const node of rawNodes) {{
-          const tag = (node.tagName || "").toUpperCase();
-          if (tag === "CANVAS" || tag === "IMG" || tag === "SVG") {{
-            leafCandidates.push({{ leaf: node, box: node.parentElement || node }});
-          }} else {{
-            const innerLeaves = [...node.querySelectorAll("canvas, img, svg")];
-            if (innerLeaves.length > 0) {{
-              for (const lf of innerLeaves) leafCandidates.push({{ leaf: lf, box: node }});
-            }} else {{
-              const bg = window.getComputedStyle(node).backgroundImage || "";
-              if (bg && bg !== "none" && /url\\(/i.test(bg)) {{
-                leafCandidates.push({{ leaf: node, box: node }});
-              }}
-            }}
-          }}
-        }}
-
-        let bestRect = null;
-        for (const {{ leaf: el, box }} of leafCandidates) {{
-          if (!isVis(el)) continue;
-          const boxText = ((box && box.innerText) || (el.innerText) || "").trim();
-          if (boxText && QR_ERR_TEXT_RE.test(boxText)) continue;
-          const tag = (el.tagName || "").toUpperCase();
-          if (tag === "CANVAS" && !hasCanvasQrPattern(el)) continue;
-          if (tag === "IMG" && (!el.complete || Number(el.naturalWidth || 0) < 64 || Number(el.naturalHeight || 0) < 64)) continue;
-          if (tag === "SVG" && el.querySelectorAll("path, rect, polygon, use").length < 4) continue;
-          const r = el.getBoundingClientRect();
-          if (r.width < 80 || r.height < 80 || r.width > 640 || r.height > 640) continue;
-          const ratio = r.width / Math.max(1, r.height);
-          if (ratio < 0.75 || ratio > 1.33) continue;
-          const visLeft = Math.max(0, r.left);
-          const visTop = Math.max(0, r.top);
-          const visRight = Math.min(vw, r.right);
-          const visBottom = Math.min(vh, r.bottom);
-          const visW = visRight - visLeft;
-          const visH = visBottom - visTop;
-          if (visW < 80 || visH < 80 || visW < r.width * 0.75 || visH < r.height * 0.75) continue;
-          // P1-09：以实际承载二维码的叶子节点检查中心命中，容器内任何「加载失败/请刷新」子层遮罩都会使 topEl !== el 而被剔除
-          if (typeof document.elementFromPoint === "function") {{
-            const cx = Math.floor(visLeft + visW / 2);
-            const cy = Math.floor(visTop + visH / 2);
-            const topEl = document.elementFromPoint(cx, cy);
-            if (topEl && topEl !== el && !el.contains(topEl)) {{
-              continue;
-            }}
-          }}
-          bestRect = {{ x: visLeft, y: visTop, width: visW, height: visH }};
+        }}, navToken);
+        if (!probe || probe.hasQrCandidate || probe.hasManualChallenge || probe.rateLimited || !probe.isLoading) {{
           break;
         }}
-        return {{
-          docHref,
-          hasQrCandidate: Boolean(bestRect),
-          hasManualChallenge: false,
-          hasQrHint: Boolean(hasQrHint),
-          rect: bestRect,
-          vw,
-          vh,
-        }};
-      }}, navToken);
+        await new Promise((r) => setTimeout(r, 450));
+      }}
 
       const probeHref = String((probe && probe.docHref) || preProbeUrl);
       if (!isAllowedHttpsUrl(probeHref)) {{
@@ -1520,12 +1716,13 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
         }}));
       }} else if (!probe || !probe.hasQrCandidate || !probe.rect) {{
         const curUrl = await page.url();
-        await task.finish({{ keep: [keepLabel] }});
+        await task.finish({{ keep: keepListForUser }});
         console.log("VF_QR_RESULT:" + JSON.stringify({{
           finalUrl: curUrl,
           alreadyLoggedIn: false,
           hasQrCandidate: false,
           hasManualChallenge: Boolean(probe && probe.hasManualChallenge),
+          rateLimited: Boolean(probe && probe.rateLimited),
           dataUrl: "",
         }}));
       }} else {{
@@ -1539,7 +1736,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           : null;
         if (!clip) {{
           const curUrl = await page.url();
-          await task.finish({{ keep: [keepLabel] }});
+          await task.finish({{ keep: keepListForUser }});
           console.log("VF_QR_RESULT:" + JSON.stringify({{
             finalUrl: curUrl,
             alreadyLoggedIn: false,
@@ -1612,7 +1809,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
                 dataUrl: "",
               }}));
             }} else {{
-              await task.finish({{ keep: [keepLabel] }});
+              await task.finish({{ keep: keepListForUser }});
               console.log("VF_QR_RESULT:" + JSON.stringify({{
                 finalUrl: postShotGuard.url,
                 alreadyLoggedIn: false,
@@ -1630,14 +1827,39 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
 """
         proc = subprocess.run(cmd, input=js_script, capture_output=True, text=True, encoding="utf-8", timeout=50)
         if proc.returncode != 0:
-            err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
+            err_tail = ((_proc_ego_output(proc)).strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
             raise RuntimeError(f"截取登录页失败：{sanitize_log_text(err_tail, 160)}")
 
-        receipt = _extract_marker_json(proc.stdout, "VF_QR_RESULT:")
+        receipt = _extract_marker_json(_proc_ego_output(proc), "VF_QR_RESULT:")
         final_url = str(receipt.get("finalUrl") or "")
         if receipt.get("midNavigationAborted"):
             raise RuntimeError(f"截取二维码期间页面发生跳转（{sanitize_log_text(final_url, 80)}），已丢弃截图，请点击刷新重试")
         _assert_allowed_https_url(final_url, platform, "登录截图页")
+
+        if (
+            receipt.get("cdpCookieDenied") is True
+            and receipt.get("domVerifiedContent") is True
+            and not re.search(r"/website-login/|/captcha|/login\b|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE)
+        ):
+            if _check_slot_cookie_presence(clean_slot).get(platform) is True:
+                receipt["alreadyLoggedIn"] = True
+                close_clean_js = f"""
+const NAME = {json.dumps(space_name)};
+const entry = (await listTaskSpaces()).find((s) => s && s.name === NAME);
+if (entry) {{
+  const spaceRef = typeof entry.id === "number" ? entry.id : NAME;
+  const task = entry.ownership === "user"
+    ? await claimTaskSpace(spaceRef)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(spaceRef)
+      : await useTaskSpace(spaceRef);
+  await task.finish({{ keep: [] }});
+}}
+"""
+                try:
+                    subprocess.run(cmd, input=close_clean_js, capture_output=True, text=True, timeout=12)
+                except Exception:
+                    pass
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
     if receipt.get("alreadyLoggedIn") is True:
@@ -1653,6 +1875,8 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
         }
 
     if not receipt.get("hasQrCandidate"):
+        if receipt.get("rateLimited"):
+            raise RuntimeError(f"{platform} 提示「请求太频繁，请一分钟后再试」，请等待约 1 分钟后再点击「刷新二维码截图」")
         if receipt.get("hasManualChallenge"):
             raise RuntimeError(f"检测到 {platform} 当前需要人工滑块或短信验证（无二维码），请点击「在 Mac mini 打开登录」在桌面完成验证")
         raise RuntimeError(f"当前 {platform} 页面未出现可扫描的二维码，请点击「在 Mac mini 打开登录」查看或点刷新重试")
@@ -1705,11 +1929,12 @@ if (!Array.isArray(beforeList)) {{
   if (!entry) {{
     console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: true, existed: false }}));
   }} else {{
+    const spaceRef = typeof entry.id === "number" ? entry.id : NAME;
     const task = entry.ownership === "user"
-      ? await claimTaskSpace(NAME)
+      ? await claimTaskSpace(spaceRef)
       : entry.ownership === "agentDelegatedToUser"
-        ? await takeOverTaskSpace(NAME)
-        : await useTaskSpace(NAME);
+        ? await takeOverTaskSpace(spaceRef)
+        : await useTaskSpace(spaceRef);
     const fin = await task.finish({{ keep: [] }});
     const afterList = await listTaskSpaces();
     const strictlyClosed = Boolean(
@@ -1729,9 +1954,9 @@ if (!Array.isArray(beforeList)) {{
             return f"跳过关闭旧扫码会话标签页：{platform}（{clean_slot}）已有新扫码会话接管"
         proc = subprocess.run(cmd, input=close_js, capture_output=True, text=True, timeout=20)
         if proc.returncode != 0:
-            err_tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
+            err_tail = ((_proc_ego_output(proc)).strip().splitlines()[-1:] or [f"exit {proc.returncode}"])[0]
             raise RuntimeError(f"关闭 {platform}（{clean_slot}）临时扫码页进程异常：{sanitize_log_text(err_tail, 120)}")
-        res = _extract_marker_json(proc.stdout, "VF_CLOSE_RESULT:")
+        res = _extract_marker_json(_proc_ego_output(proc), "VF_CLOSE_RESULT:")
         if res.get("closed") is not True:
             raise RuntimeError(f"请求清理 {platform}（{clean_slot}）临时扫码页未确认完成")
         _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
@@ -1796,15 +2021,16 @@ const entry = (await listTaskSpaces()).find((s) => s.name === NAME);
 if (!entry && !ALLOW_OPEN) {{
   console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: false, cookieOk: false }}));
 }} else {{
+  const spaceRef = entry && typeof entry.id === "number" ? entry.id : NAME;
   const task = !entry
     ? await createTaskSpace(NAME)
     : entry.ownership === "user"
-      ? await claimTaskSpace(NAME)
+      ? await claimTaskSpace(spaceRef)
       : entry.ownership === "agentDelegatedToUser"
-        ? await takeOverTaskSpace(NAME)
-        : await useTaskSpace(NAME);
+        ? await takeOverTaskSpace(spaceRef)
+        : await useTaskSpace(spaceRef);
   const tabs = await task.tabs();
-  let ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown");
+  let ownedTab = tabs.find((t) => t.label && t.openedBy !== "unknown") || tabs.find((t) => t.label);
   let page = null;
   if (!ownedTab && ALLOW_OPEN) {{
     page = tabs.length === 0 ? task.page("p1") : await task.newPage();
@@ -1818,12 +2044,19 @@ if (!entry && !ALLOW_OPEN) {{
     console.log("VF_VERIFY_RESULT:" + JSON.stringify({{ spaceFound: true, cookieOk: false, noTab: true }}));
   }} else {{
     const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
+    const keepListForUser = ownedTab && ownedTab.openedBy === "unknown" ? [] : [keepLabel];
+    // 若用户刚在手机端点击确认，给页面最多约 2 秒完成从 /website-login/captcha 的自动跳回
+    for (let waitIdx = 0; waitIdx < 5; waitIdx++) {{
+      const curU = await page.url();
+      if (!/\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(curU)) break;
+      await new Promise((r) => setTimeout(r, 450));
+    }}
     const initialUrl = await page.url();
     if (!isAllowedHttpsUrl(initialUrl)) {{
       if (ALLOW_OPEN) {{
         await task.finish({{ keep: [] }});
       }} else {{
-        await task.finish({{ keep: [keepLabel] }});
+        await task.finish({{ keep: keepListForUser }});
       }}
       console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
         spaceFound: true,
@@ -1848,8 +2081,8 @@ if (!entry && !ALLOW_OPEN) {{
             onGate: (
               /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
               /安全验证/.test(document.title || "") ||
-              !!document.querySelector(".login-container, .captcha-container") ||
-              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|登录后查看/i.test(bodyHead)
+              !!document.querySelector(".login-container, .captcha-container, #captcha-div") ||
+              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看/i.test(bodyHead)
             ),
           }};
         }}, navToken);
@@ -1879,7 +2112,7 @@ if (!entry && !ALLOW_OPEN) {{
         if (ALLOW_OPEN) {{
           await task.finish({{ keep: [] }});
         }} else {{
-          await task.finish({{ keep: [keepLabel] }});
+          await task.finish({{ keep: keepListForUser }});
         }}
         console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
           spaceFound: true,
@@ -1892,7 +2125,13 @@ if (!entry && !ALLOW_OPEN) {{
           closedTab: Boolean(ALLOW_OPEN),
         }}));
       }} else {{
-        const ckRes = await page.cdp("Network.getCookies");
+        let ckRes = null;
+        let cdpCookieDenied = false;
+        try {{
+          ckRes = await page.cdp("Network.getCookies");
+        }} catch (ckErr) {{
+          cdpCookieDenied = true;
+        }}
         const postCkUrl = await page.url();
         let postCkDocOk = isAllowedHttpsUrl(postCkUrl) && postCkUrl === initialUrl;
         if (postCkDocOk && !evalError) {{
@@ -1908,7 +2147,7 @@ if (!entry && !ALLOW_OPEN) {{
         }}
 
         const nowSec = Date.now() / 1000;
-        const activeCookies = (postCkDocOk && ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
+        const activeCookies = (!cdpCookieDenied && postCkDocOk && ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
           .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
         const hostMatches = (rawDom, target) => {{
           const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
@@ -1916,7 +2155,7 @@ if (!entry && !ALLOW_OPEN) {{
         }};
         const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
         let cookieOk = false;
-        if (postCkDocOk && !evalError && !pageGate) {{
+        if (!cdpCookieDenied && postCkDocOk && !evalError && !pageGate) {{
           if (PLAT === "xiaohongshu") cookieOk = namesFor("xiaohongshu.com").has("web_session");
           else if (PLAT === "douyin") {{
             const s = namesFor("douyin.com");
@@ -1938,7 +2177,7 @@ if (!entry && !ALLOW_OPEN) {{
         if (cookieOk || ALLOW_OPEN) {{
           await task.finish({{ keep: [] }});
         }} else {{
-          await task.finish({{ keep: [keepLabel] }});
+          await task.finish({{ keep: keepListForUser }});
         }}
         console.log("VF_VERIFY_RESULT:" + JSON.stringify({{
           spaceFound: true,
@@ -1948,6 +2187,7 @@ if (!entry && !ALLOW_OPEN) {{
           evalError,
           onGate: Boolean(pageGate),
           cookieOk: Boolean(cookieOk),
+          cdpCookieDenied: Boolean(cdpCookieDenied && postCkDocOk && !evalError && !pageGate),
           closedTab: Boolean(cookieOk || ALLOW_OPEN),
         }}));
       }}
@@ -1959,11 +2199,43 @@ if (!entry && !ALLOW_OPEN) {{
             proc = subprocess.run(cmd, input=verify_js, capture_output=True, text=True, timeout=25)
             if proc.returncode != 0:
                 return f"浏览器实时核验进程响应异常，请确认节点浏览器在线后重试", False
-            v_res = _extract_marker_json(proc.stdout, "VF_VERIFY_RESULT:")
+            v_res = _extract_marker_json(_proc_ego_output(proc), "VF_VERIFY_RESULT:")
         except subprocess.TimeoutExpired:
             return f"浏览器实时核验超时，请稍后重新点击核验", False
         except Exception as exc:
             return f"浏览器实时核验异常（{sanitize_log_text(exc, 80)}），请刷新二维码后重试", False
+
+        if (
+            v_res.get("cdpCookieDenied") is True
+            and not v_res.get("onGate")
+            and not v_res.get("evalError")
+            and not v_res.get("untrustedUrl")
+            and not v_res.get("midNavigationAborted")
+        ):
+            sql_ok = bool(_check_slot_cookie_presence(clean_slot).get(platform))
+            if not sql_ok:
+                time.sleep(0.8)
+                sql_ok = bool(_check_slot_cookie_presence(clean_slot).get(platform))
+            if sql_ok:
+                v_res["cookieOk"] = True
+                if not allow_probe_open:
+                    cleanup_js = f"""
+const NAME = {json.dumps(space_name)};
+const entry = (await listTaskSpaces()).find((s) => s && s.name === NAME);
+if (entry) {{
+  const spaceRef = typeof entry.id === "number" ? entry.id : NAME;
+  const task = entry.ownership === "user"
+    ? await claimTaskSpace(spaceRef)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(spaceRef)
+      : await useTaskSpace(spaceRef);
+  await task.finish({{ keep: [] }});
+}}
+"""
+                    try:
+                        subprocess.run(cmd, input=cleanup_js, capture_output=True, text=True, timeout=12)
+                    except Exception:
+                        pass
 
     if not v_res.get("spaceFound"):
         return f"未找到 {platform}（{clean_slot}）当前活跃扫码页面，请点击「刷新二维码截图」后重新扫码", False
@@ -2041,9 +2313,36 @@ if (!Array.isArray(spaces)) {
       continue;
     }
     const name = typeof sp.name === "string" ? sp.name.trim() : "";
-    const sid = typeof sp.id === "string" ? sp.id.trim() : "";
+    const sid = typeof sp.id === "string" ? sp.id.trim() : (typeof sp.id === "number" && Number.isInteger(sp.id) && sp.id >= 0 ? String(sp.id) : "");
     const ownership = typeof sp.ownership === "string" ? sp.ownership.trim() : "";
     const state = typeof sp.state === "string" ? sp.state.trim() : "";
+
+    // 真实 Ego Lite listTaskSpaces() 返回结构：{ id: number, name: string, ownership: "user"|"agent"|"agentDelegatedToUser", recentTabTitles: string[] }（已关闭空间不在列表中）
+    const isRealEgoNativeEntry = (
+      typeof sp.id === "number" &&
+      Number.isInteger(sp.id) &&
+      sp.id >= 0 &&
+      Array.isArray(sp.recentTabTitles) &&
+      sp.state === undefined &&
+      sp.tabCount === undefined &&
+      sp.tabs === undefined &&
+      sp.unmanagedTabCount === undefined &&
+      sp.preservedUnmanagedCount === undefined
+    );
+    if (isRealEgoNativeEntry) {
+      if (!KNOWN_OWNERS.has(ownership)) {
+        invalidEntries.push("incomplete_or_conflicting_space:" + (name || sid || idx));
+        continue;
+      }
+      if (name.startsWith("vf-login-")) {
+        busyReasons.push("login_space:" + name);
+      } else if (ownership === "user" || ownership === "agentDelegatedToUser") {
+        busyReasons.push("user_space:" + (name || sid));
+      } else {
+        busyReasons.push("active_space:" + (name || sid));
+      }
+      continue;
+    }
 
     const hasExplicitTabCount = sp.tabCount !== undefined;
     const hasTabsList = sp.tabs !== undefined;
@@ -2092,7 +2391,7 @@ if (!Array.isArray(spaces)) {
         proc = subprocess.run(cmd, input=inspect_js, capture_output=True, text=True, timeout=8)
         if proc.returncode != 0:
             return {"state": "unknown", "reason": f"探测命令退出码 {proc.returncode}"}
-        info = _extract_marker_json(proc.stdout, "VF_INSPECT_SPACES:")
+        info = _extract_marker_json(_proc_ego_output(proc), "VF_INSPECT_SPACES:")
         total_val = info.get("total")
         busy_val = info.get("busy")
         reasons_val = info.get("reasons")

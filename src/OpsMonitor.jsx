@@ -158,6 +158,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [queueBusyKey, setQueueBusyKey] = useState('')
   const [cmdBusyKey, setCmdBusyKey] = useState('')
   const [cmdNotice, setCmdNotice] = useState('')
+  const [cardCmdFeedback, setCardCmdFeedback] = useState({})
   const [qrCleanupNotice, setQrCleanupNotice] = useState('')
   const [qrModal, setQrModal] = useState(null)
   const [qrSnapshot, setQrSnapshot] = useState(null)
@@ -539,6 +540,61 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       return { __dispatchError: msg, __status: err?.status || 0 }
     } finally {
       setCmdBusyKey(cur => (cur === busyKey ? '' : cur))
+    }
+  }
+
+  async function handleOpenPlatformOnNode(acc, busyOpenKey) {
+    setCardCmdFeedback(cur => ({
+      ...cur,
+      [acc.id]: { tone: 'pending', text: '正在唤醒 Mac mini 对应浏览器窗口…' },
+    }))
+    const sent = await sendControlCommand(
+      { command: 'open_platform', platform: acc.platform, slot: acc.slot },
+      busyOpenKey
+    )
+    const cmdId = sent?.command?.id || ''
+    if (!cmdId) {
+      if (isVisibleRef.current) {
+        setCardCmdFeedback(cur => ({
+          ...cur,
+          [acc.id]: { tone: 'err', text: sent?.__dispatchError || '发送打开窗口指令失败，请重试' },
+        }))
+      }
+      return
+    }
+    const deadline = Date.now() + 18_000
+    while (Date.now() < deadline && isVisibleRef.current) {
+      await new Promise(r => setTimeout(r, 900))
+      if (!isVisibleRef.current) return
+      try {
+        const { res, json } = await fetchJsonWithDeadline(
+          '/api/workbench?opsCommand=' + encodeURIComponent(cmdId),
+          {},
+          Math.min(deadline, Date.now() + 5000),
+          null
+        )
+        if (!res.ok || !json?.command) continue
+        const c = json.command
+        if (c.status === 'pending' || c.status === 'executing') continue
+        if (c.status === 'succeeded') {
+          const okText = c.resultSummary || `已在 Mac mini 弹出 ${acc.title} 登录窗口`
+          setCardCmdFeedback(cur => ({ ...cur, [acc.id]: { tone: 'ok', text: okText } }))
+          setCmdNotice(okText)
+          void load({ silentError: true })
+        } else {
+          const errText = c.error || 'Mac mini 打开浏览器窗口失败，请检查节点是否在线'
+          setCardCmdFeedback(cur => ({ ...cur, [acc.id]: { tone: 'err', text: errText } }))
+          setError(errText)
+          void load({ silentError: true })
+        }
+        return
+      } catch {}
+    }
+    if (isVisibleRef.current) {
+      setCardCmdFeedback(cur => ({
+        ...cur,
+        [acc.id]: { tone: 'err', text: '等待 Mac mini 打开窗口回执超时，请检查节点在线状态' },
+      }))
     }
   }
 
@@ -1411,10 +1467,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <Button type="button" size="xs"
                       variant="outline"
                       disabled={Boolean(cmdBusyKey)}
-                      onClick={() => sendControlCommand(
-                        { command: 'open_platform', platform: acc.platform, slot: acc.slot },
-                        busyOpenKey
-                      )}>
+                      onClick={() => handleOpenPlatformOnNode(acc, busyOpenKey)}>
                       <ExternalLink size={12}/>
                       {cmdBusyKey === busyOpenKey
                         ? '唤醒中…'
@@ -1429,6 +1482,24 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       </Button>
                     )}
                   </div>
+
+                  {cardCmdFeedback[acc.id]?.text && (
+                    <small
+                      role="status"
+                      style={{
+                        display: 'block',
+                        marginTop: '6px',
+                        lineHeight: 1.4,
+                        wordBreak: 'break-word',
+                        color: cardCmdFeedback[acc.id].tone === 'err'
+                          ? '#dc2626'
+                          : cardCmdFeedback[acc.id].tone === 'ok'
+                            ? '#15803d'
+                            : 'var(--muted-foreground, #64748b)',
+                      }}>
+                      {cardCmdFeedback[acc.id].text}
+                    </small>
+                  )}
                 </div>
               )
             })}
