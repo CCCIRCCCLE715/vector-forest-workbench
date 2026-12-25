@@ -274,7 +274,8 @@ export function presignDailyCachedThumbUrl(key, versionTag = '') {
     dailyThumbCacheStamp = stamp
   }
   const verNum = Number(versionTag)
-  const freshCustomSignTime = Number.isFinite(verNum) && verNum > 0 && Math.abs(now.getTime() - verNum) < 86400_000
+  const age = now.getTime() - verNum
+  const freshCustomSignTime = Number.isFinite(verNum) && verNum > 0 && age >= -60_000 && age < 86400_000
     ? new Date(Math.floor(verNum / 1000) * 1000)
     : null
   const cacheKey = freshCustomSignTime ? `${key}@${freshCustomSignTime.getTime()}` : key

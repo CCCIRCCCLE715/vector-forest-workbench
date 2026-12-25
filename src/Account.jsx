@@ -14,10 +14,20 @@ const THEME_STORAGE_KEY = 'workbench-theme'
 const SESSION_HINT_KEY = 'vf-has-session'
 
 let initialWorkbenchPrefetch = null
+let initialPrefetchController = null
+let initialPrefetchEpoch = 0
+
+export function clearInitialWorkbenchPrefetch() {
+  initialPrefetchEpoch++
+  try { initialPrefetchController?.abort() } catch {}
+  initialPrefetchController = null
+  initialWorkbenchPrefetch = null
+}
 
 export function consumeInitialWorkbenchPrefetch() {
   const pending = initialWorkbenchPrefetch
   initialWorkbenchPrefetch = null
+  initialPrefetchController = null
   return pending
 }
 
@@ -67,6 +77,11 @@ export function usePageState(key, initial) {
   const { pages } = useAccount()
   const entry = pages(key, initial)
   const value = useSyncExternalStore(entry.subscribe, entry.read)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   function refreshOnShow(load) {
     if (entry.prepared) {
       entry.prepared = false
@@ -74,7 +89,7 @@ export function usePageState(key, initial) {
     }
     if (entry.inflight) {
       entry.inflight.then(status => {
-        if (status) load()
+        if (status !== 0 && mountedRef.current) load()
       })
       return
     }
@@ -156,20 +171,25 @@ export function AccountProvider({ children }) {
   useEffect(() => {
     const controller = new AbortController()
     if (hasSessionHint() && !initialWorkbenchPrefetch) {
-      initialWorkbenchPrefetch = fetch('/api/workbench', { signal: controller.signal })
+      const myEpoch = ++initialPrefetchEpoch
+      const prefetchCtrl = new AbortController()
+      initialPrefetchController = prefetchCtrl
+      initialWorkbenchPrefetch = fetch('/api/workbench', { signal: prefetchCtrl.signal })
         .then(async r => {
+          if (myEpoch !== initialPrefetchEpoch) return null
           if (r.status === 401 || r.status === 403) {
             setSessionHint(false)
             setUser(current => current === undefined ? null : current)
-            return { status: r.status, data: null }
+            return { status: r.status, data: null, epoch: myEpoch }
           }
-          if (!r.ok) return { status: r.status, data: null }
+          if (!r.ok) return { status: r.status, data: null, epoch: myEpoch }
           const json = await r.json()
+          if (myEpoch !== initialPrefetchEpoch) return null
           if (json?.currentAccount) {
             setSessionHint(true)
             setUser(current => current === undefined ? json.currentAccount : current)
           }
-          return { status: 200, data: json }
+          return { status: 200, data: json, epoch: myEpoch }
         })
         .catch(() => null)
     }
@@ -179,6 +199,7 @@ export function AccountProvider({ children }) {
         if (!res) return
         if (res.policy) setPolicy(res.policy)
         if ('user' in res) {
+          if (!res.user) clearInitialWorkbenchPrefetch()
           setSessionHint(Boolean(res.user))
           setUser(current => current === undefined ? (res.user ?? null) : current)
         }
@@ -187,7 +208,7 @@ export function AccountProvider({ children }) {
         setUser(current => current === undefined ? null : current)
       })
     return () => {
-      initialWorkbenchPrefetch = null
+      clearInitialWorkbenchPrefetch()
       controller.abort()
     }
   }, [])
@@ -266,8 +287,8 @@ export function AccountProvider({ children }) {
           {mode === 'activity' && user ? <ActivityLog onBack={() => setMode('profile')}/>
             : mode === 'team' && user ? <TeamAccessPanel currentUser={user} onCanManageChange={setCanManageTeamState} onBack={() => setMode('profile')}/>
             : mode === 'editProfile' && user ? <EditProfileForm user={user} onBack={() => setMode('profile')} onUpdated={nextUser => { setUser(nextUser); setMode('profile') }}/>
-            : user ? <Profile user={user} theme={theme} setTheme={setTheme} showEdit={() => setMode('editProfile')} showActivity={() => setMode('activity')} showTeam={() => setMode('team')} onSignedOut={() => { const prevId = user?.id; setSessionHint(false); if (prevId) void clearUserPageCache(prevId); setUser(null); setOpen(false) }}/>
-            : <AccountForm key={mode} register={mode === 'register'} policy={policy} changeMode={() => setMode(mode === 'register' ? 'login' : 'register')} onSignedIn={account => { setSessionHint(true); setUser(account); setOpen(false) }}/>}
+            : user ? <Profile user={user} theme={theme} setTheme={setTheme} showEdit={() => setMode('editProfile')} showActivity={() => setMode('activity')} showTeam={() => setMode('team')} onSignedOut={() => { const prevId = user?.id; clearInitialWorkbenchPrefetch(); setSessionHint(false); if (prevId) void clearUserPageCache(prevId); setUser(null); setOpen(false) }}/>
+            : <AccountForm key={mode} register={mode === 'register'} policy={policy} changeMode={() => setMode(mode === 'register' ? 'login' : 'register')} onSignedIn={account => { clearInitialWorkbenchPrefetch(); setSessionHint(true); setUser(account); setOpen(false) }}/>}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

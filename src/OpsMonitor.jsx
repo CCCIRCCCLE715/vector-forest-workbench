@@ -107,6 +107,9 @@ export default function OpsMonitorWorkspace({ refreshAuth, onAlertCountChange, o
     runs: [],
   }
   const [loading, setLoading] = useState(!snapshot)
+  useEffect(() => {
+    if (snapshot !== null) setLoading(false)
+  }, [snapshot])
   const [refreshing, setRefreshing] = useState(false)
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [ackingId, setAckingId] = useState('')

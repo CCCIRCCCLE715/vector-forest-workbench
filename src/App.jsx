@@ -231,14 +231,10 @@ function App() {
     if (prefetched) {
       const preRes = await prefetched
       if (signal?.aborted) return null
-      if (preRes?.status === 401 || preRes?.status === 403) {
-        setEditor(null)
-        setData(null)
-        setUser(null)
-        return null
-      }
       if (preRes?.status === 200 && preRes.data) {
-        next = preRes.data
+        if (!user?.id || !preRes.data.currentAccount?.id || preRes.data.currentAccount.id === user.id) {
+          next = preRes.data
+        }
       }
     }
     if (!next) {
@@ -507,6 +503,8 @@ function App() {
       setStudioProjectId('')
       setAgentOpen(false)
       setOpsAlertCount(0)
+      setOpsWarningCount(0)
+      setOpsWarningSummary('')
       setReviewContext(null)
       setReviewTarget(null)
       setProblem('')

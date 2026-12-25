@@ -7,7 +7,11 @@ export function createPageStore() {
     if (!entries.has(key)) {
       const listeners = new Set()
       let value = initial
+      let version = 0
       entries.set(key, {
+        get version() {
+          return version
+        },
         read: () => value,
         subscribe(listener) {
           listeners.add(listener)
@@ -17,6 +21,7 @@ export function createPageStore() {
           const next = typeof update === 'function' ? update(value) : update
           if (Object.is(value, next)) return
           value = next
+          version++
           for (const listener of listeners) listener()
         },
       })
@@ -71,7 +76,9 @@ export function pageResult(key, data) {
 function buildResourceUrl(store, key, allowIncremental = false) {
   const base = '/api/workbench?' + key + '=1'
   if (!allowIncremental) return base
-  const cur = store(key).read()
+  const entry = store(key)
+  if (entry.needsFullRefresh) return base
+  const cur = entry.read()
   if (cur === null || cur === undefined) return base
   if (key === 'topics' && Array.isArray(cur?.items) && Number.isFinite(cur.revision)) {
     const cfgRev = Number(cur.weeklyHotConfig?.revision) || 0
@@ -87,27 +94,69 @@ function buildResourceUrl(store, key, allowIncremental = false) {
   return base
 }
 
-function commitPagePayload(store, key, raw, { markPrepared = true } = {}) {
+function snapshotReadVersions(store, key) {
+  return {
+    startVersion: store(key).version,
+    startMetaVersion: key === 'skills' ? store('skills.meta').version : undefined,
+    startModeVersion: key === 'analytics' ? store('analytics.mode').version : undefined,
+  }
+}
+
+function isStaleAgainstCurrent(store, key, raw, versions) {
+  const entry = store(key)
+  if (versions?.startVersion !== undefined && entry.version !== versions.startVersion) {
+    return true
+  }
+  const cur = entry.read()
+  if (!raw?.unchanged && (key === 'topics' || key === 'deals') && Number.isFinite(cur?.revision) && Number.isFinite(raw?.revision)) {
+    if (raw.revision < cur.revision) return true
+    if (key === 'topics' && raw.revision === cur.revision) {
+      const curCfgRev = Number(cur.weeklyHotConfig?.revision) || 0
+      const nextCfgRev = Number(raw.weeklyHotConfig?.revision) || 0
+      if (nextCfgRev < curCfgRev) return true
+    }
+  }
+  if (key === 'skills') {
+    const curMeta = store('skills.meta').read()
+    if (Number.isFinite(curMeta?.revision) && Number.isFinite(raw?.revision) && raw.revision < curMeta.revision) {
+      return true
+    }
+  }
+  return false
+}
+
+function commitPagePayload(store, key, raw, { markPrepared = true, versions } = {}) {
+  if (isStaleAgainstCurrent(store, key, raw, versions)) return false
   const entry = store(key)
   if (key === 'skills' && raw && typeof raw === 'object' && ('revision' in raw || 'canManage' in raw)) {
-    store('skills.meta').write({
-      revision: raw.revision || 0,
-      canManage: raw.canManage !== false,
-      deletedBuiltinCount: raw.deletedBuiltinCount || 0,
-    })
+    const metaEntry = store('skills.meta')
+    if (versions?.startMetaVersion === undefined || metaEntry.version === versions.startMetaVersion) {
+      metaEntry.write({
+        revision: raw.revision || 0,
+        canManage: raw.canManage !== false,
+        deletedBuiltinCount: raw.deletedBuiltinCount || 0,
+      })
+    }
   }
+  entry.needsFullRefresh = false
   if (raw?.unchanged) {
     entry.fromCache = false
     entry.preloaded = true
     if (markPrepared) entry.prepared = true
-    return
+    return true
   }
   const result = pageResult(key, raw)
   entry.fromCache = false
   entry.preloaded = true
   entry.write(result)
-  if (key === 'analytics') store('analytics.mode').write(result.kind === 'backend' ? 'backend' : 'sample')
+  if (key === 'analytics') {
+    const modeEntry = store('analytics.mode')
+    if (modeEntry.read() === null || versions?.startModeVersion === undefined || modeEntry.version === versions.startModeVersion) {
+      modeEntry.write(result.kind === 'backend' ? 'backend' : 'sample')
+    }
+  }
   if (markPrepared) entry.prepared = true
+  return true
 }
 
 export async function preparePage(store, key, signal) {
@@ -115,40 +164,46 @@ export async function preparePage(store, key, signal) {
   if (entry.inflight) {
     let abortWait
     const abortPromise = new Promise(resolve => {
-      abortWait = () => resolve('aborted')
+      abortWait = () => resolve('caller-aborted')
       if (signal?.aborted) abortWait()
       else signal?.addEventListener('abort', abortWait, { once: true })
     })
     const status = await Promise.race([entry.inflight, abortPromise])
     signal?.removeEventListener?.('abort', abortWait)
-    if (signal?.aborted || status === 'aborted') return
-    if (!status && entry.read() !== null) entry.prepared = true
-    return status
+    if (signal?.aborted || status === 'caller-aborted') return
+    if (status === 0) {
+      if (entry.read() !== null) entry.prepared = true
+      return
+    }
+    if (status !== 'aborted') return status
   }
+  const versions = snapshotReadVersions(store, key)
   const response = await fetch(buildResourceUrl(store, key, false), { signal })
   if (signal?.aborted || !response.ok) return response.status
   const raw = await response.json()
   if (signal?.aborted) return
-  commitPagePayload(store, key, raw, { markPrepared: true })
+  commitPagePayload(store, key, raw, { markPrepared: true, versions })
 }
 
-// 后台空闲预加载预先填好 store 实现点击 0ms 秒切，保留进入栏目时的轻量后台静默对账确保状态实时最新
+// 后台空闲预加载预先填好 store 实现点击 0ms 秒切；成功返回 0，中止返回 'aborted'，失败返回 HTTP 状态码或 -1。
 export function preloadPage(store, key, sessionSignal) {
   if (!key || typeof store !== 'function') return Promise.resolve(0)
+  if (sessionSignal?.aborted) return Promise.resolve('aborted')
   const entry = store(key)
   if (entry.inflight) return entry.inflight
 
   const task = (async () => {
     try {
+      const versions = snapshotReadVersions(store, key)
       const response = await fetch(buildResourceUrl(store, key, true), sessionSignal ? { signal: sessionSignal } : undefined)
-      if (sessionSignal?.aborted) return 0
+      if (sessionSignal?.aborted) return 'aborted'
       if (!response.ok) return response.status
       const raw = await response.json()
-      if (sessionSignal?.aborted) return 0
-      commitPagePayload(store, key, raw, { markPrepared: false })
+      if (sessionSignal?.aborted) return 'aborted'
+      commitPagePayload(store, key, raw, { markPrepared: false, versions })
       return 0
     } catch (err) {
-      if (err?.name === 'AbortError' || sessionSignal?.aborted) return 0
+      if (err?.name === 'AbortError' || sessionSignal?.aborted) return 'aborted'
       return -1
     } finally {
       if (entry.inflight === task) entry.inflight = null
@@ -205,7 +260,7 @@ export function scheduleIdlePreload(store, { activePage = '', signal } = {}) {
       first = false
       if (signal?.aborted || entry.prepared || entry.preloaded || entry.inflight) continue
       const status = await preloadPage(store, key, signal)
-      if (status === 401 || status === 403) return
+      if (status === 'aborted' || status === 401 || status === 403) return
     }
   })()
 }

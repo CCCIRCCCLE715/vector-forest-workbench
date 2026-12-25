@@ -38,7 +38,7 @@ import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import {
   cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic, addTopicComment, enrichTopic,
   findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex, markTopicPromoted,
-  readTopics, readTopicsRevision, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
+  readTopics, readTopicsRevision, readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
   acknowledgeOpsErrors, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
@@ -583,17 +583,17 @@ export async function api(request, response) {
               cached.dayKey === dayKey) {
             return sendRawOrGzipJson(response, 200, cached.rawStr, cached.gzipBuf)
           }
-          const topics = await readTopics()
+          const { topics, etag: readEtag } = await readTopicsWithMeta()
           const hasParsing = Boolean(topics.items?.some(item => item?.parseStatus === 'parsing'))
           const rawStr = JSON.stringify({ ...topics, weeklyHotConfig })
           const gzipBuf = rawStr.length >= 1024 ? gzipSync(Buffer.from(rawStr, 'utf8'), { level: 5 }) : null
-          if (!hasParsing) {
+          if (!hasParsing && readEtag) {
             if (!topicsPayloadCache.has(dataDir) && topicsPayloadCache.size >= MAX_TOPICS_CACHE_DIRS) {
               const oldestKey = topicsPayloadCache.keys().next().value
               if (oldestKey !== undefined) topicsPayloadCache.delete(oldestKey)
             }
             topicsPayloadCache.set(dataDir, {
-              etag: topicsMeta.etag,
+              etag: readEtag,
               topicsRev: Number(topics.revision) || 0,
               cfgRev,
               dayKey,
@@ -616,7 +616,7 @@ export async function api(request, response) {
       }
       if (query.has('topicThumb')) {
         const thumbId = query.get('id') || ''
-        if (await sendCachedTopicThumbById(thumbId, response, request.method)) return
+        if (await sendCachedTopicThumbById(thumbId, response, request.method, query.get('t') || '')) return
         const item = await findTopicById(thumbId)
         if (!item) fail('找不到这条选题', 404)
         return await sendTopicThumb(item, response)
@@ -1711,9 +1711,10 @@ const MAX_STATIC_CACHE_BYTES = 5 * 1024 * 1024
 
 export async function serveStaticAsset(dist, request, response) {
   try {
+    const distRoot = resolve(dist)
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
-    const candidate = resolve(dist, '.' + (pathname === '/' ? '/index.html' : pathname))
-    if (!candidate.startsWith(dist + sep)) fail('找不到该地址', 404)
+    const candidate = resolve(distRoot, '.' + (pathname === '/' ? '/index.html' : pathname))
+    if (!candidate.startsWith(distRoot + sep)) fail('找不到该地址', 404)
     let target = candidate
     let fileStat
     try {
@@ -1721,14 +1722,14 @@ export async function serveStaticAsset(dist, request, response) {
       if (!fileStat.isFile()) throw new Error('EISDIR')
     } catch {
       if (!extname(pathname)) {
-        target = join(dist, 'index.html')
+        target = join(distRoot, 'index.html')
         fileStat = await stat(target)
       } else {
         throw new Error('ENOENT')
       }
     }
     const ext = extname(target)
-    const relFromDist = target.slice(dist.length).replace(/\\/g, '/')
+    const relFromDist = target.slice(distRoot.length).replace(/\\/g, '/')
     const isHashedAsset = relFromDist.startsWith('/assets/') && /-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(relFromDist)
     const etag = `W/"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`
     const cacheControl = isHashedAsset
@@ -1797,7 +1798,7 @@ export async function serveStaticAsset(dist, request, response) {
     response.end(request.method === 'HEAD' ? undefined : body)
   } catch {
     response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-    response.end('页面未找到')
+    response.end(request.method === 'HEAD' ? undefined : '页面未找到')
   }
 }
 

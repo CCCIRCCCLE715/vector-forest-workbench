@@ -559,7 +559,7 @@ test('红点状态流转、严格凭据脱敏与 8 天漏跑检测：无报错(0
   assert.equal(clearedHome.json.opsAlert.hasUnresolvedError, false)
 
   // 6. 定时漏跑检测：若超过 8 天没有任何一次成功上报，自动标记「每周抓取超时未执行」告警并亮红点
-  const nineDaysLater = Date.parse('2026-12-23T15:04:30Z') + 9 * 86400 * 1000
+  const nineDaysLater = Date.now() + 9 * 86400 * 1000
   const overdueView = await readOpsMonitor({ nowMs: nineDaysLater })
   assert.equal(overdueView.overdueAlert.active, true)
   assert.equal(overdueView.overdueAlert.unresolved, true)

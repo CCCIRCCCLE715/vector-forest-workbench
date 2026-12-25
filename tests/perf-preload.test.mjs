@@ -5,7 +5,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { brotliDecompressSync, gunzipSync } from 'node:zlib'
-import { createPageStore, preloadPage, scheduleIdlePreload } from '../src/page-data.js'
+import { createPageStore, preparePage, preloadPage, scheduleIdlePreload } from '../src/page-data.js'
+import { bindPageStorePersistence, clearUserPageCache, hydratePageStore } from '../src/page-cache.js'
+import { presignDailyCachedThumbUrl } from '../volc-tos.mjs'
 
 test('preloadPage 合并并发请求，并对已有缓存快照自动走 sinceRevision 轻量对账', async t => {
   const store = createPageStore()
@@ -200,4 +202,225 @@ test('服务端静态资源压缩与缓存头、主接口与商务排期增量�
   }, u1.cookie)
   const topicsAfterWrite = await (await fetch(`${base}/api/workbench?topics=1`, { headers: { cookie: u1.cookie } })).json()
   assert.equal(topicsAfterWrite.items.length, 13)
+
+  // 4. serveStaticAsset 支持带尾斜杠的 dist 路径，且 HEAD 404 返回空响应体
+  const trailingServer = createServer((req, res) => serveStaticAsset(distDir + '/', req, res))
+  await new Promise(r => trailingServer.listen(0, '127.0.0.1', r))
+  t.after(() => trailingServer.close())
+  const trailingPort = trailingServer.address().port
+  const okWithSlash = await fetch(`http://127.0.0.1:${trailingPort}/assets/main-AbCd1234.js`)
+  assert.equal(okWithSlash.status, 200)
+  const head404 = await fetch(`http://127.0.0.1:${trailingPort}/assets/missing.js`, { method: 'HEAD' })
+  assert.equal(head404.status, 404)
+  assert.equal((await head404.text()).length, 0)
 })
+
+test('P0/P1 防回滚：全 6 个栏目慢 preloadPage 迟到响应绝不覆盖用户飞行期间刚写入的新数据，且 abort 返回 aborted', async t => {
+  const store = createPageStore()
+  const resolvers = {}
+  t.mock.method(globalThis, 'fetch', async url => {
+    const u = new URL(url, 'http://localhost')
+    const key = [...u.searchParams.keys()][0]
+    return new Promise((resolve, reject) => {
+      resolvers[key] = { resolve, reject }
+    })
+  })
+
+  // 模拟本机缓存已恢复旧快照
+  store('topics').write({ revision: 10, items: [{ id: 'old-topic' }], weeklyHotConfig: { revision: 1 } })
+  store('deals').write({ revision: 4, items: [{ id: 'old-deal' }] })
+  store('skills').write([{ slug: 'old-skill' }])
+  store('skills.meta').write({ revision: 7, canManage: false, deletedBuiltinCount: 0 })
+  store('ops').write({ expenses: [{ id: 'old-exp' }], attendance: [] })
+  store('analytics').write({ kind: 'sample', accounts: [], contents: [], daily: [] })
+  store('analytics.mode').write('sample')
+  store('opsMonitor').write({ unresolvedErrorCount: 2, hasUnresolvedError: true, platforms: [], jobs: [], runs: [] })
+
+  // 并发启动 6 个慢速后台预加载
+  const keys = ['topics', 'deals', 'skills', 'ops', 'analytics', 'opsMonitor']
+  const tasks = keys.map(k => preloadPage(store, k))
+  await Promise.resolve()
+
+  // 飞行期间用户在各栏目完成新建/编辑/导入/消红点等写操作
+  store('topics').write({ revision: 12, items: [{ id: 'user-new-topic' }], weeklyHotConfig: { revision: 2 } })
+  store('deals').write({ revision: 6, items: [{ id: 'user-new-deal' }] })
+  store('skills').write([{ slug: 'user-new-skill' }])
+  store('skills.meta').write({ revision: 9, canManage: true, deletedBuiltinCount: 1 })
+  store('ops').write({ expenses: [{ id: 'user-new-exp' }], attendance: [{ id: 'att-1' }] })
+  store('analytics').write({ kind: 'backend', end: '2026-12-25', accounts: [{ id: 'acc' }], contents: [], daily: [] })
+  store('analytics.mode').write('backend')
+  store('opsMonitor').write({ unresolvedErrorCount: 0, hasUnresolvedError: false, platforms: [], jobs: [], runs: [] })
+
+  // 慢预加载此时才返回较旧的服务端快照
+  resolvers.topics.resolve(Response.json({ revision: 11, items: [{ id: 'stale-topic' }], weeklyHotConfig: { revision: 1 } }))
+  resolvers.deals.resolve(Response.json({ revision: 5, items: [{ id: 'stale-deal' }] }))
+  resolvers.skills.resolve(Response.json({ revision: 8, canManage: false, deletedBuiltinCount: 0, items: [{ slug: 'stale-skill' }] }))
+  resolvers.ops.resolve(Response.json({ expenses: [{ id: 'stale-exp' }], attendance: [] }))
+  resolvers.analytics.resolve(Response.json({ kind: 'sample', accounts: [], contents: [], daily: [] }))
+  resolvers.opsMonitor.resolve(Response.json({ unresolvedErrorCount: 3, hasUnresolvedError: true, platforms: [], jobs: [], runs: [] }))
+
+  await Promise.all(tasks)
+
+  // 6 个栏目及附属 meta/mode 必须全部保持用户刚写入的最新状态，无一被回滚
+  assert.equal(store('topics').read().items[0].id, 'user-new-topic')
+  assert.equal(store('topics').read().revision, 12)
+  assert.equal(store('deals').read().items[0].id, 'user-new-deal')
+  assert.equal(store('skills').read()[0].slug, 'user-new-skill')
+  assert.equal(store('skills.meta').read().revision, 9)
+  assert.equal(store('skills.meta').read().canManage, true)
+  assert.equal(store('ops').read().expenses[0].id, 'user-new-exp')
+  assert.equal(store('analytics').read().kind, 'backend')
+  assert.equal(store('analytics.mode').read(), 'backend')
+  assert.equal(store('opsMonitor').read().unresolvedErrorCount, 0)
+
+  // 验证 abort 返回 'aborted'（非 0），且后续 preparePage 会重新发起请求而不误判成功
+  const store2 = createPageStore()
+  const ctrl = new AbortController()
+  let callCount = 0
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    callCount++
+    if (callCount === 1) {
+      return new Promise((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })))
+      })
+    }
+    return Response.json({ revision: 3, items: [{ id: 'fresh-after-abort' }] })
+  })
+  const abortedTask = preloadPage(store2, 'topics', ctrl.signal)
+  await Promise.resolve()
+  ctrl.abort()
+  const abortStatus = await abortedTask
+  assert.equal(abortStatus, 'aborted')
+  assert.equal(store2('topics').read(), null)
+
+  await preparePage(store2, 'topics', new AbortController().signal)
+  assert.equal(callCount, 2)
+  assert.equal(store2('topics').read().items[0].id, 'fresh-after-abort')
+})
+
+test('P2 IndexedDB 边界：事务挂起总超时、onblocked 后可重试、过期 thumbUrl 自动剥离、skills.meta 持久化与登出防回流', async t => {
+  const prevIDB = globalThis.indexedDB
+  t.after(() => {
+    if (prevIDB === undefined) delete globalThis.indexedDB
+    else globalThis.indexedDB = prevIDB
+  })
+
+  // 1. open 首次 onblocked 后重置 dbPromise，第二次恢复正常；且 get 挂起时 250ms 总超时不卡死
+  let openCalls = 0
+  let hangGet = true
+  const memRows = new Map()
+  globalThis.indexedDB = {
+    open() {
+      openCalls++
+      const req = {}
+      queueMicrotask(() => {
+        if (openCalls === 1) {
+          req.onblocked?.()
+          return
+        }
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction(_name, _mode) {
+            const tx = {
+              objectStore() {
+                return {
+                  get(k) {
+                    const greq = {}
+                    if (!hangGet) {
+                      queueMicrotask(() => {
+                        greq.result = memRows.get(k)
+                        greq.onsuccess?.()
+                      })
+                    }
+                    return greq
+                  },
+                  put(rec) {
+                    memRows.set(rec.cacheKey, rec)
+                    queueMicrotask(() => tx.oncomplete?.())
+                  },
+                  delete(k) {
+                    memRows.delete(k)
+                    queueMicrotask(() => tx.oncomplete?.())
+                  },
+                }
+              },
+            }
+            return tx
+          },
+        }
+        req.onsuccess?.()
+      })
+      return req
+    },
+  }
+
+  const sBlocked = createPageStore()
+  assert.equal(await hydratePageStore('u-test', sBlocked), false)
+  assert.equal(openCalls, 1)
+
+  // 第二次调用应重新尝试 open；此时 get 故意挂起，验证总超时在 400ms 内返回 false
+  const t0 = Date.now()
+  assert.equal(await hydratePageStore('u-test', sBlocked), false)
+  assert.equal(openCalls, 2)
+  assert.ok(Date.now() - t0 < 600)
+
+  // 2. 恢复正常读写：验证超过 20h 的旧 topics 快照自动剥离过期 thumbUrl 并置 needsFullRefresh
+  hangGet = false
+  memRows.set('u-ttl:topics', {
+    cacheKey: 'u-ttl:topics',
+    userId: 'u-ttl',
+    key: 'topics',
+    updatedAt: Date.now() - 30 * 3600 * 1000,
+    value: {
+      revision: 5,
+      items: [{ id: 't-old', title: '旧缓存选题', thumbUrl: 'https://expired.tos/old.jpg?X-Amz-Expires=172800' }],
+    },
+  })
+  const sTtl = createPageStore()
+  assert.equal(await hydratePageStore('u-ttl', sTtl), true)
+  assert.equal(sTtl('topics').read().items[0].thumbUrl, undefined)
+  assert.equal(sTtl('topics').needsFullRefresh, true)
+
+  // 3. 验证 skills.meta 单独更新会持久化，且 clearUserPageCache 阻止延迟写入回流
+  const sPersist = createPageStore()
+  const unbind = bindPageStorePersistence('u-persist', sPersist)
+  sPersist('skills').write([{ slug: 'demo-skill' }])
+  sPersist('skills.meta').write({ revision: 2, canManage: false, deletedBuiltinCount: 0 })
+  await new Promise(r => setTimeout(r, 420))
+  assert.equal(memRows.get('u-persist:skills')?.meta?.revision, 2)
+
+  // 单独更新 skills.meta
+  sPersist('skills.meta').write({ revision: 3, canManage: true, deletedBuiltinCount: 2 })
+  await new Promise(r => setTimeout(r, 420))
+  assert.equal(memRows.get('u-persist:skills')?.meta?.revision, 3)
+  assert.equal(memRows.get('u-persist:skills')?.meta?.canManage, true)
+
+  // 触发一次新写入但在 350ms 防抖到期前立即执行 clearUserPageCache（模拟退出登录），确保旧定时器不会回写残留
+  sPersist('deals').write({ revision: 9, items: [{ id: 'secret-deal' }] })
+  await clearUserPageCache('u-persist')
+  await new Promise(r => setTimeout(r, 450))
+  assert.equal(memRows.has('u-persist:deals'), false)
+  unbind()
+})
+
+test('TOS 封面签名拒绝未来异常超前时间戳，避免触发 S3 RequestTimeTooSkewed', t => {
+  const prevBucket = process.env.VOLC_TOS_BUCKET
+  const prevAk = process.env.VOLC_TOS_ACCESS_KEY_ID
+  const prevSk = process.env.VOLC_TOS_SECRET_ACCESS_KEY
+  process.env.VOLC_TOS_BUCKET = 'vf-test-bucket'
+  process.env.VOLC_TOS_ACCESS_KEY_ID = 'AKTEST123456'
+  process.env.VOLC_TOS_SECRET_ACCESS_KEY = 'SKTEST1234567890'
+  t.after(() => {
+    if (prevBucket === undefined) delete process.env.VOLC_TOS_BUCKET; else process.env.VOLC_TOS_BUCKET = prevBucket
+    if (prevAk === undefined) delete process.env.VOLC_TOS_ACCESS_KEY_ID; else process.env.VOLC_TOS_ACCESS_KEY_ID = prevAk
+    if (prevSk === undefined) delete process.env.VOLC_TOS_SECRET_ACCESS_KEY; else process.env.VOLC_TOS_SECRET_ACCESS_KEY = prevSk
+  })
+
+  const baseMidnightUrl = presignDailyCachedThumbUrl('topic-media/thumbs/t1.jpg')
+  const recentUpdateUrl = presignDailyCachedThumbUrl('topic-media/thumbs/t1.jpg', Date.now() - 5000)
+  const futureSkewedUrl = presignDailyCachedThumbUrl('topic-media/thumbs/t1.jpg', Date.now() + 3600_000)
+
+  assert.notEqual(recentUpdateUrl, baseMidnightUrl)
+  assert.equal(futureSkewedUrl, baseMidnightUrl)
+})
+

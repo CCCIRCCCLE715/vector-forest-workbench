@@ -541,7 +541,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     try {
       const res = await uploadTopicSupplementVideo(targetItem.id, file, setSupplementPct)
       if (res?.items && Number.isFinite(res.revision)) {
-        setLibrary(cur => cur && cur.revision > res.revision ? cur : { revision: res.revision, items: res.items })
+        setLibrary(cur => cur && cur.revision > res.revision
+          ? cur
+          : {
+            revision: res.revision,
+            items: res.items,
+            weeklyHotConfig: res.weeklyHotConfig || cur?.weeklyHotConfig,
+          })
       }
       setNotice('已补档视频并存入云存储桶，现在支持站内秒播与 AI 助手极速拉片')
     } catch (err) {
@@ -1778,7 +1784,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   onRefreshMedia={target => enrichItem(target, { force: true, silent: true })}
                   onMediaUploaded={res => {
                     if (res?.items && Number.isFinite(res.revision)) {
-                      setLibrary(cur => cur && cur.revision > res.revision ? cur : { revision: res.revision, items: res.items })
+                      setLibrary(cur => cur && cur.revision > res.revision
+                        ? cur
+                        : {
+                          revision: res.revision,
+                          items: res.items,
+                          weeklyHotConfig: res.weeklyHotConfig || cur?.weeklyHotConfig,
+                        })
                     }
                   }}/>
               </div>

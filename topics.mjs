@@ -231,8 +231,8 @@ export async function readTopicsRevision() {
   return Number(data.revision) || 0
 }
 
-export async function readTopics() {
-  const { data } = await readJson(path, empty)
+export async function readTopicsWithMeta() {
+  const { data, etag } = await readJson(path, empty, !cloud)
   const check = sanitizeStaleParsing(data.items)
   if (check.healed && !cloud) {
     void runWrite(async () => {
@@ -243,7 +243,14 @@ export async function readTopics() {
       await writeJson(path, latest.data, latest.etag)
     }).catch(() => {})
   }
-  return { revision: data.revision, items: attachDirectThumbUrls(check.items) }
+  return {
+    topics: { revision: data.revision, items: attachDirectThumbUrls(check.items) },
+    etag: etag || '',
+  }
+}
+
+export async function readTopics() {
+  return (await readTopicsWithMeta()).topics
 }
 
 async function projectSourceIds() {

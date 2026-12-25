@@ -462,14 +462,14 @@ export async function captureTopicThumbnail(id, { thumbnail, videoUrl }) {
 }
 
 // 本地或存储桶已缓存的封面直接响应，无需重读整份选题库；数据库已知 thumb_key 在桶内时免发远端 HEAD 请求直接秒签 302。
-export async function sendCachedTopicThumbById(id, response, method = 'GET') {
+export async function sendCachedTopicThumbById(id, response, method = 'GET', versionTag = '') {
   if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return false
   if (isTosEnabled()) {
     const key = topicThumbObjectKey(id)
     const indexedKey = getIndexedTopicThumbKey(id)
     const confirmedInTos = indexedKey === key || Boolean(await headObject(key).catch(() => null))
     if (confirmedInTos) {
-      const signedUrl = presignDailyCachedThumbUrl(key) || presignGetUrl(key, {
+      const signedUrl = presignDailyCachedThumbUrl(key, versionTag) || presignGetUrl(key, {
         expiresIn: 86400,
         responseContentType: 'image/jpeg',
       })
@@ -497,7 +497,7 @@ export async function sendCachedTopicThumbById(id, response, method = 'GET') {
 
 export async function sendTopicThumb(item, response) {
   if (!cloud && item?.id) {
-    if (await sendCachedTopicThumbById(item.id, response, 'GET')) return
+    if (await sendCachedTopicThumbById(item.id, response, 'GET', item.thumbUpdatedAt || '')) return
   }
   if (typeof item?.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')) {
     const match = item.thumbnail.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i)
