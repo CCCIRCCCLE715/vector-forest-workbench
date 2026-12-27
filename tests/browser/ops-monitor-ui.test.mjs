@@ -530,6 +530,23 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     if (!macBodyText.includes('21.4%') || !macBodyText.includes('浏览器驻留 2350 MB')) {
       issues.push('system metrics fold body text mismatch: ' + macBodyText.slice(0, 400))
     }
+    if (!macBodyText.includes('向量森林抓片机器人')) {
+      issues.push('expected Mac mini background services grid in fold body')
+    }
+    const standbyFoldTrigger = Array.from(document.querySelectorAll('.ops-fold-trigger')).find(b => b.innerText.includes('MacBook Pro 备用机'))
+    if (!standbyFoldTrigger) {
+      issues.push('missing MacBook Pro 备用机 fold row in OpsMonitor UI (check pageResult normalization)')
+    } else {
+      standbyFoldTrigger.click()
+      await until(() => (find('.ops-fold-card')?.innerText || '').includes('独立外网通道'), 'standby worker services expanded')
+      standbyFoldTrigger.click()
+    }
+    const volcFoldTrigger = Array.from(document.querySelectorAll('.ops-fold-trigger')).find(b => b.innerText.includes('火山云服务器'))
+    if (volcFoldTrigger) {
+      volcFoldTrigger.click()
+      await until(() => (find('.ops-fold-card')?.innerText || '').includes('工作台主服务'), 'cloud server services expanded')
+      volcFoldTrigger.click()
+    }
     if (document.querySelectorAll('.ops-clean-acc-tile').length !== 7) {
       issues.push('expected 7 clean account tiles, got ' + document.querySelectorAll('.ops-clean-acc-tile').length)
     } else {
