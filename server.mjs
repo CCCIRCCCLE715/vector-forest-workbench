@@ -425,20 +425,23 @@ const MAX_TOPICS_CACHE_DIRS = 4
 
 function sendRawOrGzipJson(response, status, rawStr, prebuiltGzip = null) {
   const acceptEnc = String(response?._req?.headers?.['accept-encoding'] || '')
+  const isHead = response?._req?.method === 'HEAD'
   if (rawStr.length >= 1024 && /\bgzip\b/i.test(acceptEnc)) {
     const compressed = prebuiltGzip || gzipSync(Buffer.from(rawStr, 'utf8'), { level: 5 })
-    response.writeHead(status, {
+    const headers = {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Encoding': 'gzip',
-      'Content-Length': compressed.length,
       Vary: 'Accept-Encoding',
       'Cache-Control': 'no-store',
-    })
-    response.end(response?._req?.method === 'HEAD' ? undefined : compressed)
+    }
+    // 仅在 HEAD 请求设置固定 Content-Length；GET 走标准 chunked，避免 Clash 等本地 Go HTTP 代理透明解压时剥离长度头又漏补 chunked 导致连接挂起
+    if (isHead) headers['Content-Length'] = compressed.length
+    response.writeHead(status, headers)
+    response.end(isHead ? undefined : compressed)
     return
   }
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-  response.end(response?._req?.method === 'HEAD' ? undefined : rawStr)
+  response.end(isHead ? undefined : rawStr)
 }
 
 function json(response, status, value) {
@@ -1840,19 +1843,20 @@ export async function serveStaticAsset(dist, request, response) {
       }
     }
 
+    const isHead = request.method === 'HEAD'
     const headers = {
       'Content-Type': mime[ext] || 'application/octet-stream',
-      'Content-Length': body.length,
       'Cache-Control': cacheControl,
       ETag: etag,
       'X-Content-Type-Options': 'nosniff',
     }
+    if (encoding !== 'gzip' || isHead) headers['Content-Length'] = body.length
     if (compressibleStaticExts.has(ext)) headers.Vary = 'Accept-Encoding'
     if (encoding) headers['Content-Encoding'] = encoding
     if (ext === '.apk') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.apk"'
     if (ext === '.dmg') headers['Content-Disposition'] = 'attachment; filename="vector-forest-workbench.dmg"'
     response.writeHead(200, headers)
-    response.end(request.method === 'HEAD' ? undefined : body)
+    response.end(isHead ? undefined : body)
   } catch {
     response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end(request.method === 'HEAD' ? undefined : '页面未找到')
