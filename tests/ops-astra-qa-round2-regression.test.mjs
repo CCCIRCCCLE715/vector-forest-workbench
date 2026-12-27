@@ -3509,5 +3509,46 @@ test('Round-8 Astra 3 项乱序核验与矛盾摘要全量回归：迟到旧核�
       ? monContra.xhsAccountsAlert.slots.find(s => s.slot === 'default')
       : monContra.douyinAccountAlert
     assert.equal(contraView.status, 'blocked', `${plat} red lamp must stay red on contradictory ok+readError+probeUnknown summary`)
+
+    // 心跳侧矛盾 ok+readError/probeUnknown 同样整条保留原槽（不改昵称、不推时间、不把黄灯打成 idle），且迟到旧 verifiedAt 心跳不覆盖最新昵称
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', accountName: '矛盾昵称', readError: true, probeUnknown: true, verifiedAt: new Date(t + 4500).toISOString(), checkedAt: new Date(t + 4500).toISOString() } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', accountName: '矛盾昵称', readError: true, probeUnknown: true, verifiedAt: new Date(t + 4500).toISOString(), checkedAt: new Date(t + 4500).toISOString() } }),
+    }, t + 4500)
+    const afterContraHb = await opsMod.readOpsMonitor({ nowMs: t + 4600 })
+    const hbView = plat === 'xiaohongshu'
+      ? afterContraHb.xhsAccountsAlert.slots.find(s => s.slot === 'default')
+      : afterContraHb.douyinAccountAlert
+    assert.notEqual(hbView.accountName, '矛盾昵称')
+    assert.equal(hbView.lastCheckedAt, t0Iso, `${plat} contradictory ok+readError heartbeat must NOT advance lastCheckedAt`)
+
+    // 心跳乱序：先到 t+6s「最新心跳名」，后到 t+5.5s「旧心跳名」 -> 保留「最新心跳名」
+    const t60Iso = new Date(t + 6000).toISOString()
+    const t55Iso = new Date(t + 5500).toISOString()
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', accountName: '最新心跳名', verifiedAt: t60Iso, checkedAt: t60Iso } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', accountName: '最新心跳名', accountNameSlot: 'default', verifiedAt: t60Iso, checkedAt: t60Iso } }),
+    }, t + 6000)
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', accountName: '旧心跳名', verifiedAt: t55Iso, checkedAt: t55Iso } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', accountName: '旧心跳名', accountNameSlot: 'default', verifiedAt: t55Iso, checkedAt: t55Iso } }),
+    }, t + 6500)
+    const afterStaleHb = await opsMod.readOpsMonitor({ nowMs: t + 6600 })
+    const staleHbView = plat === 'xiaohongshu'
+      ? afterStaleHb.xhsAccountsAlert.slots.find(s => s.slot === 'default')
+      : afterStaleHb.douyinAccountAlert
+    assert.equal(staleHbView.accountName, '最新心跳名', `${plat} older verifiedAt heartbeat must NOT overwrite 最新心跳名`)
   }
 })

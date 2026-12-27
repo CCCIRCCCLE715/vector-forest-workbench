@@ -2980,14 +2980,17 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       innerOuterReqConflict ||
       (effIncomingReqId && prevSlot?.resetRequestId && effIncomingReqId !== prevSlot.resetRequestId)
     )
-    if (!isSeedFromPrev && (slotMismatchForSlot || platformMismatch || innerOuterReqConflict)) {
+    const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
+    const contradictoryOkSummary = !isSeedFromPrev &&
+      (rawStatus === 'ok' || rawStatus === 'healthy' || rawStatus === 'normal') &&
+      (src.readError === true || src.probeUnknown === true)
+    if (!isSeedFromPrev && (slotMismatchForSlot || platformMismatch || innerOuterReqConflict || contradictoryOkSummary)) {
       return
     }
-    const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
     let status = rawStatus === 'blocked' || rawStatus === 'verify_required' || rawStatus === 'error'
       ? 'blocked'
       : rawStatus === 'ok' || rawStatus === 'healthy' || rawStatus === 'normal'
-        ? ((!isSeedFromPrev && (src.readError === true || src.probeUnknown === true)) ? 'idle' : 'ok')
+        ? 'ok'
         : 'idle'
     const reqIdMismatchForPending = Boolean(prevSlot?.pendingVerification && prevSlot?.resetRequestId && effIncomingReqId !== prevSlot.resetRequestId)
     const incomingBlockedAt = status === 'blocked'
@@ -3202,7 +3205,13 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       (nextAckedAt && (!effRecoveredAt || Date.parse(effRecoveredAt) <= Date.parse(nextAckedAt)))
     )
     const finalAutoRecovered = Boolean(rawAutoRecovered && !isRecoveryAcked)
-    const incomingNick = !reqIdConflict
+    const staleVerifiedHb = Boolean(
+      !isSeedFromPrev &&
+      explicitVerifiedIso &&
+      prevLastVerifiedOkAt &&
+      Date.parse(explicitVerifiedIso) < Date.parse(prevLastVerifiedOkAt)
+    )
+    const incomingNick = (!reqIdConflict && !staleVerifiedHb)
       ? resolveBoundSlotNickname({
         targetPlatform: 'xiaohongshu',
         targetSlot: cleanSlot,
@@ -3465,10 +3474,12 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const src = typeof rawInput === 'string' ? { status: rawInput } : (typeof rawInput === 'object' ? rawInput : null)
   if (!src) return prevObj || null
   const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
+  const contradictorySingleOk = ['ok', 'online', 'healthy', 'normal'].includes(rawStatus) &&
+    (src.readError === true || src.probeUnknown === true)
   let status = ['blocked', 'offline', 'verify_required', 'login_required', 'error'].includes(rawStatus)
     ? 'blocked'
     : ['ok', 'online', 'healthy', 'normal'].includes(rawStatus)
-      ? ((src.readError === true || src.probeUnknown === true) ? 'idle' : 'ok')
+      ? 'ok'
       : 'idle'
   const incomingSlot = src.slot ? cleanIdentifier(src.slot, 40, 'default') : ''
   const expectedSlot = cleanIdentifier(prevObj?.slot || 'default', 40, 'default')
@@ -3494,7 +3505,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
     ? cleanIdentifier(envelope.resetRequestId, 80, '__invalid_outer__')
     : ''
   const innerOuterReqConflict = Boolean(incomingReqId && envelopeReqId && incomingReqId !== envelopeReqId)
-  if (platformMismatch || verifiedSlotMismatch || innerOuterReqConflict) {
+  if (platformMismatch || verifiedSlotMismatch || innerOuterReqConflict || contradictorySingleOk) {
     return prevObj ? { ...prevObj } : null
   }
   const effIncomingReqId = incomingReqId || envelopeReqId
@@ -3731,9 +3742,16 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   // Round-5 P1-4：先完整检查平台、全部显式槽位字段与昵称映射是否存在冲突；若有任何冲突，拒绝写入整批映射与直接昵称，严格回退至写入前可信旧值
   const trustedPrevNamesBySlot = extractSlotNicknamesMap(prevObj, expectedPlatform)
   const nextNamesBySlot = { ...trustedPrevNamesBySlot }
+  const staleSingleVerifiedHb = Boolean(
+    isSameSlotAsPrev &&
+    explicitVerifiedIso &&
+    prevLastVerifiedOkAt &&
+    Date.parse(explicitVerifiedIso) < Date.parse(prevLastVerifiedOkAt)
+  )
   const singleNickConflict = Boolean(
     slotRejected ||
     reqIdConflict ||
+    staleSingleVerifiedHb ||
     hasNicknamePayloadConflict({
       targetPlatform: expectedPlatform || 'douyin',
       targetSlot: slot,
