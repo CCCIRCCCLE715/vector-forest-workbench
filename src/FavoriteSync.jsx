@@ -1,14 +1,31 @@
-import React, { useEffect, useState, useSyncExternalStore } from 'react'
-import { FolderSync, RotateCcw, SlidersHorizontal, X } from 'lucide-react'
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { FolderSync, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import { Alert, Checkbox, Modal } from './components/ui/controls.jsx'
 import { favoriteKey, favoriteStart } from './favorite-rules.js'
 import { shanghaiDate } from './topic-week.js'
 
-const bridge = () => window.webkit?.messageHandlers?.favoriteReader
+const PLATFORM_CHOICES = [
+  ['both', '抖音 + 小红书'],
+  ['douyin', '仅抖音'],
+  ['xiaohongshu', '仅小红书'],
+]
+
+const bridge = () => (typeof window !== 'undefined'
+  ? (window.vfFavoriteReader || window.webkit?.messageHandlers?.favoriteReader || null)
+  : null)
 const listeners = new Set()
 const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn) }
 let state = null
 let activeRunToken = 0
+let stopFallbackTimer = null
+
+function clearStopFallback() {
+  if (stopFallbackTimer) {
+    clearTimeout(stopFallbackTimer)
+    stopFallbackTimer = null
+  }
+}
 
 function update(changes) {
   state = changes ? { ...state, ...changes } : null
@@ -27,14 +44,27 @@ function hasValidXsecToken(rawUrl) {
 
 async function receive(payload, runToken) {
   if (runToken !== activeRunToken) return
-  if (payload === 'cancel') return update(null)
-  if (payload === 'missing') return update({ running: false, install: true, error: '请先安装并打开 ego lite，登录小红书和抖音。' })
+  if (payload === 'cancel') {
+    clearStopFallback()
+    return update(null)
+  }
+  if (payload === 'missing') {
+    clearStopFallback()
+    return update({ running: false, stopping: false, install: true, error: '请先安装并打开 Ego Lite，登录小红书和抖音。' })
+  }
   if (payload === 'error' || payload === 'busy') {
-    return update({ running: false, error: payload === 'busy' ? '本机正在同步收藏，请稍后再试。' : '读取中断，请确认 ego lite 已启动。' })
+    clearStopFallback()
+    if (state?.stopping && payload === 'error') {
+      return update({ running: false, stopping: false, stopped: true })
+    }
+    return update({ running: false, stopping: false, error: payload === 'busy' ? '本机正在同步收藏，请稍后再试。' : '读取中断，请确认 Ego Lite 已启动。' })
   }
   const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload), ch => ch.charCodeAt(0))))
   if (runToken !== activeRunToken) return
-  if (data.done) return update({ running: false, stopping: false, stopped: data.stopped || state?.stopping })
+  if (data.done) {
+    clearStopFallback()
+    return update({ running: false, stopping: false, stopped: Boolean(data.stopped || state?.stopping) })
+  }
   if (state?.stopping) return
   const { items, ...stats } = data
   update({ [stats.platform]: stats })
@@ -63,28 +93,34 @@ async function receive(payload, runToken) {
 }
 
 function stopRunningSync() {
-  activeRunToken++
+  if (!state?.running || state.stopping) return
+  const stopToken = activeRunToken
+  update({ stopping: true })
   try { bridge()?.postMessage({ stop: true }) } catch {}
-  update({ running: false, stopping: false, stopped: true })
+  clearStopFallback()
+  stopFallbackTimer = setTimeout(() => {
+    stopFallbackTimer = null
+    if (activeRunToken === stopToken && state?.running) {
+      activeRunToken++
+      update({ running: false, stopping: false, stopped: true })
+    }
+  }, 4500)
 }
 
-// 切换栏目时继续处理已确认的任务，每一批都由服务端重新核对登录账号。
+// 切换栏目时继续处理已确认的任务，每一批都由服务端重新核对登录账号；绝不自动通过自定义协议拉起旧外部客户端。
 function start(user, items, syncOptions = {}) {
-  if (state?.running) return
+  if (state?.running) return false
+  const hostBridge = bridge()
+  if (!hostBridge) return false
+
   const platforms = Array.isArray(syncOptions.platforms) && syncOptions.platforms.length
     ? syncOptions.platforms
     : ['douyin', 'xiaohongshu']
   const skipThemeFilter = Boolean(syncOptions.skipThemeFilter)
   const clearCache = Boolean(syncOptions.clearCache)
 
+  clearStopFallback()
   update(null)
-  if (!bridge()) {
-    update({ accountId: user.id, setup: true })
-    if (!window.webkit?.messageHandlers?.localCli && /Macintosh/.test(navigator.userAgent)) {
-      location.href = 'vfworkbench://favorites/' + user.id
-    }
-    return
-  }
   const runToken = ++activeRunToken
   update({
     accountId: user.id,
@@ -106,52 +142,45 @@ function start(user, items, syncOptions = {}) {
       }
     }).catch(error => {
       if (runToken !== activeRunToken) return
+      clearStopFallback()
       try { bridge()?.postMessage({ stop: true }) } catch {}
       update({ running: false, stopping: false, error: error.message })
     })
   }
-  const repair = items
+  const repair = (items || [])
     .filter(i => {
       if (i.deletedAt) return false
       const key = i.sourcePostId || favoriteKey(i)
       return key.startsWith('xiaohongshu:') && !hasValidXsecToken(i.resolvedUrl || i.url)
     })
     .map(i => i.sourcePostId || favoriteKey(i))
-  bridge().postMessage({
+  hostBridge.postMessage({
     repair,
     accountId: user.id,
     member: user.name + ' · ' + user.username,
-    known: items.map(favoriteKey).filter(Boolean),
+    known: (items || []).map(favoriteKey).filter(Boolean),
     platforms,
     skipThemeFilter,
     clearCache,
+    confirmed: true,
   })
+  return true
 }
 
 export default function FavoriteSync({ user, library, refresh, showWeek }) {
   const sync = useSyncExternalStore(subscribe, () => state)
   const own = sync?.accountId === user.id ? sync : null
-  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
   const [platformScope, setPlatformScope] = useState('both')
   const [skipThemeFilter, setSkipThemeFilter] = useState(false)
   const [clearCache, setClearCache] = useState(false)
+  const radioRefs = useRef([])
 
   const selectedPlatforms = platformScope === 'douyin'
     ? ['douyin']
     : platformScope === 'xiaohongshu'
       ? ['xiaohongshu']
       : ['douyin', 'xiaohongshu']
-
-  const request = location.hash.match(/^#topics\/sync\/([a-f0-9-]+)$/i)?.[1]
-  useEffect(() => {
-    if (!request || !library || !bridge()) return
-    location.replace('#topics')
-    if (request === user.id) start(user, library.items, { platforms: selectedPlatforms, skipThemeFilter, clearCache })
-    else if (!state?.running) {
-      update(null)
-      update({ accountId: user.id, error: '浏览器与客户端的工作台账号不同，请先切换到同一账号。' })
-    }
-  }, [request, library, user.id])
 
   useEffect(() => {
     if ((own?.saved || own?.repaired) && !own.running) refresh()
@@ -161,80 +190,115 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
   const sum = key => rows.reduce((total, row) => total + (row[key] || 0), 0)
   const partial = rows.some(row => row.message !== '已读完')
   const since = favoriteStart(shanghaiDate())
+  const hasBridge = Boolean(bridge())
 
-  function triggerSync(overrideClear = false) {
-    setOptionsOpen(false)
+  function triggerSync() {
+    if (!hasBridge || sync?.running || !library) return
+    setModalOpen(false)
     start(user, library.items, {
       platforms: selectedPlatforms,
       skipThemeFilter,
-      clearCache: overrideClear || clearCache,
+      clearCache,
     })
-    if (overrideClear || clearCache) setClearCache(false)
+    if (clearCache) setClearCache(false)
+  }
+
+  function handlePlatformKeyDown(event, idx) {
+    let nextIdx = -1
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % PLATFORM_CHOICES.length
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + PLATFORM_CHOICES.length) % PLATFORM_CHOICES.length
+    }
+    if (nextIdx >= 0) {
+      event.preventDefault()
+      setPlatformScope(PLATFORM_CHOICES[nextIdx][0])
+      radioRefs.current[nextIdx]?.focus()
+    }
   }
 
   return <>
-    <div className="favorite-sync-control">
-      <Button type="button" variant="outline" disabled={!!sync?.running || !library}
-        title={`${since} 起发布的小红书（视频/图文）和抖音视频，自动跳过重复与本人作品`}
-        onClick={() => triggerSync(false)}>
-        <FolderSync size={15}/>{own?.running ? '同步中…' : '一键读取收藏夹'}
-      </Button>
-      <Button type="button" variant={optionsOpen ? 'secondary' : 'outline'} size="icon-sm"
-        className="favorite-sync-gear"
-        disabled={!!sync?.running || !library}
-        aria-expanded={optionsOpen}
-        aria-label="收藏同步范围与重扫设置"
-        title="选择同步平台、放开主题过滤或清空重扫"
-        onClick={() => setOptionsOpen(v => !v)}>
-        <SlidersHorizontal size={14}/>
-      </Button>
-      {optionsOpen && <div className="favorite-options-popover" role="region" aria-label="收藏同步设置">
-        <div className="favorite-options-head">
-          <strong>收藏夹同步设置</strong>
-          <button type="button" aria-label="关闭同步设置" onClick={() => setOptionsOpen(false)}><X size={14}/></button>
+    <Button type="button" variant="outline" className="favorite-sync-btn"
+      disabled={!library}
+      onClick={() => setModalOpen(true)}>
+      <FolderSync size={15}/>{own?.running ? (own.stopping ? '正在停止…' : '同步中…') : '一键读取收藏夹'}
+    </Button>
+
+    <Modal
+      open={modalOpen}
+      onOpenChange={setModalOpen}
+      title="一键读取收藏夹"
+      description={`读取本机 Ego Lite 中 ${since} 起发布的小红书（视频/图文）与抖音收藏，自动跳过重复与本人作品，并归入「参考库」。`}
+      footer={<>
+        <Button type="button" variant="outline" size="sm" onClick={() => setModalOpen(false)}>取消</Button>
+        <Button type="button" size="sm" disabled={!hasBridge || Boolean(sync?.running) || !library} onClick={triggerSync}>
+          <FolderSync size={14}/>{sync?.running ? (sync.stopping ? '正在停止…' : '正在同步…') : '开始读取'}
+        </Button>
+      </>}
+    >
+      <div className="favorite-sync-modal-body">
+        <div className="favorite-sync-section">
+          <span className="favorite-sync-label">同步平台</span>
+          <div className="favorite-options-platforms" role="radiogroup" aria-label="选择同步平台">
+            {PLATFORM_CHOICES.map(([val, label], idx) => {
+              const checked = platformScope === val
+              return (
+                <button
+                  key={val}
+                  ref={el => { radioRefs.current[idx] = el }}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  tabIndex={checked ? 0 : -1}
+                  onKeyDown={e => handlePlatformKeyDown(e, idx)}
+                  onClick={() => setPlatformScope(val)}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
         </div>
-        <div className="favorite-options-platforms" role="radiogroup" aria-label="选择同步平台">
-          {[['both', '抖音 + 小红书'], ['douyin', '仅抖音'], ['xiaohongshu', '仅小红书']].map(([val, label]) => (
-            <button key={val} type="button" aria-pressed={platformScope === val} onClick={() => setPlatformScope(val)}>
-              {label}
-            </button>
-          ))}
+
+        <div className="favorite-sync-checks">
+          <Checkbox
+            label="不过滤主题关键词（同步近 3 个月全部视频与小红书图文）"
+            checked={skipThemeFilter}
+            onCheckedChange={v => setSkipThemeFilter(Boolean(v))}
+          />
+          <Checkbox
+            label="清空本机已跳过记录，完整重新扫描"
+            checked={clearCache}
+            onCheckedChange={v => setClearCache(Boolean(v))}
+          />
         </div>
-        <label className="favorite-option-check">
-          <input type="checkbox" checked={skipThemeFilter} onChange={e => setSkipThemeFilter(e.target.checked)}/>
-          <span>不过滤主题关键词（同步近 3 个月全部视频与小红书图文）</span>
-        </label>
-        <label className="favorite-option-check">
-          <input type="checkbox" checked={clearCache} onChange={e => setClearCache(e.target.checked)}/>
-          <span>清空本机已跳过记录，完整重新扫描</span>
-        </label>
-        <div className="favorite-options-actions">
-          <Button type="button" size="xs" variant="ghost" onClick={() => triggerSync(true)}>
-            <RotateCcw size={12}/>清空记录并重扫
-          </Button>
-          <Button type="button" size="xs" onClick={() => triggerSync(false)}>
-            <FolderSync size={12}/>开始同步
-          </Button>
-        </div>
-      </div>}
-    </div>
+
+        {Boolean(sync?.running && !own?.running) && (
+          <Alert tone="info" title="已有收藏同步任务正在运行">
+            请等待当前收藏同步结束后再发起新的读取。
+          </Alert>
+        )}
+
+        {!hasBridge && (
+          <Alert tone="info" title="当前网页环境无法直接读取本机浏览器收藏">
+            请在桌面端工作台中执行收藏同步，并确保本机 Ego Lite 已登录对应的小红书或抖音账号。
+          </Alert>
+        )}
+      </div>
+    </Modal>
+
     {own && <div className="favorite-report" role="status">
-      {own.setup ? <div>
-        <strong>用 Mac 工作台读取本机收藏</strong>
-        <p>请在 ego lite 登录自己的小红书和抖音，再从 Mac 客户端「选题中台」同步（支持视频与小红书图文）。</p>
-        <a href="/downloads/workbench-macos.dmg" target="_blank" rel="noreferrer">下载 Mac 工作台</a>
-        <a href="https://lite.ego.app/" target="_blank" rel="noreferrer">下载 ego lite</a>
-      </div> : <div>
-        <strong>{own.error ? '未完成同步' : own.stopped ? '已停止' : own.running ? '正在同步本机收藏' : partial ? '部分读取' : '同步完成'}
+      <div>
+        <strong>{own.error ? '未完成同步' : own.stopped ? '已停止' : own.stopping ? '正在停止本机收藏同步…' : own.running ? '正在同步本机收藏' : partial ? '部分读取' : '同步完成'}
           {!!rows.length && ` · 新增 ${own.saved} 条参考内容`}</strong>
         {!!own.repaired && <span> · 补齐 {own.repaired} 条原帖链接</span>}
         {!!own.saved && <button type="button" onClick={() => { refresh(); showWeek() }}>去参考库查看</button>}
         {own.error && <p>{own.error}</p>}
-        {own.install && <a href="https://lite.ego.app/" target="_blank" rel="noreferrer">下载 ego lite</a>}
+        {own.install && <a href="https://lite.ego.app/" target="_blank" rel="noreferrer">下载 Ego Lite</a>}
         {!own.error && <p>{since} 起发布 · {own.skipThemeFilter ? '不限主题关键词' : 'AI、影视、编程与网页设计'} · 含小红书图文 · 自动归入参考库</p>}
         {rows.map(row => <p key={row.platform}>{row.platform === 'douyin' ? '抖音' : '小红书'} · 已读 {row.read} 条 · {row.message}</p>)}
         {!!rows.length && <p>已收录 {sum('duplicates') + own.repeated} 条 · 已筛除 {sum('filtered') + own.rejected} 条 · 信息不全 {sum('unknown')} 条</p>}
-      </div>}
+      </div>
       {own.running
         ? <button type="button" disabled={own.stopping} onClick={stopRunningSync}>{own.stopping ? '正在停止' : '停止'}</button>
         : <button type="button" aria-label="关闭同步结果" onClick={() => update(null)}><X size={16}/></button>}
