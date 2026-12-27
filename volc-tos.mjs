@@ -869,13 +869,80 @@ function decodeBasicXmlEntities(str = '') {
     .replace(/&amp;/g, '&')
 }
 
+function hasValidXmlEntities(str = '') {
+  if (typeof str !== 'string') return false
+  if (str.includes('<') || str.includes(']]>')) return false
+  let idx = 0
+  while (idx < str.length) {
+    const amp = str.indexOf('&', idx)
+    if (amp < 0) break
+    const rest = str.slice(amp)
+    const m = rest.match(/^&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/)
+    if (!m) return false
+    idx = amp + m[0].length
+  }
+  return true
+}
+
+function findTagCloseQuoteAware(xml, startIdx) {
+  let quote = ''
+  for (let i = startIdx; i < xml.length; i++) {
+    const ch = xml[i]
+    if (quote) {
+      if (ch === quote) quote = ''
+      else if (ch === '<') return -1
+    } else {
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '<') return -1
+      else if (ch === '>') return i
+    }
+  }
+  return -1
+}
+
+function validateXmlAttributesSegment(attrSegment) {
+  if (attrSegment === '') return true
+  if (!/^[\s]/.test(attrSegment)) return false
+  const seen = new Set()
+  let pos = 0
+  let prevEnd = 0
+  const n = attrSegment.length
+  while (pos < n) {
+    const wsStart = pos
+    while (pos < n && /\s/.test(attrSegment[pos])) pos++
+    if (pos >= n) break
+    if (pos === wsStart && prevEnd > 0) return false
+    const nameMatch = attrSegment.slice(pos).match(/^([A-Za-z_][A-Za-z0-9._:-]*)/)
+    if (!nameMatch) return false
+    const attrName = nameMatch[1]
+    if (seen.has(attrName)) return false
+    seen.add(attrName)
+    pos += attrName.length
+    while (pos < n && /\s/.test(attrSegment[pos])) pos++
+    if (pos >= n || attrSegment[pos] !== '=') return false
+    pos++
+    while (pos < n && /\s/.test(attrSegment[pos])) pos++
+    if (pos >= n || (attrSegment[pos] !== '"' && attrSegment[pos] !== "'")) return false
+    const q = attrSegment[pos]
+    const closeQ = attrSegment.indexOf(q, pos + 1)
+    if (closeQ < 0) return false
+    const attrVal = attrSegment.slice(pos + 1, closeQ)
+    if (!hasValidXmlEntities(attrVal)) return false
+    prevEnd = closeQ + 1
+    pos = prevEnd
+  }
+  return true
+}
+
 export function parseStrictListBucketXml(rawXml) {
   if (typeof rawXml !== 'string') return { valid: false, reason: 'not_string' }
   let xml = rawXml.replace(/^\uFEFF/, '').trim()
   if (xml.startsWith('<?xml')) {
-    const declEnd = xml.indexOf('?>')
-    if (declEnd < 0) return { valid: false, reason: 'unclosed_xml_decl' }
-    xml = xml.slice(declEnd + 2).trim()
+    const gt = findTagCloseQuoteAware(xml, 5)
+    if (gt < 6 || xml[gt - 1] !== '?') return { valid: false, reason: 'unclosed_xml_decl' }
+    const declAttrs = xml.slice(5, gt - 1)
+    if (!validateXmlAttributesSegment(declAttrs)) return { valid: false, reason: 'invalid_xml_decl_attrs' }
+    xml = xml.slice(gt + 1).trim()
   }
   if (!xml.startsWith('<ListBucketResult') || !xml.endsWith('</ListBucketResult>')) {
     return { valid: false, reason: 'missing_root_bounds' }
@@ -897,12 +964,13 @@ export function parseStrictListBucketXml(rawXml) {
     if (stack.length === 0) {
       if (textChunk.trim() !== '') return { valid: false, reason: 'outside_root_text' }
     } else {
+      if (!hasValidXmlEntities(textChunk)) return { valid: false, reason: 'invalid_text_entities' }
       stack[stack.length - 1].text += textChunk
     }
 
     if (xml.startsWith('<!--', lt)) {
       const cEnd = xml.indexOf('-->', lt + 4)
-      if (cEnd < 0) return { valid: false, reason: 'unclosed_comment' }
+      if (cEnd < 0 || xml.slice(lt + 4, cEnd).includes('--')) return { valid: false, reason: 'unclosed_or_invalid_comment' }
       cursor = cEnd + 3
       continue
     }
@@ -914,11 +982,14 @@ export function parseStrictListBucketXml(rawXml) {
       cursor = cdEnd + 3
       continue
     }
+    if (xml.startsWith('<?', lt) || xml.startsWith('<!', lt)) {
+      return { valid: false, reason: 'unexpected_pi_or_dtd' }
+    }
 
-    const gt = xml.indexOf('>', lt + 1)
+    const gt = findTagCloseQuoteAware(xml, lt + 1)
     if (gt < 0) return { valid: false, reason: 'unclosed_tag' }
     const rawTag = xml.slice(lt + 1, gt).trim()
-    if (!rawTag || rawTag.includes('<')) return { valid: false, reason: 'malformed_tag' }
+    if (!rawTag) return { valid: false, reason: 'malformed_tag' }
 
     if (rawTag.startsWith('/')) {
       const closeName = rawTag.slice(1).trim()
@@ -934,10 +1005,14 @@ export function parseStrictListBucketXml(rawXml) {
       }
     } else {
       const isSelfClosing = rawTag.endsWith('/')
-      const body = isSelfClosing ? rawTag.slice(0, -1).trim() : rawTag
-      const nameMatch = body.match(/^([A-Za-z_][A-Za-z0-9._:-]*)(?:[\s]|$)/)
+      const body = isSelfClosing ? rawTag.slice(0, -1) : rawTag
+      const nameMatch = body.match(/^([A-Za-z_][A-Za-z0-9._:-]*)([\s\S]*)$/)
       if (!nameMatch) return { valid: false, reason: 'invalid_open_tag' }
       const tagName = nameMatch[1]
+      const attrPart = nameMatch[2] || ''
+      if (!validateXmlAttributesSegment(attrPart)) {
+        return { valid: false, reason: 'invalid_tag_attributes' }
+      }
       const node = { name: tagName, text: '', children: [] }
       if (stack.length === 0) {
         rootCount++
