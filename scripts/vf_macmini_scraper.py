@@ -244,11 +244,20 @@ _SCRAPER_GENERIC_NON_NICK_RE = re.compile(
 )
 _SCRAPER_DISALLOWED_NICK_RE = re.compile(
     r"<[a-z!/]|</[a-z]|https?://|data:image/|[\{\}\[\]]|"
-    r"\b(?:cookie|set-cookie|authorization|bearer|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|"
+    r"\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{3,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
+    r"\b(?:cookie|set-cookie|authorization|bearer|basic|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|"
     r"csrf[-_]?token|web[-_]?session|sessionid(?:_ss)?|sid_tt|uid_tt|sessdata|bili_jct|auth_token|ct0|ds_user_id|"
     r"csrftoken|workbench_account|password|passwd|secret|token)\b\s*[:=]|"
-    r"\[已过滤页面HTML\]|\[已脱敏凭据\]|\[已脱敏参数\]|\*\*\*REDACTED\*\*\*",
+    r"\[已过滤页面HTML\]|\[已脱敏凭据\]|\[已脱敏参数\]|\*\*\*REDACTED\*\*\*|\[REDACTED\]",
     re.IGNORECASE,
+)
+_SCRAPER_RECOVERY_FIELDS = (
+    "autoRecovered",
+    "recoveredAt",
+    "recoveredFromBlockedAt",
+    "recoveredKeyword",
+    "recoveredReason",
+    "verifiedAt",
 )
 
 
@@ -277,23 +286,33 @@ def _extract_plat_slot_nick_map(rec: Any) -> dict[str, str]:
                 out[sl_k] = nick
     direct_nick = sanitize_account_nickname(rec.get("accountName"))
     if direct_nick:
-        bound_sl = rec.get("accountNameSlot") or rec.get("slot") or "default"
-        clean_bound = "xhs-backup" if bound_sl == "xhs-backup" else "default"
-        if clean_bound not in out:
-            out[clean_bound] = direct_nick
+        explicit_sl = rec.get("accountNameSlot")
+        rec_sl = rec.get("slot")
+        if not explicit_sl or not rec_sl or explicit_sl == rec_sl:
+            bound_sl = explicit_sl or rec_sl or "default"
+            clean_bound = "xhs-backup" if bound_sl == "xhs-backup" else "default"
+            if clean_bound not in out:
+                out[clean_bound] = direct_nick
     return out
 
 
 def update_single_xhs_slot_state(slot_key: str, slot_info: dict[str, Any]) -> dict[str, Any]:
-    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新与本槽已清洗昵称，绝不把待核验槽覆盖回旧 ok (P1-15 / P2-1)。"""
+    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新、本槽已清洗昵称与恢复元数据；新增 blocked 清理旧恢复字段，绝不把待核验槽覆盖回旧 ok (P1-15 / P2-1)。"""
     def _merge_slot(cur: dict[str, Any]) -> dict[str, Any]:
         slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
         prev = slots.get(slot_key) if isinstance(slots.get(slot_key), dict) else {}
         merged = dict(slot_info)
-        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-            merged["blockedAt"] = prev["blockedAt"]
-        if merged.get("status") == "ok" and prev.get("status") == "pending_verify":
-            return cur
+        if merged.get("status") == "blocked":
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                merged.pop(k, None)
+            if prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+                merged["blockedAt"] = prev["blockedAt"]
+        elif merged.get("status") == "ok":
+            if prev.get("status") == "pending_verify":
+                return cur
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                if k not in merged and k in prev:
+                    merged[k] = prev[k]
         incoming_nick = sanitize_account_nickname(merged.get("accountName"))
         prev_nick = sanitize_account_nickname(prev.get("accountName"))
         eff_nick = incoming_nick or prev_nick
@@ -326,10 +345,17 @@ def update_platform_state(platform: str, info: dict[str, Any]) -> dict[str, Any]
         if platform == "_meta":
             st[platform] = {**prev, **merged}
             return st
-        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-            merged["blockedAt"] = prev["blockedAt"]
-        if prev.get("status") == "pending_verify" and merged.get("status") == "ok" and not merged.get("verifiedAt"):
-            return st
+        if merged.get("status") == "blocked":
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                merged.pop(k, None)
+            if prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+                merged["blockedAt"] = prev["blockedAt"]
+        elif merged.get("status") == "ok":
+            if prev.get("status") == "pending_verify" and not merged.get("verifiedAt"):
+                return st
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                if k not in merged and k in prev:
+                    merged[k] = prev[k]
         raw_slot = merged.get("slot") if "slot" in merged else (prev.get("slot") or "default")
         clean_slot = "xhs-backup" if raw_slot == "xhs-backup" else "default"
         merged["slot"] = clean_slot
@@ -801,9 +827,10 @@ def main() -> int:
                 cur_plat_state = load_platform_state()
                 prev_p = cur_plat_state.get(plat) if isinstance(cur_plat_state.get(plat), dict) else {}
                 if prev_p.get("status") in ("blocked", "pending_verify", "offline"):
+                    prev_p_slot = "xhs-backup" if prev_p.get("slot") == "xhs-backup" else "default"
                     msg = f"[{plat}] 账号当前处于需验证挂起状态（{prev_p.get('reason') or '待人工验证恢复'}），已跳过访问保护账号"
                     risk_errors.append(msg)
-                    platform_logs.append({"platform": plat, "keyword": "前置风控保护", "status": "blocked", "error": msg})
+                    platform_logs.append({"platform": plat, "slot": prev_p_slot, "keyword": "前置风控保护", "status": "blocked", "error": msg})
                     log("⚠️ " + msg)
                     continue
 
@@ -1203,6 +1230,20 @@ def main() -> int:
                             slots_meta = xhs_state.setdefault("slots", {})
                             risk_errors.append(bmsg)
                             blocked_slots_this_kw.append((chosen_slot, bmsg))
+                            if not any(
+                                r.get("platform") == plat
+                                and r.get("slot") == chosen_slot
+                                and r.get("keyword") == kw
+                                and r.get("status") == "blocked"
+                                for r in platform_logs
+                            ):
+                                platform_logs.append({
+                                    "platform": plat,
+                                    "slot": chosen_slot,
+                                    "keyword": kw,
+                                    "status": "blocked",
+                                    "error": bmsg,
+                                })
                             _safe_close_domestic_once(srv_name)
                             log("⚠️ " + bmsg)
                             if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
@@ -1236,13 +1277,20 @@ def main() -> int:
                     if ego_res is None:
                         if blocked_slots_this_kw:
                             for b_sl, b_err in blocked_slots_this_kw:
-                                platform_logs.append({
-                                    "platform": plat,
-                                    "slot": b_sl,
-                                    "keyword": kw,
-                                    "status": "blocked",
-                                    "error": b_err,
-                                })
+                                if not any(
+                                    r.get("platform") == plat
+                                    and r.get("slot") == b_sl
+                                    and r.get("keyword") == kw
+                                    and r.get("status") == "blocked"
+                                    for r in platform_logs
+                                ):
+                                    platform_logs.append({
+                                        "platform": plat,
+                                        "slot": b_sl,
+                                        "keyword": kw,
+                                        "status": "blocked",
+                                        "error": b_err,
+                                    })
                         elif not any(r.get("platform") == plat and r.get("keyword") == kw for r in platform_logs):
                             fb_sl = chosen_slot if chosen_slot in ("default", "xhs-backup") else "default"
                             platform_logs.append({"platform": plat, "slot": fb_sl, "keyword": kw, "status": "blocked"})

@@ -841,11 +841,15 @@ export function upsertMediaObject({
   status = 'active',
   expireAfterAt = '',
   createdAt,
+  updatedAt,
 }, customDir) {
   if (!objectKey || !category) return null
   const db = getDb(customDir)
   const nowIso = new Date().toISOString()
-  const created = createdAt || nowIso
+  const hasExplicitCreated = typeof createdAt === 'string' && createdAt.trim() !== ''
+  const hasExplicitUpdated = typeof updatedAt === 'string' && updatedAt.trim() !== ''
+  const created = hasExplicitCreated ? createdAt.trim() : (hasExplicitUpdated ? updatedAt.trim() : nowIso)
+  const updated = hasExplicitUpdated ? updatedAt.trim() : nowIso
   const safeSize = Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) >= 0 ? Math.floor(Number(sizeBytes)) : 0
   db.prepare(`
     INSERT INTO media_objects (object_key, category, owner_id, size_bytes, status, expire_after_at, created_at, updated_at)
@@ -856,8 +860,19 @@ export function upsertMediaObject({
       size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE media_objects.size_bytes END,
       status = excluded.status,
       expire_after_at = excluded.expire_after_at,
+      created_at = CASE WHEN ? = 1 THEN excluded.created_at ELSE media_objects.created_at END,
       updated_at = excluded.updated_at
-  `).run(String(objectKey), String(category), String(ownerId || ''), safeSize, String(status), String(expireAfterAt || ''), created, nowIso)
+  `).run(
+    String(objectKey),
+    String(category),
+    String(ownerId || ''),
+    safeSize,
+    String(status),
+    String(expireAfterAt || ''),
+    created,
+    updated,
+    hasExplicitCreated ? 1 : 0,
+  )
   invalidateStorageSummaryCache(customDir)
   return getMediaObject(objectKey, customDir)
 }
@@ -919,6 +934,7 @@ function readCachedBaseStorageSummary(dataDir) {
       topicsIndexedCount: 0,
       mediaUsage: { totalBytes: 0, totalFiles: 0, byCategory: {} },
       dbBackups: [],
+      skillBackups: [],
     }
   }
   const hit = storageSummaryCache.get(dataDir)
@@ -953,10 +969,22 @@ function readCachedBaseStorageSummary(dataDir) {
     createdAt: String(r.created_at || ''),
     updatedAt: String(r.updated_at || ''),
   }))
+  const skillBackups = db.prepare(`
+    SELECT object_key, size_bytes, created_at, updated_at
+    FROM media_objects
+    WHERE category = 'skill-backup' AND status = 'active'
+    ORDER BY object_key ASC
+  `).all().map(r => ({
+    objectKey: String(r.object_key || ''),
+    sizeBytes: Number(r.size_bytes) || 0,
+    createdAt: String(r.created_at || ''),
+    updatedAt: String(r.updated_at || ''),
+  }))
   const computed = {
     topicsIndexedCount,
     mediaUsage: { totalBytes, totalFiles, byCategory },
     dbBackups,
+    skillBackups,
   }
   if (storageSummaryCache.size >= 16) storageSummaryCache.clear()
   storageSummaryCache.set(dataDir, computed)
@@ -975,6 +1003,7 @@ export function getFastOpsStorageLedger(nowIso = new Date().toISOString(), custo
       topicsIndexedCount: 0,
       mediaUsage: { totalBytes: 0, totalFiles: 0, byCategory: {} },
       dbBackups: [],
+      skillBackups: [],
       expiredPendingFiles: 0,
       expiredPendingBytes: 0,
     }
@@ -988,6 +1017,7 @@ export function getFastOpsStorageLedger(nowIso = new Date().toISOString(), custo
     topicsIndexedCount: base.topicsIndexedCount,
     mediaUsage: base.mediaUsage,
     dbBackups: base.dbBackups,
+    skillBackups: base.skillBackups,
     expiredPendingFiles: Number(expRow?.cnt) || 0,
     expiredPendingBytes: Number(expRow?.bytes) || 0,
   }
@@ -1114,14 +1144,35 @@ export async function createDatabaseBackupSnapshot({
         }
       }
 
+      const snapNowIso = new Date().toISOString()
       upsertMediaObject({
         objectKey,
         category: 'db-backup',
         sizeBytes: gzBytes,
         status: 'active',
+        createdAt: snapNowIso,
+        updatedAt: snapNowIso,
       }, customDir)
-      if (removedKeys.length) {
-        removeMediaObjects(removedKeys, { hardDelete: true, customDir })
+      if (Array.isArray(skillBackup.items) && skillBackup.items.length > 0) {
+        for (const item of skillBackup.items) {
+          if (!item?.key) continue
+          const itemTs = item.lastModified || snapNowIso
+          upsertMediaObject({
+            objectKey: item.key,
+            category: 'skill-backup',
+            sizeBytes: Number(item.sizeBytes) || 0,
+            status: 'active',
+            createdAt: itemTs,
+            updatedAt: itemTs,
+          }, customDir)
+        }
+      }
+      const allRemovedBackupKeys = [
+        ...removedKeys,
+        ...(Array.isArray(skillBackup.removedKeys) ? skillBackup.removedKeys : []),
+      ]
+      if (allRemovedBackupKeys.length) {
+        removeMediaObjects(allRemovedBackupKeys, { hardDelete: true, customDir })
       }
 
       return {

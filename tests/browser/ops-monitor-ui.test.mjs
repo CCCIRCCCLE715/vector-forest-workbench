@@ -410,14 +410,14 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
             egoMemMb: 2350,
           },
           xhsAccounts: {
-            default: { status: 'ok', accountName: '黄白探路1号', lastSuccessAt: '2026-12-24T10:10:00Z' },
-            'xhs-backup': { status: 'blocked', accountName: '黄白探路2号', blockedAt: '2026-12-24T10:01:00Z', keyword: 'Seedance' },
+            default: { status: 'ok', accountName: '黄白探路1号', lastSuccessAt: '2026-12-24T10:10:00Z', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
+            'xhs-backup': { status: 'blocked', accountName: '黄白探路2号', blockedAt: '2026-12-24T10:01:00Z', checkedAt: '2026-12-24T10:10:00Z', keyword: 'Seedance' },
           },
-          douyinAccount: { status: 'ok', slot: 'default', accountName: '飞翔的海燕', checkedAt: '2026-12-24T10:10:00Z' },
-          bilibiliAccount: { status: 'ok', accountName: '海燕看科技', checkedAt: '2026-12-24T10:10:00Z' },
-          xAccount: { status: 'ok', slot: 'default', accountName: '@vf_x', checkedAt: '2026-12-24T10:10:00Z' },
-          tiktokAccount: { status: 'ok', slot: 'default', accountName: '@vf_tt', checkedAt: '2026-12-24T10:10:00Z' },
-          instagramAccount: { status: 'ok', slot: 'default', accountName: '@vf_ig', checkedAt: '2026-12-24T10:10:00Z' },
+          douyinAccount: { status: 'ok', slot: 'default', accountName: '飞翔的海燕', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
+          bilibiliAccount: { status: 'ok', slot: 'default', accountName: '海燕看科技', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
+          xAccount: { status: 'ok', slot: 'default', accountName: '@vf_x', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
+          tiktokAccount: { status: 'ok', slot: 'default', accountName: '@vf_tt', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
+          instagramAccount: { status: 'ok', slot: 'default', accountName: '@vf_ig', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
         },
       }),
     })
@@ -432,7 +432,85 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     }
     if (document.querySelectorAll('.ops-clean-acc-tile').length !== 7) {
       issues.push('expected 7 clean account tiles, got ' + document.querySelectorAll('.ops-clean-acc-tile').length)
+    } else {
+      const tilesWithoutCheckTime = Array.from(document.querySelectorAll('.ops-clean-acc-tile'))
+        .filter(el => !(el.getAttribute('title') || '').includes('最近检测：'))
+      if (tilesWithoutCheckTime.length > 0) {
+        issues.push('expected all 7 account tiles to expose 最近检测 timestamp, missing count: ' + tilesWithoutCheckTime.length)
+      }
     }
+
+    // 6.1b 验证自动复检恢复黄灯「曾异常·已恢复」与点击「确认恢复绿灯」恢复绿灯，然后再切回红灯继续后续开窗与扫码验证
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerId: 'macmini',
+          state: 'idle',
+          claimNext: false,
+          xhsAccounts: {
+            default: { status: 'ok', accountName: '黄白探路1号', lastSuccessAt: '2026-12-24T10:15:00Z', checkedAt: '2026-12-24T10:15:00Z', verifiedAt: '2026-12-24T10:15:00Z' },
+            'xhs-backup': {
+              status: 'ok',
+              accountName: '黄白探路2号',
+              autoRecovered: true,
+              recoveredAt: '2026-12-24T10:15:00Z',
+              recoveredFromBlockedAt: '2026-12-24T10:01:00Z',
+              checkedAt: '2026-12-24T10:15:00Z',
+              verifiedAt: '2026-12-24T10:15:00Z',
+            },
+          },
+        },
+      }),
+    })
+    find('.ops-monitor-refresh-btn')?.click()
+    await until(() => {
+      const t2 = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('小红书 2号'))
+      return Boolean(t2 && t2.classList.contains('is-warn') && t2.querySelector('.ops-lamp-dot.is-yellow'))
+    }, 'autoRecovered yellow lamp rendered on 小红书 2号')
+
+    const yellowTile = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('小红书 2号'))
+    yellowTile?.click()
+    await until(() => find('.ops-acc-detail-dialog')?.innerText.includes('曾异常·已恢复'), 'yellow account dialog shows 曾异常·已恢复')
+    const ackGreenBtn = Array.from(document.querySelectorAll('.ops-acc-detail-dialog button'))
+      .find(b => b.textContent.includes('确认恢复绿灯'))
+    if (!ackGreenBtn) {
+      issues.push('missing 确认恢复绿灯 button in autoRecovered account dialog')
+    } else {
+      ackGreenBtn.click()
+      await until(() => {
+        const t2 = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('小红书 2号'))
+        return Boolean(t2 && !t2.classList.contains('is-warn') && t2.querySelector('.ops-lamp-dot.is-green'))
+      }, 'clicking 确认恢复绿灯 turned 小红书 2号 back to green lamp')
+    }
+    find('.ops-acc-detail-dialog .ops-dialog-close')?.click()
+    await until(() => !find('.ops-acc-detail-dialog'), 'yellow recovery dialog closed')
+
+    // 恢复「小红书 2号」为确认后的新一轮红灯事件（时间戳新于确认时间）用于后续开窗与隔空扫码全链路校验
+    const freshBlockedIso = new Date(Date.now() + 2000).toISOString()
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerId: 'macmini',
+          state: 'idle',
+          claimNext: false,
+          xhsAccounts: {
+            default: { status: 'ok', accountName: '黄白探路1号', lastSuccessAt: freshBlockedIso, checkedAt: freshBlockedIso, verifiedAt: freshBlockedIso },
+            'xhs-backup': { status: 'blocked', accountName: '黄白探路2号', blockedAt: freshBlockedIso, checkedAt: freshBlockedIso, keyword: 'Seedance' },
+          },
+        },
+      }),
+    })
+    find('.ops-monitor-refresh-btn')?.click()
+    await until(() => {
+      const t2 = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('小红书 2号'))
+      return Boolean(t2 && t2.classList.contains('is-err') && t2.querySelector('.ops-lamp-dot.is-red'))
+    }, '小红书 2号 restored to red blocked state for QR e2e')
 
     // 点开红灯的「小红书 2号」卡片弹窗，点击「在 Mac mini 打开窗口」
     const blockedTile = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('小红书 2号'))

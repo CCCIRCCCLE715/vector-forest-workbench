@@ -728,6 +728,16 @@
   line-height: 1.4;
 }
 
+.ops-acc-dialog-nick.is-err {
+  color: var(--vf-danger, #b42318);
+  font-weight: 540;
+}
+
+.ops-acc-dialog-nick.is-warn {
+  color: var(--vf-warning, #b45309);
+  font-weight: 540;
+}
+
 .ops-dialog-close {
   padding: 4px;
   border-radius: 6px;

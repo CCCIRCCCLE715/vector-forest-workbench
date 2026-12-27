@@ -41,7 +41,7 @@ import {
   readTopics, readTopicsRevision, readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
+  acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
   invalidateOpsInfraCache, manageWorkerQueue, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
   readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
   sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
@@ -1386,6 +1386,7 @@ export async function api(request, response) {
     if (body.action === 'ops.backupDatabase') {
       assertOpsSystemAdminAccess(actor)
       const backup = await runDatabaseBackup()
+      await calibrateTosDatabaseBackups(undefined, { force: true }).catch(() => {})
       invalidateOpsInfraCache()
       activityTarget = backup?.objectKey || '数据库手动快照'
       return await success({
@@ -1758,7 +1759,7 @@ export async function runMediaCleanup(now = Date.now(), { overrides = null } = {
     return { cleanedCount, failedCount }
   }))
   const coverRunner = overrides?.cover || (() => cleanupExpiredCoverHistory(now))
-  const topicRunner = overrides?.topicMedia || (() => cleanupTopicMedia())
+  const topicRunner = overrides?.topicMedia || (() => cleanupTopicMedia({ detailed: true }))
   const studioRunner = overrides?.studio || (async () => cleanupExpiredStudioFiles(latestDataSnapshot || (await loadData()).data, now))
 
   const wrapScope = async (scope, label, fn) => {
@@ -1767,9 +1768,17 @@ export async function runMediaCleanup(now = Date.now(), { overrides = null } = {
       if (typeof out === 'number') {
         return { cleanedCount: Math.max(0, out), failedCount: 0 }
       }
+      const failedCount = Math.max(0, Number(out?.failedCount) || 0)
+      if (Array.isArray(out?.errors) && out.errors.length > 0) {
+        for (const msg of out.errors) {
+          errors.push({ scope, label, message: String(msg || '执行异常').slice(0, 180) })
+        }
+      } else if (failedCount > 0) {
+        errors.push({ scope, label, message: `${failedCount} 项文件清理未成功` })
+      }
       return {
         cleanedCount: Math.max(0, Number(out?.cleanedCount) || 0),
-        failedCount: Math.max(0, Number(out?.failedCount) || 0),
+        failedCount,
       }
     } catch (err) {
       errors.push({ scope, label, message: String(err?.message || '执行异常').slice(0, 180) })

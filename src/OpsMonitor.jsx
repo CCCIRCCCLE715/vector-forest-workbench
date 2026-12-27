@@ -7,7 +7,11 @@ import {
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { useAccount, usePageState } from './Account.jsx'
-import { mergeMonotonicWeeklyConfig, pageResult } from './page-data.js'
+import {
+  buildAccountHistory, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
+  mergeMonotonicWeeklyConfig, pageResult, resolvePlatformRowSlot,
+  resolvePlatformRowSlotTargets, resolveXhsRowSlot,
+} from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
 import './ops-monitor.css'
@@ -49,6 +53,7 @@ function formatMonitorTime(iso, short = false) {
 
 function statusLabel(status) {
   if (status === 'ok') return '正常'
+  if (status === 'recovered') return '曾异常·已恢复'
   if (status === 'degraded') return '单号需验证'
   if (status === 'blocked') return '需验证'
   if (status === 'filter_failed') return '筛选校验失败'
@@ -108,150 +113,9 @@ function lampToDotClass(lamp) {
   return 'is-idle'
 }
 
-export function inferXhsSlotFromLegacyText(rawText) {
-  const s = String(rawText || '')
-  if (!s) return ''
-  const mentionsBackup = /xiaohongshu:xhs-backup\b|xhs-backup\b|备用槽|(?:^|[^\d])2\s*号|小号\s*2(?:\b|[^\d]|$)/i.test(s)
-  const mentionsDefault = /xiaohongshu:default\b|默认槽|(?:^|[^\d])1\s*号|小号\s*1(?:\b|[^\d]|$)/i.test(s)
-  if (mentionsDefault && !mentionsBackup) return 'default'
-  if (mentionsBackup && !mentionsDefault) return 'xhs-backup'
-  return ''
-}
-
-export function resolveXhsRowSlot(row, runErrorSummary = '') {
-  if (!row || typeof row !== 'object') return ''
-  if (row.slot === 'default' || row.slot === 'xhs-backup') return row.slot
-  return inferXhsSlotFromLegacyText(row.error || '') || inferXhsSlotFromLegacyText(runErrorSummary)
-}
-
-export function resolvePlatformRowSlotTargets(row, accountMatrix = [], runErrorSummary = '') {
-  if (!row || typeof row !== 'object') {
-    return { primary: null, candidates: [], ambiguous: false, resolvedSlot: '' }
-  }
-  if (row.platform !== 'xiaohongshu') {
-    const found = accountMatrix.find(a => a && a.platform === row.platform) || null
-    return { primary: found, candidates: found ? [found] : [], ambiguous: false, resolvedSlot: found?.slot || 'default' }
-  }
-  const slot1 = accountMatrix.find(a => a && a.id === 'xiaohongshu:default') || null
-  const slot2 = accountMatrix.find(a => a && a.id === 'xiaohongshu:xhs-backup') || null
-  const resolvedSlot = resolveXhsRowSlot(row, runErrorSummary)
-  if (resolvedSlot === 'default') {
-    return { primary: slot1, candidates: slot1 ? [slot1] : [], ambiguous: false, resolvedSlot: 'default' }
-  }
-  if (resolvedSlot === 'xhs-backup') {
-    return { primary: slot2, candidates: slot2 ? [slot2] : [], ambiguous: false, resolvedSlot: 'xhs-backup' }
-  }
-  const candidates = [slot1, slot2].filter(Boolean)
-  return { primary: null, candidates, ambiguous: true, resolvedSlot: '' }
-}
-
-export function buildAccountHistory(acc, runs = []) {
-  const history = []
-  const isXhs = acc?.platform === 'xiaohongshu'
-
-  for (const run of runs) {
-    if (!run || typeof run !== 'object') continue
-    const rawPlatRows = Array.isArray(run.platformResults)
-      ? run.platformResults.filter(r => r && r.platform === acc.platform)
-      : []
-    const inPlats = Array.isArray(run.platforms) && run.platforms.includes(acc.platform)
-    if (rawPlatRows.length === 0 && !inPlats) continue
-
-    const time = formatMonitorTime(run.finishedAt || run.startedAt, true)
-    const errSummary = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
-
-    if (isXhs) {
-      if (rawPlatRows.length > 0) {
-        const matchedRows = []
-        let ambiguousErrorRow = null
-        for (const r of rawPlatRows) {
-          const rSlot = resolveXhsRowSlot(r, errSummary)
-          const rErr = r.status !== 'ok' || Boolean(r.error)
-          if (rSlot === acc.slot) {
-            matchedRows.push(r)
-          } else if (!rSlot && rErr && !ambiguousErrorRow) {
-            ambiguousErrorRow = r
-          }
-        }
-        if (matchedRows.length > 0) {
-          const sumFound = matchedRows.reduce((s, r) => s + (Number(r.found) || 0), 0)
-          const sumAbove = matchedRows.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
-          const errRow = matchedRows.find(r => r.status !== 'ok' || Boolean(r.error))
-          if (errRow) {
-            const kwPart = errRow.keyword ? `关键词「${errRow.keyword}」` : ''
-            const reasonPart = errRow.error || statusLabel(errRow.status)
-            history.push({
-              id: `${run.runId}:${acc.id}`,
-              time,
-              err: true,
-              text: `${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
-            })
-          } else {
-            history.push({
-              id: `${run.runId}:${acc.id}`,
-              time,
-              err: false,
-              text: `抓取 ${sumFound} 条 · 达标 ${sumAbove} 条`,
-            })
-          }
-        } else if (ambiguousErrorRow) {
-          const kwPart = ambiguousErrorRow.keyword ? `关键词「${ambiguousErrorRow.keyword}」` : ''
-          const reasonPart = ambiguousErrorRow.error || statusLabel(ambiguousErrorRow.status)
-          history.push({
-            id: `${run.runId}:${acc.id}:ambig`,
-            time,
-            err: true,
-            text: `[历史记录未标槽位] ${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
-          })
-        }
-      } else if (run.hasError) {
-        const inferredRunSlot = inferXhsSlotFromLegacyText(errSummary)
-        if (inferredRunSlot && inferredRunSlot !== acc.slot) continue
-        const prefix = inferredRunSlot ? '' : '[历史记录未标槽位] '
-        history.push({
-          id: `${run.runId}:${acc.id}`,
-          time,
-          err: true,
-          text: `${prefix}${errSummary || statusLabel(run.status)}`,
-        })
-      }
-      if (history.length >= 10) break
-      continue
-    }
-
-    if (rawPlatRows.length > 0) {
-      const sumFound = rawPlatRows.reduce((s, r) => s + (Number(r.found) || 0), 0)
-      const sumAbove = rawPlatRows.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
-      const errRow = rawPlatRows.find(r => r.status !== 'ok' || Boolean(r.error))
-      if (errRow) {
-        const kwPart = errRow.keyword ? `关键词「${errRow.keyword}」` : ''
-        const reasonPart = errRow.error || statusLabel(errRow.status)
-        history.push({
-          id: `${run.runId}:${acc.id}`,
-          time,
-          err: true,
-          text: `${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
-        })
-      } else {
-        history.push({
-          id: `${run.runId}:${acc.id}`,
-          time,
-          err: false,
-          text: `抓取 ${sumFound} 条 · 达标 ${sumAbove} 条`,
-        })
-      }
-    } else {
-      const isErr = Boolean(run.hasError)
-      history.push({
-        id: `${run.runId}:${acc.id}`,
-        time,
-        err: isErr,
-        text: isErr ? (errSummary || statusLabel(run.status)) : `运行完成（入库 ${run.stats?.added ?? 0} 条）`,
-      })
-    }
-    if (history.length >= 10) break
-  }
-  return history
+export {
+  buildAccountHistory, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
+  resolvePlatformRowSlot, resolvePlatformRowSlotTargets, resolveXhsRowSlot,
 }
 
 export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAlertCountChange, onWarningStateChange }) {
@@ -536,7 +400,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (qrAutoCloseTimerRef.current) clearTimeout(qrAutoCloseTimerRef.current)
       if (qrExpiryTimerRef.current) clearTimeout(qrExpiryTimerRef.current)
       if (qrModalRef.current) {
-        void burnServerQrWithRetry(qrModalRef.current, true)
+        void burnServerQrWithRetry(qrModalRef.current, true, { burnOwnedSlot: true })
       }
       stop()
     }
@@ -571,7 +435,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       setQrModal(resetModal)
     }
     if (burnTarget && burnTarget.platform) {
-      void burnServerQrWithRetry(burnTarget, true)
+      void burnServerQrWithRetry(burnTarget, true, { burnOwnedSlot: true })
     }
   }
 
@@ -857,7 +721,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         await safeRefreshAuthBounded()
         return { __dispatchError: authMsg, __unauthorized: true }
       }
-      if (!res.ok) throw new Error(json.error || '发送远程控制指令失败')
+      if (!res.ok) {
+        const httpErr = new Error(json.error || '发送远程控制指令失败')
+        httpErr.status = res.status
+        httpErr.httpRejected = true
+        throw httpErr
+      }
       if (json.monitor && isVisibleRef.current) applySnapshot(json.monitor)
       const cmdTitle = json.command?.title || '远程指令'
       if (!silentNotice && isVisibleRef.current) {
@@ -869,7 +738,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (signal?.aborted) return null
       const msg = err?.message === 'DEADLINE_EXCEEDED' ? '发送远程控制指令超时，请检查网络连接后重试' : (err?.message || '发送指令失败')
       if (isVisibleRef.current && !silentNotice) setError(msg)
-      return { __dispatchError: msg, __status: err?.status || 0 }
+      return { __dispatchError: msg, __status: err?.status || 0, __httpRejected: Boolean(err?.httpRejected) }
     } finally {
       setCmdBusyKey(cur => (cur === busyKey ? '' : cur))
     }
@@ -930,7 +799,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
-  async function burnServerQrWithRetry(modalTarget, closeRemoteTab = true) {
+  async function burnServerQrWithRetry(modalTarget, closeRemoteTab = true, { burnOwnedSlot = false } = {}) {
     if (!modalTarget) return
     const payload = {
       action: 'ops.clearQrSnapshot',
@@ -939,7 +808,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         slot: modalTarget.slot,
         ...(modalTarget.commandId ? { commandId: modalTarget.commandId } : {}),
         ...(modalTarget.qrSessionId ? { qrSessionId: modalTarget.qrSessionId } : {}),
-        burnOwnedSlot: true,
+        ...(burnOwnedSlot ? { burnOwnedSlot: true } : {}),
         closeRemoteTab: Boolean(closeRemoteTab),
       },
     }
@@ -1002,7 +871,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
 
     if (prevModal && (prevModal.platform !== target.platform || prevModal.slot !== target.slot)) {
-      void burnServerQrWithRetry(prevModal, true)
+      void burnServerQrWithRetry(prevModal, true, { burnOwnedSlot: true })
     }
 
     const workerNowStatus = data.worker?.status || 'never_connected'
@@ -1045,7 +914,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const errMsg = sent?.__dispatchError || '发送远程截图指令失败，请检查连接后点击「刷新二维码」重试'
       qrCaptureErrorRef.current = errMsg
       setQrCaptureError(errMsg)
-      if (!sent?.__unauthorized) {
+      if (!sent?.__unauthorized && !sent?.__httpRejected) {
         void burnServerQrWithRetry({
           platform: target.platform,
           slot: target.slot,
@@ -1088,7 +957,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
 
     if (current) {
-      await burnServerQrWithRetry(current, closeRemoteTab)
+      await burnServerQrWithRetry(current, closeRemoteTab, { burnOwnedSlot: true })
     }
   }
 
@@ -1436,13 +1305,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     const isAutoRecovered = Boolean(slotObj.status === 'ok' && slotObj.autoRecovered)
     const lamp = isBlocked ? 'red' : isAutoRecovered ? 'yellow' : slotObj.status === 'ok' ? 'green' : 'idle'
     const hbTime = slotObj.lastCheckedAt || slotObj.lastSuccessAt
+    const checkedSuffix = hbTime ? ` · 最近检测：${formatMonitorTime(hbTime)}` : ''
     const detail = isBlocked
-      ? (slotObj.keyword ? `在关键词「${slotObj.keyword}」触发验证` : '触发登录或安全验证，请扫码恢复')
-      : isAutoRecovered
-        ? `曾触发验证，已于 ${formatMonitorTime(slotObj.recoveredAt || hbTime)} 自动复检恢复正常`
-        : slotObj.pendingVerification
-          ? '等待 Mac mini 实时核验会话'
-          : (hbTime ? `最近心跳：${formatMonitorTime(hbTime)}` : '等待节点首次检测')
+      ? `${slotObj.keyword ? `在关键词「${slotObj.keyword}」触发验证` : '触发登录或安全验证'}，请扫码恢复${checkedSuffix}`
+      : slotObj.pendingVerification
+        ? `等待 Mac mini 实时核验会话${checkedSuffix}`
+        : isAutoRecovered
+          ? `曾异常·已恢复（自动恢复于 ${formatMonitorTime(slotObj.recoveredAt || hbTime)}）${checkedSuffix}`
+          : (hbTime ? `最近检测：${formatMonitorTime(hbTime)}` : '等待节点首次检测')
     return {
       id,
       platform: 'xiaohongshu',
@@ -1450,9 +1320,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       title,
       accountName: slotObj.accountName || '',
       lamp,
+      statusText: isBlocked ? '需验证' : slotObj.pendingVerification ? '待核验' : isAutoRecovered ? '曾异常·已恢复' : slotObj.status === 'ok' ? '正常' : '待检测',
       detail,
       isBlocked,
       isAutoRecovered,
+      pendingVerification: Boolean(slotObj.pendingVerification),
+      lastCheckedAt: hbTime || null,
+      recoveredAt: slotObj.recoveredAt || null,
       onRecover: () => manageQueue('resetXhsSlot', '', { slot }),
       onAckRecovered: () => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot }),
     }
@@ -1462,24 +1336,31 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     const isBlocked = alertObj?.status === 'blocked'
     const isAutoRecovered = Boolean(alertObj?.status === 'ok' && alertObj?.autoRecovered)
     const slot = alertObj?.slot || 'default'
-    const lamp = alertObj?.lamp || 'idle'
+    const lamp = isBlocked ? 'red' : isAutoRecovered ? 'yellow' : (alertObj?.lamp || 'idle')
+    const hbTime = alertObj?.lastCheckedAt || null
+    const checkedSuffix = hbTime ? ` · 最近检测：${formatMonitorTime(hbTime)}` : ''
     const detail = isBlocked
-      ? (alertObj.reason || '未检测到有效会话或触发验证，请扫码恢复')
-      : isAutoRecovered
-        ? `曾触发验证，已于 ${formatMonitorTime(alertObj.recoveredAt || alertObj.lastCheckedAt)} 自动复检恢复正常`
-        : alertObj?.pendingVerification
-          ? '等待 Mac mini 实时核验会话'
-          : (alertObj?.lastCheckedAt ? `最近心跳：${formatMonitorTime(alertObj.lastCheckedAt)}` : '等待节点首次检测')
+      ? `${alertObj.reason || '未检测到有效会话或触发验证，请扫码恢复'}${checkedSuffix}`
+      : alertObj?.pendingVerification
+        ? `等待 Mac mini 实时核验会话${checkedSuffix}`
+        : isAutoRecovered
+          ? `曾异常·已恢复（自动恢复于 ${formatMonitorTime(alertObj.recoveredAt || hbTime)}）${checkedSuffix}`
+          : (hbTime ? `最近检测：${formatMonitorTime(hbTime)}` : '等待节点首次检测')
     return {
-      id: `${platform}:default`,
+      id: `${platform}:${slot}`,
       platform,
       slot,
       title,
       accountName: alertObj?.accountName || '',
+      accountNamesBySlot: alertObj?.accountNamesBySlot || {},
       lamp,
+      statusText: isBlocked ? '掉线 / 需验证' : alertObj?.pendingVerification ? '待核验' : isAutoRecovered ? '曾异常·已恢复' : alertObj?.status === 'ok' ? '正常' : '待检测',
       detail,
       isBlocked,
       isAutoRecovered,
+      pendingVerification: Boolean(alertObj?.pendingVerification),
+      lastCheckedAt: hbTime,
+      recoveredAt: alertObj?.recoveredAt || null,
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform, slot }),
       onAckRecovered: () => manageQueue('ackRecoveredAccount', '', { platform, slot }),
     }
@@ -1920,6 +1801,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
           {openInfraKeys.has('db') && (
             <div className="ops-fold-body">
+              {storageStatus?.warnings?.length > 0 && (
+                <div className="ops-fold-inline-alert" role="status">
+                  <span>{storageStatus.warnings.join('；')}</span>
+                </div>
+              )}
+
               <div className="ops-mini-stats-grid numeric">
                 <div className="ops-mini-stat">
                   <div className="ops-mini-stat-top">
@@ -1967,7 +1854,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               <div className="ops-fold-foot numeric">
                 <span>
                   {storageStatus?.backupState === 'unknown'
-                    ? '云端备份快照状态待与存储桶校准'
+                    ? `云端备份快照状态未知（待与存储桶校准${storageStatus?.cachedBackup?.latestBackupDay ? ` · 上次缓存 ${storageStatus.cachedBackup.latestBackupDay}` : ''}）`
                     : storageStatus?.backupCount > 0
                       ? `已保留 ${storageStatus.backupCount} 份${storageStatus?.tosEnabled ? '云端' : '本地'}快照`
                       : '暂未生成数据库快照（每日自动保留近 14 份）'}
@@ -2008,6 +1895,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               <button
                 key={acc.id}
                 type="button"
+                title={acc.detail}
                 className={'ops-clean-acc-tile' + (acc.lamp === 'red' ? ' is-err' : acc.lamp === 'yellow' ? ' is-warn' : '')}
                 onClick={e => {
                   lastFocusElRef.current = e.currentTarget
@@ -2265,7 +2153,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                             const basePLabel = PLATFORM_NAMES[row.platform] || row.platform
                             const pLabel = row.platform === 'xiaohongshu'
                               ? (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
-                              : basePLabel
+                              : (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
                             return (
                               <div key={idx} className={'ops-plat-breakdown-row' + (rowErr ? ' is-err' : '')}>
                                 <div className="ops-plat-breakdown-left">
@@ -2289,7 +2177,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                         <Button key={cand.id} type="button" size="xs" variant="outline"
                                           disabled={Boolean(cmdBusyKey)}
                                           onClick={e => requestQrCapture(cand, e.currentTarget)}>
-                                          扫码 {cand.slot === 'xhs-backup' ? '2号' : '1号'}
+                                          {row.platform === 'xiaohongshu'
+                                            ? `扫码 ${cand.slot === 'xhs-backup' ? '2号' : '1号'}`
+                                            : `扫码 ${cand.slot === 'xhs-backup' ? '备用槽' : '默认槽'}`}
                                         </Button>
                                       ))
                                     ) : null}
@@ -2327,7 +2217,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       <i className={'ops-lamp-dot ' + lampToDotClass(selectedAccount.lamp)} aria-hidden="true"/>
                       <span>{selectedAccount.title}</span>
                     </Dialog.Title>
-                    <Dialog.Description className="ops-acc-dialog-nick">
+                    <Dialog.Description className={'ops-acc-dialog-nick' + (selectedAccount.lamp === 'red' ? ' is-err' : selectedAccount.lamp === 'yellow' ? ' is-warn' : '')}>
                       {selectedAccount.accountName || '待节点自动同步昵称'} · {selectedAccount.detail}
                     </Dialog.Description>
                   </div>

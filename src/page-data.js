@@ -121,6 +121,227 @@ export function mergeMonotonicWeeklyConfig(currentConfig, incomingConfig) {
   return incomingConfig
 }
 
+export function mergeTopicsLibrarySnapshot(current, incoming, { forceFull = false, fallbackConfig = null } = {}) {
+  if (!incoming || typeof incoming !== 'object') return current
+  const baseCurCfg = mergeMonotonicWeeklyConfig(current?.weeklyHotConfig, fallbackConfig)
+  const bestWeeklyHotConfig = mergeMonotonicWeeklyConfig(baseCurCfg, incoming.weeklyHotConfig)
+  const hasFullItems = Array.isArray(incoming.items) && Number.isFinite(incoming.revision)
+  if (!current) {
+    return bestWeeklyHotConfig ? { ...incoming, weeklyHotConfig: bestWeeklyHotConfig } : incoming
+  }
+  if (hasFullItems) {
+    if (current.revision < incoming.revision || (forceFull && current.revision === incoming.revision)) {
+      return {
+        ...incoming,
+        ...(bestWeeklyHotConfig ? { weeklyHotConfig: bestWeeklyHotConfig } : {}),
+      }
+    }
+  }
+  if (bestWeeklyHotConfig && bestWeeklyHotConfig !== current.weeklyHotConfig) {
+    return { ...current, weeklyHotConfig: bestWeeklyHotConfig }
+  }
+  return current
+}
+
+const OPS_PLATFORM_LABELS = {
+  xiaohongshu: '小红书',
+  douyin: '抖音',
+  bilibili: 'B站',
+  x: 'X',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
+}
+
+const opsShortTimeFmt = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+
+function formatOpsShortTime(iso) {
+  if (!iso) return '暂无记录'
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return '暂无记录'
+  return opsShortTimeFmt.format(new Date(ms))
+}
+
+function opsHistoryStatusLabel(status) {
+  if (status === 'ok') return '正常'
+  if (status === 'recovered') return '曾异常·已恢复'
+  if (status === 'degraded') return '单号需验证'
+  if (status === 'blocked') return '需验证'
+  if (status === 'filter_failed') return '筛选校验失败'
+  if (status === 'empty_or_failed') return '空结果 / 校验异常'
+  if (status === 'partial') return '部分异常'
+  if (status === 'failed') return '执行报错'
+  if (status === 'canceled_partial') return '已取消（部分入库）'
+  if (status === 'canceled') return '已取消'
+  return '待运行'
+}
+
+export function inferSlotFromLegacyText(rawText, platform = '') {
+  const s = String(rawText || '')
+  if (!s) return ''
+  const isXhs = !platform || platform === 'xiaohongshu'
+  const mentionsBackup = isXhs
+    ? /xiaohongshu:xhs-backup\b|:xhs-backup\b|xhs-backup\b|备用槽|(?:^|[^\d])2\s*号|小号\s*2(?:\b|[^\d]|$)/i.test(s)
+    : /:xhs-backup\b|\bxhs-backup\b|备用槽/i.test(s)
+  const mentionsDefault = isXhs
+    ? /xiaohongshu:default\b|:default\b|默认槽|(?:^|[^\d])1\s*号|小号\s*1(?:\b|[^\d]|$)/i.test(s)
+    : /:default\b|\bdefault\s*槽|默认槽|\(default\)/i.test(s)
+  if (mentionsDefault && !mentionsBackup) return 'default'
+  if (mentionsBackup && !mentionsDefault) return 'xhs-backup'
+  return ''
+}
+
+export function inferXhsSlotFromLegacyText(rawText) {
+  return inferSlotFromLegacyText(rawText, 'xiaohongshu')
+}
+
+export function resolvePlatformRowSlot(row, runErrorSummary = '') {
+  if (!row || typeof row !== 'object') return ''
+  if (row.slot === 'default' || row.slot === 'xhs-backup') return row.slot
+  const plat = row.platform || ''
+  return inferSlotFromLegacyText(row.error || '', plat) || inferSlotFromLegacyText(runErrorSummary, plat)
+}
+
+export function resolveXhsRowSlot(row, runErrorSummary = '') {
+  return resolvePlatformRowSlot(row, runErrorSummary)
+}
+
+export function resolvePlatformRowSlotTargets(row, accountMatrix = [], runErrorSummary = '') {
+  if (!row || typeof row !== 'object') {
+    return { primary: null, candidates: [], ambiguous: false, resolvedSlot: '' }
+  }
+  const resolvedSlot = resolvePlatformRowSlot(row, runErrorSummary)
+  if (row.platform !== 'xiaohongshu') {
+    const found = accountMatrix.find(a => a && a.platform === row.platform) || null
+    const baseTitle = OPS_PLATFORM_LABELS[row.platform] || row.platform || '平台'
+    const makeSlotTarget = sl => {
+      if (found && found.slot === sl) return found
+      const bySlot = found?.accountNamesBySlot && typeof found.accountNamesBySlot === 'object' ? found.accountNamesBySlot : {}
+      const slotLabel = sl === 'xhs-backup' ? '备用槽' : '默认槽'
+      return {
+        ...(found || {}),
+        id: `${row.platform}:${sl}`,
+        platform: row.platform,
+        slot: sl,
+        title: `${baseTitle}（${slotLabel}）`,
+        accountName: bySlot[sl] || '',
+        isBlocked: true,
+      }
+    }
+    if (resolvedSlot === 'default' || resolvedSlot === 'xhs-backup') {
+      const target = makeSlotTarget(resolvedSlot)
+      return { primary: target, candidates: [target], ambiguous: false, resolvedSlot }
+    }
+    const hasBackupTrace = Boolean(
+      found && (
+        found.slot === 'xhs-backup' ||
+        (found.accountNamesBySlot && found.accountNamesBySlot['xhs-backup'])
+      )
+    )
+    if (hasBackupTrace) {
+      const cands = [makeSlotTarget('default'), makeSlotTarget('xhs-backup')]
+      return { primary: null, candidates: cands, ambiguous: true, resolvedSlot: '' }
+    }
+    return { primary: found, candidates: found ? [found] : [], ambiguous: false, resolvedSlot: found?.slot || 'default' }
+  }
+  const slot1 = accountMatrix.find(a => a && a.id === 'xiaohongshu:default') || null
+  const slot2 = accountMatrix.find(a => a && a.id === 'xiaohongshu:xhs-backup') || null
+  if (resolvedSlot === 'default') {
+    return { primary: slot1, candidates: slot1 ? [slot1] : [], ambiguous: false, resolvedSlot: 'default' }
+  }
+  if (resolvedSlot === 'xhs-backup') {
+    return { primary: slot2, candidates: slot2 ? [slot2] : [], ambiguous: false, resolvedSlot: 'xhs-backup' }
+  }
+  const candidates = [slot1, slot2].filter(Boolean)
+  return { primary: null, candidates, ambiguous: true, resolvedSlot: '' }
+}
+
+export function buildAccountHistory(acc, runs = []) {
+  const history = []
+  if (!acc || !acc.platform) return history
+  const isXhs = acc.platform === 'xiaohongshu'
+  const hasMultiSlotContext = isXhs || acc.slot === 'xhs-backup' || Boolean(acc.accountNamesBySlot?.['xhs-backup'])
+
+  for (const run of runs) {
+    if (!run || typeof run !== 'object') continue
+    const rawPlatRows = Array.isArray(run.platformResults)
+      ? run.platformResults.filter(r => r && r.platform === acc.platform)
+      : []
+    const inPlats = Array.isArray(run.platforms) && run.platforms.includes(acc.platform)
+    if (rawPlatRows.length === 0 && !inPlats) continue
+
+    const time = formatOpsShortTime(run.finishedAt || run.startedAt)
+    const errSummary = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
+
+    if (rawPlatRows.length > 0) {
+      const matchedRows = []
+      let ambiguousErrorRow = null
+      for (const r of rawPlatRows) {
+        const rSlot = resolvePlatformRowSlot(r, errSummary)
+        const rErr = r.status !== 'ok' || Boolean(r.error)
+        if (rSlot === acc.slot || (!rSlot && !hasMultiSlotContext)) {
+          matchedRows.push(r)
+        } else if (!rSlot && rErr && !ambiguousErrorRow) {
+          ambiguousErrorRow = r
+        }
+      }
+      if (matchedRows.length > 0) {
+        const sumFound = matchedRows.reduce((s, r) => s + (Number(r.found) || 0), 0)
+        const sumAbove = matchedRows.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
+        const errRow = matchedRows.find(r => r.status !== 'ok' || Boolean(r.error))
+        if (errRow) {
+          const kwPart = errRow.keyword ? `关键词「${errRow.keyword}」` : ''
+          const reasonPart = errRow.error || opsHistoryStatusLabel(errRow.status)
+          history.push({
+            id: `${run.runId}:${acc.id}`,
+            time,
+            err: true,
+            text: `${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
+          })
+        } else {
+          history.push({
+            id: `${run.runId}:${acc.id}`,
+            time,
+            err: false,
+            text: `抓取 ${sumFound} 条 · 达标 ${sumAbove} 条`,
+          })
+        }
+      } else if (ambiguousErrorRow) {
+        const kwPart = ambiguousErrorRow.keyword ? `关键词「${ambiguousErrorRow.keyword}」` : ''
+        const reasonPart = ambiguousErrorRow.error || opsHistoryStatusLabel(ambiguousErrorRow.status)
+        history.push({
+          id: `${run.runId}:${acc.id}:ambig`,
+          time,
+          err: true,
+          text: `[历史记录未标槽位] ${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
+        })
+      }
+      if (history.length >= 10) break
+      continue
+    }
+
+    const inferredRunSlot = inferSlotFromLegacyText(errSummary, acc.platform)
+    if (inferredRunSlot && inferredRunSlot !== acc.slot) continue
+    const isErr = Boolean(run.hasError)
+    if (isXhs && !isErr) continue
+    const prefix = (isErr && !inferredRunSlot && hasMultiSlotContext) ? '[历史记录未标槽位] ' : ''
+    history.push({
+      id: `${run.runId}:${acc.id}`,
+      time,
+      err: isErr,
+      text: isErr ? `${prefix}${errSummary || opsHistoryStatusLabel(run.status)}` : `运行完成（入库 ${run.stats?.added ?? 0} 条）`,
+    })
+    if (history.length >= 10) break
+  }
+  return history
+}
+
 function isStaleAgainstCurrent(store, key, raw, versions) {
   const entry = store(key)
   if (versions?.startVersion !== undefined && entry.version !== versions.startVersion) {

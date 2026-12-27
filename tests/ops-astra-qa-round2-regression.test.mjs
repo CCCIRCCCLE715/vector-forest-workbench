@@ -27,7 +27,10 @@ process.env.WORKBENCH_TEAM_ACCOUNTS = JSON.stringify([
 const { api, runMediaCleanup } = await import('../server.mjs')
 const dbMod = await import('../db.mjs')
 const opsMod = await import('../ops-monitor.mjs')
-const { createPageStore, mergeMonotonicWeeklyConfig, preparePage } = await import('../src/page-data.js')
+const {
+  buildAccountHistory, createPageStore, mergeMonotonicWeeklyConfig,
+  mergeTopicsLibrarySnapshot, preparePage, resolvePlatformRowSlotTargets,
+} = await import('../src/page-data.js')
 
 const server = createServer(api)
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -436,6 +439,29 @@ print("PY_P2_4_OK")
         const igNoSelf = extractAccountNicknameInDom("instagram", "");
         if (igNoSelf !== "") failures.push("ig leaked feed avatar when nav absent: " + igNoSelf);
 
+        // 场景 6（Round-2 P1-4a）：小红书游客态 guest=true 或本人 uid=myself001 时，单个导航链接 /user/profile/other001「推荐作者」绝不可误返回
+        window.__INITIAL_STATE__ = { user: { userInfo: { value: { guest: true, nickname: "游客" } } } };
+        history.replaceState(null, "", "/explore");
+        document.body.innerHTML = \`
+          <nav><a href="/user/profile/other001">推荐作者</a></nav>
+        \`;
+        const xhsGuestLeak = extractAccountNicknameInDom("xiaohongshu", "");
+        if (xhsGuestLeak !== "") failures.push("xhs guest leaked single nav author: " + xhsGuestLeak);
+
+        window.__INITIAL_STATE__ = { user: { userInfo: { value: { guest: false, userId: "myself001", nickname: "" } } } };
+        const xhsConflictLeak = extractAccountNicknameInDom("xiaohongshu", "");
+        if (xhsConflictLeak !== "") failures.push("xhs uid conflict leaked single nav author: " + xhsConflictLeak);
+
+        // 场景 7（Round-2 P1-4b）：路径前缀碰撞 /user/profile/myself001999 绝不可通过 myself001 本人校验
+        history.replaceState(null, "", "/user/profile/myself001999");
+        document.body.innerHTML = \`
+          <div class="side-bar"><a href="/user/profile/myself001">我</a></div>
+          <div class="user-info"><div class="user-name">前缀碰撞他人名</div></div>
+        \`;
+        const xhsPrefixCollision = extractAccountNicknameInDom("xiaohongshu", "myself001");
+        if (xhsPrefixCollision !== "") failures.push("xhs prefix collision leaked: " + xhsPrefixCollision);
+
+        delete window.__INITIAL_STATE__;
         return JSON.stringify({ failures });
       `
       await writeFile(scriptFile, checkScript, 'utf8')
@@ -645,8 +671,9 @@ test('P2-5: 到期媒体清理子项异常不静默吞为 0，逐项返回失败
   assert.equal(partialRes.partialFailure, true)
   assert.equal(partialRes.totalCleaned, 0)
   assert.ok(partialRes.failedItemsCount >= 2)
-  assert.equal(partialRes.errors.length, 1)
+  assert.equal(partialRes.errors.length, 2)
   assert.equal(partialRes.errors[0].scope, 'cover')
+  assert.equal(partialRes.errors[1].scope, 'studio')
   assert.ok(partialRes.remainingExpiredFiles >= 1)
 
   dbMod.removeMediaObjects(['studio-temp/expired-still-remaining-01'], { hardDelete: true, customDir: dataDir })
@@ -918,7 +945,7 @@ test('P1-1, P1-2, P1-5 & P2-3 WebKit 真机 UI 回归：二维码到期主动销
     }
 
     location.hash = "#monitor";
-    await until(() => document.querySelector(".ops-monitor-workspace") && document.querySelectorAll(".ops-clean-acc-tile").length === 7, "ops monitor mounted");
+    await until(() => document.querySelector(".ops-monitor-workspace") && document.querySelectorAll(".ops-clean-lines .ops-line-summary").length >= 16, "ops monitor mounted with in-flight stream");
 
     // A) 验证 P2-3：7 条在途远控 + 9 条排队任务全部显示（共 16 行，0 截断），且排队任务严格按排第 1..9 位升序排列
     const queueRows = [...document.querySelectorAll(".ops-clean-lines .ops-line-summary")];
@@ -1095,4 +1122,459 @@ test('P1-1, P1-2, P1-5 & P2-3 WebKit 真机 UI 回归：二维码到期主动销
   assert.equal(clearQrRequests[0].slot, 'default')
   assert.equal(clearQrRequests[0].burnOwnedSlot, true)
   assert.equal(clearQrRequests[0].closeRemoteTab, true)
+})
+
+test('Round-2 Astra 9 项边界全量回归：旧码延迟销毁保护新码、非小红书按槽归属、核验防串名与跨槽同步、选题独立轮询防回滚、云备份远端时间/断桶未知/技能包统计及云端 503 清理报错', async () => {
+  const actor = { id: 'admin-r3-check', name: '黄白', role: 'admin', username: 'admin@vf-round2.test' }
+
+  // 1. P2-6 补强：三端统一拒绝 ***REDACTED***、[REDACTED]、Bearer dummy_sample，且心跳不会覆盖已核验旧真名
+  for (const bad of ['***REDACTED***', '[REDACTED]', 'Bearer dummy_sample', 'Basic dXNlcjpwYXNz']) {
+    assert.equal(opsMod.sanitizeAccountNickname(bad), '', `JS should reject ${bad}`)
+  }
+  const tBase = Date.now() + 900_000
+  const ts1 = new Date(tBase).toISOString()
+  const ts2 = new Date(tBase + 5000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', accountName: '账号甲', lastSuccessAt: ts1, checkedAt: ts1, verifiedAt: ts1 },
+    },
+  }, tBase)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', accountName: '***REDACTED***', lastSuccessAt: ts2, checkedAt: ts2, verifiedAt: ts2 },
+    },
+  }, tBase + 5000)
+  let mon = await opsMod.readOpsMonitor({ nowMs: tBase + 5000 })
+  assert.equal(mon.xhsAccountsAlert.slots.find(s => s.slot === 'default').accountName, '账号甲')
+
+  // 2. P1-1 补强：同一用户抖音默认槽 A 过期后重新签发新码 B，针对 A 的延迟 burnOwnedSlot + closeRemoteTab 送达后 B 必须保持 available=true 且不发关页误杀 B
+  async function claimCmdById(targetId, atMs) {
+    for (let i = 0; i < 20; i++) {
+      const p = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: atMs + i })
+      const c = (p.commands || [])[0]
+      if (!c) throw new Error(`command ${targetId} not found in poll`)
+      if (c.id === targetId) return c
+      await opsMod.reportWorkerCommand({ commandId: c.id, claimId: c.claimId, status: 'succeeded' }, atMs + i + 1)
+    }
+    throw new Error(`exceeded drain loop waiting for ${targetId}`)
+  }
+
+  const tQrA = tBase + 20_000
+  const qrsA = `qrs-${tQrA.toString(36)}-1`
+  const sentA = await opsMod.sendWorkerCommand({
+    command: 'capture_login_qr',
+    platform: 'douyin',
+    slot: 'default',
+    qrSessionId: qrsA,
+  }, actor, tQrA)
+  const cmdA = await claimCmdById(sentA.command.id, tQrA + 100)
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  await opsMod.reportWorkerCommand({
+    commandId: cmdA.id,
+    claimId: cmdA.claimId,
+    status: 'succeeded',
+    qrImageDataUrl: tinyPng,
+  }, tQrA + 200)
+
+  // 180001ms 后 A 过期，签发新码 B 并回传图片
+  const tQrB = tQrA + 180_001
+  const qrsB = `qrs-${tQrB.toString(36)}-2`
+  const sentB = await opsMod.sendWorkerCommand({
+    command: 'capture_login_qr',
+    platform: 'douyin',
+    slot: 'default',
+    qrSessionId: qrsB,
+  }, actor, tQrB)
+  const cmdB = await claimCmdById(sentB.command.id, tQrB + 100)
+  await opsMod.reportWorkerCommand({
+    commandId: cmdB.id,
+    claimId: cmdB.claimId,
+    status: 'succeeded',
+    qrImageDataUrl: tinyPng,
+  }, tQrB + 200)
+  assert.equal(opsMod.readQrSnapshot({ platform: 'douyin', slot: 'default', commandId: cmdB.id, qrSessionId: qrsB }, actor, tQrB + 300).available, true)
+
+  // 延迟送达针对旧码 A 的 burnOwnedSlot + closeRemoteTab -> B 仍保持 available=true！
+  await opsMod.clearQrSnapshot({
+    platform: 'douyin',
+    slot: 'default',
+    commandId: cmdA.id,
+    qrSessionId: qrsA,
+    burnOwnedSlot: true,
+    closeRemoteTab: true,
+  }, actor, tQrB + 400)
+  const snapBAfterLateBurnA = opsMod.readQrSnapshot({
+    platform: 'douyin',
+    slot: 'default',
+    commandId: cmdB.id,
+    qrSessionId: qrsB,
+  }, actor, tQrB + 500)
+  assert.equal(snapBAfterLateBurnA.available, true, 'late burn for expired QR A must NOT destroy newer QR B')
+  const pollAfterLateBurnA = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tQrB + 550 })
+  assert.equal(pollAfterLateBurnA.commands.some(c => c.command === 'close_login_tab' && c.platform === 'douyin'), false)
+
+  // 清理 B
+  await opsMod.clearQrSnapshot({
+    platform: 'douyin',
+    slot: 'default',
+    commandId: cmdB.id,
+    qrSessionId: qrsB,
+    burnOwnedSlot: true,
+    closeRemoteTab: false,
+  }, actor, tQrB + 600)
+
+  // 3. P1-3 补强（双场景）：
+  // 3a) 旧格式心跳从已核验默认槽「默认甲」切到已核验备用槽「备用乙」，首次心跳即同时更新 slot=xhs-backup 与 accountName='备用乙'
+  const tSw1 = tQrB + 10_000
+  const tSw2 = tSw1 + 5000
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xAccount: { status: 'ok', slot: 'default', accountName: '@x_default_a', checkedAt: new Date(tSw1).toISOString(), verifiedAt: new Date(tSw1).toISOString() },
+  }, tSw1)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xAccount: { status: 'ok', slot: 'xhs-backup', accountName: '@x_backup_b', checkedAt: new Date(tSw2).toISOString(), verifiedAt: new Date(tSw2).toISOString() },
+  }, tSw2)
+  mon = await opsMod.readOpsMonitor({ nowMs: tSw2 })
+  assert.equal(mon.xAccountAlert.slot, 'xhs-backup')
+  assert.equal(mon.xAccountAlert.accountName, '@x_backup_b')
+
+  // 3b) 节点侧默认甲 verify_login 成功但被动探测只看到备用乙时，节点与服务端均严禁把「备用乙」贴到默认槽
+  const pyP13AndP12 = execFileSync('python3', ['-c', `
+import importlib.util, json, os, pathlib, sys, tempfile
+
+w_spec = importlib.util.spec_from_file_location("vf_w3", "scripts/vf-macmini-worker.py")
+w_mod = importlib.util.module_from_spec(w_spec)
+w_spec.loader.exec_module(w_mod)
+
+sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+s_spec = importlib.util.spec_from_file_location("vf_s3", "scripts/vf_macmini_scraper.py")
+s_mod = importlib.util.module_from_spec(s_spec)
+s_spec.loader.exec_module(s_mod)
+
+# P2-6 Python 侧拒绝 Bearer dummy_sample 与 ***REDACTED***
+assert w_mod.sanitize_account_nickname("Bearer dummy_sample") == ""
+assert w_mod.sanitize_account_nickname("***REDACTED***") == ""
+assert s_mod.sanitize_account_nickname("Bearer dummy_sample") == ""
+assert s_mod.sanitize_account_nickname("***REDACTED***") == ""
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(root / "xhs.json")
+    os.environ["VF_PLATFORM_STATE_FILE"] = str(root / "plat.json")
+
+    # 仅备用槽存有昵称「备用乙」，默认槽无昵称；且被动探测仅看到备用槽有 Cookie
+    w_mod.save_local_account_nickname("tiktok", "xhs-backup", "@backup_yi")
+    w_mod._check_slot_cookie_presence = lambda sl: {
+        "has_dir": True, "db_count": 1, "read_ok": True,
+        "tiktok": (sl == "xhs-backup"),
+        "xiaohongshu": False, "douyin": False, "bilibili": False, "x": False, "instagram": False,
+    }
+    w_mod.collect_system_metrics = lambda: {"cpuPercent": 10.0}
+    w_mod.verify_platform_login = lambda *a, **kw: ("核验通过", True)
+    captured_reports = []
+    w_mod._report_command_with_retry = lambda u, k, payload: (captured_reports.append(payload) or True)
+
+    w_mod.handle_control_command("http://127.0.0.1:9", "k", "macmini", {
+        "id": "cmd-ver-tt-def",
+        "claimId": "clm-1",
+        "command": "verify_login",
+        "platform": "tiktok",
+        "slot": "default",
+        "qrSessionId": "qrs-tt-1",
+        "captureCommandId": "cmd-cap-tt-1",
+    })
+    assert len(captured_reports) == 1
+    rep_tt = captured_reports[0]["tiktokAccount"]
+    assert rep_tt["slot"] == "default"
+    assert rep_tt.get("accountName", "") == "", f"default slot must NOT inherit backup nickname: {rep_tt}"
+    assert rep_tt["accountNamesBySlot"]["xhs-backup"] == "@backup_yi"
+
+    # P1-2 Python 爬虫侧：模拟小红书默认槽受阻后自动切换备用槽成功，riskErrors 有默认槽且 platformLogs 同时保留默认槽 blocked 与备用槽 ok
+    s_mod.XHS_SLOT_STATE_FILE = root / "xhs.json"
+    s_mod.PLATFORM_STATE_FILE = root / "plat.json"
+    s_mod.RUNS_DIR = root / "runs"
+    s_mod.update_single_xhs_slot_state("default", {"status": "ok"})
+    s_mod.update_single_xhs_slot_state("xhs-backup", {"status": "ok"})
+    s_mod.ensure_egolite_slot_running = lambda sl: f"srv-{sl}"
+    s_mod.close_ego_space = lambda *a, **kw: True
+    s_mod.random.uniform = lambda a, b: 0.0
+    s_mod.time.sleep = lambda s: None
+    def _mock_ego_failover(srv, payload):
+        if srv == "srv-default":
+            return {"blocked": True, "items": []}
+        return {"blocked": False, "filter_failed": False, "items": [{"id": "n1", "url": "https://www.xiaohongshu.com/explore/66aabbcc0011223344556677", "title": "测试高赞", "likes": 5000}]}
+    s_mod.run_ego_backup = _mock_ego_failover
+    orig_argv = list(sys.argv)
+    os.environ["VF_TASK_ID"] = "t-failover-check"
+    try:
+        sys.argv = ["vf_macmini_scraper.py", "--dry-run", "--platform", "xiaohongshu", "--keyword", "AI测试词"]
+        rc = s_mod.main()
+    finally:
+        sys.argv = orig_argv
+        os.environ.pop("VF_TASK_ID", None)
+    assert rc == 0, f"expected failover rc=0, got {rc}"
+    run_files = list((root / "runs").glob("*.json"))
+    assert len(run_files) == 1
+    saved_run = json.loads(run_files[0].read_text(encoding="utf-8"))
+    assert any("default" in e for e in (saved_run.get("riskErrors") or [])), f"missing default riskError: {saved_run}"
+    plogs = saved_run["platformLogs"]
+    assert any(r.get("slot") == "default" and r.get("status") == "blocked" for r in plogs), f"missing default blocked log: {plogs}"
+    assert any(r.get("slot") == "xhs-backup" and r.get("status") == "ok" for r in plogs), f"missing backup ok log: {plogs}"
+
+    print("REPORT_JSON:" + json.dumps(captured_reports[0]))
+`], { cwd: process.cwd(), encoding: 'utf8' })
+  const workerVerifyReport = JSON.parse(
+    pyP13AndP12.trim().split('\n').find(l => l.startsWith('REPORT_JSON:')).slice('REPORT_JSON:'.length)
+  )
+  assert.equal(workerVerifyReport.tiktokAccount.accountName || '', '')
+
+  // 将该核验回执交给真实服务端处理（即使故意篡改塞入未绑槽或错槽 accountName='@backup_yi'，服务端也必须拒绝串名！）
+  const tVer = tSw2 + 10_000
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    tiktokAccount: {
+      status: 'ok',
+      slot: 'xhs-backup',
+      accountName: '@backup_yi',
+      accountNameSlot: 'xhs-backup',
+      accountNamesBySlot: { 'xhs-backup': '@backup_yi' },
+      checkedAt: new Date(tVer - 2000).toISOString(),
+      verifiedAt: new Date(tVer - 2000).toISOString(),
+    },
+  }, tVer - 2000)
+  const capTt = await opsMod.sendWorkerCommand({
+    command: 'capture_login_qr',
+    platform: 'tiktok',
+    slot: 'default',
+    qrSessionId: 'qrs-tt-srv-1',
+  }, actor, tVer)
+  const claimedCapTt = await claimCmdById(capTt.command.id, tVer + 50)
+  await opsMod.reportWorkerCommand({
+    commandId: claimedCapTt.id,
+    claimId: claimedCapTt.claimId,
+    status: 'succeeded',
+    qrImageDataUrl: tinyPng,
+  }, tVer + 100)
+  const verTt = await opsMod.sendWorkerCommand({
+    command: 'verify_login',
+    platform: 'tiktok',
+    slot: 'default',
+    qrSessionId: 'qrs-tt-srv-1',
+    captureCommandId: claimedCapTt.id,
+  }, actor, tVer + 200)
+  const claimedVerTt = await claimCmdById(verTt.command.id, tVer + 250)
+  await opsMod.reportWorkerCommand({
+    commandId: claimedVerTt.id,
+    claimId: claimedVerTt.claimId,
+    status: 'succeeded',
+    verified: true,
+    verifiedPlatform: 'tiktok',
+    verifiedSlot: 'default',
+    captureCommandId: claimedCapTt.id,
+    finalUrl: 'https://www.tiktok.com/foryou',
+    tiktokAccount: {
+      status: 'ok',
+      slot: 'default',
+      accountName: '@backup_yi',
+      accountNameSlot: 'xhs-backup',
+      accountNamesBySlot: { 'xhs-backup': '@backup_yi' },
+      checkedAt: new Date(tVer + 300).toISOString(),
+      verifiedAt: new Date(tVer + 300).toISOString(),
+    },
+  }, tVer + 300)
+  mon = await opsMod.readOpsMonitor({ nowMs: tVer + 350 })
+  assert.equal(mon.tiktokAccountAlert.slot, 'default')
+  assert.equal(mon.tiktokAccountAlert.status, 'ok')
+  assert.equal(mon.tiktokAccountAlert.accountName, '', 'verified default slot must NOT display backup nickname @backup_yi')
+
+  // 4. P1-2 非小红书记录归槽 + 小红书单轮先默认槽受阻后切备用槽成功同时保留两条明细（不误亮全局红点）
+  const dyBackupCard = {
+    id: 'douyin:xhs-backup',
+    platform: 'douyin',
+    slot: 'xhs-backup',
+    title: '抖音',
+    accountName: '备用乙',
+    accountNamesBySlot: { default: '默认甲', 'xhs-backup': '备用乙' },
+  }
+  const oldDyDefaultErrRun = {
+    runId: 'run-dy-old-default',
+    startedAt: '2026-12-26T08:00:00Z',
+    finishedAt: '2026-12-26T08:01:00Z',
+    status: 'blocked',
+    hasError: true,
+    platforms: ['douyin'],
+    platformResults: [{ platform: 'douyin', slot: 'default', keyword: 'AI', status: 'blocked', error: '默认槽触发验证' }],
+  }
+  // 抖音当前在备用乙时，默认槽旧错误绝不混入备用乙的历史，且运行记录扫码指向 slot='default'（默认甲）！
+  assert.deepEqual(buildAccountHistory(dyBackupCard, [oldDyDefaultErrRun]), [])
+  const dyTarget = resolvePlatformRowSlotTargets(oldDyDefaultErrRun.platformResults[0], [dyBackupCard], '')
+  assert.equal(dyTarget.ambiguous, false)
+  assert.equal(dyTarget.primary.slot, 'default')
+  assert.equal(dyTarget.primary.accountName, '默认甲')
+
+  // 未标槽位的历史抖音错误在当前已切备用槽时，明确给出默认槽/备用槽双候选，不盲扫备用槽
+  const legacyAmbigDyTarget = resolvePlatformRowSlotTargets(
+    { platform: 'douyin', keyword: 'AI', status: 'blocked', error: '抖音登录失效' },
+    [dyBackupCard],
+    '',
+  )
+  assert.equal(legacyAmbigDyTarget.ambiguous, true)
+  assert.deepEqual(legacyAmbigDyTarget.candidates.map(c => c.slot), ['default', 'xhs-backup'])
+
+  // 5. P1-5 选题独立刷新合并保护：第 2 版开启轮询晚于第 3 版关闭保存返回时，绝不把选题库 weeklyHotConfig 回滚为开启
+  const curTopicsWithRev3Closed = {
+    revision: 5,
+    items: [{ id: 't1' }],
+    weeklyHotConfig: { revision: 3, enabled: false, runTime: '11:00' },
+  }
+  const latePollWithRev2Open = {
+    revision: 6,
+    items: [{ id: 't1' }, { id: 't2' }],
+    weeklyHotConfig: { revision: 2, enabled: true, runTime: '09:00' },
+  }
+  const mergedTopics = mergeTopicsLibrarySnapshot(curTopicsWithRev3Closed, latePollWithRev2Open)
+  assert.equal(mergedTopics.revision, 6)
+  assert.equal(mergedTopics.items.length, 2)
+  assert.equal(mergedTopics.weeklyHotConfig.revision, 3)
+  assert.equal(mergedTopics.weeklyHotConfig.enabled, false)
+
+  // 6. P1-6、P2-2 & P2-5 云存储桶深度校验：
+  // - 桶仅有 2025-01-01 旧备份时，校准同步远端 LastModified（不显示成今天）且亮黄灯告警
+  // - 备份同时写入技能包 zip (134B) 与数据库快照，backupFiles=2 且总字节精确累加
+  // - 备份成功后断开桶（503），校准失败显示 backupState='unknown' 并保留 cachedBackup
+  // - 选题缩略图与视频两个云目录列举均返回 503 时，runMediaCleanup 报告 partialFailure=true 且逐项列出错误
+  const tosMap = new Map()
+  let failList503 = false
+  const tosSrv = createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const parts = u.pathname.replace(/^\/+/, '').split('/')
+    const bucket = parts[0]
+    const objKey = decodeURIComponent(parts.slice(1).join('/'))
+    if (bucket !== 'vf-r3-bucket') { res.writeHead(404).end(); return }
+    if (req.method === 'PUT' && objKey) {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      const buf = Buffer.concat(chunks)
+      tosMap.set(objKey, { size: buf.length, lastModified: new Date().toISOString() })
+      res.writeHead(200, { ETag: '"e"' }).end()
+      return
+    }
+    if (req.method === 'DELETE' && objKey) {
+      tosMap.delete(objKey)
+      res.writeHead(204).end()
+      return
+    }
+    if (req.method === 'GET' && u.searchParams.get('list-type') === '2') {
+      if (failList503) {
+        res.writeHead(503).end('Service Unavailable')
+        return
+      }
+      const prefix = u.searchParams.get('prefix') || ''
+      const matched = [...tosMap.entries()].filter(([k]) => k.startsWith(prefix))
+      const xml = matched.map(([k, m]) => `<Contents><Key>${k}</Key><Size>${m.size}</Size><LastModified>${m.lastModified}</LastModified></Contents>`).join('')
+      res.writeHead(200, { 'Content-Type': 'application/xml' })
+      res.end(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>${xml}</ListBucketResult>`)
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(r => tosSrv.listen(0, '127.0.0.1', r))
+  const tosUrl = `http://127.0.0.1:${tosSrv.address().port}`
+
+  try {
+    // 清理旧备份索引并写入一个本地 134 字节技能 zip 包用于验证 P2-2 技能备份计量
+    for (const cat of ['db-backup', 'skill-backup']) {
+      const rows = dbMod.listMediaObjects({ category: cat, status: 'active', customDir: dataDir })
+      if (rows.length) dbMod.removeMediaObjects(rows.map(r => r.object_key), { hardDelete: true, customDir: dataDir })
+    }
+    const { mkdir } = await import('node:fs/promises')
+    const skillPkgDir = join(dataDir, 'skill-packages')
+    await mkdir(skillPkgDir, { recursive: true })
+    await writeFile(join(skillPkgDir, 'demo_skill.zip'), Buffer.alloc(134, 0x50))
+
+    process.env.VOLC_TOS_BUCKET = 'vf-r3-bucket'
+    process.env.VOLC_TOS_ACCESS_KEY_ID = 'ak'
+    process.env.VOLC_TOS_SECRET_ACCESS_KEY = 'sk'
+    process.env.VOLC_TOS_PUBLIC_ENDPOINT = tosUrl
+    process.env.VOLC_TOS_INTERNAL_ENDPOINT = tosUrl
+    process.env.VOLC_TOS_FORCE_PATH_STYLE = '1'
+
+    // 6a) 桶中仅有 2025-01-01 的旧备份 -> latestBackupAt 必须为 2025-01-01，lamp='yellow' 且包含超 48 小时告警
+    tosMap.set('backups/db/workbench-2025-01-01.sqlite.gz', { size: 900, lastModified: '2025-01-01T02:00:00.000Z' })
+    await opsMod.calibrateTosDatabaseBackups(dataDir, { force: true })
+    opsMod.invalidateOpsInfraCache()
+    let st = (await opsMod.readOpsMonitor()).storageStatus
+    assert.equal(st.latestBackupDay, '2025-01-01')
+    assert.equal(st.latestBackupAt, '2025-01-01T02:00:00.000Z')
+    assert.equal(st.backupState, 'stale')
+    assert.equal(st.backedUpToday, false)
+    assert.equal(st.lamp, 'yellow')
+    assert.ok(st.warnings.some(w => w.includes('48 小时')))
+
+    // 6b) 执行云端备份（包含 134 字节技能包 + 数据库快照）-> backupFiles=3 (旧db + 今日db + 技能包), backupBytes 精确包含 134 字节技能包
+    const adminSign = await httpJson('/api/workbench', {
+      method: 'POST',
+      body: { action: 'account.signIn', input: { email: 'admin@vf-round2.test', password: 'admin-pass-2026' } },
+    })
+    const bRes = await httpJson('/api/workbench', {
+      method: 'POST',
+      cookie: adminSign.cookie,
+      body: { action: 'ops.backupDatabase', input: {} },
+    })
+    assert.equal(bRes.status, 200)
+    st = bRes.json.monitor.storageStatus
+    const expectedTotalBackupBytes = [...tosMap.values()].reduce((s, m) => s + m.size, 0)
+    assert.equal(st.backupFiles, 3)
+    assert.equal(st.backupBytes, expectedTotalBackupBytes)
+    assert.equal(st.backupState, 'backed_up_today')
+    assert.equal(st.lamp, 'green')
+
+    // 6c) 备份成功后断开桶（列举返回 503）：校准失败必须转为 backupState='unknown', backedUpToday=null, lamp='yellow'，并在 cachedBackup 保留上次缓存信息
+    failList503 = true
+    await opsMod.calibrateTosDatabaseBackups(dataDir, { force: true })
+    opsMod.invalidateOpsInfraCache()
+    st = (await opsMod.readOpsMonitor()).storageStatus
+    assert.equal(st.backupSyncStatus, 'error')
+    assert.equal(st.backupState, 'unknown')
+    assert.equal(st.backedUpToday, null)
+    assert.equal(st.latestBackupAt, null)
+    assert.equal(st.lamp, 'yellow')
+    assert.equal(st.cachedBackup?.count, 2)
+
+    // 6d) P2-5：选题缩略图与视频两个云目录列举均返回 503 时，真实 runMediaCleanup 不得静默返回成功，必须报告 partialFailure=true
+    const cleanup503 = await runMediaCleanup(Date.now(), {
+      overrides: {
+        review: async () => ({ cleanedCount: 0, failedCount: 0 }),
+        cover: async () => ({ cleanedCount: 0, failedCount: 0 }),
+        studio: async () => ({ cleanedCount: 0, failedCount: 0 }),
+      },
+    })
+    assert.equal(cleanup503.partialFailure, true)
+    assert.ok(cleanup503.failedItemsCount >= 2)
+    assert.ok(cleanup503.errors.some(e => e.scope === 'topicMedia' && e.message.includes('缩略图')))
+    assert.ok(cleanup503.errors.some(e => e.scope === 'topicMedia' && e.message.includes('选题视频')))
+  } finally {
+    delete process.env.VOLC_TOS_BUCKET
+    delete process.env.VOLC_TOS_ACCESS_KEY_ID
+    delete process.env.VOLC_TOS_SECRET_ACCESS_KEY
+    delete process.env.VOLC_TOS_PUBLIC_ENDPOINT
+    delete process.env.VOLC_TOS_INTERNAL_ENDPOINT
+    delete process.env.VOLC_TOS_FORCE_PATH_STYLE
+    opsMod.invalidateOpsInfraCache()
+    tosSrv.closeAllConnections?.()
+    await new Promise(r => tosSrv.close(r))
+  }
 })

@@ -201,10 +201,14 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal((await req('?opsMonitor=1')).data.unresolvedErrorCount, beforeCrashAlerts + 1)
   await req('ops.acknowledgeErrors', { all: true })
 
-  // 解除 X 挂起（仅认可明确 verifiedAt 且晚于 resetRequestedAt，普通 checkedAt 不解锁）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
+  // 解除 X 挂起（仅认可明确 verifiedAt + 匹配 resetRequestId 且晚于 resetRequestedAt，普通 checkedAt 或缺少 resetRequestId 均不解锁）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
+  const xResetReqId = (hbPendingVerify.data.accountResets || []).find(r => r.platform === 'x')?.requestId
+  assert.ok(xResetReqId, 'resetPlatformAccount must issue resetRequestId')
   await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
   assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.pendingVerification, true)
   await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
+  assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.pendingVerification, true)
+  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 5000).toISOString(), resetRequestId: xResetReqId }, claimNext: false }, true)
   const claimed1 = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   assert.equal(claimed1.id, enqX.data.task.id)
   await req('ops.workerHeartbeat', { state: 'idle', claimNext: false }, true)
