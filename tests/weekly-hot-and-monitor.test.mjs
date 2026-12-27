@@ -2340,16 +2340,24 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   assert.equal(fill12.status, 200)
   const fill13 = await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'bilibili', slot: 'default', qrSessionId: 'qrs-13' } },
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'x', slot: 'default', qrSessionId: 'qrs-refresh-429' } },
   })
   assert.equal(fill13.status, 429)
+  // 429 不提前误删旧图 A，但随后关窗（携带未入队的 qrs-refresh-429 + burnOwnedSlot: true）必须一并销毁同槽旧图 A 并拒绝核验
+  const stillThereAfter429 = await call(`/api/workbench?opsQrSnapshot=1&checkOnly=1&platform=x&slot=default&commandId=${capFull.json.command.id}`)
+  assert.equal(stillThereAfter429.json.available, true)
 
   await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.clearQrSnapshot', input: { platform: 'x', slot: 'default', commandId: capFull.json.command.id, qrSessionId: 'qrs-full-cap', closeRemoteTab: true } },
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'x', slot: 'default', qrSessionId: 'qrs-refresh-429', burnOwnedSlot: true, closeRemoteTab: true } },
   })
   const burnedFull = await call(`/api/workbench?opsQrSnapshot=1&platform=x&slot=default&commandId=${capFull.json.command.id}`)
   assert.equal(burnedFull.json.available, false)
+  const verifyAfter429Close = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'x', slot: 'default', captureCommandId: capFull.json.command.id, qrSessionId: 'qrs-full-cap' } },
+  })
+  assert.equal(verifyAfter429Close.status, 409)
 
   let sawDeferredCloseForX = false
   for (let i = 0; i < 16; i++) {
@@ -2418,6 +2426,70 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   const monAfterAutoGate = await call('/api/workbench?opsMonitor=1')
   const xhsBackupSlotView = monAfterAutoGate.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
   assert.equal(xhsBackupSlotView.status, 'blocked', 'slot must stay blocked when alreadyLoggedIn lands on captcha')
+
+  for (const [caseTag, platKey, badFinalUrl] of [
+    ['missing', 'xiaohongshu', undefined],
+    ['empty', 'xiaohongshu', ''],
+    ['invalid', 'xiaohongshu', 'not-a-valid-url'],
+    ['http', 'xiaohongshu', 'http://www.xiaohongshu.com/explore'],
+    ['wrongHost', 'xiaohongshu', 'https://evil.com/explore'],
+    ['igChallenge', 'instagram', 'https://www.instagram.com/challenge/'],
+    ['igLogin', 'instagram', 'https://www.instagram.com/accounts/login/'],
+  ]) {
+    if (platKey === 'instagram') {
+      await call('/api/workbench', {
+        method: 'POST',
+        useCookie: false,
+        headers: authHeaders,
+        body: {
+          action: 'ops.workerHeartbeat',
+          input: {
+            workerId: 'macmini',
+            state: 'idle',
+            claimNext: false,
+            instagramAccount: { status: 'blocked', slot: 'default', blockedAt: new Date(Date.now() + 135_000).toISOString(), reason: 'IG 身份验证' },
+          },
+        },
+      })
+    }
+    const targetSlot = platKey === 'instagram' ? 'default' : 'xhs-backup'
+    const capBadUrl = await call('/api/workbench', {
+      method: 'POST',
+      body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: platKey, slot: targetSlot, qrSessionId: `qrs-bad-url-${caseTag}` } },
+    })
+    const pollBadUrl = await call('/api/workbench', {
+      method: 'POST',
+      useCookie: false,
+      headers: authHeaders,
+      body: { action: 'ops.pollWorkerCommands', input: { workerId: 'macmini', waitMs: 0 } },
+    })
+    const repBadUrl = await call('/api/workbench', {
+      method: 'POST',
+      useCookie: false,
+      headers: authHeaders,
+      body: {
+        action: 'ops.reportWorkerCommand',
+        input: {
+          commandId: capBadUrl.json.command.id,
+          claimId: pollBadUrl.json.commands[0].claimId,
+          status: 'succeeded',
+          alreadyLoggedIn: true,
+          ...(badFinalUrl !== undefined ? { finalUrl: badFinalUrl } : {}),
+          ...(platKey === 'instagram'
+            ? { instagramAccount: { status: 'ok', slot: 'default', verifiedAt: new Date(Date.now() + 140_000).toISOString() } }
+            : { xhsAccounts: { 'xhs-backup': { status: 'ok', slot: 'xhs-backup', verifiedAt: new Date(Date.now() + 140_000).toISOString() } } }),
+        },
+      },
+    })
+    assert.equal(repBadUrl.json.command.status, 'failed', `alreadyLoggedIn with ${caseTag} finalUrl must fail closed`)
+    const monBad = await call('/api/workbench?opsMonitor=1')
+    if (platKey === 'instagram') {
+      assert.equal(monBad.json.worker.instagramAccount.status, 'blocked', `instagram must stay blocked on ${caseTag} finalUrl`)
+    } else {
+      const slotBad = monBad.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
+      assert.equal(slotBad.status, 'blocked', `slot must stay blocked on ${caseTag} finalUrl`)
+    }
+  }
 
   // P1-13 残余 1 & 2：
   // 1) A 已出图后刷新 B，在 B 尚未被认领时立即关窗 -> 关页指令必须指向最后被认领的 A（使节点能够关闭 A）
@@ -2688,6 +2760,7 @@ with tempfile.TemporaryDirectory() as td:
     assert mod._is_allowed_https_url("https://evil.com/?next=xiaohongshu.com", "xiaohongshu") is False
 
     # P0-04：探测结果 unknown 时 recycle_idle_browsers 必须安全拒绝退出浏览器
+    orig_inspect_fn = mod._inspect_slot_active_user_work
     mod.collect_system_metrics = lambda: {"egoProcessCount": 4, "egoMemMb": 512}
     mod._inspect_slot_active_user_work = lambda sl: {"state": "unknown", "reason": "模拟探测超时"}
     os.environ["VF_BROWSER_LOCK_FILE"] = str(root / ".browser.lock")
@@ -2696,6 +2769,7 @@ with tempfile.TemporaryDirectory() as td:
         mod.recycle_idle_browsers()
     except RuntimeError as err:
         rejected_unknown = "无法确认" in str(err)
+    mod._inspect_slot_active_user_work = orig_inspect_fn
     assert rejected_unknown, "unknown slot state must refuse browser quit"
 
     # 防复发：搜索脚本结构化非搜索路由/验证码 0 重试保护注入
@@ -2715,15 +2789,38 @@ with tempfile.TemporaryDirectory() as td:
     assert "(0, eval)" not in worker_src, "page.evaluate must not rely on (0, eval)"
     import re as _re
     multi_arg_evals = _re.findall(r"page\\.evaluate\\(\\s*\\([^)]*,[^)]*\\)\\s*=>", worker_src)
-    # 唯一允许的形式是单对象解构 ({ tok, plat }) => ...
     bad_multi_arg = [m for m in multi_arg_evals if "{" not in m]
     assert not bad_multi_arg, f"Found multi-arg page.evaluate in worker: {bad_multi_arg}"
 
-    # 专项 C（防复发）：verify_platform_login(allow_probe_open=True) 必须对新建空间自带 chrome://newtab/ 显式执行 page.goto(PROBE_URL)，且在 cdpCookieDenied + domVerifiedContent + SQLite web_session 时核验通过
+    # Round-6 补强校验：共享 DOM 拦截函数与核验/截图/空闲检查保持完整国内外滑块/短信/身份挑战拦截，且识别 id=vf-login-* 为忙碌
+    import inspect as _insp
+    gate_src = mod._JS_DETECT_PAGE_GATE_FN
+    cap_src = _insp.getsource(mod.capture_platform_login_qr)
+    ver_src = _insp.getsource(mod.verify_platform_login)
+    ins_src = _insp.getsource(mod._inspect_slot_active_user_work)
+    cls_src = _insp.getsource(mod.close_platform_login_tab)
+    assert "拖动滑块" in gate_src and "输入短信验证码" in gate_src and "drag the slider" in gate_src and "confirm it" in gate_src and "captcha_verify_container" in gate_src
+    assert "_JS_DETECT_PAGE_GATE_FN" in cap_src and "_JS_DETECT_PAGE_GATE_FN" in ver_src
+    assert 'sid.startsWith("vf-login-")' in ins_src
+    assert "isValidSpaceObj" in cls_src
+
+    # 专项 C（防复发 P0-1）：verify_platform_login(allow_probe_open=True) 必须导航并要求 domVerifiedContent=True；空白页即使有 Cookie 也必须拒绝
     captured_verify_js = []
     orig_prep_c = mod._prepare_ego_slot_cmd
     orig_run_c = mod.subprocess.run
     mod._prepare_ego_slot_cmd = lambda sl: ["mock-ego"]
+    def _mock_verify_blank_fail(cmd_args, *a, **kw):
+        class _R:
+            returncode = 0
+            stdout = 'VF_VERIFY_RESULT:{"spaceFound":true,"finalUrl":"https://www.xiaohongshu.com/search_result/?keyword=AI&type=51","untrustedUrl":false,"midNavigationAborted":false,"evalError":false,"onGate":false,"domVerifiedContent":false,"cookieOk":true,"cdpCookieDenied":false,"closedTab":true}\\n'
+            stderr = ""
+        return _R()
+    mod.subprocess.run = _mock_verify_blank_fail
+    mod.restore_local_blocked_account_state("xiaohongshu", "xhs-backup", "模拟历史风控", "req-c0")
+    blank_msg, blank_ok = mod.verify_platform_login("xiaohongshu", "xhs-backup", request_id="req-c0", allow_probe_open=True)
+    assert blank_ok is False, (blank_msg, blank_ok)
+    assert mod.load_xhs_accounts_slots()["xhs-backup"]["status"] == "blocked"
+
     def _mock_verify_probe_ok(cmd_args, *a, **kw):
         captured_verify_js.append(str(kw.get("input") or ""))
         class _R:
@@ -2738,12 +2835,22 @@ with tempfile.TemporaryDirectory() as td:
     assert mod.load_xhs_accounts_slots()["xhs-backup"]["status"] == "ok"
     assert captured_verify_js and "if (ALLOW_OPEN)" in captured_verify_js[0] and "await page.goto(PROBE_URL);" in captured_verify_js[0]
 
-    # 专项 D（防复发）：open_platform_on_macmini 打开已正常登录的小红书时自动识别 alreadyLoggedIn=True 并解除本地 blocked
-    mod.restore_local_blocked_account_state("xiaohongshu", "default", "模拟误红", "req-d1")
+    # 专项 D（防复发 P0-1）：open_platform_on_macmini 正常内容+会话通过，但中途跳转(midNavigationAborted)必须拒绝解除本地 blocked
+    mod.restore_local_blocked_account_state("xiaohongshu", "default", "模拟误红", "req-d0")
+    def _mock_open_mid_nav(cmd_args, *a, **kw):
+        class _R:
+            returncode = 0
+            stdout = 'VF_OPEN_RESULT:{"label":"p1","finalUrl":"https://www.xiaohongshu.com/search_result/?keyword=AI&type=51","untrustedUrl":false,"midNavigationAborted":true,"onGate":false,"domVerifiedContent":true,"cookieOk":false,"cdpCookieDenied":true}\\n'
+            stderr = ""
+        return _R()
+    mod.subprocess.run = _mock_open_mid_nav
+    open_mid = mod.open_platform_on_macmini("xiaohongshu", "default")
+    assert open_mid.get("alreadyLoggedIn") is False and mod.load_xhs_accounts_slots()["default"]["status"] == "blocked", open_mid
+
     def _mock_open_logged_in(cmd_args, *a, **kw):
         class _R:
             returncode = 0
-            stdout = 'VF_OPEN_RESULT:{"label":"p1","finalUrl":"https://www.xiaohongshu.com/search_result/?keyword=AI&type=51","untrustedUrl":false,"onGate":false,"domVerifiedContent":true}\\n'
+            stdout = 'VF_OPEN_RESULT:{"label":"p1","finalUrl":"https://www.xiaohongshu.com/search_result/?keyword=AI&type=51","untrustedUrl":false,"midNavigationAborted":false,"onGate":false,"domVerifiedContent":true,"cookieOk":false,"cdpCookieDenied":true}\\n'
             stderr = ""
         return _R()
     mod.subprocess.run = _mock_open_logged_in
@@ -2751,27 +2858,31 @@ with tempfile.TemporaryDirectory() as td:
     assert isinstance(open_out, dict) and open_out.get("alreadyLoggedIn") is True, open_out
     assert mod.load_xhs_accounts_slots()["default"]["status"] == "ok"
 
-    # 专项 E（新功能）：低频自动复检在冷却期外恢复已正常登录的红灯槽位 -> 标记 autoRecovered=True，且每次心跳上报实时 checkedAt
+    # 专项 E（P1-5 & P1-6 & P1-7）：冷却起点取最新失败时间(verifyFailedAt)、复检一次性原子写黄灯(不先写纯绿)、restore 清理旧恢复字段、始终完整上报 7 槽
     mod.restore_local_blocked_account_state("xiaohongshu", "xhs-backup", "Seedance", "req-e1")
-    # 1) 冷却时间内（默认 2700s）不触发自动复检
+    # 冷却时间内（含刚发生的 verifyFailedAt）不触发自动复检
     os.environ["VF_AUTO_REPROBE_COOLDOWN_SEC"] = "3600"
     os.environ["VF_AUTO_REPROBE_INTERVAL_SEC"] = "7200"
     reprobe_skip = mod.auto_reprobe_blocked_accounts(only_if_cookie_present=False)
     assert reprobe_skip == [], reprobe_skip
     assert mod.load_xhs_accounts_slots()["xhs-backup"]["status"] == "blocked"
-    # 2) 过冷却期后触发一次自动复检并核验通过 -> 自动降级为 ok + autoRecovered=True
+    # 过冷却期后触发一次自动复检并核验通过 -> 自动降级为 ok + autoRecovered=True；且 restore 必须清掉旧 autoRecovered
     os.environ["VF_AUTO_REPROBE_COOLDOWN_SEC"] = "0"
     os.environ["VF_AUTO_REPROBE_INTERVAL_SEC"] = "0"
     mod.subprocess.run = _mock_verify_probe_ok
     reprobe_ok = mod.auto_reprobe_blocked_accounts(only_if_cookie_present=False)
-    assert len(reprobe_ok) == 1 and reprobe_ok[0]["recovered"] is True, reprobe_ok
+    assert any(r["platform"] == "xiaohongshu" and r["slot"] == "xhs-backup" and r["recovered"] is True for r in reprobe_ok), reprobe_ok
     slot2_state = mod.load_xhs_accounts_slots()["xhs-backup"]
     assert slot2_state["status"] == "ok" and slot2_state.get("autoRecovered") is True and slot2_state.get("recoveredAt"), slot2_state
-    # 3) 心跳上报必须携带实时 checkedAt 与 autoRecovered 字段
+    # 完整 7 槽心跳上报均携带 checkedAt
     hb_health_e = mod.probe_all_accounts_health()
-    assert hb_health_e["xhsAccounts"]["xhs-backup"].get("checkedAt"), hb_health_e["xhsAccounts"]
-    assert hb_health_e["xhsAccounts"]["xhs-backup"].get("autoRecovered") is True, hb_health_e["xhsAccounts"]
-    assert hb_health_e["xhsAccounts"]["default"].get("checkedAt"), hb_health_e["xhsAccounts"]
+    for field_name in ("douyinAccount", "bilibiliAccount", "xAccount", "tiktokAccount", "instagramAccount"):
+        assert field_name in hb_health_e and hb_health_e[field_name].get("checkedAt"), (field_name, hb_health_e)
+    assert hb_health_e["xhsAccounts"]["xhs-backup"].get("checkedAt") and hb_health_e["xhsAccounts"]["default"].get("checkedAt")
+    # 再次 blocked 必须清掉旧 autoRecovered 与 verifiedAt
+    mod.restore_local_blocked_account_state("xiaohongshu", "xhs-backup", "Seedance2", "req-e2")
+    slot2_reblocked = mod.load_xhs_accounts_slots()["xhs-backup"]
+    assert slot2_reblocked["status"] == "blocked" and "autoRecovered" not in slot2_reblocked and "verifiedAt" not in slot2_reblocked, slot2_reblocked
     mod._prepare_ego_slot_cmd = orig_prep_c
     mod.subprocess.run = orig_run_c
 
@@ -2923,4 +3034,134 @@ test('防复发：单号异常误点全量重置不伤及健康绿灯槽，且 o
   assert.equal(monGreenAgain.xhsAccountsAlert.lamp, 'green')
   assert.equal(monGreenAgain.xhsAccountsAlert.slots.find(s => s.slot === 'default').lastCheckedAt, hb2Ts)
   assert.equal(monGreenAgain.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').lastCheckedAt, hb2Ts)
+
+  // 5. P0-2：待核验严禁被自动复检或缺失 resetRequestId 结束；红灯严禁被缺 verifiedAt 或旧 recoveredFromBlockedAt 解锁
+  const blk2Ts = new Date(t0 + 300_000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', lastSuccessAt: okTs, checkedAt: blk2Ts, verifiedAt: okTs },
+      'xhs-backup': { status: 'blocked', slot: 'xhs-backup', blockedAt: blk2Ts, verifyFailedAt: blk2Ts, checkedAt: blk2Ts, keyword: 'Sora' },
+    },
+  }, t0 + 301_000)
+  // 旧恢复来源(recoveredFromBlockedAt=blkTs != blk2Ts)或无 verifiedAt 绝不能解锁新红灯
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      'xhs-backup': {
+        status: 'ok',
+        slot: 'xhs-backup',
+        checkedAt: new Date(t0 + 310_000).toISOString(),
+        verifiedAt: new Date(t0 + 310_000).toISOString(),
+        autoRecovered: true,
+        recoveredAt: new Date(t0 + 310_000).toISOString(),
+        recoveredFromBlockedAt: blkTs,
+      },
+    },
+  }, t0 + 311_000)
+  let monCheck = await opsMod.readOpsMonitor({ nowMs: t0 + 312_000 })
+  assert.equal(monCheck.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').status, 'blocked', 'stale recoveredFromBlockedAt must not unlock new block')
+
+  // 进入待核验后，自动复检(autoRecovered=true)或无匹配 resetRequestId 绝不能结束待核验
+  await opsMod.manageWorkerQueue({ operation: 'resetXhsSlot', slot: 'xhs-backup' }, actor, t0 + 320_000)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      'xhs-backup': {
+        status: 'ok',
+        slot: 'xhs-backup',
+        checkedAt: new Date(t0 + 330_000).toISOString(),
+        verifiedAt: new Date(t0 + 330_000).toISOString(),
+        autoRecovered: true,
+        recoveredAt: new Date(t0 + 330_000).toISOString(),
+        recoveredFromBlockedAt: blk2Ts,
+      },
+    },
+  }, t0 + 331_000)
+  monCheck = await opsMod.readOpsMonitor({ nowMs: t0 + 332_000 })
+  assert.equal(monCheck.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').pendingVerification, true, 'autoRecovered must not clear pendingVerification')
+
+  // 6. P0-3：open_platform 缺少受信任 HTTPS 域名、错域名、或 verifiedAt 早于新红灯时一律拒绝解除红灯
+  const blk3Ts = new Date(t0 + 400_000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: blk3Ts, verifyFailedAt: blk3Ts, checkedAt: blk3Ts, reason: '需验证' },
+  }, t0 + 401_000)
+  const badOpenSent = await opsMod.sendWorkerCommand({ command: 'open_platform', platform: 'douyin', slot: 'default' }, actor, t0 + 405_000)
+  const badOpenPoll = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: t0 + 406_000 })
+  const badOpenClaim = badOpenPoll.commands.find(c => c.id === badOpenSent.command.id)
+  const badOpenRep = await opsMod.reportWorkerCommand({
+    commandId: badOpenClaim.id,
+    claimId: badOpenClaim.claimId,
+    status: 'succeeded',
+    alreadyLoggedIn: true,
+    finalUrl: 'https://evil.example.com/',
+    douyinAccount: { status: 'ok', slot: 'default', verifiedAt: new Date(t0 + 410_000).toISOString(), checkedAt: new Date(t0 + 410_000).toISOString() },
+  }, t0 + 411_000)
+  assert.notEqual(badOpenRep.command.alreadyLoggedIn, true, 'untrusted finalUrl must reject open_platform auto-login')
+  monCheck = await opsMod.readOpsMonitor({ nowMs: t0 + 412_000 })
+  assert.equal(monCheck.douyinAccountAlert.status, 'blocked')
+
+  // 7. P1-2 & P1-3 & P1-8：同一次登录拦截产生的纯 blocked run 在账号恢复后自动消红；迟到旧恢复心跳不倒退新一轮黄灯；全绿时迟到 reset 不把绿灯打回待核验
+  await opsMod.reportJobRun({
+    runId: 'run-dy-blk-p1-2',
+    triggerSource: 'schedule',
+    platforms: ['douyin'],
+    status: 'blocked',
+    error: '抖音登录拦截',
+    platformResults: [{ platform: 'douyin', status: 'blocked', error: '需验证' }],
+  }, t0 + 415_000)
+  const dyRec1 = new Date(t0 + 450_000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: {
+      status: 'ok',
+      slot: 'default',
+      checkedAt: dyRec1,
+      verifiedAt: dyRec1,
+      autoRecovered: true,
+      recoveredAt: dyRec1,
+      recoveredFromBlockedAt: blk3Ts,
+      recoveredReason: '需验证',
+    },
+  }, t0 + 451_000)
+  const dyMonYellow = await opsMod.readOpsMonitor({ nowMs: t0 + 452_000 })
+  assert.equal(dyMonYellow.douyinAccountAlert.lamp, 'yellow')
+  assert.equal(dyMonYellow.platforms.find(p => p.platform === 'douyin').status, 'recovered')
+  assert.equal(dyMonYellow.platforms.find(p => p.platform === 'douyin').lamp, 'yellow')
+  assert.equal(dyMonYellow.runs.find(r => r.runId === 'run-dy-blk-p1-2').resolvedByAccountRecovery, true)
+
+  // 迟到对已恢复 ok 的单平台重置请求不得将其打回待核验
+  const lateSingleReset = await opsMod.manageWorkerQueue({ operation: 'resetPlatformAccount', platform: 'douyin', slot: 'default' }, actor, t0 + 455_000)
+  assert.equal(lateSingleReset.douyinAccountAlert.status, 'ok')
+  assert.notEqual(lateSingleReset.douyinAccountAlert.pendingVerification, true)
+
+  // 节点时钟超前场景下确认恢复绿灯，后续旧心跳不得回弹
+  await opsMod.manageWorkerQueue({ operation: 'ackRecoveredAccount', platform: 'douyin', slot: 'default' }, actor, t0 + 420_000)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: {
+      status: 'ok',
+      slot: 'default',
+      checkedAt: new Date(t0 + 460_000).toISOString(),
+      verifiedAt: dyRec1,
+      autoRecovered: true,
+      recoveredAt: dyRec1,
+      recoveredFromBlockedAt: blk3Ts,
+    },
+  }, t0 + 461_000)
+  const dyMonGreen = await opsMod.readOpsMonitor({ nowMs: t0 + 462_000 })
+  assert.equal(dyMonGreen.douyinAccountAlert.lamp, 'green')
 })

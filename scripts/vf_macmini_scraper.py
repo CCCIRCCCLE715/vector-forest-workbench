@@ -236,16 +236,33 @@ def claim_next_xhs_slot() -> tuple[str, dict[str, Any]]:
     return picked["slot"], latest
 
 
+_SCRAPER_RECOVERY_FIELDS = (
+    "autoRecovered",
+    "recoveredAt",
+    "recoveredFromBlockedAt",
+    "recoveredKeyword",
+    "recoveredReason",
+    "verifiedAt",
+)
+
+
 def update_single_xhs_slot_state(slot_key: str, slot_info: dict[str, Any]) -> dict[str, Any]:
-    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新，绝不把待核验槽覆盖回旧 ok (P1-15)。"""
+    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新；普通抓取保留既有恢复元数据，新增 blocked 清理旧恢复字段 (P1-15)。"""
     def _merge_slot(cur: dict[str, Any]) -> dict[str, Any]:
         slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
         prev = slots.get(slot_key) if isinstance(slots.get(slot_key), dict) else {}
         merged = dict(slot_info)
-        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-            merged["blockedAt"] = prev["blockedAt"]
-        if merged.get("status") == "ok" and prev.get("status") == "pending_verify":
-            return cur
+        if merged.get("status") == "blocked":
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                merged.pop(k, None)
+            if prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+                merged["blockedAt"] = prev["blockedAt"]
+        elif merged.get("status") == "ok":
+            if prev.get("status") == "pending_verify":
+                return cur
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                if k not in merged and k in prev:
+                    merged[k] = prev[k]
         slots[slot_key] = merged
         cur["slots"] = slots
         return cur
@@ -268,10 +285,17 @@ def update_platform_state(platform: str, info: dict[str, Any]) -> dict[str, Any]
     def _merge_plat(st: dict[str, Any]) -> dict[str, Any]:
         prev = st.get(platform) if isinstance(st.get(platform), dict) else {}
         merged = dict(info)
-        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-            merged["blockedAt"] = prev["blockedAt"]
-        if prev.get("status") == "pending_verify" and merged.get("status") == "ok" and not merged.get("verifiedAt"):
-            return st
+        if merged.get("status") == "blocked":
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                merged.pop(k, None)
+            if prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+                merged["blockedAt"] = prev["blockedAt"]
+        elif merged.get("status") == "ok":
+            if prev.get("status") == "pending_verify" and not merged.get("verifiedAt"):
+                return st
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                if k not in merged and k in prev:
+                    merged[k] = prev[k]
         st[platform] = merged
         return st
 

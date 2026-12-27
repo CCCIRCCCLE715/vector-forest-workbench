@@ -49,6 +49,7 @@ function formatMonitorTime(iso) {
 
 function statusLabel(status) {
   if (status === 'ok') return '正常'
+  if (status === 'recovered') return '曾异常·已恢复'
   if (status === 'degraded') return '单号需验证'
   if (status === 'blocked') return '风控 / 需验证'
   if (status === 'filter_failed') return '筛选校验失败'
@@ -531,7 +532,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         await safeRefreshAuthBounded()
         return { __dispatchError: authMsg, __unauthorized: true }
       }
-      if (!res.ok) throw new Error(json.error || '发送远程控制指令失败')
+      if (!res.ok) {
+        const httpErr = new Error(json.error || '发送远程控制指令失败')
+        httpErr.status = res.status
+        httpErr.httpRejected = true
+        throw httpErr
+      }
       if (json.monitor && isVisibleRef.current) applySnapshot(json.monitor)
       const cmdTitle = json.command?.title || '远程指令'
       if (!silentNotice && isVisibleRef.current) {
@@ -543,7 +549,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (signal?.aborted) return null
       const msg = err?.message === 'DEADLINE_EXCEEDED' ? '发送远程控制指令超时，请检查网络连接后重试' : (err?.message || '发送指令失败')
       if (isVisibleRef.current && !silentNotice) setError(msg)
-      return { __dispatchError: msg, __status: err?.status || 0 }
+      return { __dispatchError: msg, __status: err?.status || 0, __httpRejected: Boolean(err?.httpRejected) }
     } finally {
       setCmdBusyKey(cur => (cur === busyKey ? '' : cur))
     }
@@ -604,7 +610,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
-  async function burnServerQrWithRetry(modalTarget, closeRemoteTab = true) {
+  async function burnServerQrWithRetry(modalTarget, closeRemoteTab = true, { burnOwnedSlot = false } = {}) {
     if (!modalTarget) return
     const payload = {
       action: 'ops.clearQrSnapshot',
@@ -613,6 +619,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         slot: modalTarget.slot,
         ...(modalTarget.commandId ? { commandId: modalTarget.commandId } : {}),
         ...(modalTarget.qrSessionId ? { qrSessionId: modalTarget.qrSessionId } : {}),
+        ...(burnOwnedSlot ? { burnOwnedSlot: true } : {}),
         closeRemoteTab: Boolean(closeRemoteTab),
       },
     }
@@ -671,9 +678,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     setQrCaptureError('')
     setQrVerifying(false)
 
-    // 若是从另一个槽位切换过来，先销毁旧槽位会话
+    // 若是从另一个槽位切换过来，先销毁旧槽位全部己方会话
     if (prevModal && (prevModal.platform !== target.platform || prevModal.slot !== target.slot)) {
-      void burnServerQrWithRetry(prevModal, true)
+      void burnServerQrWithRetry(prevModal, true, { burnOwnedSlot: true })
     }
 
     const workerNowStatus = data.worker?.status || 'never_connected'
@@ -716,8 +723,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const errMsg = sent?.__dispatchError || '发送远程截图指令失败，请检查连接后点击「刷新二维码截图」重试'
       qrCaptureErrorRef.current = errMsg
       setQrCaptureError(errMsg)
-      // P2-22：派发响应超时或丢失时，服务端可能已入队该 qrSessionId，立即按 qrSessionId 请求撤销并安排关页，杜绝节点后续仍领取执行
-      if (!sent?.__unauthorized) {
+      // P2-22 & P1-13：仅在网络超时/响应丢失（非明确 4xx/429 服务端拒绝）时按 qrSessionId 请求撤销，既防止在途请求滞后入队，又不在 429 时误发多余撤销
+      if (!sent?.__unauthorized && !sent?.__httpRejected) {
         void burnServerQrWithRetry({
           platform: target.platform,
           slot: target.slot,
@@ -760,7 +767,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
 
     if (current) {
-      await burnServerQrWithRetry(current, closeRemoteTab)
+      await burnServerQrWithRetry(current, closeRemoteTab, { burnOwnedSlot: true })
     }
   }
 
@@ -1128,12 +1135,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           ? '已登录正常'
           : (slotObj.pendingVerification ? '待核验' : '待检测')
     const hbTime = slotObj.lastCheckedAt || slotObj.lastSuccessAt
+    const checkedSuffix = hbTime ? ` · 最近检测：${formatMonitorTime(hbTime)}` : ''
     const detail = isBlocked
-      ? (slotObj.keyword ? `在关键词「${slotObj.keyword}」触发验证，${blockedHint}` : `触发登录或安全验证，${blockedHint}`)
+      ? `${slotObj.keyword ? `在关键词「${slotObj.keyword}」触发验证，${blockedHint}` : `触发登录或安全验证，${blockedHint}`}${checkedSuffix}`
       : isAutoRecovered
-        ? `曾触发验证，已于 ${formatMonitorTime(slotObj.recoveredAt || hbTime)} 自动复检恢复正常（当前可用，点右侧确认可恢复绿灯）`
+        ? `曾触发验证，已于 ${formatMonitorTime(slotObj.recoveredAt || hbTime)} 自动复检恢复正常（当前可用）${checkedSuffix}`
         : slotObj.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验该槽位会话'
+          ? `已提交恢复申请，等待 Mac mini 实时核验该槽位会话${checkedSuffix}`
           : (hbTime ? `最近心跳：${formatMonitorTime(hbTime)}` : idleHint)
     return {
       id,
@@ -1169,13 +1177,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           : alertObj?.status === 'ok'
             ? '已登录正常'
             : singleIdleText(alertObj),
-      detail: isBlocked
-        ? (alertObj.reason || blockedFallback)
-        : isAutoRecovered
-          ? `曾触发验证，已于 ${formatMonitorTime(alertObj.recoveredAt || alertObj.lastCheckedAt)} 自动复检恢复正常（当前可用）`
-          : alertObj?.pendingVerification
-            ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-            : (alertObj?.lastCheckedAt ? `最近心跳：${formatMonitorTime(alertObj.lastCheckedAt)}` : idleFallback),
+      detail: (() => {
+        const checkedSuffix = alertObj?.lastCheckedAt ? ` · 最近检测：${formatMonitorTime(alertObj.lastCheckedAt)}` : ''
+        if (isBlocked) return `${alertObj.reason || blockedFallback}${checkedSuffix}`
+        if (isAutoRecovered) return `曾触发验证，已于 ${formatMonitorTime(alertObj.recoveredAt || alertObj.lastCheckedAt)} 自动复检恢复正常（当前可用）${checkedSuffix}`
+        if (alertObj?.pendingVerification) return `已提交恢复申请，等待 Mac mini 实时核验登录态${checkedSuffix}`
+        return alertObj?.lastCheckedAt ? `最近心跳：${formatMonitorTime(alertObj.lastCheckedAt)}` : idleFallback
+      })(),
       isBlocked,
       isAutoRecovered,
       onRecover: () => manageQueue('resetPlatformAccount', '', { platform, slot }),
@@ -1224,9 +1232,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
   const blockedAccountsCount = accountMatrix.filter(a => a.lamp === 'red').length
   const yellowAccountsCount = accountMatrix.filter(a => a.lamp === 'yellow').length
-  const nodeTabLamp = worker.status === 'offline' || blockedAccountsCount >= 2 || metrics?.lamp === 'red'
+  const hasSevereAccountError = worker.status === 'offline' || worker.lamp === 'red' || metrics?.lamp === 'red'
+  const hasWarnAccount = worker.lamp === 'yellow' || blockedAccountsCount > 0 || yellowAccountsCount > 0 || metrics?.lamp === 'yellow'
+  const nodeTabLamp = hasSevereAccountError
     ? 'is-red'
-    : (blockedAccountsCount > 0 || yellowAccountsCount > 0 || metrics?.lamp === 'yellow')
+    : hasWarnAccount
       ? 'is-yellow'
       : (worker.lastHeartbeatAt ? 'is-green' : 'is-idle')
 
@@ -1852,27 +1862,37 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         <span>{slot.statusText}</span>
                       </div>
                       {slot.status === 'blocked' ? (
-                        <div className="ops-xhs-slot-sub">
-                          <small>{slot.keyword ? `于「${slot.keyword}」触发验证` : '需扫码验证'}</small>
-                          <button type="button" className="ops-xhs-recover-link"
-                            disabled={Boolean(queueBusyKey)}
-                            onClick={() => manageQueue('resetXhsSlot', '', { slot: slot.slot })}>
-                            已恢复
-                          </button>
-                        </div>
+                        <>
+                          <div className="ops-xhs-slot-sub">
+                            <small>{slot.keyword ? `于「${slot.keyword}」触发验证` : '需扫码验证'}</small>
+                            <button type="button" className="ops-xhs-recover-link"
+                              disabled={Boolean(queueBusyKey)}
+                              onClick={() => manageQueue('resetXhsSlot', '', { slot: slot.slot })}>
+                              已恢复
+                            </button>
+                          </div>
+                          {hbTs && <small className="ops-xhs-slot-time numeric">最近检测：{formatMonitorTime(hbTs)}</small>}
+                        </>
+                      ) : slot.pendingVerification ? (
+                        <small className="ops-xhs-slot-time numeric">
+                          等待节点实时核验{hbTs ? ` · 最近检测：${formatMonitorTime(hbTs)}` : ''}
+                        </small>
                       ) : slot.autoRecovered ? (
-                        <div className="ops-xhs-slot-sub">
-                          <small className="numeric">已自动恢复：{formatMonitorTime(slot.recoveredAt || hbTs)}</small>
-                          <button type="button" className="ops-xhs-recover-link"
-                            disabled={Boolean(queueBusyKey)}
-                            onClick={() => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot: slot.slot })}>
-                            确认绿灯
-                          </button>
-                        </div>
+                        <>
+                          <div className="ops-xhs-slot-sub">
+                            <small className="numeric">已自动恢复：{formatMonitorTime(slot.recoveredAt || hbTs)}</small>
+                            <button type="button" className="ops-xhs-recover-link"
+                              disabled={Boolean(queueBusyKey)}
+                              onClick={() => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot: slot.slot })}>
+                              确认绿灯
+                            </button>
+                          </div>
+                          {hbTs && <small className="ops-xhs-slot-time numeric">最近检测：{formatMonitorTime(hbTs)}</small>}
+                        </>
                       ) : hbTs ? (
                         <small className="ops-xhs-slot-time numeric">心跳正常：{formatMonitorTime(hbTs)}</small>
                       ) : (
-                        <small className="ops-xhs-slot-time">{slot.pendingVerification ? '等待节点实时核验' : '独立实例待检测'}</small>
+                        <small className="ops-xhs-slot-time">独立实例待检测</small>
                       )}
                     </div>
                   )
@@ -1900,23 +1920,33 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         <span>{alert?.summary || '待检测'}</span>
                       </div>
                       {!readOnly && alert?.status === 'blocked' ? (
-                        <div className="ops-xhs-slot-sub">
-                          <small>{alert.reason || '需确认登录态'}</small>
-                          <button type="button" className="ops-xhs-recover-link"
-                            disabled={Boolean(queueBusyKey)}
-                            onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
-                            已恢复
-                          </button>
-                        </div>
+                        <>
+                          <div className="ops-xhs-slot-sub">
+                            <small>{alert.reason || '需确认登录态'}</small>
+                            <button type="button" className="ops-xhs-recover-link"
+                              disabled={Boolean(queueBusyKey)}
+                              onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
+                              已恢复
+                            </button>
+                          </div>
+                          {alert?.lastCheckedAt && <small className="ops-xhs-slot-time numeric">最近检测：{formatMonitorTime(alert.lastCheckedAt)}</small>}
+                        </>
+                      ) : alert?.pendingVerification ? (
+                        <small className="ops-xhs-slot-time numeric">
+                          等待节点实时核验{alert?.lastCheckedAt ? ` · 最近检测：${formatMonitorTime(alert.lastCheckedAt)}` : ''}
+                        </small>
                       ) : !readOnly && alert?.autoRecovered ? (
-                        <div className="ops-xhs-slot-sub">
-                          <small className="numeric">已自动恢复：{formatMonitorTime(alert.recoveredAt || alert.lastCheckedAt)}</small>
-                          <button type="button" className="ops-xhs-recover-link"
-                            disabled={Boolean(queueBusyKey)}
-                            onClick={() => manageQueue('ackRecoveredAccount', '', { platform: key, slot: alert.slot || 'default' })}>
-                            确认绿灯
-                          </button>
-                        </div>
+                        <>
+                          <div className="ops-xhs-slot-sub">
+                            <small className="numeric">已自动恢复：{formatMonitorTime(alert.recoveredAt || alert.lastCheckedAt)}</small>
+                            <button type="button" className="ops-xhs-recover-link"
+                              disabled={Boolean(queueBusyKey)}
+                              onClick={() => manageQueue('ackRecoveredAccount', '', { platform: key, slot: alert.slot || 'default' })}>
+                              确认绿灯
+                            </button>
+                          </div>
+                          {alert?.lastCheckedAt && <small className="ops-xhs-slot-time numeric">最近检测：{formatMonitorTime(alert.lastCheckedAt)}</small>}
+                        </>
                       ) : (
                         <small className="ops-xhs-slot-time numeric">
                           {alert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(alert.lastCheckedAt)}` : '随 1 小时心跳检测'}
