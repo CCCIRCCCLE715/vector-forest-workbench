@@ -4022,9 +4022,14 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
   const egoProcessCount = parsedEgoProcs !== null ? parsedEgoProcs : (rawInput.egoProcessCount === undefined ? (prevObj?.egoProcessCount ?? null) : null)
   const parsedEgoMem = safeMetricNonNegInt(rawInput.egoMemMb)
   const egoMemMb = parsedEgoMem !== null ? parsedEgoMem : (rawInput.egoMemMb === undefined ? (prevObj?.egoMemMb ?? null) : null)
+  const batteryPercent = safeMetricFloat(rawInput.batteryPercent, 0, 100, 0)
+  const batteryCharging = typeof rawInput.batteryCharging === 'boolean'
+    ? rawInput.batteryCharging
+    : (rawInput.batteryCharging === undefined ? (prevObj?.batteryCharging ?? null) : null)
+  const chargeLimitPercent = safeMetricFloat(rawInput.chargeLimitPercent, 10, 100, 0)
 
   const hasAnyValidMetric = [
-    cpuPercent, loadAvg1m, memUsedGb, memTotalGb, memPercent, diskFreeGb, diskTotalGb, nasMounted, uptimeSeconds, egoProcessCount,
+    cpuPercent, loadAvg1m, memUsedGb, memTotalGb, memPercent, diskFreeGb, diskTotalGb, nasMounted, uptimeSeconds, egoProcessCount, batteryPercent,
   ].some(v => v !== null)
   if (!hasAnyValidMetric) return prevObj || null
 
@@ -4050,6 +4055,9 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
     uptimeSeconds,
     egoProcessCount,
     egoMemMb,
+    ...(batteryPercent !== null ? { batteryPercent } : {}),
+    ...(batteryCharging !== null ? { batteryCharging } : {}),
+    ...(chargeLimitPercent !== null ? { chargeLimitPercent } : {}),
     collectedAt,
   }
 }
@@ -6589,6 +6597,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     tiktokAccountAlert: tiktokHealth,
     instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
+    standbyWorkers: evaluateStandbyWorkers(data, nowMs),
     serverStatus,
     storageStatus,
     queue: workerState.queue,
@@ -6602,6 +6611,180 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
   }
+}
+
+const DEFAULT_STANDBY_WORKERS = [
+  {
+    workerId: 'huangremote',
+    name: 'MacBook Pro 备用机',
+    host: 'huangremote · 100.101.80.100',
+    model: '2019 16 寸 MacBook Pro (i7 / 16GB)',
+    sshAlias: 'ssh huangremote',
+    optionalOnline: true,
+    services: [
+      { id: 'tailscale', label: '异地组网直连', status: 'ready', detail: '等待首次心跳' },
+      { id: 'cloudflared-ssh', label: '独立外网通道', status: 'ready', detail: 'huangremote-ssh.huangbai.top' },
+      { id: 'keepawake', label: '防休眠守护', status: 'ready', detail: '插电防休眠' },
+      { id: 'terminal-autoclose', label: '空闲终端清理', status: 'ready', detail: '10 分钟自动关窗' },
+      { id: 'vf-worker', label: '向量森林抓取程序', status: 'ready', detail: '已预备待命（不抢主队列）' },
+      { id: 'aldente', label: '电池锁电保护', status: 'ready', detail: '锁电 60%' },
+    ],
+  },
+]
+
+const STANDBY_OFFLINE_THRESHOLD_MINUTES = 10
+
+function normalizeStandbyServices(rawList, prevList = []) {
+  if (!Array.isArray(rawList)) return Array.isArray(prevList) ? prevList : []
+  const allowedStatus = new Set(['running', 'ready', 'stopped', 'warning'])
+  const out = []
+  const seen = new Set()
+  for (const item of rawList.slice(0, 16)) {
+    if (!item || typeof item !== 'object') continue
+    const id = cleanIdentifier(item.id || item.label, 48, '')
+    const label = sanitizeOpsText(item.label || id, 48)
+    if (!id || !label || seen.has(id)) continue
+    seen.add(id)
+    const rawSt = String(item.status || '').trim().toLowerCase()
+    const status = allowedStatus.has(rawSt) ? rawSt : 'ready'
+    const detail = sanitizeOpsText(item.detail || '', 120)
+    out.push({ id, label, status, detail })
+  }
+  return out
+}
+
+function evaluateStandbyWorkers(data, nowMs = Date.now()) {
+  const storedMap = data?.standbyWorkers && typeof data.standbyWorkers === 'object' ? data.standbyWorkers : {}
+  const orderedIds = []
+  const defaultsById = new Map()
+  for (const preset of DEFAULT_STANDBY_WORKERS) {
+    orderedIds.push(preset.workerId)
+    defaultsById.set(preset.workerId, preset)
+  }
+  for (const key of Object.keys(storedMap)) {
+    const cleanId = cleanIdentifier(key, 60, '')
+    if (cleanId && !orderedIds.includes(cleanId)) orderedIds.push(cleanId)
+  }
+
+  return orderedIds.map(workerId => {
+    const preset = defaultsById.get(workerId) || {}
+    const raw = storedMap[workerId] && typeof storedMap[workerId] === 'object' ? storedMap[workerId] : null
+    const systemMetrics = evaluateSystemMetrics(raw?.systemMetrics)
+    const services = Array.isArray(raw?.services) && raw.services.length > 0
+      ? raw.services
+      : (Array.isArray(preset.services) ? preset.services : [])
+    const name = raw?.name || preset.name || workerId
+    const host = raw?.host || preset.host || ''
+    const model = raw?.model || preset.model || ''
+    const sshAlias = raw?.sshAlias || preset.sshAlias || ''
+    const optionalOnline = raw?.optionalOnline !== false
+    const lastHeartbeatAt = raw?.lastHeartbeatAt || null
+
+    if (!lastHeartbeatAt) {
+      return {
+        workerId,
+        name,
+        host,
+        model,
+        sshAlias,
+        role: 'standby',
+        optionalOnline,
+        status: 'offline',
+        lamp: 'idle',
+        online: false,
+        lastHeartbeatAt: null,
+        minutesSinceHeartbeat: null,
+        systemMetrics: null,
+        services,
+      }
+    }
+
+    const hbMs = Date.parse(lastHeartbeatAt)
+    const elapsedMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : 0
+    const minutesSince = Math.floor(elapsedMs / 60000)
+    const thresholdMin = Math.max(STANDBY_OFFLINE_THRESHOLD_MINUTES, Number(raw?.offlineThresholdMinutes) || STANDBY_OFFLINE_THRESHOLD_MINUTES)
+    const isOffline = !Number.isFinite(hbMs) || elapsedMs > thresholdMin * 60000
+    const status = isOffline ? 'offline' : 'online_standby'
+    const lamp = isOffline
+      ? 'idle'
+      : systemMetrics?.lamp === 'red' || systemMetrics?.lamp === 'yellow'
+        ? 'yellow'
+        : 'green'
+
+    return {
+      workerId,
+      name,
+      host,
+      model,
+      sshAlias,
+      role: 'standby',
+      optionalOnline,
+      status,
+      lamp,
+      online: !isOffline,
+      lastHeartbeatAt,
+      minutesSinceHeartbeat: minutesSince,
+      systemMetrics,
+      services,
+    }
+  })
+}
+
+export async function standbyWorkerHeartbeat(input = {}, nowMs = Date.now()) {
+  const nowIso = new Date(nowMs).toISOString()
+  return queueMonitorWrite(async () => {
+    const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
+    if (!data.standbyWorkers || typeof data.standbyWorkers !== 'object') {
+      data.standbyWorkers = {}
+    }
+    const workerId = cleanIdentifier(input.workerId || 'huangremote', 60, 'huangremote')
+    const prev = data.standbyWorkers[workerId] && typeof data.standbyWorkers[workerId] === 'object'
+      ? data.standbyWorkers[workerId]
+      : {}
+    const preset = DEFAULT_STANDBY_WORKERS.find(p => p.workerId === workerId) || {}
+    const name = sanitizeOpsText(input.name || input.workerName || prev.name || preset.name || workerId, 60) || workerId
+    const host = sanitizeOpsText(input.host || prev.host || preset.host || '', 100)
+    const model = sanitizeOpsText(input.model || prev.model || preset.model || '', 80)
+    const sshAlias = sanitizeOpsText(input.sshAlias || prev.sshAlias || preset.sshAlias || '', 80)
+    const systemMetrics = normalizeSystemMetrics(input.systemMetrics, prev.systemMetrics)
+    const services = normalizeStandbyServices(input.services, prev.services || preset.services || [])
+    const nextSecRaw = Number(input.nextHeartbeatInSeconds)
+    const nextSec = Number.isFinite(nextSecRaw) && nextSecRaw >= 30 && nextSecRaw <= 3600 ? Math.floor(nextSecRaw) : 120
+    const offlineThresholdMinutes = Math.max(STANDBY_OFFLINE_THRESHOLD_MINUTES, Math.ceil((nextSec * 3.5) / 60))
+
+    data.standbyWorkers[workerId] = {
+      workerId,
+      name,
+      host,
+      model,
+      sshAlias,
+      role: 'standby',
+      optionalOnline: input.optionalOnline !== false,
+      lastHeartbeatAt: nowIso,
+      offlineThresholdMinutes,
+      ...(systemMetrics ? { systemMetrics } : {}),
+      services,
+    }
+
+    // 控制备用节点总数，防止被脏数据无限膨胀
+    const allKeys = Object.keys(data.standbyWorkers)
+    if (allKeys.length > 12) {
+      const sorted = allKeys.sort((a, b) =>
+        (data.standbyWorkers[b]?.lastHeartbeatAt || '').localeCompare(data.standbyWorkers[a]?.lastHeartbeatAt || '')
+      )
+      for (const dropKey of sorted.slice(12)) {
+        if (!DEFAULT_STANDBY_WORKERS.some(p => p.workerId === dropKey)) {
+          delete data.standbyWorkers[dropKey]
+        }
+      }
+    }
+
+    data.revision = (data.revision || 0) + 1
+    await writeJson(monitorPath, data, etag)
+    const standbyWorkers = evaluateStandbyWorkers(data, nowMs)
+    const current = standbyWorkers.find(item => item.workerId === workerId) || null
+    return { ok: true, serverTime: nowIso, standbyWorker: current, standbyWorkers }
+  })
 }
 
 export async function readOpsMonitor(options = {}) {

@@ -314,6 +314,64 @@
   flex-wrap: wrap;
 }
 
+.ops-standby-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.ops-standby-services {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.ops-standby-svc {
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  display: grid;
+  gap: 3px;
+}
+
+.ops-standby-svc-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ops-standby-svc-head strong {
+  font-weight: 560;
+  color: var(--foreground);
+}
+
+.ops-standby-svc-state {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.ops-standby-svc small {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  line-height: 1.3;
+  padding-left: 14px;
+}
+
+.ops-standby-hint {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
 /* 2. 平台账号极简卡片矩阵 */
 .ops-clean-accounts-card {
   padding: 14px 15px;

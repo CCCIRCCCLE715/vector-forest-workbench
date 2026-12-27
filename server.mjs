@@ -45,7 +45,7 @@ import {
   acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
   invalidateOpsInfraCache, manageWorkerQueue, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
   readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
-  sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  sendWorkerCommand, standbyWorkerHeartbeat, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -847,6 +847,12 @@ export async function api(request, response) {
         }
       }
       const result = await reportWorkerCommand(payload)
+      return json(response, 200, result)
+    }
+    if (body?.action === 'ops.standbyHeartbeat') {
+      actor = verifyAutomationKey(request)
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      const result = await standbyWorkerHeartbeat(payload)
       return json(response, 200, result)
     }
     if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {

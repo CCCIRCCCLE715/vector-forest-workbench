@@ -117,6 +117,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     tiktokAccountAlert: null,
     instagramAccountAlert: null,
     worker: null,
+    standbyWorkers: [],
     serverStatus: null,
     storageStatus: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
@@ -1682,6 +1683,154 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             </div>
           )}
         </div>
+
+        {/* 备用机节点（可选在线，离线时不触发主告警） */}
+        {(Array.isArray(data.standbyWorkers) ? data.standbyWorkers : []).map(sb => {
+          const foldKey = `standby:${sb.workerId}`
+          const sbOpen = openInfraKeys.has(foldKey)
+          const sbMetrics = sb.systemMetrics || null
+          const sbDot = sb.online
+            ? (sb.lamp === 'yellow' ? 'is-yellow' : 'is-green')
+            : 'is-idle'
+          const sbSummaryParts = []
+          if (!sb.online) {
+            sbSummaryParts.push(sb.lastHeartbeatAt ? '离线待命' : '离线待命 · 未接入')
+          } else {
+            sbSummaryParts.push('在线待命')
+            if (typeof sbMetrics?.memPercent === 'number') sbSummaryParts.push(`内存 ${Math.round(sbMetrics.memPercent)}%`)
+            if (typeof sbMetrics?.batteryPercent === 'number') sbSummaryParts.push(`电量 ${Math.round(sbMetrics.batteryPercent)}%`)
+          }
+          const sbServices = Array.isArray(sb.services) ? sb.services : []
+          return (
+            <div key={sb.workerId} className={'ops-fold-row' + (sbOpen ? ' is-open' : '')}>
+              <button type="button" className="ops-fold-trigger"
+                aria-expanded={sbOpen}
+                onClick={() => toggleInfra(foldKey)}>
+                <span className="ops-fold-left">
+                  <i className={'ops-lamp-dot ' + sbDot} aria-hidden="true"/>
+                  <strong>{sb.name || sb.workerId}</strong>
+                  <span className="ops-standby-badge">备用</span>
+                </span>
+                <span className="ops-fold-right numeric">
+                  <span>{sbSummaryParts.join(' · ')}</span>
+                  <ChevronRight size={14} className="ops-fold-arrow"/>
+                </span>
+              </button>
+
+              {sbOpen && (
+                <div className="ops-fold-body">
+                  <div className="ops-mini-stats-grid numeric">
+                    <div className="ops-mini-stat">
+                      <div className="ops-mini-stat-top">
+                        <span>CPU</span>
+                        <strong>{sb.online && typeof sbMetrics?.cpuPercent === 'number' ? `${sbMetrics.cpuPercent}%` : '--'}</strong>
+                      </div>
+                      <div className="ops-metric-bar-track">
+                        <div className={'ops-metric-bar-fill ' + (sb.online ? metricBarTone(sbMetrics?.cpuPercent, 75, 90) : 'is-idle')}
+                          style={{ width: `${sb.online && typeof sbMetrics?.cpuPercent === 'number' ? Math.max(4, Math.min(100, sbMetrics.cpuPercent)) : 0}%` }}/>
+                      </div>
+                      <small>
+                        {sb.online && sbMetrics?.loadAvg1m !== null && sbMetrics?.loadAvg1m !== undefined
+                          ? `均值 ${sbMetrics.loadAvg1m}${sbMetrics.cpuCores ? ` / ${sbMetrics.cpuCores} 核` : ''}`
+                          : (sb.model || '备用节点 CPU')}
+                      </small>
+                    </div>
+
+                    <div className="ops-mini-stat">
+                      <div className="ops-mini-stat-top">
+                        <span>内存</span>
+                        <strong>
+                          {sb.online && typeof sbMetrics?.memUsedGb === 'number' && sbMetrics?.memTotalGb
+                            ? `${sbMetrics.memUsedGb} / ${sbMetrics.memTotalGb} GB`
+                            : (sb.online && typeof sbMetrics?.memPercent === 'number' ? `${sbMetrics.memPercent}%` : '--')}
+                        </strong>
+                      </div>
+                      <div className="ops-metric-bar-track">
+                        <div className={'ops-metric-bar-fill ' + (sb.online ? metricBarTone(sbMetrics?.memPercent, 80, 90) : 'is-idle')}
+                          style={{ width: `${sb.online && typeof sbMetrics?.memPercent === 'number' ? Math.max(4, Math.min(100, sbMetrics.memPercent)) : 0}%` }}/>
+                      </div>
+                      <small>{sb.online ? '备用机内存占用' : '节点当前离线'}</small>
+                    </div>
+
+                    <div className="ops-mini-stat">
+                      <div className="ops-mini-stat-top">
+                        <span>本机磁盘</span>
+                        <strong>{sb.online && typeof sbMetrics?.diskFreeGb === 'number' ? `剩 ${sbMetrics.diskFreeGb} GB` : '--'}</strong>
+                      </div>
+                      <div className="ops-metric-bar-track">
+                        <div className={'ops-metric-bar-fill ' + (sb.online ? metricBarTone(sbMetrics?.diskUsedPercent, 80, 92) : 'is-idle')}
+                          style={{ width: `${sb.online && typeof sbMetrics?.diskUsedPercent === 'number' ? Math.max(4, Math.min(100, sbMetrics.diskUsedPercent)) : 0}%` }}/>
+                      </div>
+                      <small>{sbMetrics?.diskTotalGb ? `总计 ${sbMetrics.diskTotalGb} GB` : '系统磁盘'}</small>
+                    </div>
+
+                    <div className="ops-mini-stat">
+                      <div className="ops-mini-stat-top">
+                        <span>电池与锁电</span>
+                        <strong>{sb.online && typeof sbMetrics?.batteryPercent === 'number' ? `${Math.round(sbMetrics.batteryPercent)}%` : '--'}</strong>
+                      </div>
+                      <div className="ops-metric-bar-track">
+                        <div className={'ops-metric-bar-fill ' + (sb.online ? 'is-green' : 'is-idle')}
+                          style={{ width: `${sb.online && typeof sbMetrics?.batteryPercent === 'number' ? Math.max(4, Math.min(100, sbMetrics.batteryPercent)) : 0}%` }}/>
+                      </div>
+                      <small>
+                        {typeof sbMetrics?.chargeLimitPercent === 'number'
+                          ? `锁电上限 ${Math.round(sbMetrics.chargeLimitPercent)}%${sbMetrics?.batteryCharging ? ' · 外接供电' : ''}`
+                          : (sbMetrics?.batteryCharging ? '外接电源供电' : '笔记本电池护航')}
+                      </small>
+                    </div>
+                  </div>
+
+                  {sbServices.length > 0 && (
+                    <div className="ops-standby-services">
+                      {sbServices.map(svc => {
+                        const svcDot = !sb.online
+                          ? 'is-idle'
+                          : svc.status === 'running'
+                            ? 'is-green'
+                            : svc.status === 'ready'
+                              ? 'is-blue'
+                              : svc.status === 'warning'
+                                ? 'is-yellow'
+                                : 'is-idle'
+                        const svcStatusLabel = !sb.online
+                          ? '待机'
+                          : svc.status === 'running'
+                            ? '运行中'
+                            : svc.status === 'ready'
+                              ? '已预备'
+                              : svc.status === 'warning'
+                                ? '需留意'
+                                : '未运行'
+                        return (
+                          <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
+                            <span className="ops-standby-svc-head">
+                              <i className={'ops-lamp-dot ' + svcDot} aria-hidden="true"/>
+                              <strong>{svc.label}</strong>
+                              <span className="ops-standby-svc-state">{svcStatusLabel}</span>
+                            </span>
+                            {svc.detail && <small>{svc.detail}</small>}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  <div className="ops-fold-foot numeric">
+                    <span>
+                      {sb.lastHeartbeatAt
+                        ? `上次心跳 ${formatMonitorTime(sb.lastHeartbeatAt, true)}`
+                        : '暂未收到心跳（离线不告警）'}
+                      {sb.online && sbMetrics?.uptimeSeconds ? ` · 连续运行 ${formatUptime(sbMetrics.uptimeSeconds)}` : ''}
+                      {sb.sshAlias ? ` · 入口 ${sb.sshAlias}` : ''}
+                    </span>
+                    <span className="ops-standby-hint">可选在线 · 不抢占主节点抓取队列</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        })}
 
         {/* 火山云服务器 */}
         <div className={'ops-fold-row' + (openInfraKeys.has('volc') ? ' is-open' : '')}>
