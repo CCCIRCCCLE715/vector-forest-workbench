@@ -1,0 +1,60 @@
+.dialog-content.traffic-dialog {
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+  --inset:22px;
+  padding:0;
+  width:min(860px, calc(100vw - 24px));
+  max-height:min(86vh, 850px);
+  max-height:min(86dvh, 850px);
+}
+.traffic-dialog .dialog-head { padding:20px var(--inset) 0; }
+.traffic-dialog .dialog-head p { margin-bottom:12px; font-size:12px; }
+.traffic-dialog .dialog-head span { color:var(--vf-warning); }
+.traffic-dialog a:hover { text-decoration:underline; text-underline-offset:3px; }
+.traffic-dialog a svg { display:inline; vertical-align:-1px; }
+.traffic-dialog > p { padding:8px var(--inset) 24px; color:var(--muted-foreground); }
+.traffic-filters, .traffic-filters > div, .traffic-meta, .traffic-tags { display:flex; align-items:center; gap:6px; }
+.traffic-filters { justify-content:space-between; padding:0 var(--inset) 14px; border-bottom:1px solid var(--border); }
+.traffic-filters > div { min-width:0; overflow-x:auto; scrollbar-width:thin; gap:3px; }
+.traffic-filters .vf-select { flex:none; max-width:100%; }
+.traffic-filters .vf-input { height:var(--vf-control-sm); }
+.traffic-list { overflow-y:auto; overscroll-behavior:contain; padding:16px var(--inset); background:var(--canvas); }
+.traffic-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.traffic-card {
+  display:flex;
+  flex-direction:column;
+  background:var(--card);
+  border:1px solid var(--border);
+  border-radius:12px;
+  padding:16px;
+  overflow-wrap:anywhere;
+}
+.traffic-meta, .traffic-dates { color:var(--muted-foreground); font-size:12px; }
+.traffic-meta { gap:10px; }
+.traffic-meta span:first-child { color:var(--foreground); font-weight:600; }
+.traffic-status { margin-left:auto; }
+.traffic-status:is([data-state="长期有效"], [data-state="进行中"]) { color:var(--vf-success); }
+.traffic-card h3 { font-size:16px; font-weight:640; margin:8px 0 3px; }
+.traffic-card h3 svg { color:var(--muted-foreground); }
+.traffic-tags { flex-wrap:wrap; margin:9px 0 16px; user-select:text; }
+.traffic-tags span { padding:3px 7px; border-radius:6px; font-size:13px; color:var(--vf-info); background:var(--vf-info-soft); }
+.traffic-actions { position:relative; margin-top:auto; font-size:13px; }
+.traffic-actions > button { position:absolute; top:0; right:0; }
+.traffic-dialog summary { cursor:pointer; color:var(--muted-foreground); line-height:32px; width:fit-content; }
+.traffic-dialog summary:hover { color:var(--foreground); }
+.traffic-actions details[open] { line-height:1.7; color:var(--subtle-foreground); }
+.traffic-actions details[open] summary { margin-bottom:10px; }
+.traffic-actions ul { list-style:disc; margin:8px 0 0; padding-left:18px; }
+.traffic-actions a { display:inline-block; margin-top:8px; color:var(--vf-info); }
+.traffic-expired summary { margin:12px 0 0; font-size:13px; }
+.traffic-expired[open] summary { margin-bottom:8px; }
+
+@media (max-width: 680px) {
+  .dialog-content.traffic-dialog { --inset:14px; }
+  .traffic-filters { flex-wrap:wrap; }
+  .traffic-filters > div { gap:0; }
+  .traffic-filters button[data-size="sm"] { padding-inline:7px; }
+  .traffic-grid { grid-template-columns:minmax(0,1fr); }
+  .traffic-card { padding:14px; }
+}

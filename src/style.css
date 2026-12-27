@@ -1199,6 +1199,29 @@ tbody tr:hover { background: var(--sidebar); }
   .search { width: 182px; }
 }
 
+@media (max-width: 860px), (pointer: coarse) and (orientation: landscape) and (max-height: 500px) {
+  /* 长列表和详情在手机上占满屏幕，短确认框沿用原尺寸。 */
+  .dialog-content.dialog-page[role="dialog"] {
+    inset: 0;
+    transform: none;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+             env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  }
+  .dialog-content.dialog-page .dialog-close {
+    width: 40px;
+    height: 40px;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+  }
+}
+
 /* 手机与平板竖屏（<=860px）：开放顶栏 AI 助手按钮，分组功能抽屉，修复待审弹窗覆盖 */
 @media (max-width: 860px) {
   html, body {

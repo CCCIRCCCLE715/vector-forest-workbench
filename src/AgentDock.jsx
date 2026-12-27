@@ -45,6 +45,16 @@ const emptyForm = (provider = 'antigravity-cli') => ({
 const isPlainEnter = event =>
   event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229
 
+function ToolChips({ calls }) {
+  const visible = calls?.filter(call => call.name !== 'list_traffic_tags')
+  if (!visible?.length) return null
+  return <div className="agent-tool-chips">
+    {visible.map((call, idx) => <span key={idx} className={call.ok ? (call.pending ? 'pending' : 'ok') : 'err'}>
+      <Wrench size={11}/>{call.name}{call.ok ? (call.pending ? '（待确认）' : '') : '（失败）'}
+    </span>)}
+  </div>
+}
+
 export default function AgentDock({ topicPanel, open, width = 370, onResize, onClose, context, request, onDataChanged }) {
   const [tab, setTab] = useState('chat')
   const [state, setState] = useState(null)
@@ -87,7 +97,7 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
     if (turn.context?.topicPartition && topicPanel?.partition && turn.context.topicPartition !== topicPanel.partition) return
     const { items } = topicReply(run.reply, index)
     if (items.length) showTopics(items, turn.message)
-    else if (isTopicSearch(turn.message)) {
+    else if (!run.toolCalls?.some(call => call.name === 'list_traffic_tags') && isTopicSearch(turn.message)) {
       const related = /没有找到|没找到|未找到|没有匹配|未收录/.test(run.reply)
         ? [] : searchTopics(index, turn.message).slice(0, 5)
       showTopics(related, turn.message, true)
@@ -241,7 +251,7 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
       const toolSpecs = state?.toolSpecs || []
       const toolGuide = toolSpecs.length
         ? [
-            '【中台可执行工具】只有当用户明确要求创建/修改中台数据或读取飞书文档时，才输出一个或多个工具标签（格式严格为 <workbench_tool>{"name":"工具名","args":{...}}</workbench_tool>）；若仅询问或检索已有项目与选题快照，请直接用中文回答，不要输出工具标签。',
+            '【中台可执行工具】用户查询流量标签或平台创作活动时调用 list_traffic_tags。只有当用户明确要求此类查询、创建或修改中台数据、读取飞书文档时，才输出工具标签（格式严格为 <workbench_tool>{"name":"工具名","args":{...}}</workbench_tool>）。若仅询问或检索已有项目与选题快照，请直接用中文回答，不要输出工具标签。',
             JSON.stringify(toolSpecs),
           ].join('\n')
         : ''
@@ -516,9 +526,7 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
             <div className="agent-bubble is-user">{run.prompt}</div>
             <div className="agent-bubble is-model">
               <div className="agent-bubble-meta"><span>{run.agentName}</span></div>
-              {run.toolCalls?.length > 0 && <div className="agent-tool-chips">
-                {run.toolCalls.map((call, idx) => <span key={idx} className={call.ok ? (call.pending ? 'pending' : 'ok') : 'err'}><Wrench size={11}/>{call.name}{call.ok ? (call.pending ? '（待确认）' : '') : '（失败）'}</span>)}
-              </div>}
+              <ToolChips calls={run.toolCalls}/>
               <AgentReply run={run} index={index} onShow={showTopics}/>
               {run.pendingActions?.length > 0 && <div className="agent-proposal-list">
                 {run.pendingActions.map(action => (

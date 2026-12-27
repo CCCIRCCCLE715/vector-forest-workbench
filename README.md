@@ -40,6 +40,8 @@ npm start
 
 按钮、卡片与标签使用 [shadcn/ui](https://ui.shadcn.com/)，弹窗使用 Radix Dialog。布局参考 [Linear 的导航和界面层级](https://linear.app/now/behind-the-latest-design-refresh) 和 [Atlassian 的间距体系](https://atlassian.design/foundations/spacing/)。标题保留一处，常用操作就近显示，次要操作放进菜单和折叠区。
 
+新增列表和详情弹窗统一使用 `dialog-content dialog-page`，手机端全屏显示，桌面端保留居中弹窗。分类筛选使用 `src/components/ui/controls.jsx` 中的 `Select`，由组件统一控制箭头和间距。
+
 ## 个人账号与操作记录
 
 点击页面左下角的「登录账号」。首次使用可创建账号，填写姓名、邮箱和至少 8 位的密码，创建后直接登录。登录后左下角显示姓名与账号，点击可查看操作记录或退出。账号会自动加入团队成员列表。
@@ -97,6 +99,8 @@ npm start
 
 ## 内容工具
 
+- 「选题中台」右上角的「#」打开推荐流量标签。按 [BetterOPC](https://betteropc.com/self-media/traffic-tags) 默认顺序展示，已失效活动收在底部。可按平台、分类筛选，查看参与条件和复制标签。常驻服务每天北京时间 08:00 自动更新，启动或打开弹窗时会补抓。抓取失败保留上次完整结果，30 分钟后重试。数据单独保存在 `traffic-tags.json`，不写入选题库。
+- 助手通过只读工具 `list_traffic_tags` 查询同一份数据。外部助手可用 `GET /api/topics/traffic-tags?platform=小红书&q=AI&limit=10`，鉴权沿用 `/api/topics/agent-index`，例如请求头 `Authorization: Bearer <WORKBENCH_AGENT_API_KEY>`。平台和分类（`category`）用中文名，关键词（`keyword` 或 `q`）匹配标题、分类、标签、说明和参与条件。默认仅返回有效活动，设置 `includeInactive=true` 可同时查未开始和已失效的活动。返回 `source`、`fetchedAt`、`stale`、`total` 和 `items`，默认取前 20 条，最多 100 条。
 - 「选题中台」粘贴链接或分享口令后，填写推荐理由，说明适合账号的原因和改编思路。只贴链接、口令或标题无法提交。每周按北京时间周四至次周三计算。重复推荐保留原收录日期，编辑理由只改本人内容。历史收藏及部分成员筛选仍使用姓名，同名账号可能合并显示。
 - Mac 0.4.3 起，粘贴 Instagram Reels 链接保存后，桌面端用本机 ego lite 读取原帖，收录人也可点击卡片上的重新读取。需要能在该浏览器中正常打开原帖。只保存原帖标题、作者、日期、点赞、时长与封面，不上传浏览器登录信息。网页端可以先保存链接，再回 Mac 重新读取。视频仍可通过原帖观看。
 - 同步收藏时，Mac 和服务端按原作者账号排除黄白本人发布的作品，旧客户端缺少账号编号时按完整署名匹配。手动收录检查分享口令、原帖编号和解析得到的作者。排除记录在服务端 topics.json 的 excluded 数组里保留，后续迁移和维护请保留该字段并跳过其中的原帖。收录人和文案提及不参与判断。
