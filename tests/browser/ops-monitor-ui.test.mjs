@@ -541,30 +541,33 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       await until(() => (find('.ops-fold-row.is-open')?.innerText || '').includes('向量森林抓片机器人'), 'mac mini compact service list expanded')
       macSvcBar?.click()
     }
-    const standbyFoldTrigger = Array.from(document.querySelectorAll('.ops-fold-trigger')).find(b => b.innerText.includes('MacBook Pro 备用机'))
-    if (!standbyFoldTrigger) {
+    const getFoldRow = label => Array.from(document.querySelectorAll('.ops-fold-row'))
+      .find(el => el.querySelector('.ops-fold-trigger')?.textContent.includes(label))
+    if (!getFoldRow('MacBook Pro 备用机')) {
       issues.push('missing MacBook Pro 备用机 fold row in OpsMonitor UI (check pageResult normalization)')
     } else {
-      standbyFoldTrigger.click()
-      await until(() => (find('.ops-fold-card')?.innerText || '').includes('后台程序'), 'standby worker fold expanded')
-      const sbOpenRow = Array.from(document.querySelectorAll('.ops-fold-row.is-open')).find(el => el.innerText.includes('MacBook Pro 备用机'))
-      sbOpenRow?.querySelector('.ops-svc-summary-bar')?.click()
-      await until(() => (find('.ops-fold-card')?.innerText || '').includes('独立外网通道'), 'standby worker compact service list expanded')
-      standbyFoldTrigger.click()
+      getFoldRow('MacBook Pro 备用机')?.querySelector('.ops-fold-trigger')?.click()
+      await until(() => Boolean(getFoldRow('MacBook Pro 备用机')?.querySelector('.ops-svc-summary-bar')), 'standby worker fold expanded')
+      getFoldRow('MacBook Pro 备用机')?.querySelector('.ops-svc-summary-bar')?.click()
+      await until(() => Boolean(getFoldRow('MacBook Pro 备用机')?.textContent.includes('独立外网通道')), 'standby worker compact service list expanded')
+      getFoldRow('MacBook Pro 备用机')?.querySelector('.ops-fold-trigger')?.click()
     }
-    const volcFoldTrigger = Array.from(document.querySelectorAll('.ops-fold-trigger')).find(b => b.innerText.includes('火山云服务器'))
-    if (volcFoldTrigger) {
-      volcFoldTrigger.click()
+    if (getFoldRow('火山云服务器')) {
       await until(() => {
-        const vRow = Array.from(document.querySelectorAll('.ops-fold-row.is-open')).find(el => el.innerText.includes('火山云服务器'))
-        return Boolean(vRow && vRow.innerText.includes('后台程序'))
-      }, 'cloud server fold expanded')
-      const vRow = Array.from(document.querySelectorAll('.ops-fold-row.is-open')).find(el => el.innerText.includes('火山云服务器'))
-      if (!vRow?.querySelector('.ops-svc-compact-list')) {
-        vRow?.querySelector('.ops-svc-summary-bar')?.click()
-      }
-      await until(() => (find('.ops-fold-card')?.innerText || '').includes('工作台主服务'), 'cloud server compact service list expanded')
-      volcFoldTrigger.click()
+        const r = getFoldRow('火山云服务器')
+        if (!r) return false
+        if (!r.classList.contains('is-open')) {
+          r.querySelector('.ops-fold-trigger')?.click()
+          return false
+        }
+        const bar = r.querySelector('.ops-svc-summary-bar')
+        if (bar && !r.querySelector('.ops-svc-compact-list')) {
+          bar.click()
+          return false
+        }
+        return r.textContent.includes('工作台主服务')
+      }, 'cloud server compact service list expanded')
+      getFoldRow('火山云服务器')?.querySelector('.ops-fold-trigger')?.click()
     }
     if (document.querySelectorAll('.ops-clean-acc-tile').length !== 7) {
       issues.push('expected 7 clean account tiles, got ' + document.querySelectorAll('.ops-clean-acc-tile').length)

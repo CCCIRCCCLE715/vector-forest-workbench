@@ -1633,8 +1633,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         stoppedCount++
       }
     }
-    const autoOpen = isNodeOnline && alertItems.length > 0
-    const isOpen = svcGroupOverrides[groupKey] !== undefined ? svcGroupOverrides[groupKey] : autoOpen
+    const hasCrashedError = isNodeOnline && alertItems.some(s => s.status === 'error')
+    const isOpen = svcGroupOverrides[groupKey] !== undefined ? svcGroupOverrides[groupKey] : hasCrashedError
 
     let summaryText = ''
     if (!isNodeOnline) {
