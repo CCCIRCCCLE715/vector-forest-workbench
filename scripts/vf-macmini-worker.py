@@ -4317,6 +4317,67 @@ def drain_control_commands_nonblocking(
             break
 
 
+_LAST_IDLE_TOPIC_ENRICH_MONO = 0.0
+_IDLE_TOPIC_ENRICH_LOCK = threading.Lock()
+
+
+def _maybe_run_idle_topic_enrichment(base_url: str, api_key: str) -> None:
+    """在空闲轮询间隙以独立后台线程低频补齐新收录或历史缺失的封面、中文标题与一段话 AI 总结（不阻塞指令轮询，不触碰浏览器）。"""
+    global _LAST_IDLE_TOPIC_ENRICH_MONO
+    if os.environ.get("VF_DISABLE_IDLE_TOPIC_ENRICH") == "1":
+        return
+    if _IDLE_TOPIC_ENRICH_LOCK.locked():
+        return
+    now_m = time.monotonic()
+    if now_m - _LAST_IDLE_TOPIC_ENRICH_MONO < 65.0:
+        return
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from vf_topic_ai_analyzer import resolve_gemini_api_key, run_backfill_once  # type: ignore
+    except Exception:
+        return
+
+    enabled_explicit = os.environ.get("VF_ENABLE_IDLE_TOPIC_ENRICH") == "1"
+    has_gkey = bool(resolve_gemini_api_key())
+    if not enabled_explicit and not has_gkey:
+        return
+
+    if not _IDLE_TOPIC_ENRICH_LOCK.acquire(blocking=False):
+        return
+    _LAST_IDLE_TOPIC_ENRICH_MONO = now_m
+
+    def _bg_enrich_worker() -> None:
+        try:
+            res = run_backfill_once(
+                base_url=base_url,
+                workbench_api_key=api_key,
+                limit=2,
+                log_fn=log,
+            )
+            processed_cnt = int(res.get("processed") or 0)
+            if processed_cnt > 0:
+                rem_cnt = max(0, int(res.get("totalPending") or 0) - processed_cnt)
+                log(f"空闲补齐完成 {processed_cnt} 条选题封面/AI总结（剩余待补齐约 {rem_cnt} 条）")
+        except Exception as exc:
+            log(f"空闲选题 AI 补齐略过: {sanitize_log_text(exc, 120)}")
+        finally:
+            try:
+                _IDLE_TOPIC_ENRICH_LOCK.release()
+            except Exception:
+                pass
+
+    try:
+        threading.Thread(target=_bg_enrich_worker, name="vf-idle-topic-enrich", daemon=True).start()
+    except Exception:
+        try:
+            _IDLE_TOPIC_ENRICH_LOCK.release()
+        except Exception:
+            pass
+
+
 def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sleep_sec: int) -> bool:
     """
     在低频心跳休眠期间，通过轻量长轮询秒级响应远程控制指令与新入队抓取任务信号。
@@ -4349,6 +4410,8 @@ def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sle
             if isinstance(resp, dict) and resp.get("hasQueuedTask"):
                 log("收到工作台新入队任务唤醒信号，立即提前执行心跳领单")
                 return True
+            if not commands and time.monotonic() + 15.0 < deadline:
+                _maybe_run_idle_topic_enrichment(base_url, api_key)
         except Exception as exc:
             err_str = str(exc)
             if "HTTP 404" in err_str or "找不到该操作" in err_str:

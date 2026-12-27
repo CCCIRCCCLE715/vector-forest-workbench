@@ -20,12 +20,14 @@ import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, platforms as allPlatforms, todayDate, topicDecisions } from './model.js'
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
-  TOPIC_TYPE_TAGS, extractVideoShare, formatLikes, isAutoSyncedTopic, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType,
-  isTopicFavorited, isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth,
-  itemWeekStart, matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
-  normalizeTopicTags, normalizeTopicTypeTags, orderedMemberNames, ownManualRecommendation, sourceLabel, topicCategoryLabel,
-  topicDescriptionIssue, topicEditChanges, topicEditDraft, topicReasonIssue, topicWeekLabel,
-  topicWeekStart, topicWeeklyKeywords,
+  TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, extractVideoShare, formatLikes, isAutoSyncedTopic,
+  isGenericSystemRecommendationText, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia,
+  isSystemTopicSourceType, isTopicFavorited, isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks,
+  itemCollectedDate, itemMonth, itemWeekStart, matchesAccount, matchesTopicMember, matchesTopicScope,
+  matchesTopicSourceChannel, normalizeTopicTags, normalizeTopicTypeTags, orderedMemberNames,
+  ownManualRecommendation, resolveDisplayTopicTitle, resolveTopicAiSummary, sanitizeTopicWording,
+  sourceLabel, topicCategoryLabel, topicDescriptionIssue, topicEditChanges, topicEditDraft,
+  topicReasonIssue, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
 } from './topic-week.js'
 
 const endpoint = '/api/workbench?topics=1'
@@ -122,7 +124,7 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
     )}
 
     {item.longDescription && (
-      <p className="topic-breakdown-long">{item.longDescription}</p>
+      <p className="topic-breakdown-long">{sanitizeTopicWording(item.longDescription)}</p>
     )}
 
     {(item.whatItDoes || item.whatItTeaches || item.whyItsGood) && (
@@ -130,19 +132,19 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
         {item.whatItDoes && (
           <div className="topic-triad-item">
             <span>画面与开头钩子</span>
-            <p>{item.whatItDoes}</p>
+            <p>{sanitizeTopicWording(item.whatItDoes)}</p>
           </div>
         )}
         {item.whatItTeaches && (
           <div className="topic-triad-item">
             <span>核心方法与信息</span>
-            <p>{item.whatItTeaches}</p>
+            <p>{sanitizeTopicWording(item.whatItTeaches)}</p>
           </div>
         )}
         {item.whyItsGood && (
           <div className="topic-triad-item is-highlight">
             <span>为什么好 · 可借鉴点</span>
-            <p>{item.whyItsGood}</p>
+            <p>{sanitizeTopicWording(item.whyItsGood)}</p>
           </div>
         )}
       </div>
@@ -151,30 +153,37 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
     {item.teamTopicSuggestion && item.teamTopicSuggestion !== item.description && (
       <div className="topic-triad-item">
         <span>团队历史选题建议</span>
-        <p>{item.teamTopicSuggestion}</p>
+        <p>{sanitizeTopicWording(item.teamTopicSuggestion)}</p>
       </div>
     )}
 
     {item.spokenAndVisualNotes && (
       <details className="topic-breakdown-details">
         <summary>查看口播与画面时间轴笔记</summary>
-        <p>{item.spokenAndVisualNotes}</p>
+        <p>{sanitizeTopicWording(item.spokenAndVisualNotes)}</p>
       </details>
     )}
 
-    {(item.sourceDescription || item.hashtags?.length > 0) && (
-      <details className="topic-breakdown-details">
-        <summary>查看原帖完整文案{item.hashtags?.length ? `（${item.hashtags.length} 个话题标签）` : ''}</summary>
-        {item.sourceDescription && <p>{item.sourceDescription}</p>}
-        {item.hashtags?.length > 0 && (
-          <div className="topic-tags-row" style={{ marginTop: '6px' }}>
-            {item.hashtags.map(ht => (
-              <span key={ht} className="topic-tag-btn">{ht.startsWith('#') ? ht : `#${ht}`}</span>
-            ))}
-          </div>
-        )}
-      </details>
-    )}
+    {(() => {
+      const rawTitleClean = cleanScrapedTitleNoise(item.title || '')
+      const displayTitle = resolveDisplayTopicTitle(item)
+      const hasDistinctRawTitle = Boolean(rawTitleClean && rawTitleClean !== displayTitle && rawTitleClean !== (item.sourceDescription || '').trim())
+      if (!hasDistinctRawTitle && !item.sourceDescription && !item.hashtags?.length) return null
+      return (
+        <details className="topic-breakdown-details">
+          <summary>查看原帖完整文案{item.hashtags?.length ? `（${item.hashtags.length} 个话题标签）` : ''}</summary>
+          {hasDistinctRawTitle && <p><strong>原帖标题：</strong>{rawTitleClean}</p>}
+          {item.sourceDescription && <p>{sanitizeTopicWording(item.sourceDescription)}</p>}
+          {item.hashtags?.length > 0 && (
+            <div className="topic-tags-row" style={{ marginTop: '6px' }}>
+              {item.hashtags.map(ht => (
+                <span key={ht} className="topic-tag-btn">{ht.startsWith('#') ? ht : `#${ht}`}</span>
+              ))}
+            </div>
+          )}
+        </details>
+      )
+    })()}
   </div>
 }
 
@@ -203,7 +212,9 @@ function getTopicSearchHaystack(item) {
   let hay = topicSearchHayCache.get(item)
   if (hay !== undefined) return hay
   hay = [
+    resolveDisplayTopicTitle(item),
     item.title || '',
+    item.aiTitle || '',
     item.description || '',
     item.longDescription || '',
     item.whatItDoes || '',
@@ -393,7 +404,7 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
                 </span>
               )}
             </div>
-            <p>{entry.text}</p>
+            <p>{sanitizeTopicWording(entry.text)}</p>
           </article>
         })}
     </div>
@@ -459,7 +470,7 @@ function TopicCommentsPanel({ item, user, postAction, dark = false }) {
                 </span>
               )}
             </div>
-            <p>{c.text}</p>
+            <p>{sanitizeTopicWording(c.text)}</p>
           </article>
         })}
     </div>
@@ -498,6 +509,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [query, setQuery] = usePageState('topics.query', '')
 
   const [visibleLimit, setVisibleLimit] = useState(PAGE_BATCH_SIZE)
+  const [expandedSummaryIds, setExpandedSummaryIds] = useState(() => new Set())
   const [selectedId, setSelectedId] = useState(null)
   const [playingId, setPlayingId] = useState(null)
   const mediaCache = useRef(new Map())
@@ -1088,14 +1100,29 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
   }
 
+  function toggleExpandSummary(id, event) {
+    event?.stopPropagation()
+    setExpandedSummaryIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
   // 打开「从参考视频转为正式选题」弹窗（D5 必填选题描述）
   function openConvertModal(item, event) {
     event?.stopPropagation()
-    const manualRec = (item.recommendations || []).find(r => !isSystemTopicSourceType(r.sourceType))?.text || ''
+    const manualRec = (item.recommendations || []).find(r => !isSystemTopicSourceType(r.sourceType) && !isGenericSystemRecommendationText(r.text, item))?.text
+      || (item.recommendations || []).find(r => !isSystemTopicSourceType(r.sourceType))?.text
+      || ''
+    const cleanWhyGood = sanitizeTopicWording(item.whyItsGood || '')
+    const cleanSuggestion = sanitizeTopicWording(item.teamTopicSuggestion || '')
+    const cleanManualRec = sanitizeTopicWording(manualRec)
     const hintParts = [
-      item.whyItsGood ? `可借鉴点：${item.whyItsGood}` : '',
-      item.teamTopicSuggestion ? `历史选题建议：${item.teamTopicSuggestion}` : '',
-      manualRec && manualRec !== item.whyItsGood ? `推荐理由：${manualRec}` : '',
+      cleanWhyGood ? `可借鉴点：${cleanWhyGood}` : '',
+      cleanSuggestion ? `历史选题建议：${cleanSuggestion}` : '',
+      cleanManualRec && cleanManualRec !== cleanWhyGood ? `推荐理由：${cleanManualRec}` : '',
     ].filter(Boolean)
     const mergedTags = [...new Set([...(item.tags || []), ...(item.toolsMentioned || [])])].slice(0, 10)
     setConvertError('')
@@ -1103,7 +1130,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       id: item.id,
       url: item.url || '',
       itemRevision: item.itemRevision || 1,
-      title: item.title || '',
+      title: resolveDisplayTopicTitle(item) || item.title || '',
       description: item.description || '',
       angle: item.angle || '',
       tagsText: mergedTags.join('、'),
@@ -1181,11 +1208,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     event?.stopPropagation()
     const alreadyPromoted = linkedPromotedProjects(item, projects)
     const suffix = alreadyPromoted.length > 0 ? `（第 ${alreadyPromoted.length + 1} 期）` : ''
-    const baseName = (item.title || item.description?.slice(0, 28) || item.recommendations?.[0]?.text?.slice(0, 28) || '新定题项目') + suffix
+    const displayTitle = resolveDisplayTopicTitle(item)
+    const baseName = (displayTitle || item.description?.slice(0, 28) || item.recommendations?.[0]?.text?.slice(0, 28) || '新定题项目') + suffix
     setPromoteError('')
     setPromoteDraft({
       topicId: item.id,
-      topicTitle: item.title || '当前选题',
+      topicTitle: displayTitle || '当前选题',
       allowMultiple: alreadyPromoted.length > 0,
       promoteKey: typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `pk-${Date.now()}-${Math.random()}`,
       existingProjectId: '',
@@ -1610,7 +1638,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             const weeklyKeywords = topicWeeklyKeywords(item)
             const isFav = isTopicFavorited(item, user)
             const owner = primaryOwner(item)
-            const manualRecEntry = (selectedMember !== 'all' && selectedMember !== 'team' && item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType) && entry.author === selectedMember))
+            const manualRecEntry = (
+              selectedMember !== 'all' &&
+              selectedMember !== 'team' &&
+              item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType) && entry.author === selectedMember && !isGenericSystemRecommendationText(entry.text, item))
+            )
+              || item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType) && !isGenericSystemRecommendationText(entry.text, item))
+              || (selectedMember !== 'all' && selectedMember !== 'team' && item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType) && entry.author === selectedMember))
               || item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType))
             const matchedRec = manualRecEntry || item.recommendations?.[0]
             const likesText = item.likesLabel || formatLikes(item.likes)
@@ -1619,16 +1653,17 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               : []
             const hasPreview = Boolean(item.hasThumb || item.thumbnail || item.thumbUrl)
             const promotedList = linkedPromotedProjects(item, projects)
-            const recText = isWeeklyHot ? (manualRecEntry?.text || '') : (matchedRec?.text || '')
-            const isGenericAutoText = /^(收藏夹自动收录|每周高赞自动收录)/.test(recText)
-            const briefSummary = isTopic
+            const displayTitle = resolveDisplayTopicTitle(item)
+            const aiSummary = resolveTopicAiSummary(item)
+            const isSummaryExpanded = expandedSummaryIds.has(item.id)
+            const recText = sanitizeTopicWording(isWeeklyHot ? (manualRecEntry?.text || '') : (matchedRec?.text || ''))
+            const hasDistinctManualRec = Boolean(recText && !isGenericSystemRecommendationText(recText, item))
+            const fallbackSummary = isTopic || aiSummary
               ? ''
               : (
-                (!isGenericAutoText && recText) ||
-                item.whyItsGood ||
-                item.whatItDoes ||
-                item.longDescription ||
-                recText ||
+                (hasDistinctManualRec && recText) ||
+                cleanScrapedTitleNoise(item.sourceDescription || '') ||
+                (!isGenericSystemRecommendationText(recText) ? recText : '') ||
                 ''
               )
 
@@ -1664,13 +1699,37 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   )}
                 </div>
 
-                {item.title && <h3 className="topic-row-title">{item.title}</h3>}
+                {displayTitle && <h3 className="topic-row-title">{displayTitle}</h3>}
 
-                {isTopic && item.description ? (
-                  <p className="topic-row-description is-clamped-2"><strong>选题描述：</strong>{item.description}</p>
-                ) : briefSummary ? (
-                  <p className="topic-row-summary">{briefSummary}</p>
+                {isTopic && item.description && (
+                  <p className="topic-row-description is-clamped-2"><strong>选题描述：</strong>{sanitizeTopicWording(item.description)}</p>
+                )}
+
+                {aiSummary ? (
+                  <div className="topic-row-breakdown">
+                    <p className={isSummaryExpanded ? 'topic-row-long' : 'topic-row-long is-clamped'}>
+                      {aiSummary}
+                    </p>
+                    {aiSummary.length > 115 && (
+                      <button
+                        type="button"
+                        className="topic-expand-btn"
+                        onClick={e => toggleExpandSummary(item.id, e)}
+                      >
+                        {isSummaryExpanded ? '收起总结' : '展开完整 AI 总结'}
+                      </button>
+                    )}
+                    {isSummaryExpanded && item.whyItsGood && item.longDescription && (
+                      <p className="topic-row-highlight"><strong>借鉴亮点：</strong>{sanitizeTopicWording(item.whyItsGood)}</p>
+                    )}
+                  </div>
+                ) : fallbackSummary ? (
+                  <p className="topic-row-summary">{fallbackSummary}</p>
                 ) : null}
+
+                {!isTopic && aiSummary && hasDistinctManualRec && (
+                  <p className="topic-row-summary"><strong>团队推荐：</strong>{recText}</p>
+                )}
 
                 {promotedList.length > 0 && (
                   <div className="topic-card-projects" onClick={e => e.stopPropagation()}>
@@ -1799,7 +1858,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <aside className="topic-player-sidebar">
                 <div className="topic-player-side-head">
                   <div>
-                    <Dialog.Title>{playingItem.title || playingItem.description?.slice(0, 36) || playingItem.recommendations?.[0]?.text?.slice(0, 36) || '视频预览'}</Dialog.Title>
+                    <Dialog.Title>{resolveDisplayTopicTitle(playingItem) || playingItem.description?.slice(0, 36) || playingItem.recommendations?.[0]?.text?.slice(0, 36) || '视频预览'}</Dialog.Title>
                     <div className="topic-player-stats">
                       {isWeeklyHotTopic(playingItem) && <span>每周高赞</span>}
                       <span>{sourceLabel(playingItem.url, playingItem)}</span>
@@ -1830,14 +1889,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   {playingItem.description && (
                     <div className="topic-player-desc-card">
                       <strong>选题描述</strong>
-                      <p>{playingItem.description}</p>
-                      {playingItem.angle && <small>切入角度：{playingItem.angle}</small>}
+                      <p>{sanitizeTopicWording(playingItem.description)}</p>
+                      {playingItem.angle && <small>切入角度：{sanitizeTopicWording(playingItem.angle)}</small>}
                     </div>
                   )}
                   {playingItem.meetingDecision && (
                     <div className="topic-player-desc-card">
                       <strong>选题会结论：{playingItem.meetingDecision}</strong>
-                      {playingItem.meetingNote && <p>{playingItem.meetingNote}</p>}
+                      {playingItem.meetingNote && <p>{sanitizeTopicWording(playingItem.meetingNote)}</p>}
                     </div>
                   )}
                   <TopicBreakdownBlock
@@ -1874,7 +1933,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         >
           {selected && <>
             <div className="dialog-head">
-              <Dialog.Title>{selected.title || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
+              <Dialog.Title>{resolveDisplayTopicTitle(selected) || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
               <Dialog.Description>
                 {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : '参考视频库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
                 {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
@@ -1941,7 +2000,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             {selected.description && (
               <div className="topic-detail-box">
                 <strong>选题描述</strong>
-                <p>{selected.description}</p>
+                <p>{sanitizeTopicWording(selected.description)}</p>
               </div>
             )}
 
@@ -1953,9 +2012,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             {(selected.tags?.length > 0 || selected.angle || selected.meetingDecision || selected.meetingNote) && (
               <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
                 {selected.meetingDecision && <strong>选题会结论：{selected.meetingDecision}</strong>}
-                {selected.angle && <span>切入角度：{selected.angle}</span>}
+                {selected.angle && <span>切入角度：{sanitizeTopicWording(selected.angle)}</span>}
                 {selected.tags?.map(t => <span key={t} className="topic-platform-chip">#{t}</span>)}
-                {selected.meetingNote && <p style={{ width: '100%', margin: 0, fontSize: '13px' }}>会议备注：{selected.meetingNote}</p>}
+                {selected.meetingNote && <p style={{ width: '100%', margin: 0, fontSize: '13px' }}>会议备注：{sanitizeTopicWording(selected.meetingNote)}</p>}
               </div>
             )}
 

@@ -10,8 +10,9 @@ import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson, writ
 import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
-  extractVideoShare, isPlaceholderShareTitle, matchesAccount, normalizeTopicTags,
-  normalizeTopicTypeTags, shanghaiDate, topicDescriptionIssue, topicReasonIssue,
+  cleanScrapedTitleNoise, extractVideoShare, hasMeaningfulChineseTitle, isPlaceholderShareTitle,
+  matchesAccount, normalizeTopicTags, normalizeTopicTypeTags, resolveDisplayTopicTitle,
+  sanitizeTopicWording, shanghaiDate, topicDescriptionIssue, topicReasonIssue,
   topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
@@ -617,7 +618,17 @@ export async function importWeeklyHot(input = {}) {
           r.keyword || '',
           r.sourceDescription || r.description || '',
           r.longDescription || r.long_description || '',
+          r.whatItDoes || r.what_it_does || '',
+          r.whatItTeaches || r.what_it_teaches || '',
+          r.whyItsGood || r.why_its_good || '',
+          r.spokenAndVisualNotes || r.spoken_and_visual_notes || '',
+          r.aiTitle || r.ai_title || '',
           Array.isArray(r.typeTags || r.type_tags) ? (r.typeTags || r.type_tags) : [],
+          Array.isArray(r.toolsMentioned || r.tools_mentioned) ? (r.toolsMentioned || r.tools_mentioned) : [],
+          Array.isArray(r.hashtags) ? r.hashtags : [],
+          r.duration ?? r.duration_sec ?? null,
+          r.analysisStatus || r.analysis_status || '',
+          r.analysisBasis || r.analysis_basis || '',
           Boolean(parseStrictBoolean(r.bookmarked, false, false, '')),
           Boolean(parseStrictBoolean(r.alreadyBookmarked ?? r.already_bookmarked, false, false, '')),
           Boolean(parseStrictBoolean(r.newlyBookmarked ?? r.newly_bookmarked, false, false, '')),
@@ -740,8 +751,12 @@ export async function importWeeklyHot(input = {}) {
       const key = directKey || batchUrlToKey.get(url) || ''
       const keyPlat = key ? key.split(':')[0] : ''
       const platform = hostPlat || keyPlat || declaredPlat
-      const rawTitle = cleanText(row.title, 300)
-      const title = rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : ''
+      const rawTitle = cleanScrapedTitleNoise(cleanText(row.title, 300))
+      const aiTitle = cleanScrapedTitleNoise(cleanText(row.aiTitle || row.ai_title, 300))
+      const preferredTitle = (aiTitle && hasMeaningfulChineseTitle(aiTitle))
+        ? aiTitle
+        : (rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : '')
+      const title = preferredTitle
       const urlHandleInfo = extractUrlHandle(url)
       const author = cleanText(row.author || row.sourceAuthor || urlHandleInfo.handle, 120)
 
@@ -760,10 +775,29 @@ export async function importWeeklyHot(input = {}) {
       const appDeeplink = cleanText(row.appDeeplink || row.app_deeplink, 500)
       const rawPermUrl = cleanText(row.permanentSearchUrl || row.permanent_search_url, 1500)
       const permanentSearchUrl = rawPermUrl && isSafePublicUrl(rawPermUrl) ? rawPermUrl : ''
-      const rawDesc = cleanText(row.sourceDescription || row.description, 2000)
-      const sourceDescription = rawDesc && rawDesc !== title ? rawDesc : ''
+      const rawDescCandidate = cleanText(row.sourceDescription || row.description || (rawTitle && rawTitle !== title ? rawTitle : ''), 2000)
+      const sourceDescription = rawDescCandidate && rawDescCandidate !== title ? rawDescCandidate : ''
       const typeTags = normalizeTopicTypeTags(row.typeTags || row.type_tags)
-      const longDescription = cleanText(row.longDescription || row.long_description, 3000)
+      const longDescription = sanitizeTopicWording(cleanText(row.longDescription || row.long_description, 3000))
+      const whatItDoes = sanitizeTopicWording(cleanText(row.whatItDoes || row.what_it_does, 1000))
+      const whatItTeaches = sanitizeTopicWording(cleanText(row.whatItTeaches || row.what_it_teaches, 1000))
+      const whyItsGood = sanitizeTopicWording(cleanText(row.whyItsGood || row.why_its_good, 1000))
+      const spokenAndVisualNotes = sanitizeTopicWording(cleanText(row.spokenAndVisualNotes || row.spoken_and_visual_notes, 2000))
+      const rawTools = row.toolsMentioned ?? row.tools_mentioned
+      const toolsMentioned = Array.isArray(rawTools)
+        ? [...new Set(rawTools.map(t => cleanText(String(t || ''), 48)).filter(Boolean))].slice(0, 16)
+        : []
+      const rawHashtags = row.hashtags
+      const hashtags = Array.isArray(rawHashtags)
+        ? [...new Set(rawHashtags.map(h => cleanText(String(h || ''), 60)).filter(Boolean))].slice(0, 20)
+        : []
+      const rawDur = Number(row.duration ?? row.duration_sec)
+      const duration = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : null
+      const rawAnalysisStatus = cleanText(row.analysisStatus || row.analysis_status, 32)
+      const analysisStatus = ['analyzed', 'pending', 'unavailable', 'failed'].includes(rawAnalysisStatus)
+        ? rawAnalysisStatus
+        : (longDescription ? 'analyzed' : '')
+      const analysisBasis = cleanText(row.analysisBasis || row.analysis_basis, 48)
       const bookmarkedOnSource = parseStrictBoolean(row.bookmarked, false, false, '')
       const alreadyBookmarkedOnSource = parseStrictBoolean(row.alreadyBookmarked ?? row.already_bookmarked, false, false, '')
       const newlyBookmarkedOnSource = parseStrictBoolean(row.newlyBookmarked ?? row.newly_bookmarked, false, false, '')
@@ -853,6 +887,18 @@ export async function importWeeklyHot(input = {}) {
           if (!winner.sourceAuthor && donor.sourceAuthor) winner.sourceAuthor = donor.sourceAuthor
           if (!winner.description && donor.description) winner.description = donor.description
           if (!winner.longDescription && donor.longDescription) winner.longDescription = donor.longDescription
+          if (!winner.whatItDoes && donor.whatItDoes) winner.whatItDoes = donor.whatItDoes
+          if (!winner.whatItTeaches && donor.whatItTeaches) winner.whatItTeaches = donor.whatItTeaches
+          if (!winner.whyItsGood && donor.whyItsGood) winner.whyItsGood = donor.whyItsGood
+          if (!winner.spokenAndVisualNotes && donor.spokenAndVisualNotes) winner.spokenAndVisualNotes = donor.spokenAndVisualNotes
+          if (!winner.analysisStatus && donor.analysisStatus) winner.analysisStatus = donor.analysisStatus
+          if (!winner.analysisBasis && donor.analysisBasis) winner.analysisBasis = donor.analysisBasis
+          if ((!Array.isArray(winner.toolsMentioned) || !winner.toolsMentioned.length) && Array.isArray(donor.toolsMentioned) && donor.toolsMentioned.length) {
+            winner.toolsMentioned = [...donor.toolsMentioned]
+          }
+          if ((!Array.isArray(winner.hashtags) || !winner.hashtags.length) && Array.isArray(donor.hashtags) && donor.hashtags.length) {
+            winner.hashtags = [...donor.hashtags]
+          }
           if (!winner.sourceDescription && donor.sourceDescription) winner.sourceDescription = donor.sourceDescription
           if (!winner.angle && donor.angle) winner.angle = donor.angle
           if (!winner.meetingDecision && donor.meetingDecision) winner.meetingDecision = donor.meetingDecision
@@ -977,8 +1023,38 @@ export async function importWeeklyHot(input = {}) {
           }
           for (const au of nextAliases) knownByUrl.set(au, existing)
           if (existing.url) knownByUrl.set(existing.url, existing)
-          if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) {
+          if (
+            title &&
+            existing.category !== '选题' &&
+            !existing.manuallyEditedBy &&
+            !existing.manuallyEditedAt &&
+            (!existing.title || isPlaceholderShareTitle(existing.title))
+          ) {
             existing.title = title
+            mutatedExisting = true
+          } else if (
+            title &&
+            hasMeaningfulChineseTitle(title) &&
+            !existing.manuallyEditedBy &&
+            !existing.manuallyEditedAt &&
+            existing.category !== '选题' &&
+            !hasMeaningfulChineseTitle(existing.title)
+          ) {
+            if (existing.title && !existing.sourceDescription) {
+              existing.sourceDescription = cleanScrapedTitleNoise(existing.title)
+            }
+            existing.title = title
+            mutatedExisting = true
+          }
+          if (
+            aiTitle &&
+            hasMeaningfulChineseTitle(aiTitle) &&
+            !existing.aiTitle &&
+            existing.category !== '选题' &&
+            !existing.manuallyEditedBy &&
+            !existing.manuallyEditedAt
+          ) {
+            existing.aiTitle = aiTitle
             mutatedExisting = true
           }
           if (author && !existing.sourceAuthor) {
@@ -1017,16 +1093,54 @@ export async function importWeeklyHot(input = {}) {
             existing.permanentSearchUrl = permanentSearchUrl
             mutatedExisting = true
           }
-          if (sourceDescription && !existing.sourceDescription) {
+          if (sourceDescription && !existing.sourceDescription && existing.category !== '选题') {
             existing.sourceDescription = sourceDescription
             mutatedExisting = true
           }
-          if (typeTags.length > 0 && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0)) {
-            existing.typeTags = typeTags
-            mutatedExisting = true
+          if (existing.category !== '选题') {
+            if (typeTags.length > 0 && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0)) {
+              existing.typeTags = typeTags
+              mutatedExisting = true
+            }
+            if (longDescription && !existing.longDescription) {
+              existing.longDescription = longDescription
+              mutatedExisting = true
+            }
+            if (whatItDoes && !existing.whatItDoes) {
+              existing.whatItDoes = whatItDoes
+              mutatedExisting = true
+            }
+            if (whatItTeaches && !existing.whatItTeaches) {
+              existing.whatItTeaches = whatItTeaches
+              mutatedExisting = true
+            }
+            if (whyItsGood && !existing.whyItsGood) {
+              existing.whyItsGood = whyItsGood
+              mutatedExisting = true
+            }
+            if (spokenAndVisualNotes && !existing.spokenAndVisualNotes) {
+              existing.spokenAndVisualNotes = spokenAndVisualNotes
+              mutatedExisting = true
+            }
+            if (toolsMentioned.length > 0 && (!Array.isArray(existing.toolsMentioned) || existing.toolsMentioned.length === 0)) {
+              existing.toolsMentioned = toolsMentioned
+              mutatedExisting = true
+            }
+            if (hashtags.length > 0 && (!Array.isArray(existing.hashtags) || existing.hashtags.length === 0)) {
+              existing.hashtags = hashtags
+              mutatedExisting = true
+            }
+            if (analysisStatus && (!existing.analysisStatus || existing.analysisStatus === 'pending')) {
+              existing.analysisStatus = analysisStatus
+              mutatedExisting = true
+            }
+            if (analysisBasis && !existing.analysisBasis) {
+              existing.analysisBasis = analysisBasis
+              mutatedExisting = true
+            }
           }
-          if (longDescription && !existing.longDescription) {
-            existing.longDescription = longDescription
+          if (duration !== null && !existing.duration) {
+            existing.duration = duration
             mutatedExisting = true
           }
           if (bookmarkedOnSource && !existing.sourceBookmarked) {
@@ -1121,10 +1235,20 @@ export async function importWeeklyHot(input = {}) {
         ...(sourceBookmarkType ? { sourceBookmarkType } : {}),
         ...(platform ? { sourcePlatform: platform } : {}),
         ...(title ? { title } : {}),
+        ...(aiTitle && hasMeaningfulChineseTitle(aiTitle) ? { aiTitle } : {}),
         ...(author ? { sourceAuthor: author } : {}),
         ...(sourceDescription ? { sourceDescription } : {}),
         ...(typeTags.length > 0 ? { typeTags } : {}),
         ...(longDescription ? { longDescription } : {}),
+        ...(whatItDoes ? { whatItDoes } : {}),
+        ...(whatItTeaches ? { whatItTeaches } : {}),
+        ...(whyItsGood ? { whyItsGood } : {}),
+        ...(spokenAndVisualNotes ? { spokenAndVisualNotes } : {}),
+        ...(toolsMentioned.length > 0 ? { toolsMentioned } : {}),
+        ...(hashtags.length > 0 ? { hashtags } : {}),
+        ...(duration !== null ? { duration } : {}),
+        ...(analysisStatus ? { analysisStatus } : {}),
+        ...(analysisBasis ? { analysisBasis } : {}),
         ...(likes !== null ? { likes } : {}),
         ...(likesLabel ? { likesLabel } : {}),
         ...(publishedAt ? { publishedAt } : {}),
@@ -1301,6 +1425,7 @@ export async function importWeeklyHot(input = {}) {
             if (!target.hasThumb) {
               target.hasThumb = true
               if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+              target.thumbUpdatedAt = Date.now()
               changed = true
             }
             if (target.fallbackThumbOwnerId) {
@@ -1352,6 +1477,11 @@ export async function importWeeklyHot(input = {}) {
               if (!target.hasThumb) {
                 target.hasThumb = true
                 if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+                target.thumbUpdatedAt = Date.now()
+                changed = true
+              }
+              if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
+                delete target.thumbnail
                 changed = true
               }
               const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
@@ -2420,7 +2550,8 @@ export function getTopicsAgentIndex(searchParams) {
     items: rows.map(row => ({
       id: row.id,
       libraryKind: row.libraryKind,
-      title: row.title,
+      title: resolveDisplayTopicTitle(row) || row.title,
+      rawTitle: row.title,
       platform: row.platform,
       postId: row.postId,
       appDeeplink: row.appDeeplink,
@@ -2435,17 +2566,17 @@ export function getTopicsAgentIndex(searchParams) {
       months: row.months,
       contributors: row.contributors,
       typeTags: row.typeTags,
-      longDescription: row.longDescription,
-      whatItDoes: row.whatItDoes,
-      whatItTeaches: row.whatItTeaches,
-      whyItsGood: row.whyItsGood,
-      spokenAndVisualNotes: row.spokenAndVisualNotes,
+      longDescription: sanitizeTopicWording(row.longDescription || ''),
+      whatItDoes: sanitizeTopicWording(row.whatItDoes || ''),
+      whatItTeaches: sanitizeTopicWording(row.whatItTeaches || ''),
+      whyItsGood: sanitizeTopicWording(row.whyItsGood || ''),
+      spokenAndVisualNotes: sanitizeTopicWording(row.spokenAndVisualNotes || ''),
       toolsMentioned: row.toolsMentioned,
       hashtags: row.hashtags,
       analysisStatus: row.analysisStatus,
-      sourceDescription: row.sourceDescription,
-      topicDescription: row.topicDescription,
-      reasons: row.reasons,
+      sourceDescription: sanitizeTopicWording(row.sourceDescription || ''),
+      topicDescription: sanitizeTopicWording(row.topicDescription || ''),
+      reasons: Array.isArray(row.reasons) ? row.reasons.map(r => sanitizeTopicWording(String(r || ''))) : row.reasons,
       tags: row.tags,
       linkedProjectIds: row.linkedProjectIds,
       hasCachedVideo: row.hasCachedVideo,
@@ -2487,7 +2618,8 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
     metadata: {
       libraryKind: item.category === '选题' ? 'topic' : 'reference',
       category: item.category,
-      title: item.title || '',
+      title: resolveDisplayTopicTitle(item) || item.title || '',
+      rawTitle: item.title || '',
       platform: inferTopicPlatform(item),
       sourcePostId: item.sourcePostId || '',
       postId: item.postId || '',
@@ -2503,21 +2635,435 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
       duration: item.duration ?? null,
       mediaType: item.mediaType || (item.url ? 'video' : 'original'),
       typeTags: Array.isArray(item.typeTags) ? item.typeTags : [],
+      longDescription: sanitizeTopicWording(item.longDescription || ''),
+      whatItDoes: sanitizeTopicWording(item.whatItDoes || ''),
+      whatItTeaches: sanitizeTopicWording(item.whatItTeaches || ''),
+      whyItsGood: sanitizeTopicWording(item.whyItsGood || ''),
+      spokenAndVisualNotes: sanitizeTopicWording(item.spokenAndVisualNotes || ''),
+      toolsMentioned: Array.isArray(item.toolsMentioned) ? item.toolsMentioned : [],
+      hashtags: Array.isArray(item.hashtags) ? item.hashtags : [],
+      analysisStatus: item.analysisStatus || '',
+      sourceDescription: sanitizeTopicWording(item.sourceDescription || ''),
+      topicDescription: sanitizeTopicWording(item.description || ''),
+      angle: sanitizeTopicWording(item.angle || ''),
+      meetingDecision: item.meetingDecision || '',
+      reasons: reasons.map(r => sanitizeTopicWording(r)),
+      tags: Array.isArray(item.tags) ? item.tags : [],
+      linkedProjectIds,
+    },
+  }
+}
+
+export async function listPendingTopicEnrichments(input = {}) {
+  const maxAttempts = Math.max(1, Math.min(10, Math.trunc(Number(input?.maxAttempts)) || 3))
+  const limit = Math.max(1, Math.min(300, Math.trunc(Number(input?.limit)) || 25))
+  const includeUnavailable = Boolean(input?.includeUnavailable)
+  const includeTopics = Boolean(input?.includeTopics)
+  const includeLegacyPendingXhs = Boolean(input?.includeLegacyPendingXhs)
+  const onlyMissingSummary = Boolean(input?.onlyMissingSummary)
+  const onlyMissingCover = Boolean(input?.onlyMissingCover)
+  const onlyNonChineseTitle = Boolean(input?.onlyNonChineseTitle)
+  const idFilter = Array.isArray(input?.ids) && input.ids.length > 0
+    ? new Set(input.ids.map(v => String(v || '').trim()).filter(Boolean))
+    : null
+
+  const { data } = await readJson(path, empty)
+  const active = (data.items || []).filter(it => it && !it.deletedAt)
+
+  const ordered = [...active].sort((a, b) => {
+    const aw = a.topicSource === 'weekly_hot' ? 1 : 0
+    const bw = b.topicSource === 'weekly_hot' ? 1 : 0
+    if (aw !== bw) return bw - aw
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  })
+
+  const candidates = []
+  for (const item of ordered) {
+    if (idFilter && !idFilter.has(item.id) && !idFilter.has(item.sourcePostId || '')) continue
+    if (!includeUnavailable && item.analysisStatus === 'unavailable') continue
+
+    const platform = inferTopicPlatform(item)
+    const effectiveUrl = item.resolvedUrl || item.url || ''
+    const isNoTokenXhs = platform === 'xiaohongshu' && !hasValidXsecToken(effectiveUrl)
+    const isLegacyParkedXhs = isNoTokenXhs && item.analysisStatus === 'pending' && item.topicSource !== 'weekly_hot'
+
+    const hasReadableThumb = cloud
+      ? Boolean(item.hasThumb || (typeof item.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')))
+      : (Boolean(item.hasThumb) && await hasPersistedTopicThumb(item.id))
+
+    const needCover = !hasReadableThumb &&
+      Boolean(effectiveUrl) &&
+      !isNoTokenXhs &&
+      (Number(item.coverFetchAttempts) || 0) < maxAttempts
+
+    const needSummary = (includeTopics || item.category !== '选题') &&
+      !String(item.longDescription || '').trim() &&
+      item.analysisStatus !== 'failed' &&
+      (!isLegacyParkedXhs || includeLegacyPendingXhs) &&
+      (Number(item.aiAnalyzeAttempts) || 0) < maxAttempts &&
+      Boolean(effectiveUrl || item.title || item.sourceDescription)
+
+    const rawTitle = String(item.title || '')
+    const hasTitleNoise = rawTitle !== cleanScrapedTitleNoise(rawTitle)
+    const needChineseTitle = (includeTopics || item.category !== '选题') &&
+      !item.manuallyEditedBy &&
+      !item.manuallyEditedAt &&
+      item.analysisStatus !== 'failed' &&
+      (Number(item.aiAnalyzeAttempts) || 0) < maxAttempts &&
+      (Number(item.titleAnalyzeAttempts) || 0) < maxAttempts &&
+      (!hasMeaningfulChineseTitle(rawTitle) || hasTitleNoise) &&
+      Boolean(item.longDescription || item.whatItDoes || effectiveUrl || item.sourceDescription)
+
+    let match = needCover || needSummary || needChineseTitle
+    if (onlyMissingSummary) match = needSummary
+    else if (onlyMissingCover) match = needCover
+    else if (onlyNonChineseTitle) match = needChineseTitle
+    if (!match) continue
+
+    candidates.push({
+      id: item.id,
+      sourcePostId: item.sourcePostId || canonicalPostKey(item) || '',
+      postId: item.postId || '',
+      platform,
+      category: item.category,
+      topicSource: item.topicSource || '',
+      url: item.url || '',
+      resolvedUrl: item.resolvedUrl || '',
+      title: item.title || '',
+      aiTitle: item.aiTitle || '',
+      author: item.sourceAuthor || '',
+      sourceDescription: item.sourceDescription || '',
       longDescription: item.longDescription || '',
       whatItDoes: item.whatItDoes || '',
       whatItTeaches: item.whatItTeaches || '',
       whyItsGood: item.whyItsGood || '',
-      spokenAndVisualNotes: item.spokenAndVisualNotes || '',
-      toolsMentioned: Array.isArray(item.toolsMentioned) ? item.toolsMentioned : [],
-      hashtags: Array.isArray(item.hashtags) ? item.hashtags : [],
-      analysisStatus: item.analysisStatus || '',
-      sourceDescription: item.sourceDescription || '',
-      topicDescription: item.description || '',
-      angle: item.angle || '',
-      meetingDecision: item.meetingDecision || '',
-      reasons,
-      tags: Array.isArray(item.tags) ? item.tags : [],
-      linkedProjectIds,
-    },
+      likes: item.likes ?? null,
+      publishedAt: item.publishedAt || '',
+      hasThumb: hasReadableThumb,
+      needCover,
+      needSummary,
+      needChineseTitle,
+    })
+  }
+
+  return {
+    ok: true,
+    totalPending: candidates.length,
+    items: candidates.slice(0, limit),
+  }
+}
+
+export async function applyBatchTopicEnrichments(input = {}) {
+  if (!Array.isArray(input?.items) || input.items.length === 0 || input.items.length > 100) {
+    fail('每次请提交 1 至 100 条补全记录')
+  }
+  const incomingRows = input.items
+  const preparedCovers = new Map()
+  for (let i = 0; i < incomingRows.length; i++) {
+    const row = incomingRows[i]
+    if (!row || typeof row !== 'object') continue
+    const cov = normalizeWeeklyCover(row.cover || row.thumbnail || row.coverUrl || row.cover_url)
+    if (cov.bytes || cov.coverUrl) {
+      preparedCovers.set(i, cov)
+    }
+  }
+
+  const pendingDiskCovers = []
+  const pendingUrlFetches = []
+
+  const writeRes = await runWrite(async () => {
+    const { data, etag } = await readJson(path, empty, true)
+    const byId = new Map()
+    const byPostKey = new Map()
+    for (const it of data.items || []) {
+      if (!it || it.deletedAt) continue
+      byId.set(it.id, it)
+      const k = it.sourcePostId || canonicalPostKey(it)
+      if (k && !byPostKey.has(k)) byPostKey.set(k, it)
+    }
+
+    let updated = 0
+    let titlesUpdated = 0
+    let summariesUpdated = 0
+    let cloudCoversSaved = 0
+    let skipped = 0
+    const updatedIds = []
+    const matchedIds = new Set()
+
+    for (let idx = 0; idx < incomingRows.length; idx++) {
+      const row = incomingRows[idx]
+      if (!row || typeof row !== 'object') { skipped++; continue }
+      const rowId = cleanText(row.id, 80)
+      const rowKey = cleanText(row.sourcePostId || row.source_post_id, 160)
+      const item = (rowId && byId.get(rowId)) || (rowKey && byPostKey.get(rowKey)) || null
+      if (!item || item.deletedAt) { skipped++; continue }
+      matchedIds.add(item.id)
+
+      let itemChanged = false
+      const forceTitle = Boolean(row.forceTitle)
+      const forceSummary = Boolean(row.forceSummary)
+      const isFormalTopic = item.category === '选题'
+      const isManuallyEdited = Boolean(item.manuallyEditedBy) || Boolean(item.manuallyEditedAt)
+      const isProtectedTitle = isFormalTopic || isManuallyEdited
+      const allowTopicEnrichment = Boolean(row.allowTopicEnrichment)
+
+      // 1) 始终清理非受保护参考卡片标题尾部的“查看翻译”等采集噪音
+      if (typeof item.title === 'string' && !isProtectedTitle) {
+        const cleanedExisting = cleanScrapedTitleNoise(item.title)
+        if (cleanedExisting !== item.title) {
+          item.title = cleanedExisting
+          itemChanged = true
+        }
+      }
+
+      // 2) 中文标题升级（严格保护正式选题与人工编辑过的标题，即使传 forceTitle 也绝不越权改写 title 或 aiTitle）
+      const candidateTitle = cleanScrapedTitleNoise(cleanText(row.title || row.aiTitle || row.ai_title, 300))
+      if (!isProtectedTitle && candidateTitle && hasMeaningfulChineseTitle(candidateTitle)) {
+        if (item.aiTitle !== candidateTitle) {
+          item.aiTitle = candidateTitle
+          itemChanged = true
+        }
+        const canUpgradeTitle = forceTitle || !item.title || isPlaceholderShareTitle(item.title) || !hasMeaningfulChineseTitle(item.title)
+        if (canUpgradeTitle && item.title !== candidateTitle) {
+          const prevTitle = cleanScrapedTitleNoise(item.title || '')
+          if (prevTitle && !isPlaceholderShareTitle(prevTitle) && !item.sourceDescription) {
+            item.sourceDescription = prevTitle
+          }
+          item.title = candidateTitle
+          titlesUpdated++
+          itemChanged = true
+        }
+      }
+
+      // 3) 原帖文案与时长补齐（正式选题默认不注入参考原帖 AI 拆解字段，仅补齐时长与封面）
+      if (!isFormalTopic || allowTopicEnrichment) {
+        const nextSrcDesc = sanitizeTopicWording(cleanText(row.sourceDescription || row.source_description, 2000))
+        if (nextSrcDesc && !item.sourceDescription && nextSrcDesc !== item.title) {
+          item.sourceDescription = nextSrcDesc
+          itemChanged = true
+        }
+      }
+      const rawDur = Number(row.duration ?? row.duration_sec)
+      if (Number.isFinite(rawDur) && rawDur > 0 && !item.duration) {
+        item.duration = Math.round(rawDur)
+        itemChanged = true
+      }
+
+      // 4) AI 看片一段话总结与三段拆解、标签、工具词（正式选题默认拒绝自动覆写/污染，除非显式传 allowTopicEnrichment: true）
+      if (!isFormalTopic || allowTopicEnrichment) {
+        const nextLong = sanitizeTopicWording(cleanText(row.longDescription || row.long_description, 3000))
+        const nextWhatDoes = sanitizeTopicWording(cleanText(row.whatItDoes || row.what_it_does, 1000))
+        const nextWhatTeaches = sanitizeTopicWording(cleanText(row.whatItTeaches || row.what_it_teaches, 1000))
+        const nextWhyGood = sanitizeTopicWording(cleanText(row.whyItsGood || row.why_its_good, 1000))
+        const nextNotes = sanitizeTopicWording(cleanText(row.spokenAndVisualNotes || row.spoken_and_visual_notes, 2000))
+        const nextTypeTags = normalizeTopicTypeTags(row.typeTags || row.type_tags)
+        const rawTools = row.toolsMentioned ?? row.tools_mentioned
+        const nextTools = Array.isArray(rawTools)
+          ? [...new Set(rawTools.map(t => cleanText(String(t || ''), 48)).filter(Boolean))].slice(0, 16)
+          : []
+        const rawHashtags = row.hashtags
+        const nextHashtags = Array.isArray(rawHashtags)
+          ? [...new Set(rawHashtags.map(h => cleanText(String(h || ''), 60)).filter(Boolean))].slice(0, 20)
+          : []
+
+        if (nextLong && (forceSummary || !item.longDescription)) {
+          item.longDescription = nextLong
+          summariesUpdated++
+          itemChanged = true
+        }
+        if (nextWhatDoes && (forceSummary || !item.whatItDoes)) {
+          item.whatItDoes = nextWhatDoes
+          itemChanged = true
+        }
+        if (nextWhatTeaches && (forceSummary || !item.whatItTeaches)) {
+          item.whatItTeaches = nextWhatTeaches
+          itemChanged = true
+        }
+        if (nextWhyGood && (forceSummary || !item.whyItsGood)) {
+          item.whyItsGood = nextWhyGood
+          itemChanged = true
+        }
+        if (nextNotes && (forceSummary || !item.spokenAndVisualNotes)) {
+          item.spokenAndVisualNotes = nextNotes
+          itemChanged = true
+        }
+        if (nextTypeTags.length > 0 && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0)) {
+          item.typeTags = nextTypeTags
+          itemChanged = true
+        }
+        if (nextTools.length > 0) {
+          const mergedTools = [...new Set([...(item.toolsMentioned || []), ...nextTools])].slice(0, 16)
+          if (mergedTools.length !== (item.toolsMentioned?.length || 0)) {
+            item.toolsMentioned = mergedTools
+            itemChanged = true
+          }
+        }
+        if (nextHashtags.length > 0) {
+          const mergedHt = [...new Set([...(item.hashtags || []), ...nextHashtags])].slice(0, 20)
+          if (mergedHt.length !== (item.hashtags?.length || 0)) {
+            item.hashtags = mergedHt
+            itemChanged = true
+          }
+        }
+
+        const rawStatus = cleanText(row.analysisStatus || row.analysis_status, 32)
+        const effectiveStatus = item.longDescription
+          ? 'analyzed'
+          : (['analyzed', 'pending', 'unavailable', 'failed'].includes(rawStatus) ? rawStatus : '')
+        if (effectiveStatus && item.analysisStatus !== effectiveStatus) {
+          item.analysisStatus = effectiveStatus
+          itemChanged = true
+        }
+        const nextBasis = cleanText(row.analysisBasis || row.analysis_basis, 48)
+        if (nextBasis && (forceSummary || !item.analysisBasis)) {
+          item.analysisBasis = nextBasis
+          itemChanged = true
+        }
+
+        if (item.longDescription && item.aiAnalyzeAttempts) {
+          delete item.aiAnalyzeAttempts
+          itemChanged = true
+        } else if (row.aiAnalyzeFailed === true && !item.longDescription) {
+          item.aiAnalyzeAttempts = (Number(item.aiAnalyzeAttempts) || 0) + 1
+          itemChanged = true
+        }
+
+        if (!isProtectedTitle) {
+          if (hasMeaningfulChineseTitle(item.title || '') && item.titleAnalyzeAttempts) {
+            delete item.titleAnalyzeAttempts
+            itemChanged = true
+          } else if ((row.titleAnalyzeFailed === true || row.aiAnalyzeFailed === true) && !hasMeaningfulChineseTitle(item.title || '')) {
+            item.titleAnalyzeAttempts = (Number(item.titleAnalyzeAttempts) || 0) + 1
+            itemChanged = true
+          }
+        }
+      }
+
+      // 5) 封面补齐（DataURL 或有效公网 URL）
+      const cov = preparedCovers.get(idx)
+      const forceCover = Boolean(row.forceCover)
+      const hasReadableNow = cloud
+        ? Boolean(item.hasThumb)
+        : (Boolean(item.hasThumb) && await hasPersistedTopicThumb(item.id))
+      let scheduledAsyncCover = false
+      if (cov && (forceCover || !hasReadableNow)) {
+        if (cov.bytes) {
+          if (cloud) {
+            item.thumbnail = cov.dataUrl
+            item.hasThumb = true
+            item.thumbUpdatedAt = Date.now()
+            delete item.coverFetchAttempts
+            if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(item.id)
+            cloudCoversSaved++
+            itemChanged = true
+          } else {
+            pendingDiskCovers.push({ id: item.id, bytes: cov.bytes })
+            scheduledAsyncCover = true
+          }
+        } else if (cov.coverUrl) {
+          if (cloud) {
+            item.thumbnail = cov.coverUrl
+            cloudCoversSaved++
+            itemChanged = true
+          } else {
+            pendingUrlFetches.push({ id: item.id, coverUrl: cov.coverUrl })
+            scheduledAsyncCover = true
+          }
+        }
+      } else if (row.coverFetchFailed === true && !hasReadableNow) {
+        item.coverFetchAttempts = (Number(item.coverFetchAttempts) || 0) + 1
+        itemChanged = true
+      }
+
+      if (itemChanged) {
+        updated++
+        updatedIds.push(item.id)
+      } else if (!scheduledAsyncCover) {
+        skipped++
+      }
+    }
+
+    if (updated > 0) {
+      data.revision++
+      await writeJson(path, data, etag)
+    }
+    return { updated, titlesUpdated, summariesUpdated, cloudCoversSaved, skipped, updatedIds }
+  })
+
+  let coversSaved = 0
+  let asyncCoverOnlyFailures = 0
+  const finalUpdatedIds = new Set(writeRes.updatedIds)
+  if (!cloud && (pendingDiskCovers.length > 0 || pendingUrlFetches.length > 0)) {
+    const savedCoverIds = []
+    const attemptedCoverIds = new Set([
+      ...pendingDiskCovers.map(x => x.id),
+      ...pendingUrlFetches.map(x => x.id),
+    ])
+    for (let i = 0; i < pendingDiskCovers.length; i += 6) {
+      await Promise.all(pendingDiskCovers.slice(i, i + 6).map(async ({ id, bytes }) => {
+        try {
+          await saveFavoriteCover(id, bytes)
+          if (await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+        } catch {}
+      }))
+    }
+    for (let i = 0; i < pendingUrlFetches.length; i += 4) {
+      await Promise.all(pendingUrlFetches.slice(i, i + 4).map(async ({ id, coverUrl }) => {
+        try {
+          const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' })
+          if (ok && await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+        } catch {}
+      }))
+    }
+    const uniqueIds = [...new Set(savedCoverIds)]
+    const savedSet = new Set(uniqueIds)
+    const failedCoverIds = [...attemptedCoverIds].filter(id => !savedSet.has(id))
+    asyncCoverOnlyFailures = failedCoverIds.filter(id => !finalUpdatedIds.has(id)).length
+    coversSaved = uniqueIds.length
+    for (const id of uniqueIds) finalUpdatedIds.add(id)
+
+    if (uniqueIds.length > 0 || failedCoverIds.length > 0) {
+      await runWrite(async () => {
+        const latest = await readJson(path, empty, true)
+        let changed = false
+        const nowMs = Date.now()
+        for (const id of uniqueIds) {
+          const target = latest.data.items.find(r => r.id === id && !r.deletedAt)
+          if (!target) continue
+          target.hasThumb = true
+          if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+          target.thumbUpdatedAt = nowMs
+          delete target.fallbackThumbOwnerId
+          delete target.coverFetchAttempts
+          if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
+            delete target.thumbnail
+          }
+          const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
+          if (hasCoreNow && target.parseStatus === 'partial') {
+            target.parseStatus = 'done'
+          }
+          changed = true
+        }
+        for (const failId of failedCoverIds) {
+          const target = latest.data.items.find(r => r.id === failId && !r.deletedAt)
+          if (!target || target.hasThumb) continue
+          target.coverFetchAttempts = (Number(target.coverFetchAttempts) || 0) + 1
+          changed = true
+        }
+        if (changed) {
+          latest.data.revision++
+          await writeJson(path, latest.data, latest.etag)
+        }
+      })
+    }
+  }
+
+  return {
+    ok: true,
+    updated: finalUpdatedIds.size,
+    titlesUpdated: writeRes.titlesUpdated,
+    summariesUpdated: writeRes.summariesUpdated,
+    coversSaved: writeRes.cloudCoversSaved + coversSaved,
+    skipped: writeRes.skipped + asyncCoverOnlyFailures,
   }
 }

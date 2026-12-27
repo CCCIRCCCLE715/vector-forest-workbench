@@ -1,5 +1,5 @@
 import { canonicalPostKey, favoriteKey, instagramCode } from './favorite-rules.js'
-import { sourceLabel, topicCategoryLabel } from './topic-week.js'
+import { resolveDisplayTopicTitle, sanitizeTopicWording, sourceLabel, topicCategoryLabel } from './topic-week.js'
 
 // 比对平台原帖编号，不能依赖会变化的分享参数。
 function postKey(href) {
@@ -39,6 +39,7 @@ export function topicIndex(items, history = []) {
     byId.set(item.id, item)
     if (validUrl) byPost.set(postKey(validUrl.href), item)
     const text = [
+      resolveDisplayTopicTitle(item),
       item.title,
       item.description,
       item.longDescription,
@@ -126,22 +127,22 @@ export function topicPrompt(index, message, { partition = '' } = {}) {
   const items = matches.length ? matches : recent
   const records = items.map(item => ({
     id: item.id,
-    title: item.title,
+    title: sanitizeTopicWording(resolveDisplayTopicTitle(item) || item.title || ''),
     author: item.sourceAuthor || item.owner?.name,
     platform: sourceLabel(item.url, item),
     kind: topicCategoryLabel(item.category),
     ...(item.typeTags?.length ? { typeTags: item.typeTags } : {}),
     ...(item.toolsMentioned?.length ? { tools: item.toolsMentioned } : {}),
-    ...(item.description ? { description: item.description.slice(0, 180) } : {}),
-    ...(item.longDescription ? { breakdown: item.longDescription.slice(0, 260) } : {}),
-    ...(item.whyItsGood ? { highlight: item.whyItsGood.slice(0, 180) } : {}),
-    ...(item.angle ? { angle: item.angle.slice(0, 120) } : {}),
+    ...(item.description ? { description: sanitizeTopicWording(item.description).slice(0, 180) } : {}),
+    ...(item.longDescription ? { breakdown: sanitizeTopicWording(item.longDescription).slice(0, 260) } : {}),
+    ...(item.whyItsGood ? { highlight: sanitizeTopicWording(item.whyItsGood).slice(0, 180) } : {}),
+    ...(item.angle ? { angle: sanitizeTopicWording(item.angle).slice(0, 120) } : {}),
     ...(item.tags?.length ? { tags: item.tags } : {}),
     ...(item.meetingDecision ? { decision: item.meetingDecision } : {}),
     likes: item.likes,
     publishedAt: item.publishedAt,
-    summary: item.sourceDescription?.slice(0, 160),
-    reason: item.recommendations?.[0]?.text?.slice(0, 160),
+    summary: item.sourceDescription ? sanitizeTopicWording(item.sourceDescription).slice(0, 160) : undefined,
+    reason: item.recommendations?.[0]?.text ? sanitizeTopicWording(item.recommendations[0].text).slice(0, 160) : undefined,
   }))
   const scopeDesc = partition === '选题'
     ? '当前【选题库】共 ' + index.byId.size + ' 条（仅限选题库，不含参考视频库）'

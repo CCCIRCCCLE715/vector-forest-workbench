@@ -16,10 +16,14 @@ import { getDb, resolveDataDirectory } from '../db.mjs'
 import { readJson, storagePrefix, writeJson } from '../storage.mjs'
 import { canonicalPostKey, redNoteUrl } from '../src/favorite-rules.js'
 import {
+  cleanScrapedTitleNoise,
+  deriveChineseSummaryTitle,
+  hasMeaningfulChineseTitle,
   isPlaceholderShareTitle,
   isSystemTopicSourceType,
   normalizeTopicTags,
   normalizeTopicTypeTags,
+  sanitizeTopicWording,
   shanghaiDate,
   topicWeekEnd,
   topicWeekStart,
@@ -217,11 +221,11 @@ function buildKbExtraFields(kbRow) {
     appDeeplink: String(kbRow.app_deeplink || '').trim(),
     permanentSearchUrl: String(kbRow.permanent_search_url || '').trim(),
     typeTags,
-    longDescription: String(kbRow.long_description || '').trim().slice(0, 3000),
-    whatItDoes: String(kbRow.what_it_does || '').trim().slice(0, 1000),
-    whatItTeaches: String(kbRow.what_it_teaches || '').trim().slice(0, 1000),
-    whyItsGood: String(kbRow.why_its_good || '').trim().slice(0, 1000),
-    spokenAndVisualNotes: String(kbRow.spoken_and_visual_notes || '').trim().slice(0, 2000),
+    longDescription: sanitizeTopicWording(String(kbRow.long_description || '').trim()).slice(0, 3000),
+    whatItDoes: sanitizeTopicWording(String(kbRow.what_it_does || '').trim()).slice(0, 1000),
+    whatItTeaches: sanitizeTopicWording(String(kbRow.what_it_teaches || '').trim()).slice(0, 1000),
+    whyItsGood: sanitizeTopicWording(String(kbRow.why_its_good || '').trim()).slice(0, 1000),
+    spokenAndVisualNotes: sanitizeTopicWording(String(kbRow.spoken_and_visual_notes || '').trim()).slice(0, 2000),
     toolsMentioned,
     hashtags,
     contributors,
@@ -232,8 +236,8 @@ function buildKbExtraFields(kbRow) {
     publishedAt,
     embedUrl,
     isImagePost,
-    teamSummary: String(kbRow.team_summary || '').trim().slice(0, 1500),
-    teamTopicSuggestion: String(kbRow.team_topic_suggestion || '').trim().slice(0, 1500),
+    teamSummary: sanitizeTopicWording(String(kbRow.team_summary || '').trim()).slice(0, 1500),
+    teamTopicSuggestion: sanitizeTopicWording(String(kbRow.team_topic_suggestion || '').trim()).slice(0, 1500),
     analysisStatus: String(kbRow.analysis_status || '').trim(),
     analysisBasis: String(kbRow.analysis_basis || '').trim(),
   }
@@ -258,9 +262,18 @@ function applyKbEnrichmentToExistingItem(item, kbRow, memberMap, nowIso) {
     else next.url = freshLink
   }
 
-  const kbTitle = String(kbRow.title || '').trim().slice(0, 300)
+  const rawKbTitle = cleanScrapedTitleNoise(String(kbRow.title || '').trim()).slice(0, 300)
+  const kbDerivedCn = !hasMeaningfulChineseTitle(rawKbTitle) ? deriveChineseSummaryTitle(extra) : ''
+  const kbTitle = kbDerivedCn || rawKbTitle
   if (kbTitle) {
-    if (next.category === '参考' || !next.title || isPlaceholderShareTitle(next.title)) {
+    const isProtectedExistingTitle = next.category !== '参考' || Boolean(next.manuallyEditedBy) || Boolean(next.manuallyEditedAt)
+    const canReplaceRefTitle = !isProtectedExistingTitle && (
+      hasMeaningfulChineseTitle(kbTitle) || !hasMeaningfulChineseTitle(next.title)
+    )
+    if (canReplaceRefTitle || (!isProtectedExistingTitle && (!next.title || isPlaceholderShareTitle(next.title)))) {
+      if (rawKbTitle && rawKbTitle !== kbTitle && !next.sourceDescription) {
+        next.sourceDescription = rawKbTitle
+      }
       next.title = kbTitle
     }
   }
@@ -270,7 +283,7 @@ function applyKbEnrichmentToExistingItem(item, kbRow, memberMap, nowIso) {
     next.sourceAuthor = kbAuthor
   }
 
-  const kbDesc = String(kbRow.description || '').trim().slice(0, 1500)
+  const kbDesc = sanitizeTopicWording(String(kbRow.description || '').trim()).slice(0, 1500)
   if (kbDesc && (!next.sourceDescription || kbDesc.length > next.sourceDescription.length)) {
     next.sourceDescription = kbDesc
   }
@@ -375,6 +388,11 @@ function buildNewReferenceItemFromKb(kbRow, memberMap, nowIso) {
     .slice(0, 6)
   const tags = normalizeTopicTags([...extra.toolsMentioned.slice(0, 4), ...rawHashtagTags])
 
+  const rawKbTitle = cleanScrapedTitleNoise(String(kbRow.title || '').trim()).slice(0, 300)
+  const derivedCn = !hasMeaningfulChineseTitle(rawKbTitle) ? deriveChineseSummaryTitle(extra) : ''
+  const effectiveTitle = derivedCn || rawKbTitle
+  const effectiveSourceDesc = String(kbRow.description || (derivedCn && rawKbTitle ? rawKbTitle : '') || '').trim().slice(0, 1500)
+
   return {
     id,
     url: String(kbRow.url || '').trim(),
@@ -384,9 +402,9 @@ function buildNewReferenceItemFromKb(kbRow, memberMap, nowIso) {
     ...(extra.postId ? { postId: extra.postId } : {}),
     ...(extra.appDeeplink ? { appDeeplink: extra.appDeeplink } : {}),
     ...(extra.permanentSearchUrl ? { permanentSearchUrl: extra.permanentSearchUrl } : {}),
-    title: String(kbRow.title || '').trim().slice(0, 300),
+    title: effectiveTitle,
     ...(kbRow.author ? { sourceAuthor: String(kbRow.author).trim().replace(/^@+/, '').slice(0, 120) } : {}),
-    ...(kbRow.description ? { sourceDescription: String(kbRow.description).trim().slice(0, 1500) } : {}),
+    ...(effectiveSourceDesc ? { sourceDescription: effectiveSourceDesc } : {}),
     ...(extra.isImagePost ? { mediaType: 'image', mediaStatus: 'none' } : { mediaStatus: extra.embedUrl ? 'link_only' : 'pending' }),
     ...(extra.likes !== null ? { likes: extra.likes } : {}),
     ...(extra.sourceComments !== null ? { sourceComments: extra.sourceComments } : {}),

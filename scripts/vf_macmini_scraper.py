@@ -44,16 +44,87 @@ try:
     from kb_store import compute_permanent_fields  # type: ignore
     from merge_and_clean import canonical_key, is_own_video  # type: ignore
 except Exception:
+    import hashlib as _fb_hashlib
+
     def compute_permanent_fields(plat: str, cid: str, url: str, title: str, author: str) -> tuple[str, str, str]:
         pid = cid.split(":", 1)[1] if ":" in cid else cid
-        return pid, "", url
+        deeplink = f"xhsdiscover://item/{pid}" if plat == "xiaohongshu" and re.fullmatch(r"[0-9a-f]{24}", pid, re.I) else ""
+        return pid, deeplink, url
 
     def canonical_key(url: str, fallback_plat: str = "") -> tuple[str, str]:
-        return fallback_plat or "web", f"{fallback_plat or 'web'}:{abs(hash(url))}"
+        u = str(url or "").strip()
+        parsed = urllib.parse.urlparse(u)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").rstrip("/")
+        plat = (fallback_plat or "").lower().strip()
+        if "xiaohongshu.com" in host or "xhslink.com" in host or plat in ("xhs", "xiaohongshu"):
+            m = re.search(r"/(?:explore|search_result|discovery/item)/([0-9a-fA-F]{16,32})", path)
+            if m:
+                return "xiaohongshu", f"xiaohongshu:{m.group(1).lower()}"
+            plat = "xiaohongshu"
+        elif "douyin.com" in host or "iesdouyin.com" in host or plat == "douyin":
+            m = re.search(r"/(?:video|note|slides)/(\d+)", path) or re.search(r"modal_id=(\d+)", parsed.query or "")
+            if m:
+                return "douyin", f"douyin:{m.group(1)}"
+            plat = "douyin"
+        elif "bilibili.com" in host or "b23.tv" in host or plat == "bilibili":
+            m = re.search(r"/video/(BV[0-9A-Za-z]+|av\d+)", path)
+            if m:
+                return "bilibili", f"bilibili:{m.group(1)}"
+            plat = "bilibili"
+        elif "instagram.com" in host or plat == "instagram":
+            m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", path)
+            if m:
+                return "instagram", f"instagram:{m.group(1)}"
+            plat = "instagram"
+        elif host.endswith("x.com") or host.endswith("twitter.com") or plat in ("x", "twitter"):
+            m = re.search(r"/status/(\d+)", path)
+            if m:
+                return "x", f"x:{m.group(1)}"
+            plat = "x"
+        elif "tiktok.com" in host or plat == "tiktok":
+            m = re.search(r"/video/(\d+)", path)
+            if m:
+                return "tiktok", f"tiktok:{m.group(1)}"
+            plat = "tiktok"
+        plat = plat or "web"
+        digest = _fb_hashlib.sha1(u.encode("utf-8")).hexdigest()[:16]
+        return plat, f"{plat}:{digest}"
 
     def is_own_video(author: str, url: str) -> bool:
         a = (author or "").strip().lstrip("@").lower()
         return a in {"黄白", "黄白aigc", "huangbai", "huangbai_", "huangbaiaigc"}
+
+try:
+    from vf_topic_ai_analyzer import (  # type: ignore
+        clean_title_noise as _clean_scraped_title_noise,
+        enrich_scraped_items_in_place as enrich_scraped_items_with_ai,
+    )
+except Exception:
+    _FB_TITLE_NOISE_ONLY_RE = re.compile(
+        r"^(?:查看翻译|See\s+translation|Translate\s+post|展开全文|展开|收起|…\s*更多|\.\.\.\s*more)$",
+        re.IGNORECASE,
+    )
+    _FB_TITLE_NOISE_SUFFIX_RE = re.compile(
+        r"(?:(?<=[^\u4e00-\u9fff])(?:查看翻译|展开全文)|(?<=[^A-Za-z])(?:See\s+translation|Translate\s+post)|…\s*更多|\.\.\.\s*more)\s*$",
+        re.IGNORECASE,
+    )
+
+    def _clean_scraped_title_noise(raw_t: str) -> str:
+        s = re.sub(r"[\u200b-\u200d\ufeff]", "", str(raw_t or ""))
+        s = re.sub(r"\s+", " ", s).strip()
+        for _ in range(6):
+            if not s:
+                break
+            if _FB_TITLE_NOISE_ONLY_RE.fullmatch(s):
+                return ""
+            nxt = _FB_TITLE_NOISE_SUFFIX_RE.sub("", s).strip()
+            if nxt == s:
+                break
+            s = nxt
+        return s
+
+    enrich_scraped_items_with_ai = None  # type: ignore
 
 from vf_overseas_collector import (  # noqa: E402
     build_x_weekly_queries,
@@ -413,6 +484,12 @@ def _enforce_structural_search_risk_guards(js_code: str) -> str:
             '/验证码中间页/.test(document.title) ||',
             '!/\\/search\\//i.test(location.pathname || "") || /验证码|安全验证/.test(document.title || "") || !!document.querySelector("#captcha_container, .captcha_verify_container, [id*=\'captcha\' i], iframe[src*=\'captcha\' i], iframe[src*=\'verify\' i]") ||',
         )
+    # 结构化补齐小红书搜索卡片封面提取（无需额外点开详情页，直接读取首屏卡片图片并排除底部作者小头像）
+    if "return { title, author, published_label: timeText, likes_label: likeText, url: href };" in js_code:
+        js_code = js_code.replace(
+            "return { title, author, published_label: timeText, likes_label: likeText, url: href };",
+            'const isAvatarImg = im => !im || !!im.closest(".author, .author-wrapper, .user-info, .footer") || /avatar|profile|icon/i.test(`${im.className || ""} ${im.alt || ""} ${im.src || ""}`) || ((im.width > 0 && im.width <= 64) || (im.height > 0 && im.height <= 64)); const coverImg = [sec.querySelector("a.cover img"), ...sec.querySelectorAll("img")].find(im => im && !isAvatarImg(im)); const cover_url = (coverImg?.currentSrc || coverImg?.src || coverImg?.getAttribute("src") || "").trim(); return { title, author, published_label: timeText, likes_label: likeText, url: href, cover_url };',
+        )
     return js_code
 
 
@@ -511,7 +588,7 @@ async def go():
             "comments": d.get("comments"),
             "views": d.get("views"),
             "published_at": str(d.get("publish_time") or "")[:10],
-            "cover_url": d.get("cover_url") or d.get("thumbnail") or "",
+            "cover_url": d.get("cover_url") or d.get("thumbnail") or d.get("cover") or d.get("pic") or "",
             "keyword": kw,
         })
     print("BILIRES:" + json.dumps({"blocked": False, "items": out[:max_items]}, ensure_ascii=False))
@@ -537,26 +614,44 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
     url = (raw.get("url") or "").strip()
     if not url:
         return None
-    inline_overseas_cover = not bool(raw.get("_skip_cover_inline"))
-    plat, cid = canonical_key(url, raw.get("platform") or "")
-    title = (raw.get("title") or "").strip()
+    inline_cover = not bool(raw.get("_skip_cover_inline"))
+    raw_plat_hint = str(raw.get("platform") or "").strip().lower()
+    if ("xiaohongshu.com" in url.lower() or raw_plat_hint in ("xhs", "xiaohongshu")) and "/search_result/" in url:
+        url = url.replace("/search_result/", "/explore/")
+        url = re.sub(r"xsec_source=(&|$)", r"xsec_source=pc_search\1", url)
+    plat, cid = canonical_key(url, raw_plat_hint)
+    title = _clean_scraped_title_noise((raw.get("title") or "").strip())
     author = (raw.get("author") or "").strip()
     if is_own_video(author, url):
         return None
-    if plat == "xiaohongshu" and "/search_result/" in url:
-        url = url.replace("/search_result/", "/explore/")
-        url = re.sub(r"xsec_source=(&|$)", r"xsec_source=pc_search\1", url)
     post_id, app_deeplink, perm_search_url = compute_permanent_fields(plat, cid, url, title, author)
     now_iso = datetime.now(SH_TZ).isoformat()
     today = datetime.now(SH_TZ).strftime("%Y-%m-%d")
 
     raw_likes = raw.get("likes")
     likes_val = int(raw_likes) if isinstance(raw_likes, (int, float)) else None
-    cover_val = (raw.get("cover_url") or "").strip()
-    if inline_overseas_cover and plat in {"x", "tiktok", "instagram"} and cover_val.startswith(("http://", "https://")):
+    cover_val = (
+        raw.get("cover_url")
+        or raw.get("cover")
+        or raw.get("thumbnail")
+        or raw.get("pic")
+        or ""
+    ).strip()
+    if cover_val.startswith("//"):
+        cover_val = "https:" + cover_val
+    if cover_val and not cover_val.startswith(("http://", "https://", "data:image/")):
+        cover_val = ""
+    fallback_clip_cover = str(raw.get("cover_data_url") or "").strip()
+    if not fallback_clip_cover.startswith("data:image/"):
+        fallback_clip_cover = ""
+    if inline_cover and cover_val.startswith(("http://", "https://")):
         data_cov = fetch_cover_as_data_url(cover_val, plat)
         if data_cov:
             cover_val = data_cov
+        elif fallback_clip_cover:
+            cover_val = fallback_clip_cover
+    elif not cover_val and fallback_clip_cover:
+        cover_val = fallback_clip_cover
 
     already_bm = parse_strict_bool(raw.get("already_bookmarked"), False) or parse_strict_bool(raw.get("alreadyBookmarked"), False)
     newly_bm = parse_strict_bool(raw.get("newly_bookmarked"), False) or parse_strict_bool(raw.get("newlyBookmarked"), False)
@@ -1433,6 +1528,29 @@ def main() -> int:
         collected_by_id.clear()
 
     items_list = [] if (graceful_stopped or canceled_by_user or comm_aborted) else list(collected_by_id.values())
+    _ai_enrich_fn = globals().get("enrich_scraped_items_with_ai")
+    if (
+        items_list
+        and not args.dry_run
+        and callable(_ai_enrich_fn)
+        and os.environ.get("VF_DISABLE_SCRAPER_AI") != "1"
+    ):
+        def _ai_cancel_probe(idx: int, total_cnt: int) -> bool:
+            nonlocal task_stopped
+            if graceful_stopped or canceled_by_user or comm_aborted or task_stopped:
+                return True
+            if idx > 0 and report_progress_and_check_cancel(f"正在生成 AI 看片总结与中文标题 ({idx + 1}/{total_cnt})", min(93, 90 + int(3 * idx / max(1, total_cnt)))):
+                task_stopped = True
+                return True
+            return False
+
+        try:
+            _ai_enrich_fn(items_list, log_fn=log, cancel_check_fn=_ai_cancel_probe)
+        except Exception as ai_exc:
+            log(f"⚠️ 入库前 AI 看片分析跳过异常: {str(ai_exc)[:140]}")
+        if graceful_stopped or canceled_by_user or comm_aborted or task_stopped:
+            collected_by_id.clear()
+            items_list = []
     has_exec_failure = bool(exec_errors)
     effective_platform_logs = list(platform_logs)
     if has_exec_failure and not any(r.get("status") not in ("ok", None) for r in effective_platform_logs):

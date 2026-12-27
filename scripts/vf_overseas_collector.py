@@ -203,32 +203,54 @@ def resolve_overseas_ego_slot(platform: str, fallback_slot: str = "default") -> 
 
 
 def fetch_cover_as_data_url(cover_url: str, platform: str) -> str:
-    """在 Mac mini 本机通过系统/本地代理拉取海外封面并转为 <=140KB 的紧凑 JPEG DataURL，供服务端永久持久化。"""
+    """在 Mac mini 本机拉取国内外六平台封面并转为 <=140KB 的紧凑 JPEG DataURL，供服务端永久持久化。"""
     u = (cover_url or "").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if u.startswith("data:image/"):
+        return u if len(u) <= 220_000 else ""
     if not u.startswith(("http://", "https://")):
         return ""
+    if u.startswith("http://") and any(d in u for d in ("hdslb.com", "xhscdn.com", "douyinpic.com", "byteimg.com")):
+        u = "https://" + u[len("http://") :]
+    plat = (platform or "").strip().lower()
     referer_map = {
         "x": "https://x.com/",
         "tiktok": "https://www.tiktok.com/",
         "instagram": "https://www.instagram.com/",
+        "bilibili": "https://www.bilibili.com/",
+        "xiaohongshu": "https://www.xiaohongshu.com/",
+        "douyin": "https://www.douyin.com/",
+        "youtube": "https://www.youtube.com/",
     }
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Referer": referer_map.get(platform, "https://x.com/"),
+        "Referer": referer_map.get(plat, "https://x.com/"),
     }
     proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "http://127.0.0.1:7890"
-    handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})] if proxy_url else []
-    opener = urllib.request.build_opener(*handlers)
-    req = urllib.request.Request(u, headers=headers)
-    try:
-        with opener.open(req, timeout=10) as resp:
-            raw = resp.read(2 * 1024 * 1024)
-    except Exception:
+    prefer_proxy = plat in {"x", "tiktok", "instagram", "youtube"} or any(
+        d in u.lower() for d in ("twimg.com", "cdninstagram.com", "fbcdn.net", "tiktokcdn", "ytimg.com")
+    )
+    openers: list[urllib.request.OpenerDirector] = []
+    if prefer_proxy and proxy_url:
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})))
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+    else:
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+        if proxy_url:
+            openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})))
+
+    raw = b""
+    for idx, opener in enumerate(openers):
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                raw = resp.read(2 * 1024 * 1024)
+            req = urllib.request.Request(u, headers=headers)
+            with opener.open(req, timeout=10 if idx == 0 else 8) as resp:
+                cand = resp.read(3 * 1024 * 1024)
+            if len(cand) >= 512:
+                raw = cand
+                break
         except Exception:
-            return ""
+            continue
     if len(raw) < 512:
         return ""
 
@@ -294,6 +316,47 @@ const TOPIC_SIGNAL_RE = /(?:^|[^a-z])(ai|aigc|llm|gpt|claude|gemini|openai|anthr
 
 function hasTopicSignal(text) {
   return TOPIC_SIGNAL_RE.test(String(text || ""));
+}
+
+const UI_NOISE_ONLY_RE = /^(?:查看翻译|See\s+translation|Translate\s+post|展开全文|展开|收起|…\s*更多|\.\.\.\s*more)$/iu;
+const UI_NOISE_SUFFIX_RE = /(?:(?<=[^\p{Script=Han}])(?:查看翻译|展开全文)|(?<=[^A-Za-z])(?:See\s+translation|Translate\s+post)|…\s*更多|\.\.\.\s*more)\s*$/iu;
+
+function cleanCaptionNoise(raw) {
+  let s = String(raw || "").replace(/[\u200b-\u200d\ufeff]/g, "").trim();
+  for (let i = 0; i < 6 && s; i++) {
+    if (UI_NOISE_ONLY_RE.test(s)) return "";
+    const next = s.replace(UI_NOISE_SUFFIX_RE, "").trim();
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+async function captureClipCover(pageObj, rect) {
+  if (!rect || !pageObj || typeof pageObj.cdp !== "function") return "";
+  const rawX = Number(rect.x);
+  const rawY = Number(rect.y);
+  const rawW = Number(rect.width);
+  const rawH = Number(rect.height);
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawW) || !Number.isFinite(rawH)) return "";
+  const x = Math.max(0, Math.round(rawX));
+  const y = Math.max(0, Math.round(rawY));
+  const w = Math.round(rawW);
+  const h = Math.round(rawH);
+  if (w < 72 || h < 72 || w > 10000 || h > 10000) return "";
+  const scale = Math.min(1, 420 / Math.max(w, h));
+  if (!Number.isFinite(scale) || scale <= 0) return "";
+  try {
+    const shot = await pageObj.cdp("Page.captureScreenshot", {
+      format: "jpeg",
+      quality: 65,
+      clip: { x, y, width: w, height: h, scale },
+    });
+    if (shot && typeof shot.data === "string" && shot.data.length > 400 && shot.data.length <= 190000) {
+      return "data:image/jpeg;base64," + shot.data;
+    }
+  } catch {}
+  return "";
 }
 
 const spaces = await listTaskSpaces();
@@ -476,6 +539,19 @@ if (cfg.platform === "x") {
           art.querySelector('video, [data-testid="videoPlayer"], [data-testid="tweetPhoto"], img[src*="twimg.com/media"], img[src*="ext_tw_video_thumb"]')
         );
 
+        const mediaNode =
+          art.querySelector("video") ||
+          art.querySelector('img[src*="twimg.com/media"], img[src*="twimg.com/ext_tw_video_thumb"]');
+        const mr = mediaNode && mediaNode.getBoundingClientRect ? mediaNode.getBoundingClientRect() : null;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 900;
+        const mediaRect = mr ? {
+          x: Math.max(0, mr.left),
+          y: Math.max(0, mr.top),
+          width: Math.max(0, Math.min(vw, mr.right) - Math.max(0, mr.left)),
+          height: Math.max(0, Math.min(vh, mr.bottom) - Math.max(0, mr.top)),
+        } : null;
+
         out.push({
           statusId,
           handle,
@@ -485,6 +561,7 @@ if (cfg.platform === "x") {
           likes,
           hasMedia,
           poster,
+          mediaRect,
           canBookmark,
           alreadyBookmarked,
         });
@@ -590,17 +667,20 @@ if (cfg.platform === "x") {
         }
       }
 
-      const firstLine = (row.text || "").split(/\n+/)[0].trim().slice(0, 120) || `@${row.handle} 的高赞动态`;
+      const cleanText = cleanCaptionNoise(row.text || "");
+      const firstLine = cleanCaptionNoise(cleanText.split(/\n+/)[0]).slice(0, 120) || `@${row.handle} 的高赞动态`;
+      const clipCover = await captureClipCover(page, row.mediaRect);
       collected.push({
         platform: "x",
         post_id: row.statusId,
         url: row.url,
         title: firstLine,
         author: row.handle,
-        description: row.text || firstLine,
+        description: cleanText || firstLine,
         likes: row.likes,
         published_at: row.datetime ? row.datetime.slice(0, 10) : "",
         cover_url: row.poster || "",
+        ...(clipCover ? { cover_data_url: clipCover } : {}),
         bookmarked: Boolean(alreadyBm || newlyBm),
         already_bookmarked: alreadyBm,
         newly_bookmarked: newlyBm,
@@ -783,12 +863,23 @@ if (cfg.platform === "x") {
       const ariaPressed = favBtn ? favBtn.getAttribute("aria-pressed") : null;
       const alreadyFav = ariaPressed === "true";
 
+      const mediaEl = best ? (best.querySelector("video") || best.querySelector("img")) : null;
+      const mr = mediaEl && mediaEl.getBoundingClientRect ? mediaEl.getBoundingClientRect() : null;
+      const vw = window.innerWidth || 1280;
+      const mediaRect = mr ? {
+        x: Math.max(0, mr.left),
+        y: Math.max(0, mr.top),
+        width: Math.max(0, Math.min(vw, mr.right) - Math.max(0, mr.left)),
+        height: Math.max(0, Math.min(vh, mr.bottom) - Math.max(0, mr.top)),
+      } : null;
+
       return {
         videoId,
         handle,
         desc,
         likeRaw,
         poster,
+        mediaRect,
         canSafelyClickFav: Boolean(favBtn && ariaPressed === "false"),
         alreadyFav,
       };
@@ -950,18 +1041,21 @@ if (cfg.platform === "x") {
           const url = cur.handle
             ? `https://www.tiktok.com/@${cur.handle}/video/${cur.videoId}`
             : `https://www.tiktok.com/video/${cur.videoId}`;
-          const title = (cur.desc || "").split(/\n+/)[0].trim().slice(0, 120) || `TikTok @${cur.handle || "creator"} 高赞视频`;
+          const cleanDesc = cleanCaptionNoise(cur.desc || "");
+          const title = cleanCaptionNoise(cleanDesc.split(/\n+/)[0]).slice(0, 120) || `TikTok @${cur.handle || "creator"} 高赞视频`;
+          const clipCover = await captureClipCover(page, cur.mediaRect);
           collected.push({
             platform: "tiktok",
             post_id: cur.videoId,
             url,
             title,
             author: cur.handle || "",
-            description: cur.desc || title,
+            description: cleanDesc || title,
             likes,
             likes_label: likes !== null ? cur.likeRaw : "",
             published_at: "",
             cover_url: cur.poster || "",
+            ...(clipCover ? { cover_data_url: clipCover } : {}),
             bookmarked: Boolean(alreadyBm || newlyBm),
             already_bookmarked: alreadyBm,
             newly_bookmarked: newlyBm,
@@ -1339,8 +1433,17 @@ if (cfg.platform === "x") {
         card.querySelector("video")?.getAttribute("poster") ||
         [...(card.querySelectorAll("img") || [])].find(img => !isAvatarOrIconImg(img) && (img.width || 200) > 120)?.getAttribute("src") ||
         "";
+      const primaryEl = cardPrimaryMedia[0] || null;
+      const mr = primaryEl && primaryEl.getBoundingClientRect ? primaryEl.getBoundingClientRect() : null;
+      const vw = window.innerWidth || 1280;
+      const mediaRect = mr ? {
+        x: Math.max(0, mr.left),
+        y: Math.max(0, mr.top),
+        width: Math.max(0, Math.min(vw, mr.right) - Math.max(0, mr.left)),
+        height: Math.max(0, Math.min(vh, mr.bottom) - Math.max(0, mr.top)),
+      } : null;
 
-      return { code, author, caption, likeRaw, poster, alreadySaved, canSafelySave };
+      return { code, author, caption, likeRaw, poster, mediaRect, alreadySaved, canSafelySave };
     });
 
     if (cur.code && !seenCodes.has(cur.code)) {
@@ -1770,18 +1873,21 @@ if (cfg.platform === "x") {
           }
 
           const url = `https://www.instagram.com/reel/${cur.code}/`;
-          const title = (cur.caption || "").slice(0, 120) || `Instagram @${cur.author || "creator"} 高赞 Reel`;
+          const cleanCap = cleanCaptionNoise(cur.caption || "");
+          const title = cleanCap.slice(0, 120) || `Instagram @${cur.author || "creator"} 高赞 Reel`;
+          const clipCover = await captureClipCover(page, cur.mediaRect);
           collected.push({
             platform: "instagram",
             post_id: cur.code,
             url,
             title,
             author: cur.author || "",
-            description: cur.caption || title,
+            description: cleanCap || title,
             likes,
             likes_label: likes !== null ? cur.likeRaw : "",
             published_at: "",
             cover_url: cur.poster || "",
+            ...(clipCover ? { cover_data_url: clipCover } : {}),
             bookmarked: Boolean(alreadyBm || newlyBm),
             already_bookmarked: alreadyBm,
             newly_bookmarked: newlyBm,

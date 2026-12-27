@@ -308,10 +308,165 @@ export function sourceLabel(link, item = null) {
 
 const platformBoilerplateTitles = /^(?:小红书|抖音|哔哩哔哩|bilibili|快手|视频号|YouTube|Instagram|TikTok)(?:App)?$/i
 
+export function sanitizeTopicWording(raw) {
+  if (typeof raw !== 'string' || !raw) return ''
+  return raw
+    .replaceAll('接得住', '完全搞得定')
+    .replaceAll('不会串', '一直保持一致')
+}
+
+const TRAILING_UI_TITLE_NOISE_ONLY_RE = /^(?:查看翻译|See\s+translation|Translate\s+post|展开全文|展开|收起|…\s*更多|\.\.\.\s*more)$/iu
+const TRAILING_UI_TITLE_NOISE_SUFFIX_RE = /(?:(?<=[^\p{Script=Han}])(?:查看翻译|展开全文)|(?<=[^A-Za-z])(?:See\s+translation|Translate\s+post)|…\s*更多|\.\.\.\s*more)\s*$/iu
+
+export function cleanScrapedTitleNoise(rawTitle) {
+  if (typeof rawTitle !== 'string') return ''
+  let s = sanitizeTopicWording(rawTitle)
+    .replace(/[\u200b-\u200d\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  for (let i = 0; i < 6 && s; i++) {
+    if (TRAILING_UI_TITLE_NOISE_ONLY_RE.test(s)) return ''
+    const next = s.replace(TRAILING_UI_TITLE_NOISE_SUFFIX_RE, '').trim()
+    if (next === s) break
+    s = next
+  }
+  return s
+}
+
 export function isPlaceholderShareTitle(title) {
-  const clean = typeof title === 'string' ? title.trim() : ''
+  const clean = cleanScrapedTitleNoise(title)
   if (!clean) return true
-  return platformBoilerplateTitles.test(clean) || /^[^【】\s]{1,40}的作品$/.test(clean)
+  if (platformBoilerplateTitles.test(clean) || /^[^【】\s]{1,40}的作品$/.test(clean)) return true
+  if (/^(?:Video|Reel|Post)\s+by\s+@?[\w.-]+$/i.test(clean)) return true
+  return false
+}
+
+export function hasMeaningfulChineseTitle(rawTitle) {
+  const clean = cleanScrapedTitleNoise(rawTitle)
+  if (!clean || isPlaceholderShareTitle(clean)) return false
+  const hanCount = (clean.match(/\p{Script=Han}/gu) || []).length
+  if (hanCount === 0) return false
+  const latinCount = (clean.match(/[A-Za-z]/g) || []).length
+  if (hanCount <= 3 && latinCount >= 18) return false
+  return true
+}
+
+export function extractConciseChineseTitleFromSummary(rawText, maxLen = 44) {
+  let text = cleanScrapedTitleNoise(rawText)
+  if (!text || !hasMeaningfulChineseTitle(text)) return ''
+  const strippedLead = text.replace(
+    /^(?:这是)?一条(?:在\s*[A-Za-z0-9\u4e00-\u9fa5_-]+\s*(?:上|平台)?)?(?:斩获|获得|获|狂揽|拿下|收获|累计)[^，。；：！？\n]{2,28}?(?:的|：)\s*/u,
+    '',
+  )
+  if (strippedLead && (strippedLead.match(/\p{Script=Han}/gu) || []).length >= 6) {
+    text = strippedLead
+  }
+  const firstSentence = text.split(/[。！？；\n]+/)[0].trim().replace(/[，、：；。]+$/, '')
+  if (!firstSentence) return ''
+  if (firstSentence.length <= maxLen) return firstSentence
+  const clauses = firstSentence.split(/[，：——]+/).map(s => s.trim()).filter(Boolean)
+  let acc = ''
+  for (const cl of clauses) {
+    const joined = acc ? `${acc}，${cl}` : cl
+    if (joined.length <= maxLen) {
+      acc = joined
+    } else {
+      break
+    }
+  }
+  if (acc.length >= 12 && hasMeaningfulChineseTitle(acc)) return acc
+  return firstSentence.slice(0, Math.max(16, maxLen - 1)).replace(/[，、：；\s]+$/, '') + '…'
+}
+
+export function deriveChineseSummaryTitle(item) {
+  if (!item) return ''
+  if (hasMeaningfulChineseTitle(item.aiTitle)) {
+    return cleanScrapedTitleNoise(item.aiTitle).slice(0, 80)
+  }
+  const candidates = [
+    item.whatItDoes,
+    item.longDescription,
+    item.whyItsGood,
+    item.whatItTeaches,
+    item.teamTopicSuggestion,
+  ]
+  for (const cand of candidates) {
+    const derived = extractConciseChineseTitleFromSummary(cand)
+    if (derived) return derived
+  }
+  if (Array.isArray(item.recommendations)) {
+    for (const rec of item.recommendations) {
+      if (!rec?.text || isSystemTopicSourceType(rec.sourceType)) continue
+      if (/^(?:收藏夹自动收录|每周高赞自动收录|海外(?:低频刷流|每周高赞)收录|原帖(?:摘要|文案)\s*·|团队(?:参考库精选|选题总库合并)收录)/.test(rec.text)) continue
+      const derived = extractConciseChineseTitleFromSummary(rec.text)
+      if (derived) return derived
+    }
+  }
+  return ''
+}
+
+export function resolveDisplayTopicTitle(item) {
+  if (!item) return ''
+  const clean = cleanScrapedTitleNoise(item.title || '')
+  if ((item.manuallyEditedBy || item.manuallyEditedAt) && clean && !isPlaceholderShareTitle(clean)) {
+    return clean
+  }
+  if (item.category === '选题') {
+    if (clean && !isPlaceholderShareTitle(clean)) {
+      return clean
+    }
+    return deriveChineseSummaryTitle(item) || extractConciseChineseTitleFromSummary(item.description || '') || clean
+  }
+  if (hasMeaningfulChineseTitle(clean)) return clean
+  const derived = deriveChineseSummaryTitle(item)
+  if (derived) return derived
+  if (clean && !isPlaceholderShareTitle(clean)) return clean
+  const plat = sourceLabel(item.url, item)
+  const author = item.sourceAuthor ? ` @${String(item.sourceAuthor).replace(/^@+/, '')}` : ''
+  return `${plat}${author} 参考视频`.trim()
+}
+
+export function resolveTopicAiSummary(item) {
+  if (!item) return ''
+  const longText = sanitizeTopicWording(String(item.longDescription || '').trim())
+  if (longText) return longText
+  const parts = [item.whatItDoes, item.whatItTeaches, item.whyItsGood]
+    .map(s => sanitizeTopicWording(String(s || '').trim()))
+    .filter(Boolean)
+  if (!parts.length) return ''
+  return parts
+    .map(p => /[。！？.!?]$/.test(p) ? p : `${p}。`)
+    .join('')
+}
+
+export function isGenericSystemRecommendationText(rawText, item = null) {
+  const t = typeof rawText === 'string' ? rawText.trim() : ''
+  if (!t) return true
+  if (/^(?:收藏夹自动收录|每周高赞自动收录|海外(?:低频刷流|每周高赞)收录|原帖(?:摘要|文案)\s*·|团队(?:参考库精选|选题总库合并)收录)/.test(t)) {
+    return true
+  }
+  if (item) {
+    const exactFields = [
+      item.longDescription,
+      item.whyItsGood,
+      item.whatItDoes,
+      item.whatItTeaches,
+      item.teamTopicSuggestion,
+      item.sourceDescription,
+      item.title,
+    ]
+    for (const f of exactFields) {
+      if (typeof f === 'string' && f.trim() && sanitizeTopicWording(t) === sanitizeTopicWording(f.trim())) return true
+    }
+    if (t.length >= 36) {
+      for (const longField of [item.longDescription, item.sourceDescription]) {
+        if (typeof longField === 'string' && longField.trim() && sanitizeTopicWording(longField.trim()).startsWith(sanitizeTopicWording(t))) {
+          return true
+        }
+      }
+    }
+  }
+  return false
 }
 
 export function extractVideoShare(raw) {

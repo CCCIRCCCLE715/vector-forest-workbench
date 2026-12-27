@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""
+向量森林 · 选题参考视频多模态 AI 看片总结、中文标题生成与封面抽帧补全模块
+
+核心能力：
+1. 封面与关键帧提取（即用即删，零残留）：
+   - 对缺封面或待分析的新视频，在临时目录调用 yt-dlp + ffmpeg 提取高清压缩封面（<=130KB JPEG DataURL）与 4 张跨时间轴代表帧；
+   - 海外平台（X / TikTok / Instagram / YouTube）自动走本机代理，国内平台（B站 / 带有效口令的小红书 / 抖音）直连；
+   - 临时原片与抽帧目录退出即销毁，不占磁盘。
+2. 多模态 AI 看片拆解（Gemini Flash）：
+   - 结合关键帧/封面画面与原帖标题、完整文案、作者、互动数据，一次输出：
+     * 简洁自然的中文标题（14～38 字，杜绝英文原帖堆砌与“查看翻译”噪音）
+     * 一段完整连贯的 AI 看片总结（longDescription，180～360 字单段话）
+     * 画面与开头钩子（whatItDoes）、核心方法与信息（whatItTeaches）、为什么好·可借鉴点（whyItsGood）
+     * 6 大内容类型标签（typeTags）与涉及工具词（toolsMentioned）
+   - 强制执行黄白写稿用词规范（自动净化“接得住”“不会串”等生硬说法）。
+3. 双通道复用：
+   - 供 `vf_macmini_scraper.py` 在抓取入库前实时分析每条新视频；
+   - 供 `vf-macmini-worker.py` 空闲轮询及 `--backfill` 命令批量回填工作台存量缺封面、缺总结与英文标题条目。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ALLOWED_TYPE_TAGS = (
+    "AIGC教程",
+    "设计教程",
+    "VibeCoding教程",
+    "AI办公教程",
+    "AI内容（非教程）",
+    "其他灵感",
+)
+
+OVERSEAS_PLATFORMS = {"x", "tiktok", "instagram", "youtube"}
+HASHTAG_RE = re.compile(r"#([^\s#\[\]，。！？、；：\"'<>]{1,40})(?:\[话题\])?#?")
+HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+LATIN_RE = re.compile(r"[A-Za-z]")
+
+DEFAULT_GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+)
+
+
+def sanitize_huangbai_wording(text: str) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    return (
+        text.replace("接得住", "完全搞得定")
+        .replace("不会串", "一直保持一致")
+        .strip()
+    )
+
+
+_TRAILING_TITLE_NOISE_ONLY_RE = re.compile(
+    r"^(?:查看翻译|See\s+translation|Translate\s+post|展开全文|展开|收起|…\s*更多|\.\.\.\s*more)$",
+    re.IGNORECASE,
+)
+_TRAILING_TITLE_NOISE_SUFFIX_RE = re.compile(
+    r"(?:(?<=[^\u4e00-\u9fff])(?:查看翻译|展开全文)|(?<=[^A-Za-z])(?:See\s+translation|Translate\s+post)|…\s*更多|\.\.\.\s*more)\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_title_noise(raw_title: str) -> str:
+    if not isinstance(raw_title, str):
+        return ""
+    s = sanitize_huangbai_wording(raw_title)
+    s = re.sub(r"[\u200b-\u200d\ufeff]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(6):
+        if not s:
+            break
+        if _TRAILING_TITLE_NOISE_ONLY_RE.fullmatch(s):
+            return ""
+        nxt = _TRAILING_TITLE_NOISE_SUFFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def has_meaningful_chinese_title(raw_title: str) -> bool:
+    clean = clean_title_noise(raw_title)
+    if not clean:
+        return False
+    if re.fullmatch(
+        r"(?:小红书|抖音|哔哩哔哩|bilibili|快手|视频号|YouTube|Instagram|TikTok)(?:App)?",
+        clean,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if re.fullmatch(r"[^【】\s]{1,40}的作品", clean):
+        return False
+    if re.fullmatch(r"(?:Video|Reel|Post)\s+by\s+@?[\w.-]+", clean, flags=re.IGNORECASE):
+        return False
+    han_cnt = len(HAN_RE.findall(clean))
+    if han_cnt == 0:
+        return False
+    latin_cnt = len(LATIN_RE.findall(clean))
+    if han_cnt <= 3 and latin_cnt >= 18:
+        return False
+    return True
+
+
+def extract_hashtags(text: str, extra: list[str] | None = None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in extra or []:
+        t = str(raw or "").strip().lstrip("#").replace("[话题]", "").strip()
+        if t and len(t) <= 40 and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(f"#{t}")
+    for m in HASHTAG_RE.finditer(text or ""):
+        t = m.group(1).strip().replace("[话题]", "").strip()
+        if t and len(t) <= 40 and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(f"#{t}")
+    return out[:20]
+
+
+def detect_local_proxy() -> str:
+    env_p = (os.environ.get("VF_OVERSEAS_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
+    if env_p:
+        return env_p
+    for port in (7890, 7897, 7891, 6152, 1087):
+        s = socket.socket()
+        s.settimeout(0.25)
+        try:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return f"http://127.0.0.1:{port}"
+        except Exception:
+            pass
+        finally:
+            s.close()
+    return ""
+
+
+def resolve_gemini_api_key() -> str:
+    for key_name in ("VF_GEMINI_API_KEY", "GEMINI_API_KEY"):
+        val = os.environ.get(key_name, "").strip().strip('"').strip("'")
+        if val:
+            return val
+    worker_env = Path.home() / ".config" / "vf-macmini-worker" / "worker.env"
+    if worker_env.is_file():
+        try:
+            for line in worker_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s.startswith("export "):
+                    s = s[7:].strip()
+                if s.startswith(("VF_GEMINI_API_KEY=", "GEMINI_API_KEY=")):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def _resolve_bin(name: str, extra_paths: list[str]) -> str:
+    for p in extra_paths:
+        if p and Path(p).is_file() and os.access(p, os.X_OK):
+            return p
+    found = shutil.which(name)
+    return found or ""
+
+
+def resolve_ytdlp_bin() -> str:
+    return _resolve_bin(
+        "yt-dlp",
+        [
+            "/Users/huangbai/orca/projects/Home/topic-reference-kb/.venv/bin/yt-dlp",
+            str(Path.home() / ".local/bin/yt-dlp"),
+            "/opt/homebrew/bin/yt-dlp",
+            "/usr/local/bin/yt-dlp",
+            "/usr/bin/yt-dlp",
+        ],
+    )
+
+
+def resolve_ffmpeg_bin() -> str:
+    return _resolve_bin(
+        "ffmpeg",
+        [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+        ],
+    )
+
+
+def resolve_ffprobe_bin() -> str:
+    return _resolve_bin(
+        "ffprobe",
+        [
+            "/opt/homebrew/bin/ffprobe",
+            "/usr/local/bin/ffprobe",
+            "/usr/bin/ffprobe",
+        ],
+    )
+
+
+def compress_image_bytes_to_jpeg_data_url(
+    raw_bytes: bytes,
+    max_dim: int = 540,
+    quality: int = 68,
+    max_bytes: int = 135_000,
+) -> str:
+    if not raw_bytes or len(raw_bytes) < 256:
+        return ""
+    with tempfile.TemporaryDirectory(prefix="vf_img_") as td:
+        src = Path(td) / "in.img"
+        out = Path(td) / "out.jpg"
+        src.write_bytes(raw_bytes)
+        if Path("/usr/bin/sips").is_file():
+            try:
+                proc = subprocess.run(
+                    [
+                        "/usr/bin/sips",
+                        "-Z",
+                        str(max_dim),
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        str(quality),
+                        str(src),
+                        "--out",
+                        str(out),
+                    ],
+                    capture_output=True,
+                    timeout=8,
+                )
+                if proc.returncode == 0 and out.is_file() and 300 <= out.stat().st_size <= max_bytes:
+                    return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode("ascii")
+            except Exception:
+                pass
+        ffmpeg_bin = resolve_ffmpeg_bin()
+        if ffmpeg_bin:
+            try:
+                proc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(src),
+                        "-vf",
+                        f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease",
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "5",
+                        str(out),
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and out.is_file() and 300 <= out.stat().st_size <= max_bytes:
+                    return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode("ascii")
+            except Exception:
+                pass
+    if raw_bytes[:3] == b"\xff\xd8\xff" and len(raw_bytes) <= max_bytes:
+        return "data:image/jpeg;base64," + base64.b64encode(raw_bytes).decode("ascii")
+    return ""
+
+
+def download_image_as_data_url(image_url: str, platform: str = "", proxy_url: str = "") -> str:
+    u = (image_url or "").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if u.startswith("data:image/"):
+        return u if len(u) <= 220_000 else ""
+    if not u.startswith(("http://", "https://")):
+        return ""
+    if u.startswith("http://") and any(d in u for d in ("hdslb.com", "xhscdn.com", "douyinpic.com", "byteimg.com")):
+        u = "https://" + u[len("http://") :]
+    referer_map = {
+        "x": "https://x.com/",
+        "tiktok": "https://www.tiktok.com/",
+        "instagram": "https://www.instagram.com/",
+        "bilibili": "https://www.bilibili.com/",
+        "xiaohongshu": "https://www.xiaohongshu.com/",
+        "douyin": "https://www.douyin.com/",
+        "youtube": "https://www.youtube.com/",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": referer_map.get((platform or "").lower(), "https://www.bilibili.com/"),
+    }
+    eff_proxy = proxy_url or detect_local_proxy()
+    prefer_proxy = (platform or "").lower() in OVERSEAS_PLATFORMS or any(
+        h in u.lower() for h in ("twimg.com", "cdninstagram.com", "fbcdn.net", "tiktokcdn", "ytimg.com")
+    )
+    openers: list[urllib.request.OpenerDirector] = []
+    if eff_proxy and prefer_proxy:
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy})))
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+    else:
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+        if eff_proxy:
+            openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy})))
+
+    for opener in openers:
+        try:
+            req = urllib.request.Request(u, headers=headers)
+            with opener.open(req, timeout=10) as resp:
+                raw = resp.read(3 * 1024 * 1024)
+            cov = compress_image_bytes_to_jpeg_data_url(raw)
+            if cov:
+                return cov
+        except Exception:
+            continue
+    return ""
+
+
+def _parse_data_url_base64(data_url: str) -> str:
+    if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
+        return ""
+    parts = data_url.split(";base64,", 1)
+    return parts[1].strip() if len(parts) == 2 else ""
+
+
+def extract_media_cover_and_frames(
+    url: str,
+    platform: str = "",
+    existing_cover: str = "",
+    need_cover: bool = True,
+    need_frames: bool = True,
+    proxy_url: str = "",
+) -> dict[str, Any]:
+    """安全提取封面 DataURL、4 张代表帧 base64、时长与原帖补充文案；临时文件退出即删。"""
+    plat = (platform or "").lower().strip()
+    clean_url = (url or "").strip()
+    eff_proxy = proxy_url or detect_local_proxy()
+
+    cover_data_url = ""
+    if isinstance(existing_cover, str):
+        ec = existing_cover.strip()
+        if ec.startswith("//"):
+            ec = "https:" + ec
+        if ec.startswith("data:image/"):
+            cover_data_url = ec
+        elif ec.startswith(("http://", "https://")):
+            cover_data_url = download_image_as_data_url(ec, plat, eff_proxy)
+
+    result: dict[str, Any] = {
+        "coverDataUrl": cover_data_url,
+        "framesBase64": [],
+        "duration": None,
+        "fetchedTitle": "",
+        "fetchedDescription": "",
+        "fetchedAuthor": "",
+    }
+    if not clean_url.startswith(("http://", "https://")):
+        return result
+    if plat == "xiaohongshu" and "xsec_token=" not in clean_url:
+        return result
+    if not need_frames and (not need_cover or bool(result["coverDataUrl"])):
+        return result
+
+    ytdlp_bin = resolve_ytdlp_bin()
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    ffprobe_bin = resolve_ffprobe_bin()
+    use_proxy = eff_proxy if plat in OVERSEAS_PLATFORMS else ""
+
+    # B站优先调轻量公开接口秒拿高清封面与简介，无需等待整片下载即可保全封面
+    if plat == "bilibili" and (not result["coverDataUrl"] or not result["fetchedDescription"]):
+        bvid_m = re.search(r"/video/(BV[A-Za-z0-9]{10})", clean_url)
+        if bvid_m:
+            try:
+                api_u = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid_m.group(1)}"
+                req = urllib.request.Request(
+                    api_u,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                        "Referer": "https://www.bilibili.com/",
+                    },
+                )
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=8) as resp:
+                    b_info = (json.loads(resp.read().decode("utf-8", errors="ignore")) or {}).get("data") or {}
+                if b_info:
+                    result["fetchedTitle"] = str(b_info.get("title") or "").strip()
+                    result["fetchedDescription"] = str(b_info.get("desc") or "").strip()
+                    result["fetchedAuthor"] = str((b_info.get("owner") or {}).get("name") or "").strip()
+                    if isinstance(b_info.get("duration"), (int, float)) and b_info["duration"] > 0:
+                        result["duration"] = int(round(b_info["duration"]))
+                    pic_u = str(b_info.get("pic") or "").strip()
+                    if pic_u and not result["coverDataUrl"]:
+                        result["coverDataUrl"] = download_image_as_data_url(pic_u, "bilibili", eff_proxy)
+            except Exception:
+                pass
+
+    if not ytdlp_bin:
+        return result
+
+    with tempfile.TemporaryDirectory(prefix="vf_ai_media_") as td:
+        td_path = Path(td)
+        proxy_args = ["--proxy", use_proxy] if use_proxy else []
+
+        # 1) 先用 --dump-single-json 快速拿元数据与原站缩略图（避免大视频超时导致连封面都没拿到）
+        try:
+            meta_proc = subprocess.run(
+                [
+                    ytdlp_bin,
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--socket-timeout",
+                    "10",
+                    *proxy_args,
+                    "--dump-single-json",
+                    "--no-download",
+                    clean_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=18,
+            )
+            if meta_proc.returncode == 0 and meta_proc.stdout.strip():
+                info = json.loads(meta_proc.stdout.splitlines()[-1])
+                if not result["fetchedTitle"]:
+                    result["fetchedTitle"] = str(info.get("title") or "").strip()
+                if not result["fetchedDescription"]:
+                    result["fetchedDescription"] = str(info.get("description") or "").strip()
+                if not result["fetchedAuthor"]:
+                    result["fetchedAuthor"] = str(info.get("uploader") or info.get("channel") or "").strip()
+                dur = info.get("duration")
+                if isinstance(dur, (int, float)) and dur > 0 and not result["duration"]:
+                    result["duration"] = int(round(dur))
+                thumb_u = str(info.get("thumbnail") or "").strip()
+                if thumb_u and not result["coverDataUrl"]:
+                    result["coverDataUrl"] = download_image_as_data_url(thumb_u, plat, eff_proxy)
+        except Exception:
+            pass
+
+        if not need_frames and (not need_cover or bool(result["coverDataUrl"])):
+            return result
+
+        # 2) 下载低分辨率短片抽 4 张代表帧（若仍无封面则用首帧兜底），结束后自动销毁临时目录
+        if ffmpeg_bin and (need_frames or not result["coverDataUrl"]):
+            out_tpl = str(td_path / "vid.%(ext)s")
+            try:
+                dl_proc = subprocess.run(
+                    [
+                        ytdlp_bin,
+                        "--no-playlist",
+                        "--no-warnings",
+                        "--socket-timeout",
+                        "12",
+                        "--max-filesize",
+                        "60M",
+                        *proxy_args,
+                        "-f",
+                        "best[height<=720][ext=mp4]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                        "--merge-output-format",
+                        "mp4",
+                        "-o",
+                        out_tpl,
+                        clean_url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=32,
+                )
+                vfiles = [
+                    p
+                    for p in td_path.glob("vid.*")
+                    if p.is_file() and not p.name.endswith((".part", ".ytdl", ".json"))
+                ]
+                if dl_proc.returncode == 0 and vfiles:
+                    vpath = vfiles[0]
+                    dur_sec = float(result["duration"] or 0)
+                    if dur_sec <= 0 and ffprobe_bin:
+                        try:
+                            pr = subprocess.run(
+                                [
+                                    ffprobe_bin,
+                                    "-v",
+                                    "error",
+                                    "-show_entries",
+                                    "format=duration",
+                                    "-of",
+                                    "default=noprint_wrappers=1:nokey=1",
+                                    str(vpath),
+                                ],
+                                capture_output=True,
+                                text=True,
+                                timeout=8,
+                            )
+                            dur_sec = float((pr.stdout or "0").strip() or 0)
+                            if dur_sec > 0:
+                                result["duration"] = int(round(dur_sec))
+                        except Exception:
+                            dur_sec = 0.0
+
+                    offsets = (
+                        [round(dur_sec * r, 2) for r in (0.08, 0.35, 0.65, 0.88)]
+                        if dur_sec >= 3.0
+                        else [0.2, 1.0, 2.0]
+                    )
+                    frames_b64: list[str] = []
+                    first_frame_bytes: bytes = b""
+                    for idx, sec in enumerate(offsets):
+                        fp = td_path / f"f_{idx}.jpg"
+                        subprocess.run(
+                            [
+                                ffmpeg_bin,
+                                "-y",
+                                "-v",
+                                "error",
+                                "-ss",
+                                f"{max(0.0, sec):.2f}",
+                                "-i",
+                                str(vpath),
+                                "-vf",
+                                "scale='min(540,iw)':-2",
+                                "-frames:v",
+                                "1",
+                                "-q:v",
+                                "5",
+                                str(fp),
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        if fp.is_file() and fp.stat().st_size > 400:
+                            fbytes = fp.read_bytes()
+                            if not first_frame_bytes:
+                                first_frame_bytes = fbytes
+                            d_url = compress_image_bytes_to_jpeg_data_url(fbytes, max_dim=540, quality=66, max_bytes=95_000)
+                            b64 = _parse_data_url_base64(d_url)
+                            if b64:
+                                frames_b64.append(b64)
+                    result["framesBase64"] = frames_b64[:4]
+                    if not result["coverDataUrl"] and first_frame_bytes:
+                        result["coverDataUrl"] = compress_image_bytes_to_jpeg_data_url(
+                            first_frame_bytes, max_dim=540, quality=70, max_bytes=135_000
+                        )
+            except Exception:
+                pass
+
+    return result
+
+
+def _parse_json_object_from_text(raw_text: str) -> dict[str, Any] | None:
+    s = (raw_text or "").strip()
+    if not s:
+        return None
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    m = re.search(r"\{[\s\S]*\}", s)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"拒绝携密钥重定向 ({code})", headers, fp)
+
+
+def call_gemini_topic_analysis(
+    meta: dict[str, Any],
+    images_base64: list[str],
+    api_key: str = "",
+    proxy_url: str = "",
+    only_title: bool = False,
+) -> dict[str, Any] | None:
+    gkey = (api_key or resolve_gemini_api_key()).strip()
+    if not gkey:
+        return None
+    eff_proxy = proxy_url or detect_local_proxy()
+    handlers: list[urllib.request.BaseHandler] = (
+        [urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}), _NoRedirectHandler()]
+        if eff_proxy
+        else [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
+    )
+    opener = urllib.request.build_opener(*handlers)
+
+    custom_model = os.environ.get("VF_TOPIC_GEMINI_MODEL", "").strip()
+    models = [custom_model, *DEFAULT_GEMINI_MODELS] if custom_model else list(DEFAULT_GEMINI_MODELS)
+    seen_m: set[str] = set()
+    ordered_models = [m for m in models if m and not (m in seen_m or seen_m.add(m))]  # type: ignore[func-returns-value]
+
+    plat = str(meta.get("platform") or "").strip()
+    author = str(meta.get("author") or "").strip()
+    likes = meta.get("likes")
+    raw_title = clean_title_noise(str(meta.get("title") or ""))
+    raw_desc = sanitize_huangbai_wording(str(meta.get("description") or meta.get("sourceDescription") or ""))
+    existing_long = sanitize_huangbai_wording(str(meta.get("longDescription") or ""))
+    existing_what = sanitize_huangbai_wording(str(meta.get("whatItDoes") or ""))
+    existing_why = sanitize_huangbai_wording(str(meta.get("whyItsGood") or ""))
+
+    if only_title and (existing_long or existing_what):
+        system_text = (
+            "你是短视频选题中台的资深中文编导。请根据已有的中文看片总结与原帖信息，提炼一句简洁、自然、一眼能看懂视频拍了什么的中文标题。"
+            "严格返回 JSON：{\"title\": \"...\"}。"
+            "要求：14～36 个汉字左右，直接讲清画面主体与核心看点，不带 #标签、不带多余表情符号、不带“查看翻译”，禁用“接得住”“不会串”等生硬词。"
+        )
+        user_text = json.dumps(
+            {
+                "platform": plat,
+                "author": author,
+                "originalTitle": raw_title[:240],
+                "summary": existing_long[:600],
+                "whatItDoes": existing_what[:300],
+                "whyItsGood": existing_why[:300],
+            },
+            ensure_ascii=False,
+        )
+    else:
+        system_text = (
+            "你是黄白短视频团队选题中台的资深看片编导。请结合提供的视频抽帧画面（或封面）与原帖文案信息，"
+            "为这条参考视频生成中文标题与深度看片总结，严格输出 JSON 对象，包含以下键：\n"
+            "1. \"title\": 简洁自然的中文标题（14～36 字）。若原帖本身已有清晰准确的中文标题，保留核心意思并去掉多余话题标签、表情和“查看翻译”；"
+            "若原帖是英文、纯标签、纯符号或无标题，必须根据画面与内容提炼一句直白好懂的中文标题。\n"
+            "2. \"longDescription\": 一段完整连贯的中文 AI 看片总结（180～340 字，单段话不分点）。自然讲清：视频画面里具体展示了什么、"
+            "开头前 3 秒怎么抓人、核心用了什么工具/方法/创意设定，以及为什么互动表现好、有什么值得我们借鉴的地方。\n"
+            "3. \"whatItDoes\": 画面与开头钩子（45～100 字）。\n"
+            "4. \"whatItTeaches\": 核心方法与信息（45～100 字）。\n"
+            "5. \"whyItsGood\": 为什么好·可借鉴点（45～100 字）。\n"
+            "6. \"typeTags\": 数组，严格从 [\"AIGC教程\", \"设计教程\", \"VibeCoding教程\", \"AI办公教程\", \"AI内容（非教程）\", \"其他灵感\"] 中选 1～2 个。\n"
+            "7. \"toolsMentioned\": 数组，视频明确展示或提到的具体 AI 模型/软件/工具名（如 [\"Seedance\", \"Claude Code\", \"Blender\"]，不确定或无则填 []）。\n"
+            "用词要求：口语自然直白，客观依据实际画面与原帖信息，严禁编造画面里没有的细节，绝对禁止出现“接得住”“不会串”等生硬说法。"
+        )
+        user_text = json.dumps(
+            {
+                "platform": plat,
+                "author": author,
+                "likes": likes,
+                "originalTitle": raw_title[:300],
+                "originalDescription": raw_desc[:1500],
+                "visualFramesProvided": len(images_base64),
+            },
+            ensure_ascii=False,
+        )
+
+    parts: list[dict[str, Any]] = [{"text": user_text}]
+    for b64 in images_base64[:4]:
+        if b64:
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+
+    body = json.dumps(
+        {
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": 0.25,
+                "maxOutputTokens": 400 if only_title else 2048,
+                "responseMimeType": "application/json",
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    for model_name in ordered_models:
+        api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name)}:generateContent"
+        for attempt in range(2):
+            req = urllib.request.Request(
+                api_url,
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "x-goog-api-key": gkey,
+                },
+            )
+            try:
+                with opener.open(req, timeout=35) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                cand_parts = (((payload.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+                text_out = "\n".join(str(p.get("text") or "") for p in cand_parts if p.get("text")).strip()
+                parsed = _parse_json_object_from_text(text_out)
+                if parsed:
+                    return parsed
+            except urllib.error.HTTPError as err:
+                if err.code in (429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                break
+            except Exception:
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                break
+    return None
+
+
+def analyze_single_topic_item(
+    item: dict[str, Any],
+    api_key: str = "",
+    proxy_url: str = "",
+    need_cover: bool = True,
+    need_summary: bool = True,
+    need_chinese_title: bool = True,
+) -> dict[str, Any]:
+    """对单条视频执行封面提取 + AI 看片分析，返回可直接合并或提交 applyBatchEnrichment 的字段字典。"""
+    plat = str(item.get("platform") or item.get("sourcePlatform") or "").lower().strip()
+    url = str(item.get("resolvedUrl") or item.get("url") or "").strip()
+    existing_cov = str(item.get("thumbnail") or item.get("cover") or "").strip()
+    raw_title = clean_title_noise(str(item.get("title") or ""))
+    raw_desc = str(item.get("sourceDescription") or item.get("description") or "").strip()
+    eff_gkey = (api_key or resolve_gemini_api_key()).strip()
+    eff_need_summary = bool(need_summary and eff_gkey)
+
+    media_res = extract_media_cover_and_frames(
+        url=url,
+        platform=plat,
+        existing_cover=existing_cov,
+        need_cover=need_cover,
+        need_frames=eff_need_summary,
+        proxy_url=proxy_url,
+    )
+
+    cover_data_url = media_res.get("coverDataUrl") or ""
+    frames_b64 = list(media_res.get("framesBase64") or [])
+    if not frames_b64 and cover_data_url.startswith("data:image/"):
+        cov_b64 = _parse_data_url_base64(cover_data_url)
+        if cov_b64:
+            frames_b64 = [cov_b64]
+
+    eff_title = raw_title or clean_title_noise(str(media_res.get("fetchedTitle") or ""))
+    eff_desc = raw_desc or str(media_res.get("fetchedDescription") or "").strip()
+    eff_author = str(item.get("author") or item.get("sourceAuthor") or media_res.get("fetchedAuthor") or "").strip()
+
+    out: dict[str, Any] = {}
+    if item.get("id"):
+        out["id"] = item["id"]
+    if item.get("sourcePostId"):
+        out["sourcePostId"] = item["sourcePostId"]
+
+    if cover_data_url:
+        out["cover"] = cover_data_url
+    elif need_cover:
+        out["coverFetchFailed"] = True
+
+    if media_res.get("duration") and not item.get("duration"):
+        out["duration"] = int(media_res["duration"])
+
+    if eff_desc and not raw_desc:
+        out["sourceDescription"] = eff_desc[:2000]
+
+    if raw_title != str(item.get("title") or ""):
+        out["title"] = raw_title
+
+    still_need_cn_ai = need_chinese_title and not has_meaningful_chinese_title(raw_title)
+    only_title_mode = (not eff_need_summary) and still_need_cn_ai and bool(item.get("longDescription") or item.get("whatItDoes"))
+    if eff_need_summary or (still_need_cn_ai and bool(eff_gkey)):
+        ai_meta = {
+            "platform": plat,
+            "author": eff_author,
+            "likes": item.get("likes"),
+            "title": eff_title,
+            "description": eff_desc,
+            "longDescription": item.get("longDescription") or "",
+            "whatItDoes": item.get("whatItDoes") or "",
+            "whyItsGood": item.get("whyItsGood") or "",
+        }
+        ai_res = call_gemini_topic_analysis(
+            meta=ai_meta,
+            images_base64=frames_b64,
+            api_key=eff_gkey,
+            proxy_url=proxy_url,
+            only_title=only_title_mode,
+        )
+        if ai_res:
+            cand_title = clean_title_noise(str(ai_res.get("title") or ""))[:120]
+            if cand_title and has_meaningful_chinese_title(cand_title):
+                out["aiTitle"] = cand_title
+                if not has_meaningful_chinese_title(raw_title):
+                    out["title"] = cand_title
+                    if raw_title and not out.get("sourceDescription") and not raw_desc:
+                        out["sourceDescription"] = raw_title
+
+            if not only_title_mode:
+                long_d = sanitize_huangbai_wording(str(ai_res.get("longDescription") or ai_res.get("long_description") or ""))[:3000]
+                what_d = sanitize_huangbai_wording(str(ai_res.get("whatItDoes") or ai_res.get("what_it_does") or ""))[:1000]
+                teach_d = sanitize_huangbai_wording(str(ai_res.get("whatItTeaches") or ai_res.get("what_it_teaches") or ""))[:1000]
+                why_d = sanitize_huangbai_wording(str(ai_res.get("whyItsGood") or ai_res.get("why_its_good") or ""))[:1000]
+                raw_tags = ai_res.get("typeTags") or ai_res.get("type_tags") or []
+                if isinstance(raw_tags, str):
+                    raw_tags = [x.strip() for x in raw_tags.split(",") if x.strip()]
+                valid_tags = [t for t in raw_tags if t in ALLOWED_TYPE_TAGS]
+                if not valid_tags and long_d:
+                    valid_tags = ["其他灵感"]
+                raw_tools = ai_res.get("toolsMentioned") or ai_res.get("tools_mentioned") or []
+                valid_tools = (
+                    [str(t).strip()[:48] for t in raw_tools if str(t or "").strip()][:12]
+                    if isinstance(raw_tools, list)
+                    else []
+                )
+                if long_d:
+                    out["longDescription"] = long_d
+                    out["analysisStatus"] = "analyzed"
+                    out["analysisBasis"] = (
+                        "video_frames_ai"
+                        if len(frames_b64) >= 2
+                        else ("cover_and_text_ai" if frames_b64 else "metadata_ai")
+                    )
+                if what_d:
+                    out["whatItDoes"] = what_d
+                if teach_d:
+                    out["whatItTeaches"] = teach_d
+                if why_d:
+                    out["whyItsGood"] = why_d
+                if valid_tags:
+                    out["typeTags"] = valid_tags
+                if valid_tools:
+                    out["toolsMentioned"] = valid_tools
+        if eff_need_summary and not out.get("longDescription"):
+            out["aiAnalyzeFailed"] = True
+        if still_need_cn_ai and not has_meaningful_chinese_title(str(out.get("title") or "")):
+            out["titleAnalyzeFailed"] = True
+
+    merged_hashtags = extract_hashtags(f"{eff_title}\n{eff_desc}", item.get("hashtags"))
+    has_substantive_change = any(k not in ("id", "sourcePostId") for k in out)
+    if merged_hashtags and (not item.get("id") or has_substantive_change):
+        out["hashtags"] = merged_hashtags
+
+    return out
+
+
+def enrich_scraped_items_in_place(
+    items: list[dict[str, Any]],
+    log_fn=None,
+    cancel_check_fn=None,
+) -> int:
+    """在抓取脚本入库前逐条补充缺失封面、中文标题与一段话 AI 看片总结。"""
+    if not items:
+        return 0
+    gkey = resolve_gemini_api_key()
+    proxy_url = detect_local_proxy()
+    enriched_count = 0
+
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        if callable(cancel_check_fn) and cancel_check_fn(idx, len(items)):
+            break
+
+        has_cov = str(it.get("thumbnail") or "").startswith("data:image/")
+        has_long = bool(str(it.get("longDescription") or "").strip())
+        has_cn_title = has_meaningful_chinese_title(str(it.get("title") or ""))
+        need_cov = not has_cov
+        need_sum = not has_long and bool(gkey)
+        need_title = (not has_cn_title) and bool(gkey)
+
+        cleaned_t = clean_title_noise(str(it.get("title") or ""))
+        if cleaned_t and cleaned_t != it.get("title"):
+            it["title"] = cleaned_t
+
+        if not (need_cov or need_sum or need_title):
+            continue
+
+        try:
+            patch = analyze_single_topic_item(
+                it,
+                api_key=gkey,
+                proxy_url=proxy_url,
+                need_cover=need_cov,
+                need_summary=need_sum,
+                need_chinese_title=need_title,
+            )
+            if patch.get("cover") and not has_cov:
+                it["thumbnail"] = patch["cover"]
+            if patch.get("aiTitle"):
+                it["aiTitle"] = patch["aiTitle"]
+            if patch.get("title"):
+                old_t = clean_title_noise(str(it.get("title") or ""))
+                if old_t and old_t != patch["title"] and (not it.get("description") or it.get("description") == it.get("title")):
+                    it["description"] = old_t
+                it["title"] = patch["title"]
+            if patch.get("sourceDescription") and not it.get("description"):
+                it["description"] = patch["sourceDescription"]
+            for k in (
+                "longDescription",
+                "whatItDoes",
+                "whatItTeaches",
+                "whyItsGood",
+                "typeTags",
+                "toolsMentioned",
+                "hashtags",
+                "duration",
+                "analysisStatus",
+                "analysisBasis",
+            ):
+                if patch.get(k):
+                    it[k] = patch[k]
+            if patch.get("longDescription") or patch.get("cover"):
+                enriched_count += 1
+                if callable(log_fn):
+                    log_fn(
+                        f"✨ [AI看片拆解 {idx + 1}/{len(items)}] {it.get('sourcePostId') or it.get('url')} -> "
+                        f"标题={it.get('title', '')[:28]!r} | 总结={'已生成' if it.get('longDescription') else '未生成'} | "
+                        f"封面={'已就绪' if str(it.get('thumbnail') or '').startswith('data:image/') else '缺'}"
+                    )
+        except Exception as exc:
+            if callable(log_fn):
+                log_fn(f"⚠️ [AI看片拆解跳过] {it.get('sourcePostId')}: {str(exc)[:120]}")
+    return enriched_count
+
+
+def _post_workbench_https(base_url: str, api_key: str, action: str, payload: dict[str, Any], timeout_s: int = 45) -> dict[str, Any]:
+    endpoint = base_url.rstrip("/") + "/api/workbench"
+    parsed = urllib.parse.urlparse(endpoint)
+    host_lower = (parsed.hostname or "").strip().lower()
+    is_loopback = host_lower in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme != "https" and not is_loopback:
+        raise RuntimeError(f"非本机回环地址必须使用 HTTPS ({parsed.scheme}://{host_lower})")
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
+    if parsed.scheme == "https":
+        ca_file = os.environ.get("VF_CA_CERT_FILE", "").strip()
+        ctx = ssl.create_default_context(cafile=ca_file) if (ca_file and Path(ca_file).is_file()) else ssl.create_default_context()
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+    body_bytes = json.dumps({"action": action, "input": payload}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body_bytes,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "X-VF-Automation-Key": api_key,
+            "User-Agent": "VF-Topic-AI-Analyzer/1.0",
+        },
+    )
+    with opener.open(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def load_kb_chinese_titles(kb_results_dir: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not kb_results_dir or not Path(kb_results_dir).is_dir():
+        return out
+    for jf in sorted(glob.glob(str(Path(kb_results_dir) / "*.jsonl"))):
+        try:
+            for line in Path(jf).read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                cid = str(rec.get("id") or "").strip()
+                t = clean_title_noise(str(rec.get("title") or ""))
+                if cid and t and has_meaningful_chinese_title(t):
+                    out[cid] = t
+        except Exception:
+            continue
+    return out
+
+
+def run_backfill_once(
+    base_url: str,
+    workbench_api_key: str,
+    limit: int = 50,
+    kb_results_dir: str = "",
+    gemini_api_key: str = "",
+    log_fn=print,
+) -> dict[str, Any]:
+    gkey = (gemini_api_key or resolve_gemini_api_key()).strip()
+    proxy_url = detect_local_proxy()
+    kb_titles = load_kb_chinese_titles(kb_results_dir) if kb_results_dir else {}
+
+    pending_query: dict[str, Any] = {"limit": max(1, min(200, limit))}
+    if not gkey and not kb_titles:
+        pending_query["onlyMissingCover"] = True
+    pending_resp = _post_workbench_https(
+        base_url,
+        workbench_api_key,
+        "topics.listPendingEnrichment",
+        pending_query,
+    )
+    pending_items = pending_resp.get("items") or []
+    total_pending = int(pending_resp.get("totalPending") or len(pending_items))
+    if not pending_items:
+        return {"ok": True, "totalPending": 0, "processed": 0, "updated": 0}
+
+    updates: list[dict[str, Any]] = []
+    actual_updated = 0
+    for idx, item in enumerate(pending_items):
+        cid = str(item.get("sourcePostId") or "").strip()
+        need_cov = bool(item.get("needCover"))
+        need_sum = bool(item.get("needSummary"))
+        need_cn = bool(item.get("needChineseTitle"))
+        raw_t = str(item.get("title") or "")
+        has_title_noise = clean_title_noise(raw_t) != raw_t
+
+        # 若仅缺中文标题且历史拆解结果 jsonl 已有中文标题，直接毫秒级零成本恢复
+        if not need_cov and not need_sum and need_cn and cid in kb_titles:
+            updates.append(
+                {
+                    "id": item["id"],
+                    "sourcePostId": cid,
+                    "title": kb_titles[cid],
+                    "aiTitle": kb_titles[cid],
+                }
+            )
+            if callable(log_fn):
+                log_fn(f"[{idx + 1}/{len(pending_items)}] 恢复历史 AI 中文标题 {cid} -> {kb_titles[cid]!r}")
+        elif not gkey and not need_cov and cid not in kb_titles and not has_title_noise:
+            # 未配置 Gemini Key 且既不缺封面、也不在历史 KB 标题映射中、也无标题尾部噪音时直接跳过，绝不白下视频或空转
+            continue
+        else:
+            patch = analyze_single_topic_item(
+                item,
+                api_key=gkey,
+                proxy_url=proxy_url,
+                need_cover=need_cov,
+                need_summary=need_sum,
+                need_chinese_title=need_cn,
+            )
+            if cid in kb_titles and need_cn and not has_meaningful_chinese_title(str(patch.get("title") or "")):
+                patch["title"] = kb_titles[cid]
+                patch["aiTitle"] = kb_titles[cid]
+                patch.pop("titleAnalyzeFailed", None)
+
+            if any(k not in ("id", "sourcePostId") for k in patch):
+                updates.append(patch)
+                if callable(log_fn):
+                    log_fn(
+                        f"[{idx + 1}/{len(pending_items)}] 完成补全 {cid or item.get('id')} | "
+                        f"标题={str(patch.get('title') or item.get('title') or '')[:30]!r} | "
+                        f"总结={'✓' if patch.get('longDescription') else '-'} | "
+                        f"封面={'✓' if patch.get('cover') else '-'}"
+                    )
+
+        # 每满 8 条分批提交一次（控制请求体体积在 1MB 以内，断点安全）
+        if len(updates) >= 8:
+            batch_resp = _post_workbench_https(base_url, workbench_api_key, "topics.applyBatchEnrichment", {"items": updates})
+            actual_updated += int(batch_resp.get("updated") or 0)
+            updates.clear()
+
+    if updates:
+        batch_resp = _post_workbench_https(base_url, workbench_api_key, "topics.applyBatchEnrichment", {"items": updates})
+        actual_updated += int(batch_resp.get("updated") or 0)
+
+    return {
+        "ok": True,
+        "totalPending": total_pending,
+        "processed": len(pending_items),
+        "updated": actual_updated,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="向量森林选题参考视频 AI 看片总结与封面补全执行器")
+    parser.add_argument("--url", default=os.environ.get("VF_WORKBENCH_URL", "").strip(), help="工作台 HTTPS 地址")
+    parser.add_argument("--limit", type=int, default=60, help="单轮最多处理条数")
+    parser.add_argument(
+        "--kb-results-dir",
+        default="/Users/huangbai/orca/projects/Home/topic-reference-kb/batches/results",
+        help="历史 AI 拆解结果目录（可选，用于直接恢复被英文覆盖的历史中文标题）",
+    )
+    parser.add_argument("--loop", action="store_true", help="循环处理直至待补全队列清空")
+    args = parser.parse_args()
+
+    wb_key = os.environ.get("VF_AUTOMATION_API_KEY", "").strip()
+    if not args.url or not wb_key:
+        print("错误：请通过环境变量设置 VF_WORKBENCH_URL 与 VF_AUTOMATION_API_KEY", file=sys.stderr)
+        return 2
+
+    rounds = 0
+    total_processed = 0
+    while True:
+        rounds += 1
+        res = run_backfill_once(
+            base_url=args.url,
+            workbench_api_key=wb_key,
+            limit=args.limit,
+            kb_results_dir=args.kb_results_dir,
+        )
+        processed = int(res.get("processed") or 0)
+        updated_cnt = int(res.get("updated") or 0)
+        total_processed += updated_cnt
+        rem = max(0, int(res.get("totalPending") or 0) - processed)
+        print(f"=== 第 {rounds} 轮完成：扫描 {processed} 条，提交更新 {updated_cnt} 条，预计剩余待处理 {rem} 条 ===")
+        if not args.loop or processed == 0 or updated_cnt == 0 or rem == 0 or rounds >= 20:
+            break
+    print(json.dumps({"ok": True, "rounds": rounds, "totalProcessed": total_processed}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

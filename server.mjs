@@ -37,9 +37,10 @@ import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, analyzeStageImpact, categories, defaultStageKinds, projectOwnerIds, projectStates, shiftStageSlots, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import {
-  cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic, addTopicComment, enrichTopic,
-  findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex, markTopicPromoted,
-  readTopics, readTopicsRevision, readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
+  applyBatchTopicEnrichments, cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic,
+  addTopicComment, enrichTopic, findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex,
+  listPendingTopicEnrichments, markTopicPromoted, readTopics, readTopicsRevision,
+  readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
   acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
@@ -869,10 +870,23 @@ export async function api(request, response) {
       }
       return json(response, 200, result)
     }
-    if (body?.action === 'topics.importWeeklyHot' || body?.action === 'ops.reportJobRun') {
+    if (
+      body?.action === 'topics.importWeeklyHot' ||
+      body?.action === 'topics.listPendingEnrichment' ||
+      body?.action === 'topics.applyBatchEnrichment' ||
+      body?.action === 'ops.reportJobRun'
+    ) {
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
+      if (body.action === 'topics.listPendingEnrichment') {
+        return json(response, 200, await listPendingTopicEnrichments(payload))
+      }
       activityAction = body.action
+      if (body.action === 'topics.applyBatchEnrichment') {
+        const result = await applyBatchTopicEnrichments(payload)
+        activityTarget = `AI 补全 ${result.updated} 条（标题 ${result.titlesUpdated} · 总结 ${result.summariesUpdated} · 封面 ${result.coversSaved}）`
+        return await success(result)
+      }
       if (body.action === 'topics.importWeeklyHot') {
         const result = await importWeeklyHot(payload)
         activityTarget = `新增 ${result.added} 条 · 去重 ${result.duplicates} 条`
