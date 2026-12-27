@@ -286,6 +286,50 @@ def curate_and_rank_items(
     if len(picked) < keep_per_run:
         _try_pick(hot_sorted, keep_per_run - len(picked), "hot", enforce_other_cap=True)
 
+    # 按实际常规入选量复核「其他灵感」严格 <= 20%（非其他类入选 N 条时，其他灵感最多 floor(N / 4) 条）
+    picked_main = [c for c in picked if not _is_other_inspiration_only(c)]
+    picked_other = [c for c in picked if _is_other_inspiration_only(c)]
+    allowed_other_actual = min(max_other, len(picked_main) // 4)
+    if len(picked_other) > allowed_other_actual:
+        ranked_other = sorted(
+            picked_other,
+            key=lambda x: (
+                int(x.get("_effMatch") or 0) * 2 + int(x.get("_effTut") or 0) * 2,
+                int(x.get("_effViral") or 0),
+                int(x.get("likes") or 0),
+            ),
+            reverse=True,
+        )
+        keep_other_ids = {id(x) for x in ranked_other[:allowed_other_actual]}
+        kept_reduced: list[dict[str, Any]] = []
+        for cand in picked:
+            if _is_other_inspiration_only(cand) and id(cand) not in keep_other_ids:
+                picked_ids.discard(id(cand))
+            else:
+                kept_reduced.append(cand)
+        picked = kept_reduced
+        other_insp_count = len(keep_other_ids)
+        # 用未选中的合格非其他类候选优先补足空位
+        non_other_rem = [c for c in dark_sorted if id(c) not in picked_ids and not _is_other_inspiration_only(c)]
+        for cand in non_other_rem:
+            if len(picked) >= keep_per_run:
+                break
+            cand["aiCurationSlot"] = "dark_horse"
+            picked.append(cand)
+            picked_ids.add(id(cand))
+        # 若替补后非其他类数量增加且仍符合 20% 约束，再按最优顺序补回其他灵感
+        final_main_cnt = sum(1 for c in picked if not _is_other_inspiration_only(c))
+        final_other_cap = min(max_other, final_main_cnt // 4)
+        if other_insp_count < final_other_cap and len(picked) < keep_per_run:
+            for cand in ranked_other:
+                if other_insp_count >= final_other_cap or len(picked) >= keep_per_run:
+                    break
+                if id(cand) in picked_ids:
+                    continue
+                picked.append(cand)
+                picked_ids.add(id(cand))
+                other_insp_count += 1
+
     for cand in qualified:
         cand.pop("_effMatch", None)
         cand.pop("_effTut", None)
@@ -892,7 +936,7 @@ def call_gemini_topic_analysis(
         deals_list = [d for d in (active_deals or []) if isinstance(d, dict) and (d.get("client") or d.get("title"))]
         curation_block = ""
         if profile_prompt:
-            curation_block += f"\n\n【黄白账号选品手册（必须严格对照打分）】\n{profile_prompt[:3500]}\n"
+            curation_block += f"\n\n【黄白账号选品手册（必须严格对照打分）】\n{profile_prompt[:6000]}\n"
         if deals_list:
             deal_lines = []
             for d in deals_list[:15]:

@@ -836,10 +836,15 @@ export default function WeeklyHotConfigPanel({ config, activeDealsSummary = null
   async function saveCurationConfig(event) {
     event.preventDefault()
     if (curationSaving) return
+    const normalizedPrompt = String(curationDraft.profilePrompt || '').replace(/\r\n/g, '\n').trim()
+    if (normalizedPrompt.length > 6000) {
+      setCurationError(`黄白账号选品手册不能超过 6000 字（当前 ${normalizedPrompt.length} 字）`)
+      return
+    }
     const prepared = {
       enabled: Boolean(curationDraft.enabled),
       model: String(curationDraft.model || '').trim().slice(0, 80) || DEFAULT_AI_CURATION.model,
-      profilePrompt: String(curationDraft.profilePrompt || '').replace(/\r\n/g, '\n').trim().slice(0, 6000) || DEFAULT_HUANGBAI_PROFILE_PROMPT,
+      profilePrompt: normalizedPrompt || DEFAULT_HUANGBAI_PROFILE_PROMPT,
       keepPerRun: clampIntValue(curationDraft.keepPerRun, 1, 50, 10),
       hotSlots: clampIntValue(curationDraft.hotSlots, 0, 50, 7),
       darkHorseSlots: clampIntValue(curationDraft.darkHorseSlots, 0, 50, 3),
@@ -1859,7 +1864,7 @@ export default function WeeklyHotConfigPanel({ config, activeDealsSummary = null
 
               <div className="weekly-hot-clean-group">
                 <div className="weekly-hot-group-head">
-                  <div className="weekly-hot-group-title">黄白账号选品手册（系统提示词 · {String(curationDraft.profilePrompt || '').length} 字）</div>
+                  <div className="weekly-hot-group-title">黄白账号选品手册（系统提示词 · {String(curationDraft.profilePrompt || '').length} / 6000 字）</div>
                   <button type="button" className="weekly-hot-text-btn"
                     onClick={() => setCurationDraft(cur => ({ ...cur, profilePrompt: DEFAULT_HUANGBAI_PROFILE_PROMPT }))}>
                     <Sparkles size={12}/>恢复黄白默认画像

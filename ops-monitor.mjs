@@ -124,9 +124,13 @@ export function normalizeAiCurationConfig(input = {}, base = DEFAULT_AI_CURATION
     : fallback.model
 
   const rawPrompt = src.profilePrompt !== undefined ? src.profilePrompt : fallback.profilePrompt
-  const profilePrompt = typeof rawPrompt === 'string'
-    ? rawPrompt.replace(/\r\n/g, '\n').trim().slice(0, 6000)
+  const normalizedRawPrompt = typeof rawPrompt === 'string'
+    ? rawPrompt.replace(/\r\n/g, '\n').trim()
     : fallback.profilePrompt
+  if (strict && typeof rawPrompt === 'string' && normalizedRawPrompt.length > 6000) {
+    fail('黄白账号选品手册不能超过 6000 字')
+  }
+  const profilePrompt = normalizedRawPrompt.slice(0, 6000)
 
   const resolveInt = (field, min, max, label) => {
     const rawVal = src[field] !== undefined ? src[field] : fallback[field]
@@ -157,15 +161,23 @@ export function normalizeAiCurationConfig(input = {}, base = DEFAULT_AI_CURATION
   }
 }
 
+function formatShanghaiDateYmd(ms) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(ms))
+  const byType = Object.fromEntries(parts.map(p => [p.type, p.value]))
+  return `${byType.year}-${byType.month}-${byType.day}`
+}
+
 export function collectActiveDealsForCuration(dealsList = [], windowDays = 30, nowMs = Date.now()) {
   const safeDays = Math.max(7, Math.min(90, Number(windowDays) || 30))
-  const todayUtcMs = Date.UTC(
-    new Date(nowMs).getUTCFullYear(),
-    new Date(nowMs).getUTCMonth(),
-    new Date(nowMs).getUTCDate(),
-  )
-  const cutoffMs = todayUtcMs + safeDays * 86400 * 1000
-  const pastGraceMs = todayUtcMs - 7 * 86400 * 1000
+  const todayStr = formatShanghaiDateYmd(nowMs)
+  const [y, m, d] = todayStr.split('-').map(Number)
+  const endDateUtc = new Date(Date.UTC(y, m - 1, d + safeDays))
+  const endStr = endDateUtc.toISOString().slice(0, 10)
 
   const picked = []
   for (const deal of Array.isArray(dealsList) ? dealsList : []) {
@@ -177,14 +189,11 @@ export function collectActiveDealsForCuration(dealsList = [], windowDays = 30, n
     if (!client && !title) continue
 
     const deliveryDate = typeof deal.deliveryDate === 'string' ? deal.deliveryDate.trim() : ''
-    let sortKey = Number.MAX_SAFE_INTEGER
-    if (/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)) {
-      const dMs = Date.parse(deliveryDate + 'T00:00:00Z')
-      if (Number.isFinite(dMs)) {
-        if (dMs > cutoffMs || dMs < pastGraceMs) continue
-        sortKey = dMs
-      }
-    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)) continue
+    const parsedMs = Date.parse(deliveryDate + 'T00:00:00Z')
+    if (!Number.isFinite(parsedMs) || new Date(parsedMs).toISOString().slice(0, 10) !== deliveryDate) continue
+    if (deliveryDate < todayStr || deliveryDate > endStr) continue
+
     picked.push({
       id: cleanIdentifier(deal.id || '', 80, ''),
       client,
@@ -193,12 +202,38 @@ export function collectActiveDealsForCuration(dealsList = [], windowDays = 30, n
       deliveryDate,
       brief,
       hasBrief: Boolean(brief || deal.briefLink),
-      _sortKey: sortKey,
     })
   }
 
-  picked.sort((a, b) => a._sortKey - b._sortKey)
-  return picked.slice(0, 15).map(({ _sortKey, ...rest }) => rest)
+  picked.sort((a, b) => a.deliveryDate.localeCompare(b.deliveryDate))
+  return picked.slice(0, 15)
+}
+
+async function resolveActiveDealsForRuntime(aiCuration, nowMs = Date.now()) {
+  if (!aiCuration || aiCuration.linkActiveDeals === false) return []
+  try {
+    const dealsData = await readDeals()
+    return collectActiveDealsForCuration(dealsData?.items || [], aiCuration.dealWindowDays, nowMs)
+  } catch {
+    return []
+  }
+}
+
+async function attachRuntimeCurationToTask(task, config, nowMs = Date.now(), preloadedDeals = null) {
+  if (!task || typeof task !== 'object') return task
+  const effectiveAiCuration = normalizeAiCurationConfig(
+    task.aiCuration,
+    config?.aiCuration || DEFAULT_AI_CURATION,
+    false,
+  )
+  const activeDeals = Array.isArray(preloadedDeals)
+    ? preloadedDeals
+    : await resolveActiveDealsForRuntime(effectiveAiCuration, nowMs)
+  return {
+    ...task,
+    aiCuration: effectiveAiCuration,
+    ...(activeDeals.length > 0 ? { activeDeals } : {}),
+  }
 }
 
 export function defaultWeeklyHotConfig() {
@@ -5471,26 +5506,20 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
-    let deliveredClaimedTask = claimedTask
-    if (claimedTask) {
-      const effectiveAiCuration = normalizeAiCurationConfig(
-        claimedTask.aiCuration,
-        config?.aiCuration || DEFAULT_AI_CURATION,
-        false,
+    const effectiveConfigCuration = normalizeAiCurationConfig(
+      config?.aiCuration,
+      DEFAULT_AI_CURATION,
+      false,
+    )
+    const runtimeActiveDeals = await resolveActiveDealsForRuntime(effectiveConfigCuration, nowMs)
+    const deliveredClaimedTask = claimedTask
+      ? await attachRuntimeCurationToTask(
+        claimedTask,
+        config,
+        nowMs,
+        claimedTask.aiCuration ? null : runtimeActiveDeals,
       )
-      let activeDeals = []
-      if (effectiveAiCuration.linkActiveDeals !== false) {
-        try {
-          const dealsData = await readDeals()
-          activeDeals = collectActiveDealsForCuration(dealsData?.items || [], effectiveAiCuration.dealWindowDays, nowMs)
-        } catch {}
-      }
-      deliveredClaimedTask = {
-        ...claimedTask,
-        aiCuration: effectiveAiCuration,
-        ...(activeDeals.length > 0 ? { activeDeals } : {}),
-      }
-    }
+      : null
 
     const view = evaluateWorkerStatus(data, nowMs, config)
     return {
@@ -5498,6 +5527,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       serverTime: nowIso,
       queuePaused: queue.paused,
       config,
+      activeDeals: runtimeActiveDeals,
       claimedTask: deliveredClaimedTask,
       ...(accountResets.length > 0 ? { accountResets } : {}),
       ...(desiredToggles ? { desiredToggles } : {}),
@@ -5720,10 +5750,14 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
+    const deliveredNextTask = nextTask
+      ? await attachRuntimeCurationToTask(nextTask, config, nowMs)
+      : null
+
     return {
       ok: true,
       task,
-      nextTask,
+      nextTask: deliveredNextTask,
       queuePaused: queue.paused,
     }
   })

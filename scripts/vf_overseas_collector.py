@@ -789,14 +789,17 @@ if (cfg.platform === "x") {
 
   const skipKeywordFilter = Boolean(cfg.skipKeywordFilter);
   const rawTargetItems = Number(cfg.targetItems ?? cfg.feedItems ?? cfg.feedSteps ?? 0);
-  const steps = Math.max(1, Math.min(60, Number.isFinite(rawTargetItems) && rawTargetItems > 0 ? Math.floor(rawTargetItems) : 12));
+  const targetItems = Math.max(1, Math.min(60, Number.isFinite(rawTargetItems) && rawTargetItems > 0 ? Math.floor(rawTargetItems) : 12));
+  const maxAttempts = Math.min(120, Math.max(targetItems * 2, targetItems + 10));
   let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
   let validCards = 0;
+  let staleStreak = 0;
   const seenIds = new Set();
   const collected = [];
 
-  for (let i = 0; i < steps; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const prevSeenSize = seenIds.size;
     const risk = await checkTtRisk();
     if (risk.blocked) {
       console.log("EGORESULT:" + JSON.stringify({
@@ -1086,8 +1089,14 @@ if (cfg.platform === "x") {
       }
     }
 
-    if (collected.length >= maxKeep) break;
-    if (i + 1 < steps) {
+    if (collected.length >= maxKeep || seenIds.size >= targetItems) break;
+    if (seenIds.size === prevSeenSize) {
+      staleStreak++;
+      if (staleStreak >= 4) break;
+    } else {
+      staleStreak = 0;
+    }
+    if (i + 1 < maxAttempts) {
       await sleep(rand(4500, 8800));
       const preScrollRisk = await checkTtRisk();
       if (preScrollRisk.blocked) {
@@ -1180,14 +1189,17 @@ if (cfg.platform === "x") {
 
   const skipKeywordFilter = Boolean(cfg.skipKeywordFilter);
   const rawTargetItems = Number(cfg.targetItems ?? cfg.feedItems ?? cfg.feedSteps ?? 0);
-  const steps = Math.max(1, Math.min(60, Number.isFinite(rawTargetItems) && rawTargetItems > 0 ? Math.floor(rawTargetItems) : 12));
+  const targetItems = Math.max(1, Math.min(60, Number.isFinite(rawTargetItems) && rawTargetItems > 0 ? Math.floor(rawTargetItems) : 12));
+  const maxAttempts = Math.min(120, Math.max(targetItems * 2, targetItems + 10));
   let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
   let validCards = 0;
+  let staleStreak = 0;
   const seenCodes = new Set();
   const collected = [];
 
-  for (let i = 0; i < steps; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const prevSeenSize = seenCodes.size;
     const risk = await checkIgRisk();
     if (risk.blocked) {
       console.log("EGORESULT:" + JSON.stringify({
@@ -1920,8 +1932,14 @@ if (cfg.platform === "x") {
       }
     }
 
-    if (collected.length >= maxKeep) break;
-    if (i + 1 < steps) {
+    if (collected.length >= maxKeep || seenCodes.size >= targetItems) break;
+    if (seenCodes.size === prevSeenSize) {
+      staleStreak++;
+      if (staleStreak >= 4) break;
+    } else {
+      staleStreak = 0;
+    }
+    if (i + 1 < maxAttempts) {
       await sleep(rand(4800, 9200));
       const preScrollRisk = await checkIgRisk();
       if (preScrollRisk.blocked) {

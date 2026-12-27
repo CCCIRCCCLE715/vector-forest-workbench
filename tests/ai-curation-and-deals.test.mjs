@@ -71,32 +71,52 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   assert.doesNotMatch(initMon.data.config.aiCuration.profilePrompt, /明确排除/)
   assert.equal(initMon.data.activeDealsSummary.count, 0)
 
-  // 2. 新建一条未来 10 天待拍商单 + 一条已交付商单 + 一条 60 天后远期商单
-  const today = new Date()
-  const fmtOffset = days => {
-    const d = new Date(today.getTime() + days * 86400 * 1000)
+  // 2. 新建未来 10 天待拍商单 + 3 天前过期商单 + 无日期商单 + 已交付商单 + 60 天后远期商单
+  const fmtShanghaiOffset = days => {
+    const shParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date())
+    const byT = Object.fromEntries(shParts.map(p => [p.type, p.value]))
+    const d = new Date(Date.UTC(Number(byT.year), Number(byT.month) - 1, Number(byT.day) + days))
     return d.toISOString().slice(0, 10)
   }
   const nearDealRes = await req('deals.save', {
     client: '即梦 Seedance',
     title: 'Seedance 实拍转电影感合作',
     status: '已定题',
-    deliveryDate: fmtOffset(10),
+    deliveryDate: fmtShanghaiOffset(10),
     brief: '主打实拍转超现实与电影画面，展示人物一致与镜头张力。',
   })
   assert.equal(nearDealRes.status, 200)
   await req('deals.save', {
+    client: '已过期品牌',
+    title: '三天前已过交付日',
+    status: '已定题',
+    deliveryDate: fmtShanghaiOffset(-3),
+    brief: '过期商单不应进入未来窗口',
+  })
+  await req('deals.save', {
+    client: '未定日期品牌',
+    title: '未填交付日期',
+    status: '已定题',
+    deliveryDate: '',
+    brief: '无日期商单不应进入未来窗口',
+  })
+  await req('deals.save', {
     client: '已完结旧品牌',
     title: '旧合作',
     status: '已交付',
-    deliveryDate: fmtOffset(5),
+    deliveryDate: fmtShanghaiOffset(5),
     brief: '已完成不应参与匹配',
   })
   await req('deals.save', {
     client: '远期品牌',
     title: '两个月后合作',
     status: '待提案',
-    deliveryDate: fmtOffset(60),
+    deliveryDate: fmtShanghaiOffset(60),
     brief: '超出 30 天窗口',
   })
 
@@ -139,9 +159,11 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   assert.equal(monAfter.data.activeDealsSummary.count, 1)
   assert.equal(monAfter.data.activeDealsSummary.items[0].client, '即梦 Seedance')
 
-  // 4. 派发刷流任务并由 Mac mini 领单，验证 claimedTask 自动携带 aiCuration 与未来 30 天活跃商单清单
+  // 4. 连续派发两条刷流任务，验证首次领单（workerHeartbeat）与续领下一单（updateWorkerTask claimNext=true）均携带 aiCuration 与未来 30 天活跃商单
   const enq = await req('ops.enqueueTask', { ruleId: 'rule-feed-noon' })
   assert.equal(enq.status, 200)
+  const enq2 = await req('ops.enqueueTask', { ruleId: 'rule-feed-noon' })
+  assert.equal(enq2.status, 200)
   const hb = await req('ops.workerHeartbeat', {
     workerId: 'macmini',
     state: 'idle',
@@ -152,10 +174,19 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   }, true)
   assert.equal(hb.status, 200)
   assert.ok(hb.data.claimedTask, '应领到刷流任务')
+  assert.equal(hb.data.activeDeals.length, 1)
+  assert.equal(hb.data.activeDeals[0].client, '即梦 Seedance')
   assert.equal(hb.data.claimedTask.aiCuration.model, 'neon')
   assert.equal(hb.data.claimedTask.aiCuration.keepPerRun, 12)
   assert.equal(hb.data.claimedTask.activeDeals.length, 1)
   assert.equal(hb.data.claimedTask.activeDeals[0].client, '即梦 Seedance')
+
+  // 4.1 校验超过 6000 字的选品手册在严格保存时被拦截提示
+  const tooLongSave = await req('topics.saveWeeklyHotConfig', {
+    aiCuration: { profilePrompt: '甲'.repeat(6005) },
+  })
+  assert.equal(tooLongSave.status, 400)
+  assert.match(tooLongSave.data.error || '', /6000/)
 
   // 5. 入库接口持久化 AI 评分、双轨标记与命中商单标签
   const ing = await req('topics.importWeeklyHot', {
@@ -183,6 +214,19 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   }, true)
   assert.equal(ing.status, 200)
   assert.equal(ing.data.added, 1)
+
+  // 5.1 完成第一单并连续领第二单，验证 nextTask 同样携带 aiCuration 与 activeDeals
+  const doneAndNext = await req('ops.updateWorkerTask', {
+    taskId: hb.data.claimedTask.id,
+    attemptId: hb.data.claimedTask.attemptId,
+    status: 'succeeded',
+    claimNext: true,
+  }, true)
+  assert.equal(doneAndNext.status, 200)
+  assert.ok(doneAndNext.data.nextTask, '应连续领到第二单')
+  assert.equal(doneAndNext.data.nextTask.aiCuration.model, 'neon')
+  assert.equal(doneAndNext.data.nextTask.activeDeals.length, 1)
+  assert.equal(doneAndNext.data.nextTask.activeDeals[0].client, '即梦 Seedance')
 
   const topicsRes = await req('?topics=1')
   const savedTopic = topicsRes.data.items.find(it => it.url.includes('999000111222'))
@@ -240,6 +284,27 @@ other_kept = [x for x in kept if x.get("typeTags") == ["其他灵感"]]
 assert len(other_kept) == 2, f"其他灵感即使配置5条也必须被20%硬上限控制在2条，实际 {len(other_kept)}"
 dh_kept = [x["sourcePostId"] for x in kept if x.get("aiCurationSlot") == "dark_horse"]
 assert set(dh_kept) == {"dh-0", "dh-1", "dh-2"}, f"同分时高权重VibeCoding黑马应优先于中权重设计，实际 {dh_kept}"
+
+# 小批次测试：2 条 AIGC + 2 条高分其他灵感 -> 其他灵感必须严格 <= 20%（不得出现 2/4=50%）
+small_items = [
+    {"sourcePostId": "sm-a1", "likes": 5000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["AIGC教程"]},
+    {"sourcePostId": "sm-a2", "likes": 4000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["AIGC教程"]},
+    {"sourcePostId": "sm-o1", "likes": 9000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    {"sourcePostId": "sm-o2", "likes": 8000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+]
+sm_kept, _ = curate_and_rank_items(small_items, {"enabled": True, "keepPerRun": 10, "hotSlots": 7, "darkHorseSlots": 3, "maxOtherInspiration": 2, "minMatchScore": 3})
+sm_other = [x for x in sm_kept if x.get("typeTags") == ["其他灵感"]]
+assert len(sm_other) == 0 and len(sm_kept) == 2, f"小批次2条教程时其他灵感必须为0条(<=20%)，实际 {len(sm_other)}/{len(sm_kept)}"
+
+# 4 条教程 + 2 条其他灵感 -> 最多留 1 条其他灵感（1/5 = 20%）
+mid_items = [
+    *[{"sourcePostId": f"md-a{i}", "likes": 5000 - i * 100, "aiMatchScore": 4, "aiTutorialScore": 4, "aiViralScore": 4, "typeTags": ["AIGC教程"]} for i in range(4)],
+    {"sourcePostId": "md-o1", "likes": 9000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    {"sourcePostId": "md-o2", "likes": 8000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+]
+md_kept, _ = curate_and_rank_items(mid_items, {"enabled": True, "keepPerRun": 10, "hotSlots": 7, "darkHorseSlots": 3, "maxOtherInspiration": 2, "minMatchScore": 3})
+md_other = [x for x in md_kept if x.get("typeTags") == ["其他灵感"]]
+assert len(md_other) == 1 and len(md_kept) == 5, f"4条教程时其他灵感最多1条(20%)，实际 {len(md_other)}/{len(md_kept)}"
 print("PY_CURATION_OK")
 `
   const pyOut = execFileSync('python3', ['-c', pyCheck], { encoding: 'utf8' })
