@@ -35,6 +35,7 @@ const labels = {
   'ops.reportJobRun': '上报抓取任务状态', 'ops.acknowledgeErrors': '处理运维报错',
   'ops.enqueueTask': '派发 Mac mini 任务', 'ops.manageQueue': '管理 Mac mini 队列',
   'ops.sendWorkerCommand': '下发 Mac mini 远程控制指令', 'ops.clearQrSnapshot': '销毁远程扫码临时截图',
+  'ops.backupDatabase': '手动备份数据库快照', 'ops.cleanupExpiredMedia': '清理到期媒体文件',
   'ops.workerClaim': 'Mac mini 领单执行', 'ops.workerTaskDone': 'Mac mini 完成队列任务',
   'skills.package': '上传 Skill 文件', 'skills.save': '上传 Skill', 'skills.update': '更新 Skill', 'skills.delete': '删除 Skill',
 }

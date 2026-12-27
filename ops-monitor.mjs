@@ -1,7 +1,10 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from 'node:os'
 import { join } from 'node:path'
+import { getDb, getMediaUsageSummary, resolveDataDirectory } from './db.mjs'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { isTosEnabled } from './volc-tos.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
@@ -147,6 +150,262 @@ function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
   } catch {
     return false
   }
+}
+
+const GENERIC_NON_NICKNAME_RE = /^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages)$/i
+
+export function sanitizeAccountNickname(raw) {
+  if (typeof raw !== 'string') return ''
+  const cleaned = sanitizeOpsText(raw.replace(/[\r\n\t]+/g, ' ').trim(), 48)
+  if (!cleaned || GENERIC_NON_NICKNAME_RE.test(cleaned)) return ''
+  return cleaned
+}
+
+let lastCpuSample = null
+const infraStatusCache = new Map()
+const INFRA_CACHE_TTL_MS = 4000
+
+export function invalidateOpsInfraCache() {
+  infraStatusCache.clear()
+}
+
+function sampleHostCpuPercent(load1m, coreCount) {
+  try {
+    const list = cpus()
+    if (!Array.isArray(list) || list.length === 0) return null
+    let idle = 0
+    let total = 0
+    for (const core of list) {
+      const t = core?.times || {}
+      const cIdle = Number(t.idle) || 0
+      const cTotal = (Number(t.user) || 0) + (Number(t.nice) || 0) + (Number(t.sys) || 0) + (Number(t.irq) || 0) + cIdle
+      idle += cIdle
+      total += cTotal
+    }
+    const prev = lastCpuSample
+    lastCpuSample = { idle, total, at: Date.now() }
+    if (prev && total > prev.total && (total - prev.total) >= 100) {
+      const busyRatio = 1 - (idle - prev.idle) / (total - prev.total)
+      return Math.max(0, Math.min(100, Math.round(busyRatio * 1000) / 10))
+    }
+  } catch {}
+  if (typeof load1m === 'number' && Number.isFinite(load1m) && coreCount > 0) {
+    return Math.max(0, Math.min(100, Math.round((load1m / coreCount) * 1000) / 10))
+  }
+  return null
+}
+
+function collectServerAndStorageStatus(nowMs = Date.now()) {
+  const dataDir = resolveDataDirectory()
+  const cached = infraStatusCache.get(dataDir)
+  if (cached && nowMs >= cached.at && (nowMs - cached.at) < INFRA_CACHE_TTL_MS) {
+    return { serverStatus: cached.serverStatus, storageStatus: cached.storageStatus }
+  }
+
+  const nowIso = new Date(nowMs).toISOString()
+  let cpuCores = null
+  try { cpuCores = cpus()?.length || null } catch {}
+  let loadAvg1m = null
+  let loadAvg5m = null
+  try {
+    const [l1, l5] = loadavg()
+    if (Number.isFinite(l1)) loadAvg1m = Math.round(l1 * 100) / 100
+    if (Number.isFinite(l5)) loadAvg5m = Math.round(l5 * 100) / 100
+  } catch {}
+  const cpuPercent = sampleHostCpuPercent(loadAvg1m, cpuCores || 1)
+
+  let memTotalGb = null
+  let memUsedGb = null
+  let memPercent = null
+  try {
+    const tot = totalmem()
+    const free = freemem()
+    if (Number.isFinite(tot) && tot > 0 && Number.isFinite(free)) {
+      const used = Math.max(0, tot - free)
+      memTotalGb = Math.round((tot / (1024 ** 3)) * 10) / 10
+      memUsedGb = Math.round((used / (1024 ** 3)) * 10) / 10
+      memPercent = Math.max(0, Math.min(100, Math.round((used / tot) * 1000) / 10))
+    }
+  } catch {}
+
+  let processRssMb = null
+  try {
+    processRssMb = Math.round((process.memoryUsage().rss || 0) / (1024 * 1024))
+  } catch {}
+
+  let diskFreeGb = null
+  let diskTotalGb = null
+  let diskUsedPercent = null
+  try {
+    mkdirSync(dataDir, { recursive: true })
+    const fsStat = statfsSync(dataDir)
+    const bsize = Number(fsStat.bsize) || Number(fsStat.frsize) || 4096
+    const totalBytes = (Number(fsStat.blocks) || 0) * bsize
+    const availBytes = (Number(fsStat.bavail ?? fsStat.bfree) || 0) * bsize
+    if (totalBytes > 0) {
+      diskTotalGb = Math.round((totalBytes / (1024 ** 3)) * 10) / 10
+      diskFreeGb = Math.min(diskTotalGb, Math.round((Math.max(0, availBytes) / (1024 ** 3)) * 10) / 10)
+      diskUsedPercent = Math.max(0, Math.min(100, Math.round(((totalBytes - Math.max(0, availBytes)) / totalBytes) * 1000) / 10))
+    }
+  } catch {}
+
+  let hostUptimeSec = null
+  try { hostUptimeSec = Math.max(0, Math.floor(osUptime())) } catch {}
+  const processUptimeSec = Math.max(0, Math.floor(process.uptime()))
+
+  const serverWarnings = []
+  let serverLamp = 'green'
+  if (diskFreeGb !== null && diskFreeGb < 3) {
+    serverLamp = 'red'
+    serverWarnings.push(`系统盘剩余不足 3 GB（仅剩 ${diskFreeGb} GB）`)
+  } else if (diskFreeGb !== null && diskFreeGb < 6) {
+    if (serverLamp === 'green') serverLamp = 'yellow'
+    serverWarnings.push(`系统盘剩余偏少（剩 ${diskFreeGb} GB）`)
+  }
+  if (memPercent !== null && memPercent >= 92) {
+    serverLamp = 'red'
+    serverWarnings.push(`内存占用过高（${Math.round(memPercent)}%）`)
+  } else if (memPercent !== null && memPercent >= 82) {
+    if (serverLamp === 'green') serverLamp = 'yellow'
+    serverWarnings.push(`内存占用较高（${Math.round(memPercent)}%）`)
+  }
+  if (cpuPercent !== null && cpuPercent >= 90) {
+    serverLamp = 'red'
+    serverWarnings.push(`CPU 占用过高（${Math.round(cpuPercent)}%）`)
+  } else if (cpuPercent !== null && cpuPercent >= 75) {
+    if (serverLamp === 'green') serverLamp = 'yellow'
+    serverWarnings.push(`CPU 占用较高（${Math.round(cpuPercent)}%）`)
+  }
+
+  let serverHost = ''
+  try { serverHost = sanitizeOpsText(hostname() || '', 80) } catch {}
+
+  const serverStatus = {
+    name: '火山云服务器',
+    host: serverHost,
+    lamp: serverLamp,
+    healthy: serverLamp !== 'red',
+    cpuCores,
+    cpuPercent,
+    loadAvg1m,
+    loadAvg5m,
+    memUsedGb,
+    memTotalGb,
+    memPercent,
+    processRssMb,
+    diskFreeGb,
+    diskTotalGb,
+    diskUsedPercent,
+    uptimeSeconds: hostUptimeSec,
+    processUptimeSeconds: processUptimeSec,
+    warnings: serverWarnings,
+    collectedAt: nowIso,
+  }
+
+  // 数据库与云存储状态采集
+  let sqliteBytes = 0
+  for (const fname of ['workbench.sqlite', 'workbench.sqlite-wal']) {
+    try {
+      const st = statSync(join(dataDir, fname))
+      if (st.isFile()) sqliteBytes += st.size
+    } catch {}
+  }
+  const sqliteSizeMb = Math.round((sqliteBytes / (1024 * 1024)) * 10) / 10
+
+  let topicsIndexedCount = 0
+  let expiredPendingBytes = 0
+  let expiredPendingFiles = 0
+  if (!cloud && sqliteBytes > 0) {
+    try {
+      const db = getDb(dataDir)
+      const tRow = db.prepare('SELECT COUNT(*) AS cnt FROM topics_index WHERE is_deleted = 0').get()
+      topicsIndexedCount = Number(tRow?.cnt) || 0
+      const expRow = db.prepare(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM media_objects WHERE status = 'active' AND expire_after_at != '' AND expire_after_at <= ?"
+      ).get(nowIso)
+      expiredPendingFiles = Number(expRow?.cnt) || 0
+      expiredPendingBytes = Number(expRow?.bytes) || 0
+    } catch {}
+  }
+
+  let mediaUsage = { totalBytes: 0, totalFiles: 0, byCategory: {} }
+  if (!cloud) {
+    try {
+      mediaUsage = getMediaUsageSummary(dataDir)
+    } catch {}
+  }
+  const byCat = mediaUsage.byCategory || {}
+  const sumCatBytes = keys => keys.reduce((s, k) => s + (Number(byCat[k]?.bytes) || 0), 0)
+  const reviewBytes = sumCatBytes(['review-video', 'review-videos', 'review'])
+  const topicMediaBytes = sumCatBytes(['topic-media', 'topic-video', 'topic-thumb'])
+  const coverBytes = sumCatBytes(['cover', 'cover-final', 'cover-draft', 'covers'])
+  const studioBytes = sumCatBytes(['studio', 'studio-temp', 'studio-file'])
+
+  let latestBackupDay = ''
+  let latestBackupAt = null
+  let backupCount = 0
+  try {
+    const backupDir = join(dataDir, 'backups', 'db')
+    if (existsSync(backupDir)) {
+      const files = readdirSync(backupDir).filter(f => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(f)).sort()
+      backupCount = files.length
+      if (files.length > 0) {
+        const lastFile = files[files.length - 1]
+        const m = lastFile.match(/^workbench-(\d{4}-\d{2}-\d{2})\.sqlite\.gz$/)
+        if (m) latestBackupDay = m[1]
+        try {
+          latestBackupAt = new Date(statSync(join(backupDir, lastFile)).mtimeMs).toISOString()
+        } catch {}
+      }
+    }
+  } catch {}
+
+  const shanghaiToday = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(nowMs))
+  const backedUpToday = Boolean(latestBackupDay && latestBackupDay >= shanghaiToday)
+
+  const storageWarnings = []
+  let storageLamp = 'green'
+  if (latestBackupAt) {
+    const ageHours = (nowMs - Date.parse(latestBackupAt)) / 3600000
+    if (Number.isFinite(ageHours) && ageHours > 48) {
+      storageLamp = 'yellow'
+      storageWarnings.push('数据库自动快照已超过 48 小时未更新')
+    }
+  }
+
+  const storageStatus = {
+    name: '数据库与云存储',
+    cloud: Boolean(cloud),
+    tosEnabled: Boolean(isTosEnabled()),
+    lamp: storageLamp,
+    healthy: storageLamp !== 'red',
+    sqliteSizeBytes: sqliteBytes,
+    sqliteSizeMb,
+    topicsIndexedCount,
+    mediaTotalBytes: Number(mediaUsage.totalBytes) || 0,
+    mediaTotalFiles: Number(mediaUsage.totalFiles) || 0,
+    reviewBytes,
+    topicMediaBytes,
+    coverBytes,
+    studioBytes,
+    expiredPendingBytes,
+    expiredPendingFiles,
+    latestBackupDay: latestBackupDay || null,
+    latestBackupAt,
+    backupCount,
+    backedUpToday,
+    warnings: storageWarnings,
+    collectedAt: nowIso,
+  }
+
+  if (infraStatusCache.size >= 16) infraStatusCache.clear()
+  infraStatusCache.set(dataDir, { at: nowMs, serverStatus, storageStatus })
+  return { serverStatus, storageStatus }
 }
 
 const VALID_EGO_SLOTS = new Set(['default', 'xhs-backup'])
@@ -2035,9 +2294,12 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       (!effRecoveredAt || Date.parse(effRecoveredAt) <= Date.parse(preservedAckedAt))
     )
     const finalAutoRecovered = Boolean(rawAutoRecovered && !isRecoveryAcked)
+    const incomingNick = (!slotMismatchForSlot && !reqIdConflict) ? sanitizeAccountNickname(src.accountName) : ''
+    const finalAccountName = incomingNick || sanitizeAccountNickname(prevSlot?.accountName)
 
     merged[cleanSlot] = {
       status,
+      ...(finalAccountName ? { accountName: finalAccountName } : {}),
       ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
       ...(status === 'idle' && prevSlot?.originalBlockedAt ? { originalBlockedAt: prevSlot.originalBlockedAt } : {}),
       ...(status === 'idle' && (prevSlot?.resetRequestId || incomingReqId)
@@ -2120,6 +2382,7 @@ function evaluateXhsAccounts(rawSlotsMap, data = null) {
       index: num,
       shortLabel,
       label,
+      accountName: sanitizeAccountNickname(entry.accountName),
       status,
       statusText,
       ...(entry.pendingVerification ? { pendingVerification: true, resetRequestedAt: entry.resetRequestedAt || null } : {}),
@@ -2371,9 +2634,13 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
     return cands.reduce((best, cur) => (Date.parse(cur) > Date.parse(best) ? cur : best))
   })()
 
+  const incomingNick = (!slotMismatchForVerify && !reqIdConflict) ? sanitizeAccountNickname(src.accountName) : ''
+  const finalAccountName = incomingNick || sanitizeAccountNickname(prevObj?.accountName)
+
   return {
     status,
     slot,
+    ...(finalAccountName ? { accountName: finalAccountName } : {}),
     ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
     ...(status === 'idle' && prevObj?.originalBlockedAt ? { originalBlockedAt: prevObj.originalBlockedAt } : {}),
     ...(status === 'idle' && (prevObj?.resetRequestId || incomingReqId)
@@ -2415,12 +2682,14 @@ const SINGLE_ACCOUNT_META = {
 
 function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
   const meta = SINGLE_ACCOUNT_META[platKey] || SINGLE_ACCOUNT_META.douyin
+  const accountName = sanitizeAccountNickname(rawAcc?.accountName)
   if (!rawAcc || !rawAcc.status || rawAcc.status === 'idle') {
     const isPending = Boolean(rawAcc?.pendingVerification)
     const slot = rawAcc?.slot === 'xhs-backup' ? 'xhs-backup' : 'default'
     return {
       platform: platKey,
       label: meta.label,
+      accountName,
       runId: '',
       level: 'idle',
       lamp: 'idle',
@@ -2441,6 +2710,7 @@ function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
     return {
       platform: platKey,
       label: meta.label,
+      accountName,
       runId: meta.runId,
       level: 'error',
       lamp: 'red',
@@ -2461,6 +2731,7 @@ function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
     return {
       platform: platKey,
       label: meta.label,
+      accountName,
       runId: '',
       level: 'warning',
       lamp: 'yellow',
@@ -2481,6 +2752,7 @@ function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
   return {
     platform: platKey,
     label: meta.label,
+    accountName,
     runId: '',
     level: 'ok',
     lamp: 'green',
@@ -4442,9 +4714,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         if (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && prevSlotObj && (prevSlotObj.status === 'blocked' || prevSlotObj.pendingVerification)) {
           nextXhs[qrSlot] = prevSlotObj
         } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === 'xiaohongshu') {
+          const preservedXhsNick = sanitizeAccountNickname(nextXhs[qrSlot]?.accountName || prevSlotObj?.accountName)
           nextXhs[qrSlot] = {
             status: 'ok',
             lastSuccessAt: nowIso,
+            lastCheckedAt: nowIso,
+            ...(preservedXhsNick ? { accountName: preservedXhsNick } : {}),
           }
         }
         data.worker.xhsAccounts = nextXhs
@@ -4459,10 +4734,13 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
             data.worker[meta.workerField] = prevAcc
           } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
+            const preservedNick = sanitizeAccountNickname(nextAcc?.accountName || prevAcc?.accountName)
             data.worker[meta.workerField] = {
               status: 'ok',
               slot: qrSlot,
               lastCheckedAt: nowIso,
+              verifiedAt: nowIso,
+              ...(preservedNick ? { accountName: preservedNick } : {}),
             }
           } else {
             data.worker[meta.workerField] = nextAcc
@@ -4559,6 +4837,7 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
   const warningSummary = warningParts.join(' · ')
   const latestRun = runs[0] || null
   const latestSuccess = runs.find(r => !r.hasError && r.status === 'ok') || null
+  const { serverStatus, storageStatus } = collectServerAndStorageStatus(nowMs)
 
   return {
     revision: data?.revision || 0,
@@ -4578,6 +4857,8 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     tiktokAccountAlert: tiktokHealth,
     instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
+    serverStatus,
+    storageStatus,
     queue: workerState.queue,
     controlCommands: (Array.isArray(data?.controlCommands) ? data.controlCommands : [])
       .slice(0, 16)

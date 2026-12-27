@@ -3010,3 +3010,138 @@ test('防复发：单号异常误点全量重置不伤及健康绿灯槽，且 o
   assert.equal(monGreenAgain.xhsAccountsAlert.slots.find(s => s.slot === 'default').lastCheckedAt, hb2Ts)
   assert.equal(monGreenAgain.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').lastCheckedAt, hb2Ts)
 })
+
+test('一屏渐进式运维改造：火山服务器与数据库存储监控、手动备份/清理接口及七槽位真实账号名持久化', async () => {
+  const opsMod = await import('../ops-monitor.mjs')
+  const { pageResult } = await import('../src/page-data.js')
+  const { execFileSync } = await import('node:child_process')
+
+  // 1. 昵称清洗防污染
+  assert.equal(opsMod.sanitizeAccountNickname('登录'), '')
+  assert.equal(opsMod.sanitizeAccountNickname('我的'), '')
+  assert.equal(opsMod.sanitizeAccountNickname('Profile'), '')
+  assert.equal(opsMod.sanitizeAccountNickname('  飞翔的海燕  '), '飞翔的海燕')
+  assert.equal(opsMod.sanitizeAccountNickname('@vforest_watch'), '@vforest_watch')
+
+  // 2. 心跳上报七账号昵称，且在后续不含昵称的心跳、重置和扫码恢复后持久保留
+  const tBase = Date.now() + 7_200_000
+  const iso1 = new Date(tBase).toISOString()
+  const iso2 = new Date(tBase + 15_000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', accountName: '小红书探路1号', lastSuccessAt: iso1, verifiedAt: iso1 },
+      'xhs-backup': { status: 'blocked', slot: 'xhs-backup', accountName: '小红书探路2号', blockedAt: iso1, keyword: 'AI短片' },
+    },
+    douyinAccount: { status: 'ok', slot: 'default', accountName: '飞翔的海燕', checkedAt: iso1, verifiedAt: iso1 },
+    bilibiliAccount: { status: 'ok', slot: 'default', accountName: '海燕看科技', checkedAt: iso1, verifiedAt: iso1 },
+    xAccount: { status: 'ok', slot: 'default', accountName: '@vf_x_watch', checkedAt: iso1, verifiedAt: iso1 },
+    tiktokAccount: { status: 'blocked', slot: 'default', accountName: '@vf_tt_01', blockedAt: iso1, reason: '滑块拦截' },
+    instagramAccount: { status: 'ok', slot: 'default', accountName: '@vf_ig_lab', checkedAt: iso1, verifiedAt: iso1 },
+  }, tBase)
+
+  // 发送一次不携带 accountName 与空通用词的心跳 -> 原有真实账号名不得丢失
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', accountName: '我的', lastSuccessAt: iso2, verifiedAt: iso2 },
+      'xhs-backup': { status: 'blocked', slot: 'xhs-backup', blockedAt: iso1, checkedAt: iso2, keyword: 'AI短片' },
+    },
+    douyinAccount: { status: 'ok', slot: 'default', checkedAt: iso2, verifiedAt: iso2 },
+    tiktokAccount: { status: 'blocked', slot: 'default', blockedAt: iso1, checkedAt: iso2, reason: '滑块拦截' },
+  }, tBase + 15_000)
+
+  const mon = await call('/api/workbench?opsMonitor=1')
+  assert.equal(mon.status, 200)
+  assert.equal(mon.json.xhsAccountsAlert.slots.find(s => s.slot === 'default').accountName, '小红书探路1号')
+  assert.equal(mon.json.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').accountName, '小红书探路2号')
+  assert.equal(mon.json.douyinAccountAlert.accountName, '飞翔的海燕')
+  assert.equal(mon.json.bilibiliAccountAlert.accountName, '海燕看科技')
+  assert.equal(mon.json.xAccountAlert.accountName, '@vf_x_watch')
+  assert.equal(mon.json.tiktokAccountAlert.accountName, '@vf_tt_01')
+  assert.equal(mon.json.instagramAccountAlert.accountName, '@vf_ig_lab')
+
+  // 3. 火山服务器与数据库存储监控字段齐备，且 pageResult 完整透传
+  assert.ok(mon.json.serverStatus && typeof mon.json.serverStatus === 'object')
+  assert.equal(mon.json.serverStatus.name, '火山云服务器')
+  assert.equal(typeof mon.json.serverStatus.memTotalGb, 'number')
+  assert.equal(typeof mon.json.serverStatus.diskFreeGb, 'number')
+  assert.ok(mon.json.storageStatus && typeof mon.json.storageStatus === 'object')
+  assert.equal(mon.json.storageStatus.name, '数据库与云存储')
+  assert.equal(typeof mon.json.storageStatus.sqliteSizeMb, 'number')
+
+  const normalizedPage = pageResult('opsMonitor', mon.json)
+  assert.deepEqual(normalizedPage.serverStatus, mon.json.serverStatus)
+  assert.deepEqual(normalizedPage.storageStatus, mon.json.storageStatus)
+
+  // 4. 手动触发数据库快照备份与到期媒体清理接口鉴权与实效
+  const unauthBackup = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    body: { action: 'ops.backupDatabase', input: {} },
+  })
+  assert.equal(unauthBackup.status, 401)
+
+  const backupRes = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.backupDatabase', input: {} },
+  })
+  assert.equal(backupRes.status, 200)
+  assert.equal(backupRes.json.ok, true)
+  assert.equal(backupRes.json.monitor.storageStatus.backedUpToday, true)
+  assert.ok(backupRes.json.monitor.storageStatus.backupCount >= 1)
+
+  const cleanupRes = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.cleanupExpiredMedia', input: {} },
+  })
+  assert.equal(cleanupRes.status, 200)
+  assert.equal(cleanupRes.json.ok, true)
+  assert.ok(cleanupRes.json.cleanup && typeof cleanupRes.json.cleanup === 'object')
+
+  // 5. Python 节点昵称持久化与低频自动补齐探测（确保关闭临时空间且单参数 evaluate）
+  const pyNickCheck = execFileSync('python3', ['-c', `
+import importlib.util, json, os, pathlib, tempfile
+spec = importlib.util.spec_from_file_location("vf_worker_nick", "scripts/vf-macmini-worker.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(root / "xhs.json")
+    os.environ["VF_PLATFORM_STATE_FILE"] = str(root / "plat.json")
+    os.environ["VF_NICK_PROBE_INTERVAL_SEC"] = "60"
+
+    assert mod.save_local_account_nickname("xiaohongshu", "default", "我的") == ""
+    assert mod.save_local_account_nickname("xiaohongshu", "default", "黄白小号A") == "黄白小号A"
+    assert mod.load_xhs_accounts_slots()["default"]["accountName"] == "黄白小号A"
+
+    # 模拟存在有效 Cookie 的槽位自动补齐缺失昵称，且脚本包含 await task.finish({ keep: [] })
+    mod._check_slot_cookie_presence = lambda sl: {"has_dir": True, "db_count": 1, "read_ok": True, "xiaohongshu": True, "douyin": True, "bilibili": False, "x": False, "tiktok": False, "instagram": False}
+    mod._prepare_ego_slot_cmd = lambda sl: ["mock-ego"]
+    captured_scripts = []
+    def _mock_nick_run(cmd_args, *a, **kw):
+        js = str(kw.get("input") or "")
+        captured_scripts.append(js)
+        nick = "小红书2号真名" if "xhs-backup" in js else "飞翔的海燕"
+        class _R:
+            returncode = 0
+            stdout = 'VF_NICK_RESULT:' + json.dumps({"accountName": nick}) + '\\n'
+            stderr = ""
+        return _R()
+    mod.subprocess.run = _mock_nick_run
+    found = mod.discover_missing_account_nicknames(max_probes=3)
+    assert len(found) == 2, found
+    assert all("await task.finish({ keep: [] });" in s for s in captured_scripts)
+    hb = mod.probe_all_accounts_health()
+    assert hb["xhsAccounts"]["default"]["accountName"] == "黄白小号A"
+    assert hb["xhsAccounts"]["xhs-backup"]["accountName"] == "小红书2号真名"
+    assert hb["douyinAccount"]["accountName"] == "飞翔的海燕"
+    print(json.dumps({"ok": True}))
+`], { cwd: process.cwd(), encoding: 'utf8' })
+  assert.equal(JSON.parse(pyNickCheck.trim().split('\n').pop()).ok, true)
+})

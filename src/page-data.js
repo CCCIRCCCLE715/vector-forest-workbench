@@ -66,6 +66,8 @@ export function pageResult(key, data) {
       tiktokAccountAlert: data?.tiktokAccountAlert || null,
       instagramAccountAlert: data?.instagramAccountAlert || null,
       worker: data?.worker || null,
+      serverStatus: data?.serverStatus || null,
+      storageStatus: data?.storageStatus || null,
       queue: data?.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
       controlCommands: Array.isArray(data?.controlCommands) ? data.controlCommands : [],
       activeQrSnapshots: Array.isArray(data?.activeQrSnapshots) ? data.activeQrSnapshots : [],

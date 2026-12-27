@@ -41,10 +41,10 @@ import {
   readTopics, readTopicsRevision, readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, assertSingleOpsInstance, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
-  pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig,
-  releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand,
-  updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  acknowledgeOpsErrors, assertOpsControlAccess, assertSingleOpsInstance, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
+  invalidateOpsInfraCache, manageWorkerQueue, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
+  readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
+  sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -1382,6 +1382,28 @@ export async function api(request, response) {
     if (body.action === 'ops.clearQrSnapshot') {
       activityTarget = [body.input?.platform, body.input?.slot].filter(Boolean).join(':') || (body.input?.all ? 'all' : '')
       return await success(await clearQrSnapshot(body.input, actor))
+    }
+    if (body.action === 'ops.backupDatabase') {
+      assertOpsControlAccess(actor)
+      const backup = await runDatabaseBackup()
+      invalidateOpsInfraCache()
+      activityTarget = backup?.objectKey || '数据库手动快照'
+      return await success({
+        ok: true,
+        backup: backup || { skipped: true },
+        monitor: await readOpsMonitor({ actorId: actor.id }),
+      })
+    }
+    if (body.action === 'ops.cleanupExpiredMedia') {
+      assertOpsControlAccess(actor)
+      const cleanup = await runMediaCleanup()
+      invalidateOpsInfraCache()
+      activityTarget = `审片 ${cleanup.reviewCleaned || 0} · 封面 ${cleanup.coverCleaned || 0} · 附件 ${cleanup.studioCleaned || 0}`
+      return await success({
+        ok: true,
+        cleanup,
+        monitor: await readOpsMonitor({ actorId: actor.id }),
+      })
     }
     if (body.action === 'skills.save') {
       try {

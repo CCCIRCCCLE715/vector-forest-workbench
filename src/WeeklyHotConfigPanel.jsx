@@ -4,6 +4,7 @@ import {
   Check, ChevronRight, Flame, Play, Plus, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import './topics.css'
 
 export const DEFAULT_WEEKLY_HOT_CONFIG = {
   revision: 0,
@@ -138,7 +139,7 @@ function parseInputKeywords(raw) {
     .filter(Boolean)
 }
 
-export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
+export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onEnqueued, variant = 'default' }) {
   const savedConfig = useMemo(() => mergeWithDefaults(config), [config])
   const [open, setOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -365,6 +366,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
       if (!res.ok) throw new Error(json.error || '加入队列失败')
       const pos = json.task?.queuePosition || 1
       setQueueFeedback(`已加入 Mac mini 队列（第 #${pos} 位）`)
+      if (json.monitor) onEnqueued?.(json.monitor)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -497,46 +499,67 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
 
   return (
     <>
-      <div className="weekly-hot-compact-bar weekly-hot-config-bar">
-        <div className="weekly-hot-config-summary">
-          <span className="weekly-hot-config-badge">
-            <Flame size={14}/>
-            <strong>高赞自动抓取</strong>
-          </span>
-          <span className={'weekly-hot-status-pill' + (savedConfig.enabled ? ' is-on' : ' is-off')}>
-            {savedConfig.enabled ? '已启用' : '已暂停'}
-          </span>
-          {queueFeedback && (
-            <a href="#monitor" className="weekly-hot-saved-inline">
-              <Check size={13}/>{queueFeedback} · 查看队列 →
-            </a>
-          )}
-          {savedNotice && !open && !queueFeedback && (
-            <span className="weekly-hot-saved-inline" role="status">
-              <Check size={13}/>规则已更新
-            </span>
-          )}
-        </div>
-
-        <div className="weekly-hot-config-bar-actions">
-          <Button type="button" size="sm" variant="ghost"
-            disabled={enqueueing || savedConfig.platforms.length === 0 || (savedHasDomestic && savedConfig.keywords.length === 0)}
-            title="向 Mac mini 任务队列派发一次高赞抓取任务"
-            onClick={quickEnqueue}>
-            <Play size={13}/>
-            <span>{enqueueing ? '入队中…' : '派发到队列'}</span>
-          </Button>
-          <Button type="button" size="sm" variant="outline"
+      {variant === 'ops-minimal' ? (
+        <div className="ops-minimal-rule-bar">
+          <div className="ops-minimal-rule-left">
+            <i className={'ops-lamp-dot ' + (savedConfig.enabled ? 'is-green' : 'is-yellow')} aria-hidden="true"/>
+            <strong>自动抓取</strong>
+            <span className="ops-minimal-rule-time numeric">{formatWeeklyHotSchedule(savedConfig)}</span>
+            {savedNotice && !open && (
+              <span className="ops-minimal-rule-saved" role="status">已保存</span>
+            )}
+          </div>
+          <Button type="button" size="xs" variant="outline"
             onClick={() => {
               setDraft(savedConfig)
               setError('')
               setOpen(true)
             }}>
-            <SlidersHorizontal size={13}/>
-            <span>配置抓取规则</span>
+            配置
           </Button>
         </div>
-      </div>
+      ) : (
+        <div className="weekly-hot-compact-bar weekly-hot-config-bar">
+          <div className="weekly-hot-config-summary">
+            <span className="weekly-hot-config-badge">
+              <Flame size={14}/>
+              <strong>高赞自动抓取</strong>
+            </span>
+            <span className={'weekly-hot-status-pill' + (savedConfig.enabled ? ' is-on' : ' is-off')}>
+              {savedConfig.enabled ? '已启用' : '已暂停'}
+            </span>
+            {queueFeedback && (
+              <a href="#monitor" className="weekly-hot-saved-inline">
+                <Check size={13}/>{queueFeedback} · 查看队列 →
+              </a>
+            )}
+            {savedNotice && !open && !queueFeedback && (
+              <span className="weekly-hot-saved-inline" role="status">
+                <Check size={13}/>规则已更新
+              </span>
+            )}
+          </div>
+
+          <div className="weekly-hot-config-bar-actions">
+            <Button type="button" size="sm" variant="ghost"
+              disabled={enqueueing || savedConfig.platforms.length === 0 || (savedHasDomestic && savedConfig.keywords.length === 0)}
+              title="向 Mac mini 任务队列派发一次高赞抓取任务"
+              onClick={quickEnqueue}>
+              <Play size={13}/>
+              <span>{enqueueing ? '入队中…' : '派发到队列'}</span>
+            </Button>
+            <Button type="button" size="sm" variant="outline"
+              onClick={() => {
+                setDraft(savedConfig)
+                setError('')
+                setOpen(true)
+              }}>
+              <SlidersHorizontal size={13}/>
+              <span>配置抓取规则</span>
+            </Button>
+          </div>
+        </div>
+      )}
 
       <Dialog.Root open={open} onOpenChange={nextOpen => { if (!saving) setOpen(nextOpen) }}>
         <Dialog.Portal>
@@ -816,6 +839,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved }) {
                 <div className="weekly-hot-foot-meta">
                   {savedNotice ? (
                     <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
+                  ) : variant === 'ops-minimal' ? (
+                    <span className="muted" style={{ fontSize: 12 }}>Mac mini 下次心跳或领单时自动同步最新规则</span>
                   ) : (
                     <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
                       查看抓取机状态与队列 →

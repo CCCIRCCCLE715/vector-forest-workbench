@@ -10,7 +10,7 @@ import { Card } from './components/ui/card.jsx'
 import './topics.css'
 import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
-import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
+import { formatWeeklyHotSchedule } from './WeeklyHotConfigPanel.jsx'
 import { instagramCode } from './favorite-rules.js'
 import { useAccount, usePageState } from './Account.jsx'
 import { watchRefresh } from './background-refresh.js'
@@ -1419,20 +1419,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           {collectProblem && <p className="form-error" role="alert">{collectProblem}</p>}
         </fieldset>
 
-        {(notice || externalLibrary?.startsWith('https://')) && <div className="topic-collect-foot">
+        <div className="topic-collect-foot">
           {notice && <span className="topic-notice-inline" role="status"><Check size={14}/>{notice}</span>}
+          <a href="#monitor" className="topic-ops-rule-link">
+            自动抓取：{formatWeeklyHotSchedule(library?.weeklyHotConfig)}（运维配置 →）
+          </a>
           {externalLibrary?.startsWith('https://') && <a href={externalLibrary} target="_blank" rel="noopener noreferrer">原团队选题库<ArrowUpRight size={14}/></a>}
-        </div>}
+        </div>
       </form>
     </Card>
-
-    <WeeklyHotConfigPanel
-      config={library?.weeklyHotConfig}
-      refreshAuth={refreshAuth}
-      onSaved={nextConfig => {
-        setLibrary(cur => cur ? { ...cur, weeklyHotConfig: nextConfig } : { revision: 0, items: [], weeklyHotConfig: nextConfig })
-      }}
-    />
 
     {loadProblem && <div className="topic-error" role="alert">{loadProblem}<Button size="sm" variant="outline" onClick={() => void refresh()}>重新读取</Button></div>}
 
