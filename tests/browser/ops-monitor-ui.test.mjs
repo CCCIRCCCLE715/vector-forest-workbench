@@ -797,6 +797,66 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }
     }
 
+    // 10. 核验「团队工作电脑」分区、单行后台程序内联开关（.ops-mini-switch）与本地智能体派单交互
+    const clientHbRes = await fetch('/api/workbench', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'ops.clientDeviceHeartbeat',
+        input: {
+          deviceId: 'dev-hb-air-ui',
+          deviceSecret: 'vfs_ui_test_secret_12345678901234',
+          name: '黄白的马克布克艾尔',
+          host: 'hb-air.local',
+          model: 'Apple M3 · 24GB',
+          installedAgents: ['codex', 'antigravity'],
+          syncedSkillsCount: 26,
+          systemMetrics: { cpuPercent: 11.4, memUsedGb: 9.2, memTotalGb: 24, diskFreeGb: 240, diskTotalGb: 512, batteryPercent: 92, batteryCharging: true },
+        },
+      }),
+    }).then(r => r.json())
+    if (!clientHbRes?.ok) {
+      issues.push('failed to register team laptop in UI test')
+    } else {
+      find('.ops-monitor-refresh-btn')?.click()
+      await until(() => (find('.ops-team-devices-panel')?.innerText || '').includes('黄白的马克布克艾尔'), 'team laptop rendered in TeamDevicesSection')
+      const devRowTrigger = Array.from(document.querySelectorAll('.ops-team-dev-trigger')).find(el => el.textContent.includes('黄白的马克布克艾尔'))
+      devRowTrigger?.click()
+      await until(() => find('.ops-team-dev-row.is-open .ops-svc-summary-bar'), 'team laptop fold body opened')
+      find('.ops-team-dev-row.is-open .ops-svc-summary-bar')?.click()
+      await until(() => document.querySelectorAll('.ops-team-dev-row.is-open .ops-mini-switch').length >= 3, 'personal background switches rendered inline')
+
+      const keepawakeSwitch = find('.ops-team-dev-row.is-open button[aria-label="防休眠守护开关"]')
+      if (!keepawakeSwitch) {
+        issues.push('missing inline 防休眠守护开关 inside compact service list')
+      } else {
+        const beforeChecked = keepawakeSwitch.getAttribute('aria-checked')
+        keepawakeSwitch.click()
+        await until(() => find('.ops-team-dev-row.is-open button[aria-label="防休眠守护开关"]')?.getAttribute('aria-checked') !== beforeChecked, 'inline switch toggled state')
+      }
+
+      // 打开派单弹窗并派发一条智能体任务
+      const openDispatchBtn = Array.from(document.querySelectorAll('.ops-team-devices-panel button')).find(b => b.textContent.includes('派发任务'))
+      if (!openDispatchBtn) {
+        issues.push('missing 派发任务 button on TeamDevicesSection')
+      } else {
+        openDispatchBtn.click()
+        await until(() => find('.ops-team-dispatch-dialog'), 'dispatch creation dialog opened')
+        const titleInput = find('.ops-team-dispatch-dialog input[type="text"]')
+        const promptBox = find('.ops-team-dispatch-dialog textarea')
+        const setNativeVal = (el, val) => {
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+          setter?.call(el, val)
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        setNativeVal(titleInput, '自动汇总本周爆款选题')
+        setNativeVal(promptBox, '读取参考库最新 10 条视频标题并提炼切入点')
+        find('.ops-team-dispatch-dialog button[type="submit"]')?.click()
+        await until(() => !find('.ops-team-dispatch-dialog') && (find('.ops-team-dispatches-block')?.innerText || '').includes('自动汇总本周爆款选题'), 'new dispatch row rendered')
+      }
+    }
+
     window.navigationIssues = issues
   `
   await writeFile(scriptFile, browserScript, 'utf8')

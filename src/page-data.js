@@ -50,6 +50,7 @@ export function pageResult(key, data) {
   if (key === 'opsMonitor') {
     return {
       revision: Number(data?.revision) || 0,
+      canControlOps: Boolean(data?.canControlOps),
       unresolvedErrorCount: Number(data?.unresolvedErrorCount) || 0,
       hasUnresolvedError: Boolean(data?.unresolvedErrorCount > 0),
       warningCount: Number(data?.warningCount) || 0,
@@ -67,6 +68,10 @@ export function pageResult(key, data) {
       instagramAccountAlert: data?.instagramAccountAlert || null,
       worker: data?.worker || null,
       standbyWorkers: Array.isArray(data?.standbyWorkers) ? data.standbyWorkers : [],
+      toggleCatalog: Array.isArray(data?.toggleCatalog) ? data.toggleCatalog : [],
+      deviceConfigs: data?.deviceConfigs && typeof data.deviceConfigs === 'object' ? data.deviceConfigs : {},
+      clientDevices: Array.isArray(data?.clientDevices) ? data.clientDevices : [],
+      agentDispatches: Array.isArray(data?.agentDispatches) ? data.agentDispatches : [],
       serverStatus: data?.serverStatus || null,
       storageStatus: data?.storageStatus || null,
       queue: data?.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },

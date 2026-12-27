@@ -1199,7 +1199,7 @@ def schedule_background_nickname_discovery(base_url: str, api_key: str, host: st
             discovered = discover_missing_account_nicknames(max_probes=7)
             if discovered:
                 post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-                    "workerId": "macmini",
+                    "workerId": _ACTIVE_WORKER_ID,
                     "host": host,
                     "state": "idle",
                     **safe_collect_metrics_and_health(),
@@ -4691,7 +4691,7 @@ def process_account_resets(base_url: str, api_key: str, host: str, resets: list)
                         **({"resetRequestId": e_req} if e_req else {}),
                     }
         hb_ack = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-            "workerId": "macmini",
+            "workerId": _ACTIVE_WORKER_ID,
             "host": host,
             "state": "idle",
             **hb_health,
@@ -4724,7 +4724,7 @@ def drain_control_commands_nonblocking(
     """在连续队列任务间隙（only_read_only=False）或长抓取持锁执行期间（only_read_only=True）处理控制指令，保证只读刷新实时响应、浏览器操作不因锁忙失败 (P1-14)。"""
     for _ in range(max_items):
         try:
-            poll_input: dict = {"workerId": "macmini", "waitMs": 0}
+            poll_input: dict = {"workerId": _ACTIVE_WORKER_ID, "waitMs": 0}
             if only_read_only:
                 poll_input["onlyReadOnly"] = True
             resp = post_workbench(
@@ -4825,7 +4825,7 @@ def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sle
                 base_url,
                 api_key,
                 "ops.pollWorkerCommands",
-                {"workerId": "macmini", "waitMs": wait_ms},
+                {"workerId": _ACTIVE_WORKER_ID, "waitMs": wait_ms},
                 timeout_s=max(10, int(wait_ms / 1000) + 10),
             )
             resets = resp.get("accountResets") if isinstance(resp, dict) else []
@@ -5117,7 +5117,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
                     log(f"队列任务 {task_id} 已由用户取消或接替，保留终态")
                     try:
                         fresh_hb = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-                            "workerId": "macmini",
+                            "workerId": _ACTIVE_WORKER_ID,
                             "state": "idle",
                             **safe_collect_metrics_and_health(),
                             "claimNext": True,
@@ -5143,7 +5143,7 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             if res.get("ignoredTerminalUpdate"):
                 try:
                     fresh_hb = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-                        "workerId": "macmini",
+                        "workerId": _ACTIVE_WORKER_ID,
                         "state": "idle",
                         **safe_collect_metrics_and_health(),
                         "claimNext": True,
@@ -5252,7 +5252,7 @@ def run_scheduled_scrape_job(
     # 2) 实时向工作台执行预检心跳（必须收到明确 ok=True 且含有效 worker 快照及目标平台状态）
     try:
         probe_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-            "workerId": "macmini",
+            "workerId": _ACTIVE_WORKER_ID,
             "host": host,
             "state": "idle",
             **safe_collect_metrics_and_health(),
@@ -5295,7 +5295,7 @@ def run_scheduled_scrape_job(
     # 3) 启动前上报忙碌状态并二次复核回执（忙碌回执同样必须 ok=True 且含目标平台明确可执行状态）
     try:
         busy_resp = post_workbench(base_url, api_key, "ops.workerHeartbeat", {
-            "workerId": "macmini",
+            "workerId": _ACTIVE_WORKER_ID,
             "host": host,
             "state": "busy",
             "currentTaskId": run_id,
@@ -5407,10 +5407,55 @@ def run_scheduled_scrape_job(
             return False
 
 
+_ACTIVE_WORKER_ID = "macmini"
+
+
+def apply_duty_desired_toggles(toggles: object, worker_id: str) -> None:
+    """在 Mac mini 主值班节点同步应用网页下发的后台程序开关（不卸载主心跳进程自身）。"""
+    if not isinstance(toggles, dict) or sys.platform != "darwin" or worker_id != "macmini":
+        return
+    uid = str(os.getuid())
+    try:
+        p = subprocess.run(["/bin/launchctl", "list"], capture_output=True, text=True, env=C_LOCALE_ENV, timeout=4)
+        lctl_out = p.stdout if p.returncode == 0 else ""
+    except Exception:
+        return
+    running_labels = set()
+    for line in lctl_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] != "-":
+            running_labels.add(parts[2])
+
+    la_dir = Path.home() / "Library" / "LaunchAgents"
+
+    def _sync(label: str, want_on: bool) -> None:
+        plist_path = la_dir / f"{label}.plist"
+        is_on = label in running_labels
+        if want_on and not is_on and plist_path.is_file():
+            subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True, timeout=4)
+            subprocess.run(["/bin/launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], capture_output=True, timeout=4)
+        elif (not want_on) and is_on:
+            subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True, timeout=4)
+
+    for toggle_key, label in (
+        ("keepawake", "com.huangbai.keepawake"),
+        ("terminalAutoclose", "com.huangbai.terminal-autoclose"),
+        ("nasBackup", "com.huangbai.nas-backup"),
+        ("dutyAutostart", "com.huangbai.cloudflared-ssh"),
+    ):
+        val = toggles.get(toggle_key)
+        if isinstance(val, bool):
+            try:
+                _sync(label, val)
+            except Exception:
+                pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="向量森林 Mac mini 1小时浮动心跳与远控队列守护进程")
     parser.add_argument("--url", default=os.environ.get("VF_WORKBENCH_URL", "http://192.168.10.169:4173"), help="工作台地址")
     parser.add_argument("--api-key", default=os.environ.get("VF_AUTOMATION_API_KEY", ""), help="VF_AUTOMATION_API_KEY")
+    parser.add_argument("--worker-id", default=os.environ.get("VF_WORKER_ID", ""), help="节点唯一标识（macmini / huangremote）")
     parser.add_argument("--worker-name", default=os.environ.get("VF_WORKER_NAME", "Mac mini 抓取机"), help="前台展示节点名称")
     parser.add_argument("--scraper-cmd", default=os.environ.get("VF_SCRAPER_CMD", ""), help="实际抓取脚本命令（可选）")
     parser.add_argument("--state-file", default=os.environ.get("VF_WORKER_STATE_FILE", str(Path.home() / ".vf-macmini-worker.json")))
@@ -5422,13 +5467,21 @@ def main() -> int:
         return 2
 
     cleanup_stale_qr_temp_files()
-    global _MAIN_DAEMON_ACTIVE
+    global _MAIN_DAEMON_ACTIVE, _ACTIVE_WORKER_ID
     if not args.once:
         _MAIN_DAEMON_ACTIVE = True
     host = socket.gethostname()
+    host_low = host.lower()
+    if args.worker_id.strip():
+        _ACTIVE_WORKER_ID = args.worker_id.strip()
+    elif "huangmourendemakebukepo" in host_low or "huangmokebukepo" in host_low or "MacBook Pro" in args.worker_name:
+        _ACTIVE_WORKER_ID = "huangremote"
+    else:
+        _ACTIVE_WORKER_ID = "macmini"
     state_path = Path(args.state_file)
     state = load_state(state_path)
     cached_config = state.get("config") or {}
+    scraper_enabled = True
 
     while True:
         now_dt = datetime.now(SH_TZ)
@@ -5437,27 +5490,31 @@ def main() -> int:
             cached_config, now_dt, exec_rule_slots, state.get("lastExecutedSlot", "")
         )
         planned_hb_delay = compute_heartbeat_delay_seconds(cached_config)
-        actual_sleep_sec = planned_hb_delay
-        if next_sched_dt:
+        actual_sleep_sec = planned_hb_delay if scraper_enabled else min(planned_hb_delay, 90)
+        if scraper_enabled and next_sched_dt:
             sec_to_sched = (next_sched_dt - now_dt).total_seconds()
             if sec_to_sched > 0:
                 actual_sleep_sec = max(15, min(planned_hb_delay, int(sec_to_sched) + 2))
 
         reported_sleep_sec = actual_sleep_sec
-        reported_sched_iso = next_sched_dt.isoformat() if next_sched_dt else ""
+        reported_sched_iso = (next_sched_dt.isoformat() if next_sched_dt else "") if scraper_enabled else ""
         latest_server_worker: dict | None = None
 
         try:
             hb_resp = post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
-                "workerId": "macmini",
+                "workerId": _ACTIVE_WORKER_ID,
                 "workerName": args.worker_name,
                 "host": host,
                 "state": "idle",
                 "nextHeartbeatInSeconds": actual_sleep_sec,
                 "nextScheduledRunAt": reported_sched_iso,
                 **safe_collect_metrics_and_health(),
-                "claimNext": True,
+                "claimNext": scraper_enabled,
             })
+            desired_toggles = hb_resp.get("desiredToggles") if isinstance(hb_resp, dict) else None
+            if isinstance(desired_toggles, dict):
+                scraper_enabled = desired_toggles.get("scraperWorker") is not False
+                apply_duty_desired_toggles(desired_toggles, _ACTIVE_WORKER_ID)
             if isinstance(hb_resp.get("worker"), dict):
                 latest_server_worker = hb_resp["worker"]
                 try:
@@ -5475,42 +5532,45 @@ def main() -> int:
                 next_sched_dt, slot_key, due_rule = compute_next_scheduled_rule_plan(
                     cached_config, now_cfg_dt, exec_rule_slots, state.get("lastExecutedSlot", "")
                 )
-                actual_sleep_sec = planned_hb_delay
-                if next_sched_dt:
+                actual_sleep_sec = planned_hb_delay if scraper_enabled else min(planned_hb_delay, 90)
+                if scraper_enabled and next_sched_dt:
                     sec_to_sched = (next_sched_dt - now_cfg_dt).total_seconds()
                     if sec_to_sched > 0:
                         actual_sleep_sec = max(5, min(planned_hb_delay, int(sec_to_sched) + 2))
+            elif not scraper_enabled:
+                actual_sleep_sec = min(actual_sleep_sec, 90)
 
-            sched_str = next_sched_dt.strftime("%Y-%m-%d %H:%M") if next_sched_dt else "已暂停"
-            log(f"心跳上报成功 | 下次唤醒约 {round(actual_sleep_sec / 60, 1)} 分钟后 | 下次定时抓取: {sched_str}")
+            sched_str = ("待命暂停" if not scraper_enabled else (next_sched_dt.strftime("%Y-%m-%d %H:%M") if next_sched_dt else "已暂停"))
+            log(f"心跳上报成功 ({_ACTIVE_WORKER_ID}) | 下次唤醒约 {round(actual_sleep_sec / 60, 1)} 分钟后 | 下次定时抓取: {sched_str}")
 
-            hb_resets = hb_resp.get("accountResets") if isinstance(hb_resp, dict) else []
+            hb_resets = hb_resp.get("accountResets") if (scraper_enabled and isinstance(hb_resp, dict)) else []
             if isinstance(hb_resets, list) and hb_resets:
                 process_account_resets(args.url, args.api_key, host, hb_resets)
 
-            task = hb_resp.get("claimedTask")
+            task = hb_resp.get("claimedTask") if scraper_enabled else None
             while task:
                 task = execute_claimed_task(args.url, args.api_key, task, args.scraper_cmd)
                 # P1-14：连续任务切换间隙优先检查控制队列与到点定时任务
                 drain_control_commands_nonblocking(args.url, args.api_key, host, max_items=4)
 
             # 心跳与队列任务完成后再按预算执行温和低频自动复检与缺失昵称补齐（不阻塞主心跳）；若有槽位自动恢复或补齐新昵称，立即补报一次心跳同步
-            try:
-                reprobe_res = auto_reprobe_blocked_accounts(only_if_cookie_present=True, time_budget_s=45.0)
-                discovered_nicks = discover_missing_account_nicknames(max_probes=7)
-                if any(r.get("recovered") for r in reprobe_res) or bool(discovered_nicks):
-                    post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
-                        "workerId": "macmini",
-                        "workerName": args.worker_name,
-                        "host": host,
-                        "state": "idle",
-                        "nextHeartbeatInSeconds": actual_sleep_sec,
-                        "nextScheduledRunAt": reported_sched_iso,
-                        **safe_collect_metrics_and_health(),
-                        "claimNext": False,
-                    })
-            except Exception as reprobe_exc:
-                log(f"自动复检异常（已忽略不影响心跳）: {sanitize_log_text(reprobe_exc, 120)}")
+            if scraper_enabled:
+                try:
+                    reprobe_res = auto_reprobe_blocked_accounts(only_if_cookie_present=True, time_budget_s=45.0)
+                    discovered_nicks = discover_missing_account_nicknames(max_probes=7)
+                    if any(r.get("recovered") for r in reprobe_res) or bool(discovered_nicks):
+                        post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
+                            "workerId": _ACTIVE_WORKER_ID,
+                            "workerName": args.worker_name,
+                            "host": host,
+                            "state": "idle",
+                            "nextHeartbeatInSeconds": actual_sleep_sec,
+                            "nextScheduledRunAt": reported_sched_iso,
+                            **safe_collect_metrics_and_health(),
+                            "claimNext": False,
+                        })
+                except Exception as reprobe_exc:
+                    log(f"自动复检异常（已忽略不影响心跳）: {sanitize_log_text(reprobe_exc, 120)}")
 
         except Exception as exc:
             log(f"心跳请求失败（稍后重试）: {exc}")
@@ -5526,7 +5586,7 @@ def main() -> int:
             if due_rule_id
             else state.get("lastExecutedSlot") == slot_key
         )
-        if next_sched_dt and slot_key and not already_ran_slot:
+        if scraper_enabled and next_sched_dt and slot_key and not already_ran_slot:
             sec_until_sched = (next_sched_dt - now_after).total_seconds()
             if sec_until_sched <= 0:
                 log(f"到达浮动定时抓取时间点 ({slot_key})，自动触发定时规则")
@@ -5551,11 +5611,11 @@ def main() -> int:
             actual_sleep_sec = max(5, min(planned_hb_delay, int(sec_until_sched) + 2))
 
         final_sleep_sec = max(5, actual_sleep_sec)
-        final_sched_iso = next_sched_dt.isoformat() if next_sched_dt else ""
+        final_sched_iso = (next_sched_dt.isoformat() if next_sched_dt else "") if scraper_enabled else ""
         if abs(final_sleep_sec - reported_sleep_sec) > 5 or final_sched_iso != reported_sched_iso:
             try:
                 post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
-                    "workerId": "macmini",
+                    "workerId": _ACTIVE_WORKER_ID,
                     "workerName": args.worker_name,
                     "host": host,
                     "state": "idle",
@@ -5567,7 +5627,10 @@ def main() -> int:
             except Exception:
                 pass
 
-        sleep_with_command_polling(args.url, args.api_key, host, final_sleep_sec)
+        if scraper_enabled:
+            sleep_with_command_polling(args.url, args.api_key, host, final_sleep_sec)
+        else:
+            time.sleep(min(90, final_sleep_sec))
 
 
 if __name__ == "__main__":

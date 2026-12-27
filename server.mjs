@@ -48,6 +48,10 @@ import {
   readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
   sendWorkerCommand, standbyWorkerHeartbeat, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
+import {
+  cancelOrRejectAgentDispatch, claimAgentDispatch, clientDeviceHeartbeat,
+  createAgentDispatch, reportAgentDispatchResult, updateDeviceConfig,
+} from './device-nodes.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal, syncDealFromProject, unlinkProjectFromDeals } from './deals.mjs'
@@ -903,6 +907,22 @@ export async function api(request, response) {
       const result = await standbyWorkerHeartbeat(payload)
       return json(response, 200, result)
     }
+    if (body?.action === 'ops.reportAgentDispatch') {
+      const dispatchToken = String(request.headers['x-vf-dispatch-token'] || '').trim()
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      let sessionActor = null
+      if (!dispatchToken && !payload?.claimToken) {
+        sessionActor = await currentAccount(request)
+      }
+      const result = await reportAgentDispatchResult(payload, { actor: sessionActor, dispatchToken })
+      if (sessionActor) {
+        return json(response, 200, {
+          ...result,
+          monitor: await readOpsMonitor({ actorId: sessionActor.id, actor: sessionActor }),
+        })
+      }
+      return json(response, 200, result)
+    }
     if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
@@ -1456,6 +1476,42 @@ export async function api(request, response) {
     if (body.action === 'ops.clearQrSnapshot') {
       activityTarget = [body.input?.platform, body.input?.slot].filter(Boolean).join(':') || (body.input?.all ? 'all' : '')
       return await success(await clearQrSnapshot(body.input, actor))
+    }
+    if (body.action === 'ops.clientDeviceHeartbeat') {
+      const result = await clientDeviceHeartbeat(body.input, actor)
+      return json(response, 200, result)
+    }
+    if (body.action === 'ops.updateDeviceConfig') {
+      const result = await updateDeviceConfig(body.input, actor)
+      activityTarget = result.targetId || '设备后台开关'
+      return await success({
+        ...result,
+        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+      })
+    }
+    if (body.action === 'ops.createAgentDispatch') {
+      const result = await createAgentDispatch(body.input, actor)
+      activityTarget = `${result.dispatch?.targetDeviceName || result.dispatch?.targetOwnerName || '团队电脑'} · ${result.dispatch?.title || ''}`
+      return await success({
+        ...result,
+        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+      })
+    }
+    if (body.action === 'ops.claimAgentDispatch') {
+      const result = await claimAgentDispatch(body.input, actor)
+      activityTarget = result.dispatch?.title || '接单执行'
+      return await success({
+        ...result,
+        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+      })
+    }
+    if (body.action === 'ops.cancelAgentDispatch') {
+      const result = await cancelOrRejectAgentDispatch(body.input, actor)
+      activityTarget = result.dispatch?.title || '取消派单'
+      return await success({
+        ...result,
+        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+      })
     }
     if (body.action === 'ops.backupDatabase') {
       assertOpsSystemAdminAccess(actor)

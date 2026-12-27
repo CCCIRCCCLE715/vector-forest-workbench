@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { getFastOpsStorageLedger, invalidateStorageSummaryCache, removeMediaObjects, resolveDataDirectory, upsertMediaObject } from './db.mjs'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { isTosEnabled, listAllObjects } from './volc-tos.mjs'
+import { readDeviceNodesSnapshot, readDutyDesiredToggles } from './device-nodes.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
@@ -1180,14 +1181,20 @@ function parseConfiguredOpsAdminEmails() {
   return { configured: true, emails: new Set(tokens) }
 }
 
-export function assertOpsControlAccess(actor) {
-  if (!actor?.id) fail('请先登录账号', 401)
+export function canControlOps(actor) {
+  if (!actor?.id) return false
   const adminCfg = parseConfiguredOpsAdminEmails()
   if (adminCfg.configured) {
     const email = String(actor.username || '').trim().toLowerCase()
-    if (adminCfg.emails.size === 0 || !email || !adminCfg.emails.has(email)) {
-      fail('你没有 Mac mini 运维远控操作权限', 403)
-    }
+    return adminCfg.emails.size > 0 && Boolean(email) && adminCfg.emails.has(email)
+  }
+  return true
+}
+
+export function assertOpsControlAccess(actor) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (!canControlOps(actor)) {
+    fail('你没有 Mac mini 运维远控操作权限', 403)
   }
 }
 
@@ -5121,6 +5128,42 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const workerId = cleanIdentifier(input.workerId, 60, 'macmini')
     const name = sanitizeOpsText(input.workerName || input.name || data.worker?.name || 'Mac mini 抓取节点', 60) || 'Mac mini 抓取节点'
     const host = sanitizeOpsText(input.host || data.worker?.host || '', 80)
+    const effectiveDutyId = (host.toLowerCase().includes('huangmokebukepo') || host.toLowerCase().includes('huangmourendemakebukepo'))
+      ? 'huangremote'
+      : workerId
+    const desiredToggles = await readDutyDesiredToggles(effectiveDutyId).catch(() => null)
+    const isDemotedWhileOtherActive = Boolean(
+      desiredToggles?.scraperWorker === false &&
+      data.worker?.workerId &&
+      data.worker.workerId !== effectiveDutyId
+    )
+    if (isDemotedWhileOtherActive) {
+      const snapMetrics = normalizeSystemMetrics(input.systemMetrics, data.standbyHostSnapshots?.[effectiveDutyId]?.systemMetrics)
+      const snapServices = normalizeStandbyServices(input.services, data.standbyHostSnapshots?.[effectiveDutyId]?.services)
+      data.standbyHostSnapshots = {
+        ...(data.standbyHostSnapshots && typeof data.standbyHostSnapshots === 'object' ? data.standbyHostSnapshots : {}),
+        [effectiveDutyId]: {
+          workerId: effectiveDutyId,
+          name,
+          host,
+          lastHeartbeatAt: nowIso,
+          ...(snapMetrics ? { systemMetrics: snapMetrics } : {}),
+          ...(snapServices.length > 0 ? { services: snapServices } : {}),
+        },
+      }
+      data.revision = (data.revision || 0) + 1
+      await writeJson(monitorPath, data, etag)
+      const view = evaluateWorkerStatus(data, nowMs, config)
+      return {
+        ok: true,
+        serverTime: nowIso,
+        queuePaused: queue.paused,
+        config,
+        claimedTask: null,
+        ...(desiredToggles ? { desiredToggles } : {}),
+        worker: view.worker,
+      }
+    }
     const isErrorReport = input.state === 'error'
     const rawState = input.state === 'busy' ? 'busy' : isErrorReport ? (data.worker?.state || 'idle') : 'idle'
     const reportedTaskId = cleanIdentifier(input.currentTaskId, 80, '')
@@ -5264,7 +5307,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     ensureControlCommands(data, nowMs)
 
     let claimedTask = null
-    if (!isErrorReport && input.claimNext !== false && rawState === 'idle') {
+    if (!isErrorReport && input.claimNext !== false && rawState === 'idle' && desiredToggles?.scraperWorker !== false) {
       claimedTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
     }
 
@@ -5281,6 +5324,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       config,
       claimedTask,
       ...(accountResets.length > 0 ? { accountResets } : {}),
+      ...(desiredToggles ? { desiredToggles } : {}),
       worker: view.worker,
     }
   })
@@ -5486,9 +5530,13 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
         data.worker.state = 'idle'
         data.worker.currentStep = ''
       }
-      // 串行续领：当前任务跑完后如队列还有等待任务，直接接着领下一条（跳过处于被拦状态的平台任务）
+      // 串行续领：当前任务跑完后如队列还有等待任务且当前主节点未被切换待命，直接接着领下一条
       if (input.claimNext === true) {
-        nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
+        const curDutyId = data.worker?.workerId || 'macmini'
+        const curToggles = await readDutyDesiredToggles(curDutyId).catch(() => null)
+        if (curToggles?.scraperWorker !== false) {
+          nextTask = claimFirstQueuedTask(queue, data.worker, nowIso, data)
+        }
       }
     }
 
@@ -5646,7 +5694,7 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
-    const monitor = formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })
+    const monitor = await formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })
     const queuedView = monitor.queue.tasks.find(t => t.id === task.id) || task
     if (!queue.paused) {
       queueMicrotask(() => wakeCommandWaiters())
@@ -5924,7 +5972,7 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
     await writeJson(monitorPath, data, etag)
     // 任意指令执行结束（含被标记取消的旧截图/旧核验结算）均立即唤醒等待队列，使排队中的下一条同槽指令或补投关页即时执行
     queueMicrotask(() => wakeCommandWaiters())
-    return formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })
+    return await formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })
   })
   if (shouldWakeWaiters) wakeCommandWaiters()
   return result
@@ -6182,7 +6230,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
         ok: true,
         deduplicated: true,
         command: projectControlCommand(duplicate, nowMs),
-        monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
+        monitor: await formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
       }
     }
 
@@ -6295,7 +6343,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       ok: true,
       deduplicated: false,
       command: commandRecord,
-      monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
+      monitor: await formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
     }
   })
 
@@ -6392,6 +6440,12 @@ function materializeDeferredCloseLoginTabs(data, list, nowMs, nowIso) {
 async function claimPendingControlCommands(nowMs = Date.now(), signal = null, workerId = '', onlyReadOnly = false) {
   if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
   const cleanWorkerId = cleanIdentifier(workerId, 60, '')
+  if (cleanWorkerId) {
+    const pollingToggles = await readDutyDesiredToggles(cleanWorkerId).catch(() => null)
+    if (pollingToggles?.scraperWorker === false) {
+      return { commands: [], hasQueuedTask: false, accountResets: [], hasUnnotifiedReset: false }
+    }
+  }
   return queueMonitorWrite(async () => {
     if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
     const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
@@ -7304,7 +7358,8 @@ function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHeal
   return set
 }
 
-function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '', actor = null } = {}) {
+async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '', actor = null } = {}) {
+  const deviceNodes = await readDeviceNodesSnapshot(nowMs)
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const workerState = evaluateWorkerStatus(data, nowMs, config)
@@ -7346,7 +7401,8 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
   }
 
   return {
-    revision: data?.revision || 0,
+    revision: (Number(data?.revision) || 0) + (Number(deviceNodes?.revision) || 0),
+    canControlOps: canControlOps(actor),
     unresolvedErrorCount,
     hasUnresolvedError: unresolvedErrorCount > 0,
     warningCount,
@@ -7364,6 +7420,10 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
     standbyWorkers: evaluateStandbyWorkers(data, nowMs),
+    toggleCatalog: deviceNodes.toggleCatalog,
+    deviceConfigs: deviceNodes.deviceConfigs,
+    clientDevices: deviceNodes.clientDevices,
+    agentDispatches: deviceNodes.agentDispatches,
     serverStatus,
     storageStatus,
     queue: workerState.queue,
@@ -7568,7 +7628,14 @@ export async function standbyWorkerHeartbeat(input = {}, nowMs = Date.now()) {
     await writeJson(monitorPath, data, etag)
     const standbyWorkers = evaluateStandbyWorkers(data, nowMs)
     const current = standbyWorkers.find(item => item.workerId === workerId) || null
-    return { ok: true, serverTime: nowIso, standbyWorker: current, standbyWorkers }
+    const desiredToggles = await readDutyDesiredToggles(workerId).catch(() => null)
+    return {
+      ok: true,
+      serverTime: nowIso,
+      standbyWorker: current,
+      standbyWorkers,
+      ...(desiredToggles ? { desiredToggles } : {}),
+    }
   })
 }
 
@@ -7592,7 +7659,7 @@ export async function readOpsMonitor(options = {}) {
     readJson(monitorPath, emptyMonitor),
     readWeeklyHotConfig(),
   ])
-  return formatMonitorView(data, { ...options, config })
+  return await formatMonitorView(data, { ...options, config })
 }
 
 export async function readOpsAlertSummary(nowMs = Date.now()) {
@@ -7729,7 +7796,7 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       await writeJson(monitorPath, data, etag)
     }
     return {
-      ...formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
+      ...(await formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })),
       acknowledgedCount: changed,
     }
   })

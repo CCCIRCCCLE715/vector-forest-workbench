@@ -17,6 +17,8 @@ import WeeklyHotConfigPanel, {
   FEED_PLATFORM_OPTIONS, SEARCH_PLATFORM_OPTIONS, formatRuleSchedule, formatRuleScopeBrief, normalizeFrontendRules,
 } from './WeeklyHotConfigPanel.jsx'
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
+import TeamDevicesSection from './TeamDevicesSection.jsx'
+import { syncLocalDeviceNow } from './local-device-bridge.js'
 import {
   cleanScrapedTitleNoise, formatLikes, isAiProposedTopic, isGenericSystemRecommendationText,
   isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isWeeklyHotTopic,
@@ -233,7 +235,7 @@ export {
 }
 
 export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAlertCountChange, onWarningStateChange }) {
-  const { pages: pageStore } = useAccount()
+  const { user: currentUser, pages: pageStore } = useAccount()
   const [snapshot, setSnapshot, refreshOnShow] = usePageState('opsMonitor', null)
   const data = snapshot ?? {
     revision: 0,
@@ -254,6 +256,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     instagramAccountAlert: null,
     worker: null,
     standbyWorkers: [],
+    toggleCatalog: [],
+    deviceConfigs: {},
+    clientDevices: [],
+    agentDispatches: [],
     serverStatus: null,
     storageStatus: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
@@ -286,6 +292,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [queueBusyKey, setQueueBusyKey] = useState('')
   const [cmdBusyKey, setCmdBusyKey] = useState('')
   const [infraBusyKey, setInfraBusyKey] = useState('')
+  const [toggleBusyKey, setToggleBusyKey] = useState('')
   const [cmdNotice, setCmdNotice] = useState('')
   const [cardCmdFeedback, setCardCmdFeedback] = useState({})
   const [qrCleanupNotice, setQrCleanupNotice] = useState('')
@@ -1616,7 +1623,48 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     ? `系统盘剩 ${serverStatus.diskFreeGb} GB`
     : '运行中'
 
-  const renderNodeServicesGrid = (groupKey, services, isNodeOnline = true, offlineLabel = '待机') => {
+  const toggleCatalog = Array.isArray(data.toggleCatalog) ? data.toggleCatalog : []
+  const deviceConfigs = data.deviceConfigs && typeof data.deviceConfigs === 'object' ? data.deviceConfigs : {}
+  const SERVICE_ID_TO_TOGGLE = {
+    'vf-worker': 'scraperWorker',
+    'keepawake': 'keepawake',
+    'terminal-autoclose': 'terminalAutoclose',
+    'nas-backup': 'nasBackup',
+    'cloudflared-ssh': 'dutyAutostart',
+    'vf-task-receiver': 'taskReceiver',
+  }
+
+  async function updateDeviceToggle(targetId, toggleId, nextVal) {
+    const busyId = `${targetId}:${toggleId}`
+    if (toggleBusyKey) return
+    setToggleBusyKey(busyId)
+    setError('')
+    try {
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'ops.updateDeviceConfig',
+          input: { targetId, toggles: { [toggleId]: Boolean(nextVal) } },
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await safeRefreshAuthBounded()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || '更新后台程序开关失败')
+      if (json.monitor) applySnapshot(json.monitor)
+      if (json.notice) setCmdNotice(json.notice)
+      void syncLocalDeviceNow({ triggerAutoAccept: false })
+    } catch (err) {
+      setError(err?.message || '更新开关失败')
+    } finally {
+      setToggleBusyKey('')
+    }
+  }
+
+  const renderNodeServicesGrid = (groupKey, services, isNodeOnline = true, offlineLabel = '待机', toggleCtx = null) => {
     if (!Array.isArray(services) || services.length === 0) return null
     let runningCount = 0
     let readyCount = 0
@@ -1658,6 +1706,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       return { dot: 'is-idle', text: '未运行' }
     }
 
+    // 补充没有独立进程项但属于可配开关的能力（例如「空闲自动接单」）
+    const extraToggleRows = []
+    if (toggleCtx?.catalog && toggleCtx.toggles) {
+      const coveredToggleIds = new Set(services.map(s => SERVICE_ID_TO_TOGGLE[s?.id]).filter(Boolean))
+      for (const spec of toggleCtx.catalog) {
+        if (!coveredToggleIds.has(spec.id) && Array.isArray(spec.scopes) && spec.scopes.includes(toggleCtx.scope)) {
+          extraToggleRows.push(spec)
+        }
+      }
+    }
+
     return (
       <div className={'ops-svc-collapse' + (isOpen ? ' is-open' : '')}>
         <button
@@ -1677,7 +1736,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             <span className="ops-svc-summary-text numeric">{summaryText}</span>
           </span>
           <span className="ops-svc-summary-right numeric">
-            <span>{isOpen ? '收起' : `明细 (${services.length})`}</span>
+            <span>{isOpen ? '收起' : `${toggleCtx ? '明细与开关' : '明细'} (${services.length})`}</span>
             <ChevronRight size={13} className="ops-fold-arrow"/>
           </span>
         </button>
@@ -1686,12 +1745,57 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           <div className="ops-svc-compact-list">
             {services.map(svc => {
               const { dot, text } = resolveDotAndLabel(svc)
+              const mappedToggleId = toggleCtx ? SERVICE_ID_TO_TOGGLE[svc.id] : ''
+              const hasToggle = Boolean(
+                toggleCtx &&
+                mappedToggleId &&
+                typeof toggleCtx.toggles?.[mappedToggleId] === 'boolean' &&
+                (!toggleCtx.catalog?.length || toggleCtx.catalog.some(c => c.id === mappedToggleId))
+              )
+              const checked = hasToggle ? Boolean(toggleCtx.toggles[mappedToggleId]) : false
+              const rowBusy = toggleCtx?.busyKey === `${toggleCtx?.targetId}:${mappedToggleId}`
               return (
                 <div key={svc.id} className="ops-svc-compact-row" title={svc.detail ? `${svc.label}：${svc.detail}` : svc.label}>
                   <i className={'ops-lamp-dot ' + dot} aria-hidden="true"/>
                   <span className="ops-svc-compact-name">{svc.label}</span>
                   {svc.detail && <span className="ops-svc-compact-detail">{svc.detail}</span>}
                   <span className={'ops-svc-compact-state is-' + (isNodeOnline ? svc.status : 'offline')}>{text}</span>
+                  {hasToggle && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      aria-label={`${svc.label}开关`}
+                      disabled={!toggleCtx.canEdit || Boolean(toggleCtx.busyKey)}
+                      className={'ops-mini-switch' + (checked ? ' is-on' : '') + (rowBusy ? ' is-busy' : '')}
+                      onClick={() => toggleCtx.onToggle?.(toggleCtx.targetId, mappedToggleId, !checked)}
+                    >
+                      <span className="ops-mini-switch-thumb"/>
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+            {extraToggleRows.map(spec => {
+              const checked = Boolean(toggleCtx.toggles?.[spec.id])
+              const rowBusy = toggleCtx?.busyKey === `${toggleCtx?.targetId}:${spec.id}`
+              return (
+                <div key={`toggle:${spec.id}`} className="ops-svc-compact-row" title={spec.desc}>
+                  <i className={'ops-lamp-dot ' + (checked ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+                  <span className="ops-svc-compact-name">{spec.label}</span>
+                  <span className="ops-svc-compact-detail">{spec.desc}</span>
+                  <span className="ops-svc-compact-state">{checked ? '已开启' : '未开启'}</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={checked}
+                    aria-label={`${spec.label}开关`}
+                    disabled={!toggleCtx.canEdit || Boolean(toggleCtx.busyKey)}
+                    className={'ops-mini-switch' + (checked ? ' is-on' : '') + (rowBusy ? ' is-busy' : '')}
+                    onClick={() => toggleCtx.onToggle?.(toggleCtx.targetId, spec.id, !checked)}
+                  >
+                    <span className="ops-mini-switch-thumb"/>
+                  </button>
                 </div>
               )
             })}
@@ -1975,6 +2079,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 worker?.services,
                 Boolean(worker?.lastHeartbeatAt && worker?.status !== 'offline' && worker?.status !== 'never_connected'),
                 worker?.status === 'offline' ? '离线' : '待上报',
+                deviceConfigs?.macmini ? {
+                  targetId: 'macmini',
+                  scope: 'duty',
+                  toggles: deviceConfigs.macmini.toggles,
+                  catalog: toggleCatalog.filter(c => c.id !== 'taskReceiver' && c.id !== 'autoAcceptTasks'),
+                  canEdit: Boolean(data.canControlOps),
+                  onToggle: updateDeviceToggle,
+                  busyKey: toggleBusyKey,
+                } : null,
               )}
 
               <div className="ops-fold-foot numeric">
@@ -2006,6 +2119,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           const foldKey = `standby:${sb.workerId}`
           const sbOpen = openInfraKeys.has(foldKey)
           const sbMetrics = sb.systemMetrics || null
+          const sbIsPrimaryScraper = Boolean(deviceConfigs?.[sb.workerId]?.toggles?.scraperWorker)
           const sbDot = sb.online
             ? (sb.lamp === 'yellow' ? 'is-yellow' : 'is-green')
             : 'is-idle'
@@ -2013,7 +2127,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           if (!sb.online) {
             sbSummaryParts.push(sb.lastHeartbeatAt ? '离线待命' : '离线待命 · 未接入')
           } else {
-            sbSummaryParts.push('在线待命')
+            sbSummaryParts.push(sbIsPrimaryScraper ? '主抓片中' : '在线待命')
             if (typeof sbMetrics?.memPercent === 'number') sbSummaryParts.push(`内存 ${Math.round(sbMetrics.memPercent)}%`)
             if (typeof sbMetrics?.batteryPercent === 'number') sbSummaryParts.push(`电量 ${Math.round(sbMetrics.batteryPercent)}%`)
           }
@@ -2026,7 +2140,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 <span className="ops-fold-left">
                   <i className={'ops-lamp-dot ' + sbDot} aria-hidden="true"/>
                   <strong>{sb.name || sb.workerId}</strong>
-                  <span className="ops-standby-badge">备用</span>
+                  <span className="ops-standby-badge">{sbIsPrimaryScraper ? '主抓片中' : '备用'}</span>
                 </span>
                 <span className="ops-fold-right numeric">
                   <span>{sbSummaryParts.join(' · ')}</span>
@@ -2106,7 +2220,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     </div>
                   </div>
 
-                  {renderNodeServicesGrid(foldKey, sbServices, sb.online, '待机')}
+                  {renderNodeServicesGrid(
+                    foldKey,
+                    sbServices,
+                    sb.online,
+                    '待机',
+                    deviceConfigs?.[sb.workerId] ? {
+                      targetId: sb.workerId,
+                      scope: 'duty',
+                      toggles: deviceConfigs[sb.workerId].toggles,
+                      catalog: toggleCatalog.filter(c => c.id !== 'taskReceiver' && c.id !== 'autoAcceptTasks' && c.id !== 'nasBackup'),
+                      canEdit: Boolean(data.canControlOps),
+                      onToggle: updateDeviceToggle,
+                      busyKey: toggleBusyKey,
+                    } : null,
+                  )}
 
                   <div className="ops-fold-foot numeric">
                     <span>
@@ -2116,7 +2244,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       {sb.online && sbMetrics?.uptimeSeconds ? ` · 连续运行 ${formatUptime(sbMetrics.uptimeSeconds)}` : ''}
                       {sb.sshAlias ? ` · 入口 ${sb.sshAlias}` : ''}
                     </span>
-                    <span className="ops-standby-hint">可选在线 · 不抢占主节点抓取队列</span>
+                    <span className="ops-standby-hint">{sbIsPrimaryScraper ? '当前作为主抓片节点运行中' : '可选在线 · 不抢占主节点抓取队列'}</span>
                   </div>
                 </div>
               )}
@@ -2301,6 +2429,22 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           )}
         </div>
       </Card>
+
+      {/* 1.5 团队工作电脑与本地智能体派单（接入向量森林客户端的个人电脑，离线不报警） */}
+      <TeamDevicesSection
+        currentUser={currentUser}
+        canAdminOps={Boolean(data.canControlOps)}
+        clientDevices={data.clientDevices}
+        toggleCatalog={toggleCatalog}
+        agentDispatches={data.agentDispatches}
+        formatMonitorTime={formatMonitorTime}
+        formatUptime={formatUptime}
+        renderServicesBar={renderNodeServicesGrid}
+        onToggleDeviceConfig={updateDeviceToggle}
+        toggleBusyKey={toggleBusyKey}
+        onApplyMonitor={applySnapshot}
+        onNotice={msg => setCmdNotice(msg)}
+      />
 
       {/* 2. 平台账号矩阵：外层仅保留「颜色圆点 + 平台名」和「灰色账号名」，点击查看历史与操作 */}
       <Card className="panel ops-clean-accounts-card">

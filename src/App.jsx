@@ -32,6 +32,7 @@ import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
 import OpsMonitorWorkspace from './OpsMonitor.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
 import SkillSyncNotifier from './SkillSyncNotifier.jsx'
+import DeviceAgentBridge from './DeviceAgentBridge.jsx'
 import DealsBoard from './DealsBoard.jsx'
 import {
   CollabToolbar,
@@ -1285,6 +1286,15 @@ function App() {
       <SkillSyncNotifier
         user={user}
         onOpenSkills={() => navigate('skills')}
+        onToast={notify}
+      />
+    )}
+
+    {user && !standaloneReview && (
+      <DeviceAgentBridge
+        user={user}
+        currentPage={page}
+        onOpenMonitor={() => navigate('monitor')}
         onToast={notify}
       />
     )}
