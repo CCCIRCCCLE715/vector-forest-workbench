@@ -470,6 +470,35 @@ print("PY_P2_4_OK")
         const xhsStateNavConflict = extractAccountNicknameInDom("xiaohongshu", "");
         if (xhsStateNavConflict !== "") failures.push("xhs state vs nav conflict leaked stale nickname: " + xhsStateNavConflict);
 
+        // 场景 9：Instagram 新版无 <nav> 的 div 侧边栏（「主页」+ 头像）同时存在快拍栏与帖子流他人头像 -> 必须忽略他人头像并提取 @yellowwhite.rom
+        delete window.__INITIAL_STATE__;
+        history.replaceState(null, "", "/");
+        document.body.innerHTML = \`
+          <div class="layout-root">
+            <div class="story-bar-outside-main"><a href="/story_other/"><img alt="story_other的头像"/></a></div>
+            <main><article><a href="/feed_other/"><img alt="feed_other的头像"/></a></article></main>
+            <div class="left-sidebar-div">
+              <div><a href="/explore/">探索</a></div>
+              <div><a href="/reels/">Reels</a></div>
+              <div><a href="/yellowwhite.rom/"><img alt="yellowwhite.rom的头像"/><span>主页</span></a></div>
+            </div>
+          </div>
+        \`;
+        const igDivSidebarNick = extractAccountNicknameInDom("instagram", "");
+        if (igDivSidebarNick !== "@yellowwhite.rom") failures.push("ig div sidebar expected @yellowwhite.rom but got: " + igDivSidebarNick);
+
+        // 场景 10：抖音新版顶栏 #douyin-header（无「的」字头像 alt / personal_panel 个人面板链接）及 /user/self 主页提取本人昵称，不误采视频流作者
+        history.replaceState(null, "", "/");
+        document.body.innerHTML = \`
+          <div id="douyin-header">
+            <a href="//www.douyin.com/user/self?enter_from=recommend&enter_method=personal_panel&from_tab_name=main">飞翔的海燕</a>
+            <a href="//www.douyin.com/user/self?from_tab_name=main&showTab=like">我的喜欢266</a>
+          </div>
+          <main><article><a href="/user/MS4wLjABAAAAother">视频作者甲</a></article></main>
+        \`;
+        const dyHeaderNick = extractAccountNicknameInDom("douyin", "");
+        if (dyHeaderNick !== "飞翔的海燕") failures.push("douyin header personal_panel expected 飞翔的海燕 but got: " + dyHeaderNick);
+
         delete window.__INITIAL_STATE__;
         return JSON.stringify({ failures });
       `

@@ -996,74 +996,83 @@ try {
   const firstTab = Array.isArray(tabs) ? tabs.find((t) => t && t.label) : null;
   const page = firstTab ? task.page(firstTab.label) : task.page("p1");
   await withRemainingBudget(page.goto(TARGET_URL));
-  if (await sleepBounded(1600)) {
+  let firstPass = null;
+  for (let passIdx = 0; passIdx < 3; passIdx++) {
+    const waitMs = passIdx === 0 ? 1600 : 1200;
+    if (passIdx > 0 && (deadlineAt - Date.now() <= 2600)) break;
+    if (!(await sleepBounded(waitMs))) break;
     const curUrl = await withRemainingBudget(page.url());
-    if (isAllowedHttpsUrl(curUrl)) {
-      const firstPass = await withRemainingBudget(page.evaluate((plat) => {
-        __DETECT_GATE__
-        __EXTRACT_NICK__
-        if (detectPageGateInDom()) return { onGate: true, nick: "", profileUrl: "", selfUid: "" };
-        const found = extractAccountNicknameInDom(plat, "");
-        let profileUrl = "";
-        let selfUid = "";
-        if (!found && plat === "xiaohongshu") {
-          const rawU = window.__INITIAL_STATE__ && window.__INITIAL_STATE__.user && window.__INITIAL_STATE__.user.userInfo;
-          const u = (rawU && (rawU.value || rawU._value || rawU._rawValue)) || rawU;
-          if (u && (u.guest === true || u.isLogin === false)) {
-            return { onGate: false, nick: "", profileUrl: "", selfUid: "" };
-          }
-          const stateUid = String((u && !u.guest && (u.userId || u.user_id || u.redId || u.red_id)) || "").trim();
-          const isFeedNode = (el) => Boolean(el && el.closest("main, article, [role='main'], .feeds-container, .note-item, section.note-item, .note-detail-mask, .author-wrapper, [class*='feed' i], [class*='search-result' i]"));
-          const navLinks = [
-            ...document.querySelectorAll(".side-bar a[href*='/user/profile/'], .sidebar a[href*='/user/profile/'], .left-side-bar a[href*='/user/profile/'], nav a[href*='/user/profile/']")
-          ].filter((a) => !isFeedNode(a));
-          const selfA = navLinks.find((a) => {
-            const label = ((a.textContent || "") + " " + (a.getAttribute("aria-label") || "")).trim();
-            return /^(?:我|个人主页|主页|Profile)$/i.test((a.textContent || "").trim()) || /^(?:我|个人主页|主页|Profile)$/i.test(label);
-          });
-          if (selfA && selfA.href) {
-            let linkPath = "";
-            try { linkPath = new URL(selfA.href, location.origin).pathname; } catch { linkPath = String(selfA.getAttribute("href") || ""); }
-            const m = linkPath.match(/^\/user\/profile\/([A-Za-z0-9_-]{6,64})\/?$/);
-            if (m) {
-              if (stateUid && m[1] !== stateUid) {
-                return { onGate: false, nick: "", profileUrl: "", selfUid: "" };
-              }
-              selfUid = m[1];
-              profileUrl = String(selfA.href);
-            }
-          } else if (stateUid && /^[A-Za-z0-9_-]{6,64}$/.test(stateUid)) {
-            selfUid = stateUid;
-            profileUrl = "https://www.xiaohongshu.com/user/profile/" + stateUid;
-          }
+    if (!isAllowedHttpsUrl(curUrl)) {
+      firstPass = null;
+      break;
+    }
+    firstPass = await withRemainingBudget(page.evaluate((plat) => {
+      __DETECT_GATE__
+      __EXTRACT_NICK__
+      if (detectPageGateInDom()) return { onGate: true, nick: "", profileUrl: "", selfUid: "" };
+      const found = extractAccountNicknameInDom(plat, "");
+      let profileUrl = "";
+      let selfUid = "";
+      if (!found && plat === "xiaohongshu") {
+        const rawU = window.__INITIAL_STATE__ && window.__INITIAL_STATE__.user && window.__INITIAL_STATE__.user.userInfo;
+        const u = (rawU && (rawU.value || rawU._value || rawU._rawValue)) || rawU;
+        if (u && (u.guest === true || u.isLogin === false)) {
+          return { onGate: false, nick: "", profileUrl: "", selfUid: "" };
         }
-        return { onGate: false, nick: found || "", profileUrl, selfUid };
-      }, PLAT));
-      if (firstPass && !firstPass.onGate) {
-        nick = String(firstPass.nick || "");
-        if (!nick && PLAT === "bilibili" && (deadlineAt - Date.now() > 1500)) {
-          nick = await withRemainingBudget(page.evaluate(async () => {
-            try {
-              const r = await fetch("https://api.bilibili.com/x/web-interface/nav", { credentials: "include" });
-              const j = await r.json();
-              return (j && j.data && j.data.isLogin && j.data.uname) ? String(j.data.uname) : "";
-            } catch {
-              return "";
+        const stateUid = String((u && !u.guest && (u.userId || u.user_id || u.redId || u.red_id)) || "").trim();
+        const isFeedNode = (el) => Boolean(el && el.closest("main, article, [role='main'], .feeds-container, .note-item, section.note-item, .note-detail-mask, .author-wrapper, [class*='feed' i], [class*='search-result' i]"));
+        const navLinks = [
+          ...document.querySelectorAll(".side-bar a[href*='/user/profile/'], .sidebar a[href*='/user/profile/'], .left-side-bar a[href*='/user/profile/'], nav a[href*='/user/profile/']")
+        ].filter((a) => !isFeedNode(a));
+        const selfA = navLinks.find((a) => {
+          const label = ((a.textContent || "") + " " + (a.getAttribute("aria-label") || "")).trim();
+          return /^(?:我|个人主页|主页|Profile)$/i.test((a.textContent || "").trim()) || /^(?:我|个人主页|主页|Profile)$/i.test(label);
+        });
+        if (selfA && selfA.href) {
+          let linkPath = "";
+          try { linkPath = new URL(selfA.href, location.origin).pathname; } catch { linkPath = String(selfA.getAttribute("href") || ""); }
+          const m = linkPath.match(/^\/user\/profile\/([A-Za-z0-9_-]{6,64})\/?$/);
+          if (m) {
+            if (stateUid && m[1] !== stateUid) {
+              return { onGate: false, nick: "", profileUrl: "", selfUid: "" };
             }
-          }));
-        } else if (!nick && PLAT === "xiaohongshu" && firstPass.selfUid && firstPass.profileUrl && isAllowedHttpsUrl(firstPass.profileUrl) && (deadlineAt - Date.now() > 2800)) {
-          await withRemainingBudget(page.goto(firstPass.profileUrl));
-          if (await sleepBounded(1300)) {
-            const profLandedUrl = await withRemainingBudget(page.url());
-            if (isAllowedHttpsUrl(profLandedUrl)) {
-              nick = await withRemainingBudget(page.evaluate((arg) => {
-                __DETECT_GATE__
-                __EXTRACT_NICK__
-                if (detectPageGateInDom()) return "";
-                return extractAccountNicknameInDom(arg.plat, arg.selfUid) || "";
-              }, { plat: PLAT, selfUid: firstPass.selfUid }));
-            }
+            selfUid = m[1];
+            profileUrl = String(selfA.href);
           }
+        } else if (stateUid && /^[A-Za-z0-9_-]{6,64}$/.test(stateUid)) {
+          selfUid = stateUid;
+          profileUrl = "https://www.xiaohongshu.com/user/profile/" + stateUid;
+        }
+      }
+      return { onGate: false, nick: found || "", profileUrl, selfUid };
+    }, PLAT));
+    if (!firstPass || firstPass.onGate || firstPass.nick || (PLAT === "xiaohongshu" && firstPass.selfUid)) {
+      break;
+    }
+  }
+  if (firstPass && !firstPass.onGate) {
+    nick = String(firstPass.nick || "");
+    if (!nick && PLAT === "bilibili" && (deadlineAt - Date.now() > 1500)) {
+      nick = await withRemainingBudget(page.evaluate(async () => {
+        try {
+          const r = await fetch("https://api.bilibili.com/x/web-interface/nav", { credentials: "include" });
+          const j = await r.json();
+          return (j && j.data && j.data.isLogin && j.data.uname) ? String(j.data.uname) : "";
+        } catch {
+          return "";
+        }
+      }));
+    } else if (!nick && PLAT === "xiaohongshu" && firstPass.selfUid && firstPass.profileUrl && isAllowedHttpsUrl(firstPass.profileUrl) && (deadlineAt - Date.now() > 2800)) {
+      await withRemainingBudget(page.goto(firstPass.profileUrl));
+      if (await sleepBounded(1300)) {
+        const profLandedUrl = await withRemainingBudget(page.url());
+        if (isAllowedHttpsUrl(profLandedUrl)) {
+          nick = await withRemainingBudget(page.evaluate((arg) => {
+            __DETECT_GATE__
+            __EXTRACT_NICK__
+            if (detectPageGateInDom()) return "";
+            return extractAccountNicknameInDom(arg.plat, arg.selfUid) || "";
+          }, { plat: PLAT, selfUid: firstPass.selfUid }));
         }
       }
     }
@@ -1111,11 +1120,12 @@ console.log("VF_NICK_RESULT:" + JSON.stringify({
         return ""
 
 
-def discover_missing_account_nicknames(max_probes: int = 2) -> list[dict]:
-    """低频补齐在线账号缺失的真实昵称（每槽冷却默认 1 小时，仅对存在有效 Cookie 且未处于拦截/待核验状态的槽位在空闲时探测）。"""
+def discover_missing_account_nicknames(max_probes: int = 7) -> list[dict]:
+    """低频补齐在线账号缺失的真实昵称（已有昵称直接跳过；空结果 10 分钟后可重试，已探测冷却默认 1 小时，仅对存在有效 Cookie 且未处于拦截/待核验状态的槽位在空闲时探测）。"""
     if os.environ.get("VF_DISABLE_AUTO_NICK_PROBE") == "1":
         return []
     interval_sec = max(60, int(os.environ.get("VF_NICK_PROBE_INTERVAL_SEC", "3600")))
+    empty_retry_sec = min(interval_sec, max(60, int(os.environ.get("VF_NICK_EMPTY_RETRY_SEC", "600"))))
     now_ts = time.time()
 
     saved_xhs = load_xhs_accounts_slots()
@@ -1165,7 +1175,10 @@ def discover_missing_account_nicknames(max_probes: int = 2) -> list[dict]:
             probed_count += 1
             nick = _probe_single_account_nickname(plat, sl)
             if nick:
+                _LAST_NICK_PROBE_AT[tag] = time.time()
                 found_list.append({"platform": plat, "slot": sl, "accountName": nick})
+            else:
+                _LAST_NICK_PROBE_AT[tag] = time.time() - max(0, interval_sec - empty_retry_sec)
     return found_list
 
 
@@ -2273,18 +2286,40 @@ _JS_EXTRACT_ACCOUNT_NICK_FN = r"""const extractAccountNicknameInDom = (plat, exp
         }
       }
     } else if (plat === "douyin") {
-      const hdrImg = document.querySelector("header a[href*='/user/self'] img[alt], nav a[href*='/user/self'] img[alt]");
-      if (hdrImg && !isFeedOrContentNode(hdrImg)) {
-        const t = clean((hdrImg.getAttribute("alt") || "").replace(/的头像$/g, ""));
+      const selfImgs = [
+        ...document.querySelectorAll("header a[href*='/user/self'] img[alt], nav a[href*='/user/self'] img[alt], #douyin-header a[href*='/user/self'] img[alt], a[href*='/user/self'] img[alt]")
+      ].filter((img) => !isFeedOrContentNode(img));
+      for (const hdrImg of selfImgs) {
+        const rawAlt = (hdrImg.getAttribute("alt") || "").trim();
+        if (/(?:的)?头像$/.test(rawAlt)) {
+          const t = clean(rawAlt.replace(/(?:的)?头像$/g, ""));
+          if (t) return t;
+        }
+      }
+      const selfPanelLinks = [...document.querySelectorAll("a[href*='/user/self']")]
+        .filter((a) => !isFeedOrContentNode(a) && !/[?&]showTab=/i.test(a.getAttribute("href") || ""));
+      for (const a of selfPanelLinks) {
+        const href = String(a.getAttribute("href") || "");
+        if (!/personal_panel/i.test(href) && !a.closest("header, nav, #douyin-header")) continue;
+        const rawTxt = (a.textContent || "").replace(/\s+/g, " ").trim();
+        if (/^(?:我的(?:喜欢|收藏|作品|动态)?\d*|观看历史\d*|稍后再看\d*|个人主页|主页|退出登录|账号管理|保存登录信息)$/i.test(rawTxt)) continue;
+        const t = clean(rawTxt);
         if (t) return t;
       }
       const pathStr = String(location.pathname || "");
-      const hasSelfProfileAction = Boolean(document.querySelector("a[href*='/user/self'], button") && /编辑资料/.test(((document.querySelector("[data-e2e='user-info']") || {}).innerText) || ""));
+      const hasSelfProfileAction = Boolean(document.querySelector("a[href*='/user/self'], button") && /编辑资料|保存登录信息/.test(((document.querySelector("[data-e2e='user-info'], [data-e2e='user-detail']") || {}).innerText) || ""));
       if (pathStr.startsWith("/user/self") || hasSelfProfileAction) {
-        const h1El = document.querySelector("[data-e2e='user-info'] h1, h1[data-e2e*='user']");
+        const h1El = document.querySelector("[data-e2e='user-info'] h1, [data-e2e='user-detail'] h1, h1[data-e2e*='user']");
         if (h1El && !h1El.closest("article, [data-e2e*='feed' i], [data-e2e*='search' i]")) {
           const t = clean(h1El.textContent || "");
           if (t) return t;
+        }
+        if (pathStr.startsWith("/user/self")) {
+          const titleM = String(document.title || "").trim().match(/^(.{1,32})的抖音\s*-\s*抖音$/);
+          if (titleM) {
+            const t = clean(titleM[1]);
+            if (t) return t;
+          }
         }
       }
     } else if (plat === "bilibili") {
@@ -2322,20 +2357,33 @@ _JS_EXTRACT_ACCOUNT_NICK_FN = r"""const extractAccountNicknameInDom = (plat, exp
       }
     } else if (plat === "instagram") {
       const IG_RESERVED = /^(?:explore|reels|direct|accounts|stories|p|tv|challenge|login|legal|about|developer)$/i;
-      const navAnchors = [...document.querySelectorAll("nav a[href^='/'], [role='navigation'] a[href^='/']")]
-        .filter((a) => !isFeedOrContentNode(a) && !a.closest("[role='dialog']"));
+      const candidateAnchors = [...document.querySelectorAll("a[href^='/']")]
+        .filter((a) => !isFeedOrContentNode(a) && !a.closest("[role='dialog'], footer"));
+      const isInIgSidebarShell = (el) => {
+        if (el.closest("nav, [role='navigation']")) return true;
+        let p = el.parentElement;
+        for (let depth = 0; depth < 6 && p && p !== document.body; depth++, p = p.parentElement) {
+          if (p.querySelector("main, article, [role='main'], [role='feed'], [role='article']")) return false;
+          if (p.querySelector("a[href='/explore/'], a[href='/reels/'], a[href*='/direct/inbox']")) return true;
+        }
+        return false;
+      };
       const labeledMatches = [];
       const avatarMatches = [];
-      for (const a of navAnchors) {
+      for (const a of candidateAnchors) {
         const href = (a.getAttribute("href") || "").trim();
         const m = href.match(/^\/([A-Za-z0-9._]{1,32})\/?$/);
         if (!m || IG_RESERVED.test(m[1])) continue;
         const handle = m[1];
-        const labelTxt = ((a.textContent || "") + " " + (a.getAttribute("aria-label") || "")).trim();
-        const hasSelfLabel = /(?:个人主页|主页|\bProfile\b)/i.test(labelTxt);
+        const inExplicitNav = Boolean(a.closest("nav, [role='navigation']"));
+        const inSidebar = inExplicitNav || isInIgSidebarShell(a);
+        const rawTxt = (a.textContent || "").replace(/\s+/g, " ").trim();
+        const ariaTxt = (a.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+        const hasExactSelfLabel = /^(?:个人主页(?:\s*个人主页)?|主页(?:\s*主页)?|Profile(?:\s*Profile)?)$/i.test(rawTxt) || /^(?:个人主页|主页|Profile)(?:\b|$)/i.test(ariaTxt);
+        const hasSelfLabel = hasExactSelfLabel || (inSidebar && /(?:个人主页|主页|\bProfile\b)/i.test(rawTxt + " " + ariaTxt));
         const hasAvatarImg = Boolean(a.querySelector("img[alt*='头像'], img[alt*='profile picture' i], img[alt*='profile photo' i]"));
         if (hasSelfLabel) labeledMatches.push(handle);
-        else if (hasAvatarImg) avatarMatches.push(handle);
+        else if (inSidebar && hasAvatarImg) avatarMatches.push(handle);
       }
       const uniqLabeled = [...new Set(labeledMatches)];
       if (uniqLabeled.length === 1) return "@" + uniqLabeled[0];
@@ -2449,6 +2497,18 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
     }}, {{ tok: openToken, plat: PLAT }});
   }} catch {{
     openCheck = {{ onGate: true, domVerifiedContent: false, href: initialUrl, accountName: "", evalError: true }};
+  }}
+  if (!openCheck.evalError && !openCheck.onGate && openCheck.domVerifiedContent && !openCheck.accountName) {{
+    await new Promise((r) => setTimeout(r, 1100));
+    try {{
+      const retryNick = await page.evaluate(({{ tok, plat }}) => {{
+        {_JS_DETECT_PAGE_GATE_FN}
+        {_JS_EXTRACT_ACCOUNT_NICK_FN}
+        if (window.__vfOpenGuardToken !== tok || detectPageGateInDom()) return "";
+        return extractAccountNicknameInDom(plat) || "";
+      }}, {{ tok: openToken, plat: PLAT }});
+      if (retryNick) openCheck.accountName = retryNick;
+    }} catch {{}}
   }}
   const evalHref = String((openCheck && openCheck.href) || initialUrl);
   let ckRes = null;
@@ -4846,7 +4906,7 @@ def main() -> int:
             # 心跳与队列任务完成后再按预算执行温和低频自动复检与缺失昵称补齐（不阻塞主心跳）；若有槽位自动恢复或补齐新昵称，立即补报一次心跳同步
             try:
                 reprobe_res = auto_reprobe_blocked_accounts(only_if_cookie_present=True, time_budget_s=45.0)
-                discovered_nicks = discover_missing_account_nicknames(max_probes=3)
+                discovered_nicks = discover_missing_account_nicknames(max_probes=7)
                 if any(r.get("recovered") for r in reprobe_res) or bool(discovered_nicks):
                     post_workbench(args.url, args.api_key, "ops.workerHeartbeat", {
                         "workerId": "macmini",
