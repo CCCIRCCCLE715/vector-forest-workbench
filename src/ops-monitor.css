@@ -937,6 +937,7 @@
 .ops-qr-dialog {
   width: min(440px, 100%);
   max-height: calc(100dvh - 32px);
+  overflow-x: hidden;
   overflow-y: auto;
   border-radius: 13px;
   border: 1px solid var(--border);
@@ -944,6 +945,7 @@
   color: var(--card-foreground);
   box-shadow: 0 22px 48px rgba(0, 0, 0, 0.24);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 13px;
   padding: 16px 18px;
 }
@@ -958,6 +960,7 @@
 .ops-qr-head-main {
   display: grid;
   gap: 3px;
+  min-width: 0;
 }
 
 .ops-qr-title-row {
@@ -991,7 +994,9 @@
 
 .ops-qr-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 
 .ops-qr-preview-wrap {
@@ -1000,9 +1005,11 @@
   background: var(--muted);
   padding: 12px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   gap: 8px;
   text-align: center;
+  min-width: 0;
 }
 
 .ops-qr-image {
@@ -1016,6 +1023,8 @@
 .ops-qr-time {
   font-size: 11.5px;
   color: var(--muted-foreground);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .ops-qr-waiting {

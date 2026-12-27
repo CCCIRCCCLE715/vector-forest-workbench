@@ -152,8 +152,9 @@ const OPS_PLATFORM_LABELS = {
   instagram: 'Instagram',
 }
 
-const opsShortTimeFmt = new Intl.DateTimeFormat('sv-SE', {
+const opsShanghaiPartsFmt = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai',
+  year: 'numeric',
   month: '2-digit',
   day: '2-digit',
   hour: '2-digit',
@@ -161,11 +162,32 @@ const opsShortTimeFmt = new Intl.DateTimeFormat('sv-SE', {
   hour12: false,
 })
 
-function formatOpsShortTime(iso) {
+function extractShanghaiParts(ms) {
+  const out = { year: '', month: '', day: '', hour: '', minute: '' }
+  for (const p of opsShanghaiPartsFmt.formatToParts(new Date(ms))) {
+    if (p.type in out) out[p.type] = p.value
+  }
+  if (out.hour === '24') out.hour = '00'
+  return out
+}
+
+export function formatOpsTime(iso, short = false, nowMs = Date.now()) {
   if (!iso) return '暂无记录'
   const ms = Date.parse(iso)
   if (!Number.isFinite(ms)) return '暂无记录'
-  return opsShortTimeFmt.format(new Date(ms))
+  const p = extractShanghaiParts(ms)
+  const nowYear = extractShanghaiParts(Number.isFinite(nowMs) ? nowMs : Date.now()).year
+  const monthNum = Number(p.month)
+  const dayNum = Number(p.day)
+  const includeYear = !short && p.year !== nowYear ? true : p.year !== nowYear
+  if (includeYear) {
+    return `${p.year}年${monthNum}月${dayNum}日 ${p.hour}:${p.minute}`
+  }
+  return `${monthNum}月${dayNum}日 ${p.hour}:${p.minute}`
+}
+
+function formatOpsShortTime(iso) {
+  return formatOpsTime(iso, true)
 }
 
 function opsHistoryStatusLabel(status) {

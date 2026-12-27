@@ -8,7 +8,7 @@ import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { useAccount, usePageState } from './Account.jsx'
 import {
-  buildAccountHistory, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
+  buildAccountHistory, formatOpsTime, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
   mergeMonotonicWeeklyConfig, pageResult, resolvePlatformRowSlot,
   resolvePlatformRowSlotTargets, resolveXhsRowSlot,
 } from './page-data.js'
@@ -25,30 +25,8 @@ const PLATFORM_NAMES = {
   instagram: 'Instagram',
 }
 
-const dateTimeFormatter = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Asia/Shanghai',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-})
-
-const shortTimeFormatter = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Asia/Shanghai',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-})
-
 function formatMonitorTime(iso, short = false) {
-  if (!iso) return '暂无记录'
-  const ms = Date.parse(iso)
-  if (!Number.isFinite(ms)) return '暂无记录'
-  return (short ? shortTimeFormatter : dateTimeFormatter).format(new Date(ms))
+  return formatOpsTime(iso, short)
 }
 
 function statusLabel(status) {
