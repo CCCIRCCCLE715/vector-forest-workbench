@@ -2656,7 +2656,10 @@ function autoResolveCoveredAccountBlockedRuns(
     }
 
     if (hasUnslottedRow) {
-      if (platform === 'xiaohongshu' && !allPlatformSlotsHealthy) {
+      if (
+        platform === 'xiaohongshu' &&
+        (!allPlatformSlotsHealthy || !healthySlotsSet || !healthySlotsSet.has('default') || !healthySlotsSet.has('xhs-backup'))
+      ) {
         continue
       }
       // 无槽位旧记录要求发生在本次恢复槽位的故障起始时间窗口内
@@ -2693,6 +2696,43 @@ function autoResolveCoveredAccountBlockedRuns(
   return changed
 }
 
+function resolveBoundSlotNickname({ targetPlatform, targetSlot, candidateName, obj = null, envelope = null }) {
+  const nick = sanitizeAccountNickname(candidateName)
+  if (!nick || !targetPlatform || !targetSlot || !VALID_EGO_SLOTS.has(targetSlot)) return ''
+  for (const carrier of [obj, envelope]) {
+    if (!carrier || typeof carrier !== 'object' || Array.isArray(carrier)) continue
+    if (carrier.platform !== undefined && carrier.platform !== '' && normalizePlatformKey(carrier.platform) !== targetPlatform) {
+      return ''
+    }
+    if (carrier.verifiedPlatform !== undefined && carrier.verifiedPlatform !== '' && normalizePlatformKey(carrier.verifiedPlatform) !== targetPlatform) {
+      return ''
+    }
+  }
+  const slotFields = ['slot', 'accountNameSlot', 'verifiedSlot', 'verifiedAccountSlot']
+  for (const carrier of [obj, envelope]) {
+    if (!carrier || typeof carrier !== 'object' || Array.isArray(carrier)) continue
+    for (const field of slotFields) {
+      if (carrier[field] !== undefined && carrier[field] !== '') {
+        if (cleanIdentifier(carrier[field], 40, '') !== targetSlot) return ''
+      }
+    }
+  }
+  for (const carrier of [obj, envelope]) {
+    const map = carrier && typeof carrier === 'object' ? carrier.accountNamesBySlot : null
+    if (map && typeof map === 'object' && !Array.isArray(map)) {
+      if (Object.prototype.hasOwnProperty.call(map, targetSlot)) {
+        if (sanitizeAccountNickname(map[targetSlot]) !== nick) return ''
+      } else {
+        const mappedToOtherSlot = Object.entries(map).some(
+          ([k, v]) => cleanIdentifier(k, 40, '') !== targetSlot && sanitizeAccountNickname(v) === nick
+        )
+        if (mappedToOtherSlot) return ''
+      }
+    }
+  }
+  return nick
+}
+
 function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
   const merged = {}
   const copySlot = (slotKey, src) => {
@@ -2722,8 +2762,8 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     }
     // 若管理员刚点击过恢复（status=idle 且带 pendingVerification + resetRequestedAt），核验失败回执也必须绑定本槽位与本次 requestId
     const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
-    // P1-3：当前已处于自动恢复黄灯、人工核验绿灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/核验墙的迟到旧红灯重放
-    if (status === 'blocked' && prevSlot?.status === 'ok') {
+    // P1-3 & Round-4 P1-2：当前同槽已处于自动恢复黄灯、人工核验绿灯、已确认恢复绿灯或后续读库未知 idle 态时，一律拒绝时间戳早于或等于该槽恢复/核验墙的迟到旧红灯重放
+    if (status === 'blocked' && prevSlot?.status !== 'blocked') {
       const okWallIso = maxIsoTime(prevSlot?.recoveredAt, prevSlot?.recoveredAckedAt, prevSlot?.lastVerifiedOkAt)
       const incomingBlockWallIso = maxIsoTime(incomingBlockedAt, verifyFailedIso)
       const sameRecoveredBlock = Boolean(prevSlot?.recoveredFromBlockedAt && incomingBlockedAt && sameIsoInstant(incomingBlockedAt, prevSlot.recoveredFromBlockedAt))
@@ -2737,7 +2777,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
           (okWallIso && Date.parse(incomingBlockWallIso) <= Date.parse(okWallIso))
         )
       ) {
-        status = 'ok'
+        status = prevSlot?.status === 'ok' ? 'ok' : 'idle'
       }
     }
     const isFreshVerifyFailure = Boolean(
@@ -2761,10 +2801,15 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     ) {
       status = 'idle'
     }
-    // P0 #4 & P0-2：待核验槽位仅认可本平台、本槽位、匹配本次 requestId、非自动复检且严格晚于 resetRequestedAt 的 verifiedAt
+    // P0 #4 & P0-2：待核验槽位仅认可本平台、本槽位、匹配本次 requestId、非自动复检且严格晚于 resetRequestedAt / 原拦截与核验失败水位的 verifiedAt
     const explicitVerifiedIso = safeIsoTime(src.verifiedAt, '')
     const incomingRecAt = safeIsoTime(src.recoveredAt, '')
     const incomingFromBlockedAt = safeIsoTime(src.recoveredFromBlockedAt, '')
+    const pendingSlotUnlockWallIso = maxIsoTime(
+      prevSlot?.resetRequestedAt,
+      prevSlot?.originalBlockedAt,
+      prevSlot?.originalVerifyFailedAt,
+    )
     if (
       status === 'ok' &&
       prevSlot?.pendingVerification &&
@@ -2776,12 +2821,18 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
         reqIdConflict ||
         reqIdMismatchForPending ||
         !explicitVerifiedIso ||
-        (prevSlot?.resetRequestedAt && Date.parse(explicitVerifiedIso) <= Date.parse(prevSlot.resetRequestedAt))
+        (pendingSlotUnlockWallIso && Date.parse(explicitVerifiedIso) <= Date.parse(pendingSlotUnlockWallIso))
       )
     ) {
       status = 'idle'
     }
-    const latestSlotBlockWallIso = maxIsoTime(prevSlot?.statusUpdatedAt, prevSlot?.verifyFailedAt, prevSlot?.blockedAt)
+    const latestSlotBlockWallIso = maxIsoTime(
+      prevSlot?.statusUpdatedAt,
+      prevSlot?.verifyFailedAt,
+      prevSlot?.originalVerifyFailedAt,
+      prevSlot?.blockedAt,
+      prevSlot?.originalBlockedAt,
+    )
     const autoRecSourceMismatch = Boolean(
       src.autoRecovered === true &&
       prevSlot?.status === 'blocked' &&
@@ -2897,19 +2948,13 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       (nextAckedAt && (!effRecoveredAt || Date.parse(effRecoveredAt) <= Date.parse(nextAckedAt)))
     )
     const finalAutoRecovered = Boolean(rawAutoRecovered && !isRecoveryAcked)
-    const incomingNickSlotField = src.accountNameSlot !== undefined && src.accountNameSlot !== ''
-      ? cleanIdentifier(src.accountNameSlot, 40, '')
-      : cleanSlot
-    const mapBelongsToOtherSlotOnly = Boolean(
-      src.accountName &&
-      src.accountNamesBySlot &&
-      typeof src.accountNamesBySlot === 'object' &&
-      !src.accountNamesBySlot[cleanSlot] &&
-      Object.entries(src.accountNamesBySlot).some(([k, v]) => cleanIdentifier(k, 40, '') !== cleanSlot && v === src.accountName)
-    )
-    const nickSlotConflict = Boolean(incomingNickSlotField !== cleanSlot || mapBelongsToOtherSlotOnly)
-    const incomingNick = (!platformMismatch && !slotMismatchForSlot && !nickSlotConflict && !reqIdConflict)
-      ? sanitizeAccountNickname(src.accountName)
+    const incomingNick = !reqIdConflict
+      ? resolveBoundSlotNickname({
+        targetPlatform: 'xiaohongshu',
+        targetSlot: cleanSlot,
+        candidateName: src.accountName,
+        obj: src,
+      })
       : ''
     const finalAccountName = incomingNick || sanitizeAccountNickname(prevSlot?.accountName)
 
@@ -2918,6 +2963,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       ...(finalAccountName ? { accountName: finalAccountName } : {}),
       ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
       ...(status === 'idle' && prevSlot?.originalBlockedAt ? { originalBlockedAt: prevSlot.originalBlockedAt } : {}),
+      ...(status === 'idle' && prevSlot?.originalVerifyFailedAt ? { originalVerifyFailedAt: prevSlot.originalVerifyFailedAt } : {}),
       ...(status === 'idle' && (prevSlot?.resetRequestId || incomingReqId)
         ? { resetRequestId: prevSlot?.resetRequestId || incomingReqId }
         : {}),
@@ -3183,22 +3229,27 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   }
   const explicitBlockedIso = safeIsoTime(src.blockedAt || src.checkedAt, '')
   const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
-  // P1-3：当前已处于自动恢复黄灯、人工核验绿灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/核验墙的迟到旧红灯重放
-  if (status === 'blocked' && prevObj?.status === 'ok') {
-    const okWallIso = maxIsoTime(prevObj?.recoveredAt, prevObj?.recoveredAckedAt, prevObj?.lastVerifiedOkAt)
+  // P1-3 & Round-4 P1-2：同槽已处于自动恢复黄灯、人工核验绿灯、已确认恢复绿灯或后续读库未知 idle 态时，拒绝时间戳早于或等于恢复/核验墙的迟到旧红灯重放
+  const isSameSlotAsPrev = !incomingSlot || incomingSlot === expectedSlot
+  if (status === 'blocked' && prevObj?.status !== 'blocked' && (prevObj?.status === 'ok' || isSameSlotAsPrev)) {
+    const okWallIso = isSameSlotAsPrev
+      ? maxIsoTime(prevObj?.recoveredAt, prevObj?.recoveredAckedAt, prevObj?.lastVerifiedOkAt)
+      : ''
     const incomingBlockWallIso = maxIsoTime(explicitBlockedIso, verifyFailedIso)
-    const sameRecoveredBlock = Boolean(prevObj?.recoveredFromBlockedAt && explicitBlockedIso && sameIsoInstant(explicitBlockedIso, prevObj.recoveredFromBlockedAt))
+    const sameRecoveredBlock = Boolean(isSameSlotAsPrev && prevObj?.recoveredFromBlockedAt && explicitBlockedIso && sameIsoInstant(explicitBlockedIso, prevObj.recoveredFromBlockedAt))
     if (
-      (okWallIso || sameRecoveredBlock) &&
+      (slotMismatchForVerify && prevObj?.status === 'ok') ||
       (
-        slotMismatchForVerify ||
-        platformMismatch ||
-        sameRecoveredBlock ||
-        !incomingBlockWallIso ||
-        (okWallIso && Date.parse(incomingBlockWallIso) <= Date.parse(okWallIso))
+        (okWallIso || sameRecoveredBlock) &&
+        (
+          platformMismatch ||
+          sameRecoveredBlock ||
+          !incomingBlockWallIso ||
+          (okWallIso && Date.parse(incomingBlockWallIso) <= Date.parse(okWallIso))
+        )
       )
     ) {
-      status = 'ok'
+      status = prevObj?.status === 'ok' ? 'ok' : 'idle'
       slot = expectedSlot
     }
   }
@@ -3227,6 +3278,11 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const explicitVerifiedIso = safeIsoTime(src.verifiedAt, '')
   const incomingRecAt = safeIsoTime(src.recoveredAt, '')
   const incomingFromBlockedAt = safeIsoTime(src.recoveredFromBlockedAt, '')
+  const pendingUnlockWallIso = maxIsoTime(
+    prevObj?.resetRequestedAt,
+    prevObj?.originalBlockedAt,
+    prevObj?.originalVerifyFailedAt,
+  )
   if (
     status === 'ok' &&
     prevObj?.pendingVerification &&
@@ -3238,13 +3294,19 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       reqIdConflict ||
       reqIdMismatchForPending ||
       !explicitVerifiedIso ||
-      (prevObj?.resetRequestedAt && Date.parse(explicitVerifiedIso) <= Date.parse(prevObj.resetRequestedAt))
+      (pendingUnlockWallIso && Date.parse(explicitVerifiedIso) <= Date.parse(pendingUnlockWallIso))
     )
   ) {
     status = 'idle'
     slot = expectedSlot
   }
-  const latestBlockWallIso = maxIsoTime(prevObj?.statusUpdatedAt, prevObj?.verifyFailedAt, prevObj?.blockedAt)
+  const latestBlockWallIso = maxIsoTime(
+    prevObj?.statusUpdatedAt,
+    prevObj?.verifyFailedAt,
+    prevObj?.originalVerifyFailedAt,
+    prevObj?.blockedAt,
+    prevObj?.originalBlockedAt,
+  )
   const autoRecSourceMismatch = Boolean(
     src.autoRecovered === true &&
     prevObj?.status === 'blocked' &&
@@ -3369,8 +3431,14 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
     prevObj?.lastCheckedAt,
   )
 
-  const nextNamesBySlot = extractSlotNicknamesMap(prevObj)
-  if (!platformMismatch && !reqIdConflict && src.accountNamesBySlot && typeof src.accountNamesBySlot === 'object' && !Array.isArray(src.accountNamesBySlot)) {
+  const nextNamesBySlot = extractSlotNicknamesMap(prevObj, expectedPlatform)
+  const verifiedPlatConflict = Boolean(
+    expectedPlatform &&
+    src.verifiedPlatform !== undefined &&
+    src.verifiedPlatform !== '' &&
+    normalizePlatformKey(src.verifiedPlatform) !== expectedPlatform
+  )
+  if (!platformMismatch && !verifiedPlatConflict && !reqIdConflict && src.accountNamesBySlot && typeof src.accountNamesBySlot === 'object' && !Array.isArray(src.accountNamesBySlot)) {
     for (const [slKey, val] of Object.entries(src.accountNamesBySlot)) {
       const cleanSl = cleanIdentifier(slKey, 40, '')
       if (!VALID_EGO_SLOTS.has(cleanSl)) continue
@@ -3378,11 +3446,15 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       if (nick) nextNamesBySlot[cleanSl] = nick
     }
   }
-  const incomingNick = (!platformMismatch && !slotRejected && !reqIdConflict) ? sanitizeAccountNickname(src.accountName) : ''
-  const incomingNickSlot = src.accountNameSlot !== undefined && src.accountNameSlot !== ''
-    ? cleanIdentifier(src.accountNameSlot, 40, '')
-    : (incomingSlot || slot)
-  if (incomingNick && VALID_EGO_SLOTS.has(incomingNickSlot) && incomingNickSlot === slot) {
+  const incomingNick = (!slotRejected && !reqIdConflict)
+    ? resolveBoundSlotNickname({
+      targetPlatform: expectedPlatform || 'douyin',
+      targetSlot: slot,
+      candidateName: src.accountName,
+      obj: src,
+    })
+    : ''
+  if (incomingNick) {
     nextNamesBySlot[slot] = incomingNick
   }
   const finalAccountName = nextNamesBySlot[slot] || ''
@@ -3394,6 +3466,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
     ...(finalAccountName ? { accountName: finalAccountName, accountNameSlot: slot } : {}),
     ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
     ...(status === 'idle' && prevObj?.originalBlockedAt ? { originalBlockedAt: prevObj.originalBlockedAt } : {}),
+    ...(status === 'idle' && prevObj?.originalVerifyFailedAt ? { originalVerifyFailedAt: prevObj.originalVerifyFailedAt } : {}),
     ...(status === 'idle' && (prevObj?.resetRequestId || incomingReqId)
       ? { resetRequestId: prevObj?.resetRequestId || incomingReqId }
       : {}),
@@ -4093,10 +4166,13 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       }
     }
     if (Object.keys(recoveredXhsSlots).length > 0) {
+      const bothXhsExplicitOk = ['default', 'xhs-backup'].every(
+        sl => xhsAccountsMap?.[sl]?.status === 'ok' && !xhsAccountsMap?.[sl]?.pendingVerification
+      )
       autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书账号恢复自动消红', {
         recoveredSlots: recoveredXhsSlots,
         healthySlots: healthyXhsSlots,
-        allPlatformSlotsHealthy: xhsEval.blockedCount === 0 && !xhsEval.slots.some(s => s.pendingVerification),
+        allPlatformSlotsHealthy: bothXhsExplicitOk,
       })
     }
     for (const [pKey, accObj] of [
@@ -4519,6 +4595,11 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
           const slotNames = extractSlotNicknamesMap(baseAcc)
           const targetSlotNick = slotNames[targetSlot] || ''
           const preservedOrigBlockedAt = baseAcc.originalBlockedAt || baseAcc.blockedAt || null
+          const preservedOrigVerifyFailedAt = maxIsoTime(
+            baseAcc.originalVerifyFailedAt,
+            baseAcc.verifyFailedAt,
+            baseAcc.statusUpdatedAt,
+          ) || null
           // 先置为 idle + pendingVerification（待节点核验前按禁用保护处理，仅本轮匹配核验成功后自动解锁）
           const resetRec = {
             ...baseAcc,
@@ -4528,6 +4609,7 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
             resetRequestedAt: nowIso,
             resetRequestId: resetReqId,
             ...(preservedOrigBlockedAt ? { originalBlockedAt: preservedOrigBlockedAt } : {}),
+            ...(preservedOrigVerifyFailedAt ? { originalVerifyFailedAt: preservedOrigVerifyFailedAt } : {}),
             lastCheckedAt: nowIso,
           }
           delete resetRec.accountName
@@ -4624,6 +4706,11 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
             if (slotsToResetSet.has(slotKey)) {
               const prevObj = val && typeof val === 'object' ? val : {}
               const preservedOrig = prevObj.originalBlockedAt || prevObj.blockedAt || null
+              const preservedOrigFail = maxIsoTime(
+                prevObj.originalVerifyFailedAt,
+                prevObj.verifyFailedAt,
+                prevObj.statusUpdatedAt,
+              ) || null
               data.worker.xhsAccounts[slotKey] = {
                 ...prevObj,
                 status: 'idle',
@@ -4631,6 +4718,7 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
                 resetRequestedAt: nowIso,
                 resetRequestId: resetIdsBySlot[slotKey] || ('rst-' + randomUUID().slice(0, 8)),
                 ...(preservedOrig ? { originalBlockedAt: preservedOrig } : {}),
+                ...(preservedOrigFail ? { originalVerifyFailedAt: preservedOrigFail } : {}),
               }
               delete data.worker.xhsAccounts[slotKey].blockedAt
               delete data.worker.xhsAccounts[slotKey].statusUpdatedAt
@@ -5032,6 +5120,14 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
     const allocatedQrGenSeq = (rawCmd === 'capture_login_qr' || rawCmd === 'verify_login')
       ? allocateNextQrGenSeq(data)
       : undefined
+    const curSlotForResetBind = ['open_platform', 'capture_login_qr', 'verify_login'].includes(rawCmd)
+      ? (
+        platform === 'xiaohongshu'
+          ? data.worker?.xhsAccounts?.[slot]
+          : (SINGLE_ACCOUNT_META[platform] ? data.worker?.[SINGLE_ACCOUNT_META[platform].workerField] : null)
+      )
+      : null
+    const boundResetRequestId = cleanIdentifier(curSlotForResetBind?.resetRequestId, 80, '')
     const commandRecord = {
       id: 'cmd-' + randomUUID().slice(0, 8),
       command: rawCmd,
@@ -5042,6 +5138,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       ...(qrSessionId ? { qrSessionId } : {}),
       ...(captureCommandId ? { captureCommandId } : {}),
       ...(allocatedQrGenSeq !== undefined ? { qrGenSeq: allocatedQrGenSeq } : {}),
+      ...(boundResetRequestId ? { boundResetRequestId } : {}),
       createdMs: nowMs,
       status: 'pending',
       attempts: 0,
@@ -5458,31 +5555,31 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     })()
 
     const targetSummaryVerifiedIso = safeIsoTime(targetSummaryObj?.verifiedAt || input.verifiedAt, '')
-    const prevBlockOrFailWallIso = maxIsoTime(
+    const prevTargetWallIso = maxIsoTime(
       prevTargetStateObj?.statusUpdatedAt,
       prevTargetStateObj?.verifyFailedAt,
+      prevTargetStateObj?.originalVerifyFailedAt,
       prevTargetStateObj?.blockedAt,
-      prevTargetStateObj?.recoveredAt,
-    )
-    const prevTargetWallIso = maxIsoTime(
-      prevBlockOrFailWallIso,
+      prevTargetStateObj?.originalBlockedAt,
       prevTargetStateObj?.resetRequestedAt,
+      prevTargetStateObj?.recoveredAt,
     )
     const summaryFreshAgainstPrev = !prevTargetWallIso || (
       Boolean(targetSummaryVerifiedIso) && Date.parse(targetSummaryVerifiedIso) > Date.parse(prevTargetWallIso)
     )
-    const verifyCmdCreatedAfterReset = Boolean(
-      prevTargetStateObj?.resetRequestedAt &&
-      cmd.createdAt &&
-      Date.parse(cmd.createdAt) >= Date.parse(prevTargetStateObj.resetRequestedAt)
+    const activeResetReqId = cleanIdentifier(prevTargetStateObj?.resetRequestId, 80, '')
+    const cmdBoundResetReqId = cleanIdentifier(cmd.boundResetRequestId, 80, '')
+    const incomingSummaryResetReqId = cleanIdentifier(targetSummaryObj?.resetRequestId || input.resetRequestId, 80, '')
+    const verifyResetCycleMatched = !prevTargetStateObj?.pendingVerification || (
+      (!prevTargetStateObj?.resetRequestedAt || !cmd.createdAt || Date.parse(cmd.createdAt) >= Date.parse(prevTargetStateObj.resetRequestedAt)) &&
+      (!activeResetReqId || (
+        cmdBoundResetReqId === activeResetReqId &&
+        (!incomingSummaryResetReqId || incomingSummaryResetReqId === activeResetReqId)
+      ))
     )
     const verifyFreshAgainstPrev = Boolean(targetSummaryVerifiedIso) &&
-      (!prevBlockOrFailWallIso || Date.parse(targetSummaryVerifiedIso) > Date.parse(prevBlockOrFailWallIso)) &&
-      (
-        !prevTargetStateObj?.resetRequestedAt ||
-        verifyCmdCreatedAfterReset ||
-        Date.parse(targetSummaryVerifiedIso) > Date.parse(prevTargetStateObj.resetRequestedAt)
-      )
+      summaryFreshAgainstPrev &&
+      verifyResetCycleMatched
 
     const targetSummaryExplicitOk = (() => {
       if (!qrPlat || !qrSlot || !targetSummaryObj) return false
@@ -5680,26 +5777,19 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         const patchedXhsInput = (
           cmd.command === 'verify_login' &&
           isVerifiedLogin === true &&
+          verifyResetCycleMatched &&
           qrPlat === 'xiaohongshu' &&
           prevSlotObj?.pendingVerification &&
+          prevSlotObj?.resetRequestId &&
           input.xhsAccounts?.[qrSlot] &&
-          typeof input.xhsAccounts[qrSlot] === 'object'
+          typeof input.xhsAccounts[qrSlot] === 'object' &&
+          !input.xhsAccounts[qrSlot].resetRequestId
         )
           ? {
             ...input.xhsAccounts,
             [qrSlot]: {
               ...input.xhsAccounts[qrSlot],
-              ...(prevSlotObj.resetRequestId && !input.xhsAccounts[qrSlot].resetRequestId
-                ? { resetRequestId: prevSlotObj.resetRequestId }
-                : {}),
-              ...(
-                verifyCmdCreatedAfterReset &&
-                !prevBlockOrFailWallIso &&
-                prevSlotObj.resetRequestedAt &&
-                (!targetSummaryVerifiedIso || Date.parse(targetSummaryVerifiedIso) <= Date.parse(prevSlotObj.resetRequestedAt))
-                  ? { verifiedAt: new Date(Date.parse(prevSlotObj.resetRequestedAt) + 1).toISOString() }
-                  : {}
-              ),
+              resetRequestId: prevSlotObj.resetRequestId,
             },
           }
           : input.xhsAccounts
@@ -5715,19 +5805,24 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           if (nextXhs[qrSlot]?.status === 'ok') {
             const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevSlotObj?.recoveredAt, prevSlotObj?.recoveredAckedAt)
             const rawSlotIn = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' ? input.xhsAccounts[qrSlot] : {}
-            const verNickOk = Boolean(
-              input.verifiedAccountName &&
-              (!input.verifiedPlatform || normalizePlatformKey(input.verifiedPlatform) === 'xiaohongshu') &&
-              (!input.verifiedSlot || cleanIdentifier(input.verifiedSlot, 40, '') === qrSlot) &&
-              (!input.verifiedAccountSlot || cleanIdentifier(input.verifiedAccountSlot, 40, '') === qrSlot)
-            )
-            const slotNickOk = Boolean(
-              rawSlotIn.accountName &&
-              (!rawSlotIn.platform || normalizePlatformKey(rawSlotIn.platform) === 'xiaohongshu') &&
-              (!rawSlotIn.slot || cleanIdentifier(rawSlotIn.slot, 40, '') === qrSlot) &&
-              (!rawSlotIn.accountNameSlot || cleanIdentifier(rawSlotIn.accountNameSlot, 40, '') === qrSlot)
-            )
-            const directXhsNick = sanitizeAccountNickname(verNickOk ? input.verifiedAccountName : (slotNickOk ? rawSlotIn.accountName : ''))
+            const hasExplicitVerSlot = Boolean(input.verifiedAccountSlot || input.verifiedSlot)
+            const verifiedNick = hasExplicitVerSlot
+              ? resolveBoundSlotNickname({
+                targetPlatform: 'xiaohongshu',
+                targetSlot: qrSlot,
+                candidateName: input.verifiedAccountName,
+                obj: rawSlotIn,
+                envelope: input,
+              })
+              : ''
+            const slotObjNick = resolveBoundSlotNickname({
+              targetPlatform: 'xiaohongshu',
+              targetSlot: qrSlot,
+              candidateName: rawSlotIn.accountName,
+              obj: rawSlotIn,
+              envelope: input,
+            })
+            const directXhsNick = verifiedNick || slotObjNick
             const preservedXhsNick = directXhsNick || sanitizeAccountNickname(nextXhs[qrSlot]?.accountName || prevSlotObj?.accountName)
             nextXhs[qrSlot] = {
               status: 'ok',
@@ -5757,10 +5852,13 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         }
         if (prevSlotWasBlockedOrPending && nextXhs[qrSlot]?.status === 'ok') {
           const healthyXhsSet = new Set(Object.entries(nextXhs).filter(([, v]) => v?.status === 'ok').map(([k]) => k))
+          const bothXhsExplicitOk = ['default', 'xhs-backup'].every(
+            sl => nextXhs?.[sl]?.status === 'ok' && !nextXhs?.[sl]?.pendingVerification
+          )
           autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书核验恢复自动消红', {
             recoveredSlots: { [qrSlot]: prevSlotIncidentStart },
             healthySlots: healthyXhsSet,
-            allPlatformSlotsHealthy: nextXhsEval.blockedCount === 0 && !nextXhsEval.slots.some(s => s.pendingVerification),
+            allPlatformSlotsHealthy: bothXhsExplicitOk,
           })
         }
       }
@@ -5772,24 +5870,17 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           const patchedFieldInput = (
             cmd.command === 'verify_login' &&
             isVerifiedLogin === true &&
+            verifyResetCycleMatched &&
             qrPlat === pKey &&
             prevAcc?.pendingVerification &&
+            prevAcc?.resetRequestId &&
             rawFieldInput &&
-            typeof rawFieldInput === 'object'
+            typeof rawFieldInput === 'object' &&
+            !rawFieldInput.resetRequestId
           )
             ? {
               ...rawFieldInput,
-              ...(prevAcc.resetRequestId && !rawFieldInput.resetRequestId
-                ? { resetRequestId: prevAcc.resetRequestId }
-                : {}),
-              ...(
-                verifyCmdCreatedAfterReset &&
-                !prevBlockOrFailWallIso &&
-                prevAcc.resetRequestedAt &&
-                (!targetSummaryVerifiedIso || Date.parse(targetSummaryVerifiedIso) <= Date.parse(prevAcc.resetRequestedAt))
-                  ? { verifiedAt: new Date(Date.parse(prevAcc.resetRequestedAt) + 1).toISOString() }
-                  : {}
-              ),
+              resetRequestId: prevAcc.resetRequestId,
             }
             : rawFieldInput
           const nextAcc = normalizeSinglePlatformAccount(patchedFieldInput, prevAcc, pKey)
@@ -5803,8 +5894,10 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             if (nextAcc?.status === 'ok') {
               const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevAcc?.recoveredAt, prevAcc?.recoveredAckedAt)
               const rawFieldObj = rawFieldInput && typeof rawFieldInput === 'object' ? rawFieldInput : {}
-              const rawFieldPlatOk = !rawFieldObj.platform || normalizePlatformKey(rawFieldObj.platform) === pKey
-              // P1-3：核验或开窗恢复单平台槽位时，仅采信显式绑定到 qrSlot 且无平台冲突的昵称映射
+              const rawFieldPlatOk =
+                (!rawFieldObj.platform || normalizePlatformKey(rawFieldObj.platform) === pKey) &&
+                (!rawFieldObj.verifiedPlatform || normalizePlatformKey(rawFieldObj.verifiedPlatform) === pKey)
+              // P1-3 & Round-4 P1-4：核验或开窗恢复单平台槽位时，统一使用 resolveBoundSlotNickname 校验所有显式槽位、平台及映射归属
               const slotNames = extractSlotNicknamesMap(prevAcc, pKey)
               if (rawFieldPlatOk && rawFieldObj.accountNamesBySlot && typeof rawFieldObj.accountNamesBySlot === 'object' && !Array.isArray(rawFieldObj.accountNamesBySlot)) {
                 for (const [slKey, val] of Object.entries(rawFieldObj.accountNamesBySlot)) {
@@ -5814,19 +5907,30 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
                   if (nick) slotNames[cleanSl] = nick
                 }
               }
-              const explicitVerPlatOk = !input.verifiedPlatform || normalizePlatformKey(input.verifiedPlatform) === pKey
-              const explicitVerNick = explicitVerPlatOk ? sanitizeAccountNickname(input.verifiedAccountName) : ''
-              const explicitVerNickSlot = input.verifiedAccountSlot
-                ? cleanIdentifier(input.verifiedAccountSlot, 40, '')
-                : (input.verifiedSlot ? cleanIdentifier(input.verifiedSlot, 40, '') : '')
-              if (explicitVerNick && explicitVerNickSlot === qrSlot) {
+              const hasExplicitVerSlot = Boolean(input.verifiedAccountSlot || input.verifiedSlot)
+              const explicitVerNick = hasExplicitVerSlot
+                ? resolveBoundSlotNickname({
+                  targetPlatform: pKey,
+                  targetSlot: qrSlot,
+                  candidateName: input.verifiedAccountName,
+                  obj: rawFieldObj,
+                  envelope: input,
+                })
+                : ''
+              if (explicitVerNick) {
                 slotNames[qrSlot] = explicitVerNick
-              } else if (rawFieldPlatOk) {
-                const directFieldNick = sanitizeAccountNickname(rawFieldObj.accountName)
-                const directFieldNickSlot = rawFieldObj.accountNameSlot !== undefined && rawFieldObj.accountNameSlot !== ''
-                  ? cleanIdentifier(rawFieldObj.accountNameSlot, 40, '')
+              } else {
+                const hasExplicitFieldNickSlot = Boolean(rawFieldObj.accountNameSlot !== undefined && rawFieldObj.accountNameSlot !== '')
+                const directFieldNick = hasExplicitFieldNickSlot
+                  ? resolveBoundSlotNickname({
+                    targetPlatform: pKey,
+                    targetSlot: qrSlot,
+                    candidateName: rawFieldObj.accountName,
+                    obj: rawFieldObj,
+                    envelope: input,
+                  })
                   : ''
-                if (directFieldNick && directFieldNickSlot === qrSlot) {
+                if (directFieldNick) {
                   slotNames[qrSlot] = directFieldNick
                 }
               }

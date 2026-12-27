@@ -1901,6 +1901,7 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
     headers: authHeaders,
     body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } },
   })
+  const verifyOkIso = new Date(Date.now() + 1000).toISOString()
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -1918,7 +1919,7 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
         resultSummary: '扫码核验通过',
         xhsAccounts: {
           default: { status: 'ok', lastSuccessAt: '2026-12-24T14:00:00Z' },
-          'xhs-backup': { status: 'ok', lastSuccessAt: '2026-12-24T14:05:00Z', verifiedAt: '2026-12-24T14:05:00Z' },
+          'xhs-backup': { status: 'ok', lastSuccessAt: verifyOkIso, verifiedAt: verifyOkIso },
         },
       },
     },

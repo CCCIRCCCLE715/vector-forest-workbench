@@ -860,6 +860,164 @@ async function walkLocalPrefix(baseDir, currentDir, prefix, out, maxKeys) {
   }
 }
 
+function decodeBasicXmlEntities(str = '') {
+  return String(str)
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+export function parseStrictListBucketXml(rawXml) {
+  if (typeof rawXml !== 'string') return { valid: false, reason: 'not_string' }
+  let xml = rawXml.replace(/^\uFEFF/, '').trim()
+  if (xml.startsWith('<?xml')) {
+    const declEnd = xml.indexOf('?>')
+    if (declEnd < 0) return { valid: false, reason: 'unclosed_xml_decl' }
+    xml = xml.slice(declEnd + 2).trim()
+  }
+  if (!xml.startsWith('<ListBucketResult') || !xml.endsWith('</ListBucketResult>')) {
+    return { valid: false, reason: 'missing_root_bounds' }
+  }
+
+  const stack = []
+  let rootNode = null
+  let rootCount = 0
+  let cursor = 0
+  const len = xml.length
+
+  while (cursor < len) {
+    const lt = xml.indexOf('<', cursor)
+    if (lt < 0) {
+      if (xml.slice(cursor).trim() !== '') return { valid: false, reason: 'trailing_text' }
+      break
+    }
+    const textChunk = xml.slice(cursor, lt)
+    if (stack.length === 0) {
+      if (textChunk.trim() !== '') return { valid: false, reason: 'outside_root_text' }
+    } else {
+      stack[stack.length - 1].text += textChunk
+    }
+
+    if (xml.startsWith('<!--', lt)) {
+      const cEnd = xml.indexOf('-->', lt + 4)
+      if (cEnd < 0) return { valid: false, reason: 'unclosed_comment' }
+      cursor = cEnd + 3
+      continue
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      if (stack.length === 0) return { valid: false, reason: 'cdata_outside_root' }
+      const cdEnd = xml.indexOf(']]>', lt + 9)
+      if (cdEnd < 0) return { valid: false, reason: 'unclosed_cdata' }
+      stack[stack.length - 1].text += xml.slice(lt + 9, cdEnd)
+      cursor = cdEnd + 3
+      continue
+    }
+
+    const gt = xml.indexOf('>', lt + 1)
+    if (gt < 0) return { valid: false, reason: 'unclosed_tag' }
+    const rawTag = xml.slice(lt + 1, gt).trim()
+    if (!rawTag || rawTag.includes('<')) return { valid: false, reason: 'malformed_tag' }
+
+    if (rawTag.startsWith('/')) {
+      const closeName = rawTag.slice(1).trim()
+      if (!/^[A-Za-z_][A-Za-z0-9._:-]*$/.test(closeName) || stack.length === 0) {
+        return { valid: false, reason: 'unexpected_close_tag' }
+      }
+      const popped = stack.pop()
+      if (popped.name !== closeName) {
+        return { valid: false, reason: 'mismatched_close_tag' }
+      }
+      if (stack.length === 0) {
+        rootNode = popped
+      }
+    } else {
+      const isSelfClosing = rawTag.endsWith('/')
+      const body = isSelfClosing ? rawTag.slice(0, -1).trim() : rawTag
+      const nameMatch = body.match(/^([A-Za-z_][A-Za-z0-9._:-]*)(?:[\s]|$)/)
+      if (!nameMatch) return { valid: false, reason: 'invalid_open_tag' }
+      const tagName = nameMatch[1]
+      const node = { name: tagName, text: '', children: [] }
+      if (stack.length === 0) {
+        rootCount++
+        if (rootCount > 1 || tagName !== 'ListBucketResult') {
+          return { valid: false, reason: 'invalid_root_element' }
+        }
+      } else {
+        stack[stack.length - 1].children.push(node)
+      }
+      if (isSelfClosing) {
+        if (stack.length === 0) rootNode = node
+      } else {
+        stack.push(node)
+      }
+    }
+    cursor = gt + 1
+  }
+
+  if (stack.length !== 0 || !rootNode || rootCount !== 1 || rootNode.name !== 'ListBucketResult') {
+    return { valid: false, reason: 'unclosed_elements' }
+  }
+
+  const getChildVal = (parent, childName) => {
+    const found = parent.children.filter(c => c.name === childName)
+    if (found.length === 0) return undefined
+    if (found.length > 1) return null
+    if (found[0].children.length > 0) return null
+    return decodeBasicXmlEntities(found[0].text)
+  }
+
+  const rawTrunc = getChildVal(rootNode, 'IsTruncated')
+  if (rawTrunc !== 'true' && rawTrunc !== 'false') {
+    return { valid: false, reason: 'missing_or_invalid_is_truncated' }
+  }
+  const isTruncated = rawTrunc === 'true'
+  const nextTokenRaw = getChildVal(rootNode, 'NextContinuationToken')
+  if (nextTokenRaw === null) return { valid: false, reason: 'duplicate_continuation_token' }
+  const nextContinuationToken = (nextTokenRaw || '').trim()
+  if (isTruncated && !nextContinuationToken) {
+    return { valid: false, reason: 'truncated_without_token' }
+  }
+
+  const keyCountRaw = getChildVal(rootNode, 'KeyCount')
+  if (keyCountRaw === null || (keyCountRaw !== undefined && !/^\d+$/.test(keyCountRaw.trim()))) {
+    return { valid: false, reason: 'invalid_key_count' }
+  }
+
+  const items = []
+  let commonPrefixesCount = 0
+  for (const child of rootNode.children) {
+    if (child.name === 'CommonPrefixes') {
+      commonPrefixesCount++
+      continue
+    }
+    if (child.name !== 'Contents') continue
+    const keyVal = getChildVal(child, 'Key')
+    const sizeVal = getChildVal(child, 'Size')
+    const modVal = getChildVal(child, 'LastModified')
+    if (!keyVal || sizeVal === undefined || sizeVal === null || !/^\d+$/.test(sizeVal.trim()) || modVal === null) {
+      return { valid: false, reason: 'incomplete_contents_entry' }
+    }
+    items.push({
+      key: keyVal,
+      size: Number(sizeVal.trim()),
+      lastModified: (modVal || '').trim(),
+    })
+  }
+
+  if (keyCountRaw !== undefined && Number(keyCountRaw.trim()) !== (items.length + commonPrefixesCount)) {
+    return { valid: false, reason: 'key_count_mismatch' }
+  }
+
+  return {
+    valid: true,
+    isTruncated,
+    nextContinuationToken,
+    items,
+  }
+}
+
 export async function listObjects(prefix = '', { maxKeys = 1000, customDir } = {}) {
   const cleanPrefix = prefix ? String(prefix).replace(/\\/g, '/').replace(/^\/+/, '') : ''
   const cfg = tosConfig()
@@ -890,18 +1048,16 @@ export async function listObjects(prefix = '', { maxKeys = 1000, customDir } = {
       })
       if (!res.ok) throw new Error(`TOS 列举对象失败（HTTP ${res.status}）`)
       const xml = await res.text()
-      for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-        const block = m[1]
-        const key = extractXmlTag(block, 'Key')
-        if (!key) continue
-        out.push({
-          key,
-          size: Number(extractXmlTag(block, 'Size') || 0),
-          lastModified: extractXmlTag(block, 'LastModified') || '',
-        })
+      const parsed = parseStrictListBucketXml(xml)
+      if (!parsed.valid) {
+        throw new Error(`TOS 列举对象返回残缺或非法 XML（${parsed.reason}）`)
       }
-      if (extractXmlTag(xml, 'IsTruncated') !== 'true') break
-      continuationToken = extractXmlTag(xml, 'NextContinuationToken')
+      for (const item of parsed.items) {
+        if (out.length >= maxKeys) break
+        out.push(item)
+      }
+      if (!parsed.isTruncated) break
+      continuationToken = parsed.nextContinuationToken
       if (!continuationToken) break
     }
     return out
@@ -951,24 +1107,20 @@ export async function listAllObjects(prefix = '', { pageSize = 1000, safetyCap =
       })
       if (!res.ok) throw new Error(`TOS 列举对象失败（HTTP ${res.status}）`)
       const xml = await res.text()
-      let pageCount = 0
-      for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-        const block = m[1]
-        const key = extractXmlTag(block, 'Key')
-        if (!key) continue
-        pageCount++
-        out.push({
-          key,
-          size: Number(extractXmlTag(block, 'Size') || 0),
-          lastModified: extractXmlTag(block, 'LastModified') || '',
-        })
+      const parsed = parseStrictListBucketXml(xml)
+      if (!parsed.valid) {
+        complete = false
+        break
       }
-      const isTrunc = extractXmlTag(xml, 'IsTruncated') === 'true'
-      if (!isTrunc) {
+      const pageCount = parsed.items.length
+      for (const item of parsed.items) {
+        out.push(item)
+      }
+      if (!parsed.isTruncated) {
         complete = true
         break
       }
-      const nextToken = extractXmlTag(xml, 'NextContinuationToken')
+      const nextToken = parsed.nextContinuationToken
       if (!nextToken || seenTokens.has(nextToken) || pageCount === 0) {
         complete = false
         break
