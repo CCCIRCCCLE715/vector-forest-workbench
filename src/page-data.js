@@ -182,18 +182,57 @@ function opsHistoryStatusLabel(status) {
   return '待运行'
 }
 
-export function inferSlotFromLegacyText(rawText, platform = '') {
+const OTHER_PLATFORM_CLAUSE_TAG_BY_PLAT = {
+  xiaohongshu: /\[(?:douyin|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:抖音|哔哩哔哩|B站|TikTok|Instagram|X\s*账号)/i,
+  douyin: /\[(?:xiaohongshu|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|哔哩哔哩|B站|TikTok|Instagram|X\s*账号)/i,
+  bilibili: /\[(?:xiaohongshu|douyin|x|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|TikTok|Instagram|X\s*账号)/i,
+  x: /\[(?:xiaohongshu|douyin|bilibili|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|Instagram)/i,
+  tiktok: /\[(?:xiaohongshu|douyin|bilibili|x|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|Instagram|X\s*账号)/i,
+  instagram: /\[(?:xiaohongshu|douyin|bilibili|x|tiktok)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|X\s*账号)/i,
+}
+
+const OWN_PLATFORM_MENTION_BY_PLAT = {
+  xiaohongshu: /\[xiaohongshu(?::[^\]]+)?\]|小红书|小号\s*[12]|[12]\s*号/i,
+  douyin: /\[douyin(?::[^\]]+)?\]|抖音/i,
+  bilibili: /\[bilibili(?::[^\]]+)?\]|哔哩哔哩|B站/i,
+  x: /\[x(?::[^\]]+)?\]|X\s*账号|\bX\b|Twitter/i,
+  tiktok: /\[tiktok(?::[^\]]+)?\]|TikTok/i,
+  instagram: /\[instagram(?::[^\]]+)?\]|Instagram/i,
+}
+
+function inferSingleClauseSlot(clause, isXhs) {
+  const mentionsBackup = isXhs
+    ? /xiaohongshu:xhs-backup\b|:xhs-backup\b|xhs-backup\b|备用槽|(?:^|[^\d])2\s*号|小号\s*2(?:\b|[^\d]|$)/i.test(clause)
+    : /:xhs-backup\b|\bxhs-backup\b|备用槽/i.test(clause)
+  const mentionsDefault = isXhs
+    ? /xiaohongshu:default\b|:default\b|默认槽|(?:^|[^\d])1\s*号|小号\s*1(?:\b|[^\d]|$)/i.test(clause)
+    : /:default\b|\bdefault\s*槽|默认槽|\(default\)/i.test(clause)
+  if (mentionsDefault && !mentionsBackup) return 'default'
+  if (mentionsBackup && !mentionsDefault) return 'xhs-backup'
+  return ''
+}
+
+export function inferSlotFromLegacyText(rawText, platform = '', { requireOwnPlatformWhenMulti = false } = {}) {
   const s = String(rawText || '')
   if (!s) return ''
   const isXhs = !platform || platform === 'xiaohongshu'
-  const mentionsBackup = isXhs
-    ? /xiaohongshu:xhs-backup\b|:xhs-backup\b|xhs-backup\b|备用槽|(?:^|[^\d])2\s*号|小号\s*2(?:\b|[^\d]|$)/i.test(s)
-    : /:xhs-backup\b|\bxhs-backup\b|备用槽/i.test(s)
-  const mentionsDefault = isXhs
-    ? /xiaohongshu:default\b|:default\b|默认槽|(?:^|[^\d])1\s*号|小号\s*1(?:\b|[^\d]|$)/i.test(s)
-    : /:default\b|\bdefault\s*槽|默认槽|\(default\)/i.test(s)
-  if (mentionsDefault && !mentionsBackup) return 'default'
-  if (mentionsBackup && !mentionsDefault) return 'xhs-backup'
+  const otherRe = platform ? OTHER_PLATFORM_CLAUSE_TAG_BY_PLAT[platform] : null
+  const ownRe = platform ? OWN_PLATFORM_MENTION_BY_PLAT[platform] : null
+  const clauses = s.split(/[；;\r\n]+/).map(c => c.trim()).filter(Boolean)
+  const hasMultipleClauses = clauses.length > 1
+  const foundSlots = new Set()
+
+  for (const clause of clauses) {
+    if (otherRe && otherRe.test(clause)) {
+      continue
+    }
+    if ((requireOwnPlatformWhenMulti || hasMultipleClauses) && ownRe && !ownRe.test(clause)) {
+      continue
+    }
+    const sl = inferSingleClauseSlot(clause, isXhs)
+    if (sl) foundSlots.add(sl)
+  }
+  if (foundSlots.size === 1) return [...foundSlots][0]
   return ''
 }
 
@@ -205,7 +244,12 @@ export function resolvePlatformRowSlot(row, runErrorSummary = '') {
   if (!row || typeof row !== 'object') return ''
   if (row.slot === 'default' || row.slot === 'xhs-backup') return row.slot
   const plat = row.platform || ''
-  return inferSlotFromLegacyText(row.error || '', plat) || inferSlotFromLegacyText(runErrorSummary, plat)
+  // P1-2 补强：单条明细已自带 error 文本时，仅从本平台该条明细自身解析槽位，严禁从混合多平台的 runErrorSummary 跨平台借槽！
+  const ownRowText = String(row.error || '').trim()
+  if (ownRowText) {
+    return inferSlotFromLegacyText(ownRowText, plat)
+  }
+  return inferSlotFromLegacyText(runErrorSummary, plat, { requireOwnPlatformWhenMulti: true })
 }
 
 export function resolveXhsRowSlot(row, runErrorSummary = '') {

@@ -145,7 +145,8 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal((await req('?opsMonitor=1')).data.xAccountAlert.status, 'idle')
 
   // 4. P0 #1 & P1 #4, #6, #7: 平台产生新拦截（blockedAt 晚于 resetRequestedAt）后拒绝续领；队列覆盖参数净化；混合报错不降级；子进程 idle 心跳不误判中断；取消终态保护
-  const freshBlockMs = Date.now() + 1000
+  await new Promise(r => setTimeout(r, 15))
+  const freshBlockMs = Date.now()
   await req('ops.workerHeartbeat', {
     xAccount: { status: 'blocked', blockedAt: new Date(freshBlockMs).toISOString(), reason: 'X 验证弹窗' },
     claimNext: false,
@@ -204,11 +205,13 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   // 解除 X 挂起（仅认可明确 verifiedAt + 匹配 resetRequestId 且晚于 resetRequestedAt，普通 checkedAt 或缺少 resetRequestId 均不解锁）后正常领单，验证运行期间收到 claimNext=false 的状态同步心跳不会把任务误标为中断
   const xResetReqId = (hbPendingVerify.data.accountResets || []).find(r => r.platform === 'x')?.requestId
   assert.ok(xResetReqId, 'resetPlatformAccount must issue resetRequestId')
-  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
+  await new Promise(r => setTimeout(r, 15))
+  const xUnlockIso = new Date().toISOString()
+  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', checkedAt: xUnlockIso }, claimNext: false }, true)
   assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.pendingVerification, true)
-  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 5000).toISOString() }, claimNext: false }, true)
+  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: xUnlockIso }, claimNext: false }, true)
   assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.pendingVerification, true)
-  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 5000).toISOString(), resetRequestId: xResetReqId }, claimNext: false }, true)
+  await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: xUnlockIso, resetRequestId: xResetReqId }, claimNext: false }, true)
   const claimed1 = (await req('ops.workerHeartbeat', { claimNext: true }, true)).data.claimedTask
   assert.equal(claimed1.id, enqX.data.task.id)
   await req('ops.workerHeartbeat', { state: 'idle', claimNext: false }, true)
@@ -362,8 +365,9 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal(shortLater.data.duplicates, 1)
 
   // Round 3 P0 #1/#2/#3 & P1 #9: 取消并清理后拒写、缺 attemptId 拒写、已结单后拒重复写、旧回报零副作用不解锁不续领、旧时间戳 ok 不解锁待核验、分批入库统计不倍增
+  await new Promise(r => setTimeout(r, 15))
   const r3Task = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).data.task
-  const r3Claim = (await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date(Date.now() + 8000).toISOString() }, claimNext: true }, true)).data.claimedTask
+  const r3Claim = (await req('ops.workerHeartbeat', { xAccount: { status: 'ok', verifiedAt: new Date().toISOString() }, claimNext: true }, true)).data.claimedTask
   assert.equal(r3Claim.id, r3Task.id)
   // 缺少 attemptId 时拒绝写库与结单
   const noAttWrite = await req('topics.importWeeklyHot', {
@@ -410,7 +414,8 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
     items: [{ platform: 'x', url: 'https://x.com/u/status/1977777777777777005', title: 'After Clear', author: 'u', likes: 1800 }],
   }, true)
   assert.equal(afterClearWrite.status, 409)
-  const blockIso = new Date(Date.now() - 2000).toISOString()
+  await new Promise(r => setTimeout(r, 15))
+  const blockIso = new Date().toISOString()
   await req('ops.workerHeartbeat', { xAccount: { status: 'blocked', blockedAt: blockIso }, claimNext: false }, true)
   const queuedWhileBlocked = (await req('ops.enqueueTask', { kind: 'overseas_feed', platforms: ['x'] })).data.task
   const staleTerminal = await req('ops.updateWorkerTask', {
@@ -424,6 +429,7 @@ test('海外巡航 QA 专项离线回归（P0 #1-3 / P1 #4-14 / P2 #15-16）：�
   assert.equal(staleTerminal.data.nextTask, null)
   assert.equal((await req('?opsMonitor=1')).data.worker.xAccount.status, 'blocked')
   // 点恢复进入待核验后，带早于 resetRequestedAt 的旧 ok 时间戳绝不能解锁派单
+  await new Promise(r => setTimeout(r, 15))
   await req('ops.manageQueue', { operation: 'resetPlatformAccount', platform: 'x' })
   const staleOkHb = await req('ops.workerHeartbeat', {
     claimNext: true,

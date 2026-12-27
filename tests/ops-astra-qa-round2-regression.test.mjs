@@ -461,6 +461,15 @@ print("PY_P2_4_OK")
         const xhsPrefixCollision = extractAccountNicknameInDom("xiaohongshu", "myself001");
         if (xhsPrefixCollision !== "") failures.push("xhs prefix collision leaked: " + xhsPrefixCollision);
 
+        // 场景 8（Round-3 Item 8）：__INITIAL_STATE__ 残留旧 userId=myself001 且带非空 nickname="旧昵称"，但侧栏「我」指向 /user/profile/other001 发生身份冲突 -> 必须返回空串而非旧昵称
+        window.__INITIAL_STATE__ = { user: { userInfo: { value: { guest: false, userId: "myself001", nickname: "旧昵称" } } } };
+        history.replaceState(null, "", "/explore");
+        document.body.innerHTML = \`
+          <div class="side-bar"><a href="/user/profile/other001">我</a></div>
+        \`;
+        const xhsStateNavConflict = extractAccountNicknameInDom("xiaohongshu", "");
+        if (xhsStateNavConflict !== "") failures.push("xhs state vs nav conflict leaked stale nickname: " + xhsStateNavConflict);
+
         delete window.__INITIAL_STATE__;
         return JSON.stringify({ failures });
       `
@@ -1576,5 +1585,478 @@ with tempfile.TemporaryDirectory() as tmp:
     opsMod.invalidateOpsInfraCache()
     tosSrv.closeAllConnections?.()
     await new Promise(r => tosSrv.close(r))
+  }
+})
+
+test('Round-3 Astra 10 项全量回归：核验与红灯乱序防改灯、跨进程旧码清理保护新码、部分读库失败防误红、防跨平台借槽、精确同词切号判定、按槽自动消红、小红书昵称绑槽、501+ 分页校准与混合删除逐键计数', async () => {
+  const actor = { id: 'admin-r4-check', name: '黄白', role: 'admin', username: 'admin@vf-round2.test' }
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+  async function drainUntilCmd(targetId, atMs) {
+    for (let i = 0; i < 24; i++) {
+      const p = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: atMs + i })
+      const c = (p.commands || [])[0]
+      if (!c) throw new Error(`command ${targetId} not found`)
+      if (c.id === targetId) return c
+      await opsMod.reportWorkerCommand({ commandId: c.id, claimId: c.claimId, status: 'succeeded' }, atMs + i + 1)
+    }
+    throw new Error(`drain limit exceeded for ${targetId}`)
+  }
+
+  // 1) Item 1a：抖音扫码核验乱序——t+2.5s 核验成功在途，t+3.5s 先到达更新的 verifyFailedAt 红灯，t+4s 才到达旧核验成功 -> 必须拒绝 verified=false 且保持红灯！
+  const t1 = Date.now() + 2_200_000
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: new Date(t1).toISOString(), checkedAt: new Date(t1).toISOString(), reason: '需扫码' },
+  }, t1)
+  const capDy = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-r3-dy-1' }, actor, t1 + 1000)
+  const clmCapDy = await drainUntilCmd(capDy.command.id, t1 + 1100)
+  await opsMod.reportWorkerCommand({ commandId: clmCapDy.id, claimId: clmCapDy.claimId, status: 'succeeded', qrImageDataUrl: tinyPng }, t1 + 1200)
+  const verDy = await opsMod.sendWorkerCommand({
+    command: 'verify_login',
+    platform: 'douyin',
+    slot: 'default',
+    qrSessionId: 'qrs-r3-dy-1',
+    captureCommandId: clmCapDy.id,
+  }, actor, t1 + 2000)
+  const clmVerDy = await drainUntilCmd(verDy.command.id, t1 + 2100)
+
+  // t+3.5s 先到达更新的 verifyFailedAt 红灯
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: {
+      status: 'blocked',
+      slot: 'default',
+      blockedAt: new Date(t1).toISOString(),
+      verifyFailedAt: new Date(t1 + 3500).toISOString(),
+      checkedAt: new Date(t1 + 3500).toISOString(),
+    },
+  }, t1 + 3500)
+
+  // t+4s 迟到返回 t+2.5s 的旧核验成功 -> 必须 verified=false 且保持 blocked 红灯！
+  const staleVerRep = await opsMod.reportWorkerCommand({
+    commandId: clmVerDy.id,
+    claimId: clmVerDy.claimId,
+    status: 'succeeded',
+    verified: true,
+    verifiedPlatform: 'douyin',
+    verifiedSlot: 'default',
+    captureCommandId: clmCapDy.id,
+    verifiedAt: new Date(t1 + 2500).toISOString(),
+    finalUrl: 'https://www.douyin.com/',
+    douyinAccount: {
+      status: 'ok',
+      slot: 'default',
+      checkedAt: new Date(t1 + 2500).toISOString(),
+      verifiedAt: new Date(t1 + 2500).toISOString(),
+    },
+  }, t1 + 4000)
+  assert.equal(staleVerRep.command.verified, false)
+  let mon = await opsMod.readOpsMonitor({ nowMs: t1 + 4100 })
+  assert.equal(mon.douyinAccountAlert.status, 'blocked')
+  await opsMod.clearQrSnapshot({ platform: 'douyin', slot: 'default', commandId: clmCapDy.id, qrSessionId: 'qrs-r3-dy-1', burnOwnedSlot: true, closeRemoteTab: false }, actor, t1 + 4200)
+
+  // Item 1b：反向乱序——小红书与抖音 t0 红 -> t+5s 新 verifiedAt 普通核验心跳转绿 -> t+6s 重放 t0 旧红灯 -> 均保持绿灯 ok！
+  const t0Red = new Date(t1).toISOString()
+  const t5Green = new Date(t1 + 5000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: { default: { status: 'blocked', slot: 'default', blockedAt: t0Red, checkedAt: t0Red } },
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: t0Red, checkedAt: t0Red },
+  }, t1 + 4500)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: { default: { status: 'ok', slot: 'default', lastSuccessAt: t5Green, checkedAt: t5Green, verifiedAt: t5Green } },
+    douyinAccount: { status: 'ok', slot: 'default', checkedAt: t5Green, verifiedAt: t5Green },
+  }, t1 + 5000)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: { default: { status: 'blocked', slot: 'default', blockedAt: t0Red, checkedAt: t0Red } },
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: t0Red, checkedAt: t0Red },
+  }, t1 + 6000)
+  mon = await opsMod.readOpsMonitor({ nowMs: t1 + 6000 })
+  assert.equal(mon.xhsAccountsAlert.slots.find(s => s.slot === 'default').status, 'ok')
+  assert.equal(mon.douyinAccountAlert.status, 'ok')
+
+  // 2) Item 2：跨进程旧码清理保护——独立子进程 1 在同一数据库签发同用户同槽二维码 A，当前进程 2 随后签发新码 B，再在进程 2 延迟执行 A 的 burnOwnedSlot + closeRemoteTab -> B 仍 available=true 且不领到 close_login_tab！
+  const tMp = t1 + 20_000
+  const qrsMpA = `qrs-${tMp.toString(36)}-1`
+  const proc1Out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    process.env.WORKBENCH_DATA = ${JSON.stringify(dataDir)};
+    process.env.VF_ALLOW_MULTI_INSTANCE = '1';
+    const ops = await import('./ops-monitor.mjs');
+    const db = await import('./db.mjs');
+    const actor = ${JSON.stringify(actor)};
+    const tMp = ${tMp};
+    const sentA = await ops.sendWorkerCommand({
+      command: 'capture_login_qr',
+      platform: 'bilibili',
+      slot: 'default',
+      qrSessionId: ${JSON.stringify(qrsMpA)},
+    }, actor, tMp);
+    let clmA = null;
+    for (let i = 0; i < 20; i++) {
+      const p = await ops.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tMp + 50 + i });
+      const c = (p.commands || [])[0];
+      if (!c) break;
+      if (c.id === sentA.command.id) { clmA = c; break; }
+      await ops.reportWorkerCommand({ commandId: c.id, claimId: c.claimId, status: 'succeeded' }, tMp + 51 + i);
+    }
+    await ops.reportWorkerCommand({
+      commandId: clmA.id,
+      claimId: clmA.claimId,
+      status: 'succeeded',
+      qrImageDataUrl: ${JSON.stringify(tinyPng)},
+    }, tMp + 100);
+    db.closeDatabase(${JSON.stringify(dataDir)});
+    console.log('PROC1_CMD_A:' + JSON.stringify({ id: sentA.command.id, qrGenSeq: sentA.command.qrGenSeq }));
+  `], { cwd: process.cwd(), encoding: 'utf8' })
+  const cmdMpA = JSON.parse(proc1Out.trim().split('\n').find(l => l.startsWith('PROC1_CMD_A:')).slice('PROC1_CMD_A:'.length))
+
+  const tMpB = tMp + 180_001
+  const qrsMpB = `qrs-${tMpB.toString(36)}-2`
+  const sentMpB = await opsMod.sendWorkerCommand({
+    command: 'capture_login_qr',
+    platform: 'bilibili',
+    slot: 'default',
+    qrSessionId: qrsMpB,
+  }, actor, tMpB)
+  assert.ok(sentMpB.command.qrGenSeq > cmdMpA.qrGenSeq, `cross-process qrGenSeq must advance: ${sentMpB.command.qrGenSeq} vs ${cmdMpA.qrGenSeq}`)
+  const clmMpB = await drainUntilCmd(sentMpB.command.id, tMpB + 100)
+  await opsMod.reportWorkerCommand({
+    commandId: clmMpB.id,
+    claimId: clmMpB.claimId,
+    status: 'succeeded',
+    qrImageDataUrl: tinyPng,
+  }, tMpB + 200)
+
+  // 进程 2 收到针对进程 1 旧码 A 的延迟销毁请求
+  await opsMod.clearQrSnapshot({
+    platform: 'bilibili',
+    slot: 'default',
+    commandId: cmdMpA.id,
+    qrSessionId: qrsMpA,
+    burnOwnedSlot: true,
+    closeRemoteTab: true,
+  }, actor, tMpB + 300)
+  assert.equal(
+    opsMod.readQrSnapshot({ platform: 'bilibili', slot: 'default', commandId: clmMpB.id, qrSessionId: qrsMpB }, actor, tMpB + 350).available,
+    true,
+    'cross-process late burn of A must NOT destroy B',
+  )
+  const pollMpAfter = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: tMpB + 400 })
+  assert.equal(pollMpAfter.commands.some(c => c.command === 'close_login_tab' && c.platform === 'bilibili'), false)
+  await opsMod.clearQrSnapshot({ platform: 'bilibili', slot: 'default', commandId: clmMpB.id, qrSessionId: qrsMpB, burnOwnedSlot: true, closeRemoteTab: false }, actor, tMpB + 450)
+
+  // 3) Item 3：部分读库失败（两份 Cookies 库：一份空表可读 read_ok=True，另一份锁库失败 read_error=True）-> 小红书与抖音均必须上报 status='idle', probeUnknown=True, readError=True 且禁止落盘新 blocked！
+  const pyPartRead = execFileSync('python3', ['-c', `
+import importlib.util, json, os, pathlib, tempfile
+spec = importlib.util.spec_from_file_location("vf_w_part", "scripts/vf-macmini-worker.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    xhs_f = root / "xhs.json"
+    plat_f = root / "plat.json"
+    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(xhs_f)
+    os.environ["VF_PLATFORM_STATE_FILE"] = str(plat_f)
+    mod._check_slot_cookie_presence = lambda sl: {
+        "has_dir": True, "db_count": 2, "read_ok": True, "read_error": True,
+        "xiaohongshu": False, "douyin": False, "bilibili": False, "x": False, "tiktok": False, "instagram": False,
+    }
+    hb = mod.probe_all_accounts_health()
+    assert hb["xhsAccounts"]["default"]["status"] == "idle" and hb["xhsAccounts"]["default"].get("readError") is True, hb["xhsAccounts"]["default"]
+    assert hb["douyinAccount"]["status"] == "idle" and hb["douyinAccount"].get("readError") is True, hb["douyinAccount"]
+    assert not xhs_f.exists(), "must NOT persist passive blocked when read_error=True"
+    assert not plat_f.exists(), "must NOT persist passive offline when read_error=True"
+print("PARTIAL_READ_OK")
+`], { cwd: process.cwd(), encoding: 'utf8' })
+  assert.ok(pyPartRead.includes('PARTIAL_READ_OK'))
+
+  // 4) Item 4：混合多平台错误摘要「[xiaohongshu:default] 需验证；抖音登录过期」中，抖音行无 slot 且双槽有名 -> 绝不可跨平台借用小红书的 default 槽，必须保持双选 ambiguous=true！
+  const dyDualNamedCard = {
+    id: 'douyin:default',
+    platform: 'douyin',
+    slot: 'default',
+    title: '抖音',
+    accountName: '默认甲',
+    accountNamesBySlot: { default: '默认甲', 'xhs-backup': '备用乙' },
+  }
+  const mixedSummary = '[xiaohongshu:default] 需验证；抖音登录过期'
+  const dyTargetsMixed = resolvePlatformRowSlotTargets(
+    { platform: 'douyin', keyword: 'AI', status: 'blocked', error: '抖音登录过期' },
+    [dyDualNamedCard],
+    mixedSummary,
+  )
+  assert.equal(dyTargetsMixed.ambiguous, true, 'Douyin row without slot must NOT borrow Xiaohongshu default slot from runErrorSummary')
+  assert.deepEqual(dyTargetsMixed.candidates.map(c => c.slot), ['default', 'xhs-backup'])
+
+  // 5) Item 5：小红书单轮切号兜底判定收紧——同槽先 A 成功再 B 受阻，或默认槽 B 受阻但备用槽仅 A 成功，均必须判定为 status='blocked', hasError=true
+  const rSameSlotLaterBlocked = await opsMod.reportJobRun({
+    runId: 'run-r3-sameslot-b-blocked',
+    triggerSource: 'manual',
+    platforms: ['xiaohongshu'],
+    platformResults: [
+      { platform: 'xiaohongshu', slot: 'default', keyword: '词A', status: 'ok', found: 5, aboveThreshold: 2 },
+      { platform: 'xiaohongshu', slot: 'default', keyword: '词B', status: 'blocked', error: '触发验证' },
+    ],
+  })
+  assert.equal(rSameSlotLaterBlocked.status, 'blocked')
+  assert.equal(rSameSlotLaterBlocked.hasError, true)
+
+  const rDiffKwBackupOk = await opsMod.reportJobRun({
+    runId: 'run-r3-diffkw-blocked',
+    triggerSource: 'manual',
+    platforms: ['xiaohongshu'],
+    platformResults: [
+      { platform: 'xiaohongshu', slot: 'default', keyword: '词B', status: 'blocked', error: '触发验证' },
+      { platform: 'xiaohongshu', slot: 'xhs-backup', keyword: '词A', status: 'ok', found: 5, aboveThreshold: 2 },
+    ],
+  })
+  assert.equal(rDiffKwBackupOk.status, 'blocked')
+  assert.equal(rDiffKwBackupOk.hasError, true)
+
+  const rTrueSameKwFailover = await opsMod.reportJobRun({
+    runId: 'run-r3-true-failover',
+    triggerSource: 'manual',
+    platforms: ['xiaohongshu'],
+    platformResults: [
+      { platform: 'xiaohongshu', slot: 'default', keyword: '词B', status: 'blocked', error: '触发验证' },
+      { platform: 'xiaohongshu', slot: 'xhs-backup', keyword: '词B', status: 'ok', found: 5, aboveThreshold: 2 },
+    ],
+  })
+  assert.equal(rTrueSameKwFailover.status, 'ok')
+  assert.equal(rTrueSameKwFailover.hasError, false)
+
+  // 6) Item 6：按槽位精确自动消红——双红各有独立带槽 blocked run 时，仅默认槽恢复只消默认槽 run，仍红的备用槽 run 保持未消红；单槽红（另一槽健康）恢复后其对应 run 也能自动消红！
+  const t6 = tMpB + 50_000
+  const t6Iso = new Date(t6).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'blocked', slot: 'default', blockedAt: t6Iso, checkedAt: t6Iso, keyword: '词1' },
+      'xhs-backup': { status: 'blocked', slot: 'xhs-backup', blockedAt: t6Iso, checkedAt: t6Iso, keyword: '词2' },
+    },
+  }, t6)
+  await opsMod.reportJobRun({
+    runId: 'run-r3-xhs-def-only',
+    startedAt: t6Iso,
+    finishedAt: t6Iso,
+    platforms: ['xiaohongshu'],
+    status: 'blocked',
+    platformResults: [{ platform: 'xiaohongshu', slot: 'default', keyword: '词1', status: 'blocked', error: '1号需验证' }],
+  })
+  await opsMod.reportJobRun({
+    runId: 'run-r3-xhs-bak-only',
+    startedAt: t6Iso,
+    finishedAt: t6Iso,
+    platforms: ['xiaohongshu'],
+    status: 'blocked',
+    platformResults: [{ platform: 'xiaohongshu', slot: 'xhs-backup', keyword: '词2', status: 'blocked', error: '2号需验证' }],
+  })
+  await opsMod.reportJobRun({
+    runId: 'run-r3-xhs-both-mixed',
+    startedAt: t6Iso,
+    finishedAt: t6Iso,
+    platforms: ['xiaohongshu'],
+    status: 'blocked',
+    platformResults: [
+      { platform: 'xiaohongshu', slot: 'default', keyword: '词1', status: 'blocked', error: '1号需验证' },
+      { platform: 'xiaohongshu', slot: 'xhs-backup', keyword: '词2', status: 'blocked', error: '2号需验证' },
+    ],
+  })
+
+  // 仅默认槽恢复（xhs-backup 仍红）
+  const t6RecDef = new Date(t6 + 5000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', lastSuccessAt: t6RecDef, checkedAt: t6RecDef, verifiedAt: t6RecDef },
+      'xhs-backup': { status: 'blocked', slot: 'xhs-backup', blockedAt: t6Iso, checkedAt: t6RecDef, keyword: '词2' },
+    },
+  }, t6 + 5000)
+  mon = await opsMod.readOpsMonitor({ nowMs: t6 + 5000 })
+  const findRun = id => mon.runs.find(r => r.runId === id)
+  assert.equal(Boolean(findRun('run-r3-xhs-def-only')?.resolvedByAccountRecovery), true, 'recovered default slot run should resolve')
+  assert.equal(Boolean(findRun('run-r3-xhs-bak-only')?.acknowledgedAt), false, 'still-red backup slot run MUST NOT resolve early')
+  assert.equal(Boolean(findRun('run-r3-xhs-both-mixed')?.acknowledgedAt), false, 'mixed dual-slot run MUST wait until both slots recover')
+
+  // 随后在单红（default 已健康、仅 xhs-backup 红）状态下，xhs-backup 恢复 -> 剩余两条（单备用槽 + 双槽混合）一并精确消红！
+  const t6RecBak = new Date(t6 + 10_000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', lastSuccessAt: t6RecBak, checkedAt: t6RecBak, verifiedAt: t6RecBak },
+      'xhs-backup': { status: 'ok', slot: 'xhs-backup', lastSuccessAt: t6RecBak, checkedAt: t6RecBak, verifiedAt: t6RecBak },
+    },
+  }, t6 + 10_000)
+  mon = await opsMod.readOpsMonitor({ nowMs: t6 + 10_000 })
+  assert.equal(Boolean(findRun('run-r3-xhs-bak-only')?.resolvedByAccountRecovery), true, 'single-red backup slot recovery must resolve its run')
+  assert.equal(Boolean(findRun('run-r3-xhs-both-mixed')?.resolvedByAccountRecovery), true, 'mixed run resolves once both slots are healthy')
+
+  // 7) Item 7：小红书心跳与核验昵称归属槽位/平台校验——slot=default 携带 accountNameSlot=xhs-backup, accountName='备用乙' 绝不可覆盖默认槽原名「默认甲」！
+  const t7 = t6 + 20_000
+  const t7Iso = new Date(t7).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', accountName: '小红书默认甲', lastSuccessAt: t7Iso, checkedAt: t7Iso, verifiedAt: t7Iso },
+      'xhs-backup': { status: 'ok', slot: 'xhs-backup', accountName: '小红书备用乙', lastSuccessAt: t7Iso, checkedAt: t7Iso, verifiedAt: t7Iso },
+    },
+  }, t7)
+  const t7bIso = new Date(t7 + 3000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', accountNameSlot: 'xhs-backup', accountName: '小红书备用乙', lastSuccessAt: t7bIso, checkedAt: t7bIso, verifiedAt: t7bIso },
+    },
+  }, t7 + 3000)
+  mon = await opsMod.readOpsMonitor({ nowMs: t7 + 3000 })
+  assert.equal(mon.xhsAccountsAlert.slots.find(s => s.slot === 'default').accountName, '小红书默认甲')
+  assert.equal(mon.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').accountName, '小红书备用乙')
+
+  // 9 & 10) Item 9（501 个合法技能备份跨多页完整校准 + 列表截断不完整时保留旧索引标未知） & Item 10（缩略图 204 成功 + 视频 503 失败混合删除逐键精确统计与索引移除）
+  const pagedMap = new Map()
+  let forceBrokenTruncation = false
+  let failVideoDelete503 = false
+  const pagedSrv = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const parts = u.pathname.replace(/^\/+/, '').split('/')
+    const bucket = parts[0]
+    const objKey = decodeURIComponent(parts.slice(1).join('/'))
+    if (bucket !== 'vf-r4-paged') { res.writeHead(404).end(); return }
+    if (req.method === 'DELETE' && objKey) {
+      if (failVideoDelete503 && objKey.startsWith('topic-media/videos/')) {
+        res.writeHead(503).end('Service Unavailable')
+        return
+      }
+      pagedMap.delete(objKey)
+      res.writeHead(204).end()
+      return
+    }
+    if (req.method === 'GET' && u.searchParams.get('list-type') === '2') {
+      const prefix = u.searchParams.get('prefix') || ''
+      const cont = u.searchParams.get('continuation-token') || ''
+      const allMatched = [...pagedMap.entries()].filter(([k]) => k.startsWith(prefix)).sort((a, b) => a[0].localeCompare(b[0]))
+      if (forceBrokenTruncation && prefix.startsWith('backups/skills/')) {
+        const slice = allMatched.slice(0, 100)
+        const xml = slice.map(([k, m]) => `<Contents><Key>${k}</Key><Size>${m.size}</Size><LastModified>${m.lastModified}</LastModified></Contents>`).join('')
+        // 模拟服务端异常返回 IsTruncated=true 但缺失 NextContinuationToken
+        res.writeHead(200, { 'Content-Type': 'application/xml' })
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>true</IsTruncated>${xml}</ListBucketResult>`)
+        return
+      }
+      const pageSize = 200
+      const startIdx = cont ? Number(cont) : 0
+      const slice = allMatched.slice(startIdx, startIdx + pageSize)
+      const nextIdx = startIdx + slice.length
+      const isTrunc = nextIdx < allMatched.length
+      const xml = slice.map(([k, m]) => `<Contents><Key>${k}</Key><Size>${m.size}</Size><LastModified>${m.lastModified}</LastModified></Contents>`).join('')
+      res.writeHead(200, { 'Content-Type': 'application/xml' })
+      res.end(
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>${isTrunc ? 'true' : 'false'}</IsTruncated>` +
+        (isTrunc ? `<NextContinuationToken>${nextIdx}</NextContinuationToken>` : '') +
+        `${xml}</ListBucketResult>`
+      )
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(r => pagedSrv.listen(0, '127.0.0.1', r))
+  const pagedUrl = `http://127.0.0.1:${pagedSrv.address().port}`
+
+  try {
+    for (const cat of ['db-backup', 'skill-backup']) {
+      const rows = dbMod.listMediaObjects({ category: cat, status: 'active', customDir: dataDir })
+      if (rows.length) dbMod.removeMediaObjects(rows.map(r => r.object_key), { hardDelete: true, customDir: dataDir })
+    }
+    for (let i = 0; i < 501; i++) {
+      const stamp = String(1700000000000 + i)
+      const hash = i.toString(16).padStart(64, 'a')
+      const key = `backups/skills/sk_${i}/${stamp}-${hash}.zip`
+      pagedMap.set(key, { size: 10, lastModified: '2026-12-27T01:00:00.000Z' })
+    }
+    // 预先登记第 501 项到索引，确保跨 3 页校准不会误删它，且全部 501 项（5010 字节）均完整入库
+    const last501Key = [...pagedMap.keys()].sort()[500]
+    dbMod.upsertMediaObject({ objectKey: last501Key, category: 'skill-backup', sizeBytes: 10, status: 'active' }, dataDir)
+
+    process.env.VOLC_TOS_BUCKET = 'vf-r4-paged'
+    process.env.VOLC_TOS_ACCESS_KEY_ID = 'ak'
+    process.env.VOLC_TOS_SECRET_ACCESS_KEY = 'sk'
+    process.env.VOLC_TOS_PUBLIC_ENDPOINT = pagedUrl
+    process.env.VOLC_TOS_INTERNAL_ENDPOINT = pagedUrl
+    process.env.VOLC_TOS_FORCE_PATH_STYLE = '1'
+
+    const cal501 = await opsMod.calibrateTosDatabaseBackups(dataDir, { force: true })
+    assert.equal(cal501.synced, true)
+    assert.equal(cal501.skillCount, 501)
+    opsMod.invalidateOpsInfraCache()
+    let st501 = (await opsMod.readOpsMonitor()).storageStatus
+    assert.equal(st501.backupFiles, 501)
+    assert.equal(st501.backupBytes, 5010)
+    assert.ok(dbMod.getMediaObject(last501Key, dataDir), '501st skill backup must NOT be truncated/removed')
+
+    // 若分页列表不完整（IsTruncated=true 无续页 token），必须保留全部 501 条旧索引且标为 unknown
+    forceBrokenTruncation = true
+    const calIncomplete = await opsMod.calibrateTosDatabaseBackups(dataDir, { force: true })
+    assert.equal(calIncomplete.synced, false)
+    opsMod.invalidateOpsInfraCache()
+    st501 = (await opsMod.readOpsMonitor()).storageStatus
+    assert.equal(st501.backupState, 'unknown')
+    assert.equal(st501.backupFiles, 501, 'existing 501 indexed backups must be preserved when remote list is incomplete')
+    forceBrokenTruncation = false
+
+    // Item 10：混合删除——孤立缩略图删除返回 204（成功）、孤立视频删除返回 503（失败）
+    const orphanThumbKey = 'topic-media/thumbs/orphan_mix_01.jpg'
+    const orphanVideoKey = 'topic-media/videos/orphan_mix_01.mp4'
+    pagedMap.set(orphanThumbKey, { size: 120, lastModified: '2026-12-27T01:00:00.000Z' })
+    pagedMap.set(orphanVideoKey, { size: 880, lastModified: '2026-12-27T01:00:00.000Z' })
+    dbMod.upsertMediaObject({ objectKey: orphanThumbKey, category: 'topic-thumb', sizeBytes: 120, status: 'active' }, dataDir)
+    dbMod.upsertMediaObject({ objectKey: orphanVideoKey, category: 'topic-video', sizeBytes: 880, status: 'active' }, dataDir)
+    failVideoDelete503 = true
+
+    const mixCleanup = await runMediaCleanup(Date.now(), {
+      overrides: {
+        review: async () => ({ cleanedCount: 0, failedCount: 0 }),
+        cover: async () => ({ cleanedCount: 0, failedCount: 0 }),
+        studio: async () => ({ cleanedCount: 0, failedCount: 0 }),
+      },
+    })
+    assert.equal(mixCleanup.partialFailure, true)
+    assert.equal(mixCleanup.topicThumbsCleaned, 1, 'succeeded thumbnail delete must be counted as 1 cleaned')
+    assert.equal(mixCleanup.failedItemsCount, 1, 'failed video delete must be counted as 1 failed')
+    assert.equal(dbMod.getMediaObject(orphanThumbKey, dataDir)?.status, 'deleted', 'succeeded thumbnail must be removed from active index')
+    assert.equal(dbMod.getMediaObject(orphanVideoKey, dataDir)?.status, 'active', 'failed video must remain active in index for retry')
+  } finally {
+    delete process.env.VOLC_TOS_BUCKET
+    delete process.env.VOLC_TOS_ACCESS_KEY_ID
+    delete process.env.VOLC_TOS_SECRET_ACCESS_KEY
+    delete process.env.VOLC_TOS_PUBLIC_ENDPOINT
+    delete process.env.VOLC_TOS_INTERNAL_ENDPOINT
+    delete process.env.VOLC_TOS_FORCE_PATH_STYLE
+    opsMod.invalidateOpsInfraCache()
+    pagedSrv.closeAllConnections?.()
+    await new Promise(r => pagedSrv.close(r))
   }
 })

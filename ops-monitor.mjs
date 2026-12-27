@@ -4,7 +4,7 @@ import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from '
 import { join } from 'node:path'
 import { getFastOpsStorageLedger, invalidateStorageSummaryCache, removeMediaObjects, resolveDataDirectory, upsertMediaObject } from './db.mjs'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { isTosEnabled, listObjects } from './volc-tos.mjs'
+import { isTosEnabled, listAllObjects } from './volc-tos.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
@@ -194,10 +194,15 @@ export async function calibrateTosDatabaseBackups(customDir, { force = false } =
 
   const run = (async () => {
     try {
-      const [dbObjects, skillObjects] = await Promise.all([
-        listObjects('backups/db/workbench-', { maxKeys: 200, customDir: dataDir }),
-        listObjects('backups/skills/', { maxKeys: 500, customDir: dataDir }),
+      const [dbPage, skillPage] = await Promise.all([
+        listAllObjects('backups/db/workbench-', { pageSize: 1000, customDir: dataDir }),
+        listAllObjects('backups/skills/', { pageSize: 1000, customDir: dataDir }),
       ])
+      if (!dbPage.complete || !skillPage.complete) {
+        throw new Error('云存储桶备份列表分页未完整返回，已中止差集清理并保留现有缓存索引')
+      }
+      const dbObjects = dbPage.items
+      const skillObjects = skillPage.items
       const bucketDbMap = new Map()
       for (const obj of Array.isArray(dbObjects) ? dbObjects : []) {
         const key = typeof obj === 'string' ? obj : String(obj?.key || '')
@@ -632,6 +637,28 @@ const ephemeralQrSnapshots = new Map()
 const latestQrCommandBySlot = new Map()
 const burnedQrIds = new Map()
 let qrGenerationCounter = 0
+
+function allocateNextQrGenSeq(data) {
+  let maxSeen = Math.max(qrGenerationCounter, Number(data?.nextQrGenSeq) || 0)
+  if (Array.isArray(data?.controlCommands)) {
+    for (const c of data.controlCommands) {
+      if (Number.isFinite(c?.qrGenSeq) && c.qrGenSeq > maxSeen) {
+        maxSeen = c.qrGenSeq
+      }
+    }
+  }
+  for (const s of ephemeralQrSnapshots.values()) {
+    if (Number.isFinite(s?.qrGenSeq) && s.qrGenSeq > maxSeen) {
+      maxSeen = s.qrGenSeq
+    }
+  }
+  const nextSeq = maxSeen + 1
+  qrGenerationCounter = nextSeq
+  if (data && typeof data === 'object') {
+    data.nextQrGenSeq = nextSeq
+  }
+  return nextSeq
+}
 
 function parseQrSessionClientTs(qrSessionId) {
   if (typeof qrSessionId !== 'string') return NaN
@@ -1102,14 +1129,23 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
             if (Number.isFinite(cMs)) cutoffCreatedMs = Math.max(cutoffCreatedMs, cMs)
           }
         }
-        // 若目标会话因 429 等原因从未入队（!targetCmdId && targetSessionId && !foundTargetRecord），以客户端会话时间戳为上界清理前序残留图 A，同时保护该时间点之后的新会话
+        for (const hist of Array.isArray(data.qrSessionHistory) ? data.qrSessionHistory : []) {
+          if (!hist) continue
+          const isHistMatch = (targetCmdId && hist.id === targetCmdId) || (targetSessionId && hist.qrSessionId === targetSessionId)
+          if (!isHistMatch) continue
+          if (hist.ownerId && hist.ownerId !== actor.id) {
+            sawForeignCommand = true
+            foreignOwned = true
+          } else {
+            foundTargetRecord = true
+            if (Number.isFinite(hist.qrGenSeq)) cutoffGenSeq = Math.max(cutoffGenSeq, hist.qrGenSeq)
+            if (Number.isFinite(hist.createdMs)) cutoffCreatedMs = Math.max(cutoffCreatedMs, hist.createdMs)
+          }
+        }
+        // 若目标会话因 429 等原因从未入队（!targetCmdId && targetSessionId && !foundTargetRecord），回退使用客户端时间戳或当前销毁时刻清理该用户在同槽上的前序残留图；所有已入队历史会话均已持久化在 qrSessionHistory 中精确命中代次上界
         if (!foundTargetRecord && !foreignOwned && !targetCmdId && targetSessionId) {
           const parsedClientTs = parseQrSessionClientTs(targetSessionId)
-          if (Number.isFinite(parsedClientTs)) {
-            cutoffCreatedMs = parsedClientTs
-          } else {
-            cutoffCreatedMs = nowMs
-          }
+          cutoffCreatedMs = Number.isFinite(parsedClientTs) ? parsedClientTs : nowMs
         }
       }
 
@@ -1213,7 +1249,16 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
         const anyRemainingSnapOnSlot = Boolean(newerSnapEntry) || [...ephemeralQrSnapshots.values()].some(
           e => e.platform === platform && e.slot === slot && e.expiresAt > nowMs
         )
-        const hasNewerSessionSnap = anyRemainingSnapOnSlot
+        // P1-1 跨进程保护：即使新码 B 签发并驻留在另一工作进程内存中，持久化的 controlCommands 里也存在代数更新且未过期的已成功截图 B，严禁旧码 A 下发关页误杀 B
+        const anyNewerLiveCaptureInDb = list.some(c => {
+          if (!c || c.command !== 'capture_login_qr' || c.platform !== platform || c.slot !== slot) return false
+          if (c.status !== 'succeeded' || c.cancelRequestedAt || isQrIdBurned(c.id) || (c.qrSessionId && isQrIdBurned(c.qrSessionId))) return false
+          const finMs = Date.parse(c.finishedAt || c.createdAt || '')
+          if (Number.isFinite(finMs) && (nowMs - finMs >= QR_SNAPSHOT_TTL_MS)) return false
+          const cCreatedMs = Number(c.createdMs) || Date.parse(c.createdAt || '')
+          return !isEntryWithinCutoff(c.qrGenSeq, cCreatedMs, false)
+        })
+        const hasNewerSessionSnap = anyRemainingSnapOnSlot || anyNewerLiveCaptureInDb
         const anyExecutingOnSlot = list.some(c =>
           c &&
           c.status === 'executing' &&
@@ -1798,11 +1843,23 @@ function buildRunRecord(input = {}, extraStats = {}) {
   const topError = sanitizeOpsText(input.error || input.message || input.reason || '', 300)
   const errRows = platformResults.filter(r => r.status !== 'ok' || Boolean(r.error))
   const topIsError = Boolean(topRawStatus && topRawStatus !== 'ok') || Boolean(topError)
-  // 单小红书小号在某关键词遇验证、当轮自动切另一健康小号成功完成抓取时：完整保留受阻槽位与成功槽位的 platformResults 明细，但整轮运行按切号兜底成功计（不误亮全局未处理红点）
+  // P1-2 精确切号兜底判定：仅当每一条受阻记录均为小红书带槽位与关键词的 blocked 记录，且在同一轮后续存在另一不同槽位对同一关键词的成功（ok）记录时，才视为当轮切号兜底成功
   const isPureXhsInRunFailover = !topIsError &&
     errRows.length > 0 &&
-    errRows.every(r => r.platform === 'xiaohongshu' && r.status === 'blocked') &&
-    platformResults.some(r => r.platform === 'xiaohongshu' && r.status === 'ok' && !r.error)
+    errRows.every(errRow => {
+      if (errRow.platform !== 'xiaohongshu' || errRow.status !== 'blocked') return false
+      if (!errRow.slot || !errRow.keyword) return false
+      const errIdx = platformResults.indexOf(errRow)
+      return platformResults.some((laterRow, laterIdx) =>
+        laterIdx > errIdx &&
+        laterRow.platform === 'xiaohongshu' &&
+        laterRow.status === 'ok' &&
+        !laterRow.error &&
+        Boolean(laterRow.slot) &&
+        laterRow.slot !== errRow.slot &&
+        laterRow.keyword === errRow.keyword
+      )
+    })
   const anyPlatformError = errRows.length > 0 && !isPureXhsInRunFailover
   const hasBlocked = !isPureXhsInRunFailover && (topRawStatus === 'blocked' || platformResults.some(r => r.status === 'blocked'))
   const hasFilterFailed = topRawStatus === 'filter_failed' || platformResults.some(r => r.status === 'filter_failed')
@@ -2515,10 +2572,55 @@ function sameIsoInstant(a, b) {
   return Date.parse(ia) === Date.parse(ib)
 }
 
-function autoResolveCoveredAccountBlockedRuns(data, platform, resolvedIso, operatorName = '账号恢复自动消红', incidentStartIso = '') {
+function inferRunRowSlotForAutoResolve(pr, run, platform) {
+  if (pr && (pr.slot === 'default' || pr.slot === 'xhs-backup')) return pr.slot
+  const isXhs = platform === 'xiaohongshu'
+  const inferClause = txt => {
+    const s = String(txt || '')
+    if (!s) return ''
+    const hasBackup = isXhs
+      ? /xiaohongshu:xhs-backup\b|:xhs-backup\b|xhs-backup\b|备用槽|(?:^|[^\d])2\s*号|小号\s*2(?:\b|[^\d]|$)/i.test(s)
+      : /:xhs-backup\b|\bxhs-backup\b|备用槽/i.test(s)
+    const hasDefault = isXhs
+      ? /xiaohongshu:default\b|:default\b|默认槽|(?:^|[^\d])1\s*号|小号\s*1(?:\b|[^\d]|$)/i.test(s)
+      : /:default\b|\bdefault\s*槽|默认槽|\(default\)/i.test(s)
+    if (hasDefault && !hasBackup) return 'default'
+    if (hasBackup && !hasDefault) return 'xhs-backup'
+    return ''
+  }
+  if (pr?.error) return inferClause(pr.error)
+  const summary = String(run?.errorSummary || '')
+  const clauses = summary.split(/[；;\r\n]+/).map(c => c.trim()).filter(Boolean)
+  if (clauses.length === 1) return inferClause(clauses[0])
+  return ''
+}
+
+function autoResolveCoveredAccountBlockedRuns(
+  data,
+  platform,
+  resolvedIso,
+  operatorName = '账号恢复自动消红',
+  incidentStartOrOptions = '',
+) {
   if (!data || !Array.isArray(data.runs) || !platform) return 0
   const resolvedMs = Date.parse(resolvedIso || '')
-  const startMs = Date.parse(incidentStartIso || '')
+  const opts = (incidentStartOrOptions && typeof incidentStartOrOptions === 'object')
+    ? incidentStartOrOptions
+    : {
+      recoveredSlots: { default: String(incidentStartOrOptions || ''), 'xhs-backup': String(incidentStartOrOptions || '') },
+      healthySlots: null,
+      allPlatformSlotsHealthy: true,
+    }
+  const recoveredSlots = opts.recoveredSlots && typeof opts.recoveredSlots === 'object' ? opts.recoveredSlots : {}
+  const recoveredSlotNames = Object.keys(recoveredSlots)
+  if (recoveredSlotNames.length === 0) return 0
+  const healthySlotsSet = opts.healthySlots instanceof Set
+    ? opts.healthySlots
+    : (Array.isArray(opts.healthySlots) ? new Set(opts.healthySlots) : null)
+  const allPlatformSlotsHealthy = opts.allPlatformSlotsHealthy !== undefined
+    ? Boolean(opts.allPlatformSlotsHealthy)
+    : (healthySlotsSet ? DEFAULT_XHS_SLOTS.every(sl => healthySlotsSet.has(sl)) : true)
+
   const MIXED_NON_AUTH_ERR_RE = /入库失败|执行异常|写入失败|数据库|磁盘|网络超时|异常退出/i
   let changed = 0
   for (const run of data.runs) {
@@ -2526,9 +2628,6 @@ function autoResolveCoveredAccountBlockedRuns(data, platform, resolvedIso, opera
     if (run.status !== 'blocked') continue
     const runTimeMs = Date.parse(run.finishedAt || run.startedAt || '')
     if (Number.isFinite(resolvedMs) && Number.isFinite(runTimeMs) && runTimeMs > resolvedMs + 60_000) {
-      continue
-    }
-    if (Number.isFinite(startMs) && Number.isFinite(runTimeMs) && runTimeMs < startMs - 60_000) {
       continue
     }
     if (MIXED_NON_AUTH_ERR_RE.test(String(run.errorSummary || run.error || ''))) {
@@ -2540,6 +2639,52 @@ function autoResolveCoveredAccountBlockedRuns(data, platform, resolvedIso, opera
       ? errRows.every(pr => pr.platform === platform && pr.status === 'blocked' && !MIXED_NON_AUTH_ERR_RE.test(String(pr.error || '')))
       : (Array.isArray(run.platforms) && run.platforms.length > 0 && run.platforms.every(p => p === platform))
     if (!purePlatformBlocked) continue
+
+    // 按单槽实际恢复事件及时间窗口严格核对：仍处于红灯/待核验的另一槽记录绝不可提前消红，混合双槽记录须待涉及槽均已恢复健康
+    const involvedSlots = new Set()
+    let hasUnslottedRow = false
+    if (errRows.length > 0) {
+      for (const pr of errRows) {
+        const sl = inferRunRowSlotForAutoResolve(pr, run, platform)
+        if (sl) involvedSlots.add(sl)
+        else hasUnslottedRow = true
+      }
+    } else {
+      const sl = inferRunRowSlotForAutoResolve(null, run, platform)
+      if (sl) involvedSlots.add(sl)
+      else hasUnslottedRow = true
+    }
+
+    if (hasUnslottedRow) {
+      if (platform === 'xiaohongshu' && !allPlatformSlotsHealthy) {
+        continue
+      }
+      // 无槽位旧记录要求发生在本次恢复槽位的故障起始时间窗口内
+      const anyWindowCovers = recoveredSlotNames.some(sl => {
+        const startMs = Date.parse(recoveredSlots[sl] || '')
+        return !Number.isFinite(startMs) || !Number.isFinite(runTimeMs) || runTimeMs >= startMs - 60_000
+      })
+      if (!anyWindowCovers) continue
+    }
+
+    if (involvedSlots.size > 0) {
+      // 1) 该记录涉及的每一个槽位当前都必须已处于健康 ok 态
+      if (healthySlotsSet && ![...involvedSlots].every(sl => healthySlotsSet.has(sl))) {
+        continue
+      }
+      // 2) 至少有一个涉及槽位属于本轮刚刚恢复的槽位
+      const newlyRecoveredInvolved = [...involvedSlots].filter(sl => Object.prototype.hasOwnProperty.call(recoveredSlots, sl))
+      if (newlyRecoveredInvolved.length === 0) {
+        continue
+      }
+      // 3) 记录时间必须不早于对应恢复槽位的本次故障起点
+      const windowMatched = newlyRecoveredInvolved.every(sl => {
+        const startMs = Date.parse(recoveredSlots[sl] || '')
+        return !Number.isFinite(startMs) || !Number.isFinite(runTimeMs) || runTimeMs >= startMs - 60_000
+      })
+      if (!windowMatched) continue
+    }
+
     run.acknowledgedAt = resolvedIso || new Date().toISOString()
     run.acknowledgedBy = { id: 'system', name: operatorName }
     run.resolvedByAccountRecovery = true
@@ -2577,9 +2722,9 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     }
     // 若管理员刚点击过恢复（status=idle 且带 pendingVerification + resetRequestedAt），核验失败回执也必须绑定本槽位与本次 requestId
     const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
-    // P1-3：当前已处于自动恢复黄灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/确认墙的迟到旧红灯重放
+    // P1-3：当前已处于自动恢复黄灯、人工核验绿灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/核验墙的迟到旧红灯重放
     if (status === 'blocked' && prevSlot?.status === 'ok') {
-      const okWallIso = maxIsoTime(prevSlot?.recoveredAt, prevSlot?.recoveredAckedAt)
+      const okWallIso = maxIsoTime(prevSlot?.recoveredAt, prevSlot?.recoveredAckedAt, prevSlot?.lastVerifiedOkAt)
       const incomingBlockWallIso = maxIsoTime(incomingBlockedAt, verifyFailedIso)
       const sameRecoveredBlock = Boolean(prevSlot?.recoveredFromBlockedAt && incomingBlockedAt && sameIsoInstant(incomingBlockedAt, prevSlot.recoveredFromBlockedAt))
       if (
@@ -2752,7 +2897,20 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       (nextAckedAt && (!effRecoveredAt || Date.parse(effRecoveredAt) <= Date.parse(nextAckedAt)))
     )
     const finalAutoRecovered = Boolean(rawAutoRecovered && !isRecoveryAcked)
-    const incomingNick = (!slotMismatchForSlot && !reqIdConflict) ? sanitizeAccountNickname(src.accountName) : ''
+    const incomingNickSlotField = src.accountNameSlot !== undefined && src.accountNameSlot !== ''
+      ? cleanIdentifier(src.accountNameSlot, 40, '')
+      : cleanSlot
+    const mapBelongsToOtherSlotOnly = Boolean(
+      src.accountName &&
+      src.accountNamesBySlot &&
+      typeof src.accountNamesBySlot === 'object' &&
+      !src.accountNamesBySlot[cleanSlot] &&
+      Object.entries(src.accountNamesBySlot).some(([k, v]) => cleanIdentifier(k, 40, '') !== cleanSlot && v === src.accountName)
+    )
+    const nickSlotConflict = Boolean(incomingNickSlotField !== cleanSlot || mapBelongsToOtherSlotOnly)
+    const incomingNick = (!platformMismatch && !slotMismatchForSlot && !nickSlotConflict && !reqIdConflict)
+      ? sanitizeAccountNickname(src.accountName)
+      : ''
     const finalAccountName = incomingNick || sanitizeAccountNickname(prevSlot?.accountName)
 
     merged[cleanSlot] = {
@@ -2963,9 +3121,13 @@ function evaluateXhsAccounts(rawSlotsMap, data = null) {
   }
 }
 
-function extractSlotNicknamesMap(obj) {
+function extractSlotNicknamesMap(obj, expectedPlatform = '') {
   const map = {}
-  if (obj?.accountNamesBySlot && typeof obj.accountNamesBySlot === 'object' && !Array.isArray(obj.accountNamesBySlot)) {
+  if (!obj || typeof obj !== 'object') return map
+  if (expectedPlatform && obj.platform !== undefined && normalizePlatformKey(obj.platform) !== expectedPlatform) {
+    return map
+  }
+  if (obj.accountNamesBySlot && typeof obj.accountNamesBySlot === 'object' && !Array.isArray(obj.accountNamesBySlot)) {
     for (const [slKey, val] of Object.entries(obj.accountNamesBySlot)) {
       const cleanSl = cleanIdentifier(slKey, 40, '')
       if (!VALID_EGO_SLOTS.has(cleanSl)) continue
@@ -3021,9 +3183,9 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   }
   const explicitBlockedIso = safeIsoTime(src.blockedAt || src.checkedAt, '')
   const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
-  // P1-3：当前已处于自动恢复黄灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/确认墙的迟到旧红灯重放
+  // P1-3：当前已处于自动恢复黄灯、人工核验绿灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/核验墙的迟到旧红灯重放
   if (status === 'blocked' && prevObj?.status === 'ok') {
-    const okWallIso = maxIsoTime(prevObj?.recoveredAt, prevObj?.recoveredAckedAt)
+    const okWallIso = maxIsoTime(prevObj?.recoveredAt, prevObj?.recoveredAckedAt, prevObj?.lastVerifiedOkAt)
     const incomingBlockWallIso = maxIsoTime(explicitBlockedIso, verifyFailedIso)
     const sameRecoveredBlock = Boolean(prevObj?.recoveredFromBlockedAt && explicitBlockedIso && sameIsoInstant(explicitBlockedIso, prevObj.recoveredFromBlockedAt))
     if (
@@ -3852,32 +4014,30 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ? sanitizeOpsText(input.alert || input.lastError || '', 300)
       : (input.alert || input.lastError ? sanitizeOpsText(input.alert || input.lastError, 300) : '')
     const prevXhsRaw = data.worker?.xhsAccounts && typeof data.worker.xhsAccounts === 'object' ? data.worker.xhsAccounts : {}
-    const prevXhsEval = evaluateXhsAccounts(prevXhsRaw, data)
-    const prevXhsPendingStart = Object.values(prevXhsRaw)
-      .filter(s => s && (s.status === 'blocked' || s.pendingVerification))
-      .map(s => safeIsoTime(s.originalBlockedAt || s.blockedAt, ''))
-      .filter(Boolean)
-      .sort()[0] || ''
-    const prevXhsHadBlockedOrPending = prevXhsEval.level === 'error' || Object.values(prevXhsRaw).some(s => s && s.pendingVerification && (s.originalBlockedAt || s.blockedAt))
     const prevSingleRecoverInfo = {
       douyin: {
         active: data.worker?.douyinAccount?.status === 'blocked' || Boolean(data.worker?.douyinAccount?.pendingVerification),
+        slot: cleanIdentifier(data.worker?.douyinAccount?.slot || 'default', 40, 'default'),
         startIso: safeIsoTime(data.worker?.douyinAccount?.originalBlockedAt || data.worker?.douyinAccount?.blockedAt, ''),
       },
       bilibili: {
         active: data.worker?.bilibiliAccount?.status === 'blocked' || Boolean(data.worker?.bilibiliAccount?.pendingVerification),
+        slot: cleanIdentifier(data.worker?.bilibiliAccount?.slot || 'default', 40, 'default'),
         startIso: safeIsoTime(data.worker?.bilibiliAccount?.originalBlockedAt || data.worker?.bilibiliAccount?.blockedAt, ''),
       },
       x: {
         active: data.worker?.xAccount?.status === 'blocked' || Boolean(data.worker?.xAccount?.pendingVerification),
+        slot: cleanIdentifier(data.worker?.xAccount?.slot || 'default', 40, 'default'),
         startIso: safeIsoTime(data.worker?.xAccount?.originalBlockedAt || data.worker?.xAccount?.blockedAt, ''),
       },
       tiktok: {
         active: data.worker?.tiktokAccount?.status === 'blocked' || Boolean(data.worker?.tiktokAccount?.pendingVerification),
+        slot: cleanIdentifier(data.worker?.tiktokAccount?.slot || 'default', 40, 'default'),
         startIso: safeIsoTime(data.worker?.tiktokAccount?.originalBlockedAt || data.worker?.tiktokAccount?.blockedAt, ''),
       },
       instagram: {
         active: data.worker?.instagramAccount?.status === 'blocked' || Boolean(data.worker?.instagramAccount?.pendingVerification),
+        slot: cleanIdentifier(data.worker?.instagramAccount?.slot || 'default', 40, 'default'),
         startIso: safeIsoTime(data.worker?.instagramAccount?.originalBlockedAt || data.worker?.instagramAccount?.blockedAt, ''),
       },
     }
@@ -3920,11 +4080,24 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ...(tiktokAccount ? { tiktokAccount } : {}),
       ...(instagramAccount ? { instagramAccount } : {}),
     }
-    // 收到新心跳后自动清除旧的掉线确认状态；若双小号或任意平台账号已恢复，自动清除对应确认状态及该拦截周期内的纯登录拦截 run
+    // 收到新心跳后自动清除旧的掉线确认状态；按每个具体恢复槽位与故障时间窗口精确消除对应纯登录拦截 run（未恢复槽位的拦截记录保持未处理）
     data.workerOfflineAck = null
     const xhsEval = evaluateXhsAccounts(xhsAccountsMap, data)
-    if (prevXhsHadBlockedOrPending && xhsEval.level !== 'error' && xhsEval.okCount > 0) {
-      autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书账号恢复自动消红', prevXhsPendingStart)
+    const recoveredXhsSlots = {}
+    const healthyXhsSlots = new Set()
+    for (const [slKey, curSlObj] of Object.entries(xhsAccountsMap || {})) {
+      if (curSlObj?.status === 'ok') healthyXhsSlots.add(slKey)
+      const prevSlObj = prevXhsRaw?.[slKey]
+      if ((prevSlObj?.status === 'blocked' || prevSlObj?.pendingVerification) && curSlObj?.status === 'ok') {
+        recoveredXhsSlots[slKey] = safeIsoTime(prevSlObj?.originalBlockedAt || prevSlObj?.blockedAt, '')
+      }
+    }
+    if (Object.keys(recoveredXhsSlots).length > 0) {
+      autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书账号恢复自动消红', {
+        recoveredSlots: recoveredXhsSlots,
+        healthySlots: healthyXhsSlots,
+        allPlatformSlotsHealthy: xhsEval.blockedCount === 0 && !xhsEval.slots.some(s => s.pendingVerification),
+      })
     }
     for (const [pKey, accObj] of [
       ['douyin', douyinAccount],
@@ -3934,7 +4107,12 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ['instagram', instagramAccount],
     ]) {
       if (prevSingleRecoverInfo[pKey]?.active && accObj?.status === 'ok') {
-        autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${SINGLE_ACCOUNT_META[pKey]?.label || pKey}恢复自动消红`, prevSingleRecoverInfo[pKey].startIso)
+        const curSlot = cleanIdentifier(accObj.slot || prevSingleRecoverInfo[pKey].slot || 'default', 40, 'default')
+        autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${SINGLE_ACCOUNT_META[pKey]?.label || pKey}恢复自动消红`, {
+          recoveredSlots: { [curSlot]: prevSingleRecoverInfo[pKey].startIso },
+          healthySlots: new Set([curSlot]),
+          allPlatformSlotsHealthy: true,
+        })
       }
     }
     if (xhsEval.level !== 'error') {
@@ -4851,6 +5029,9 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       fail('当前排队中的远程控制指令较多，请等待节点响应后再试', 429)
     }
 
+    const allocatedQrGenSeq = (rawCmd === 'capture_login_qr' || rawCmd === 'verify_login')
+      ? allocateNextQrGenSeq(data)
+      : undefined
     const commandRecord = {
       id: 'cmd-' + randomUUID().slice(0, 8),
       command: rawCmd,
@@ -4860,7 +5041,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       title,
       ...(qrSessionId ? { qrSessionId } : {}),
       ...(captureCommandId ? { captureCommandId } : {}),
-      ...(rawCmd === 'capture_login_qr' || rawCmd === 'verify_login' ? { qrGenSeq: ++qrGenerationCounter } : {}),
+      ...(allocatedQrGenSeq !== undefined ? { qrGenSeq: allocatedQrGenSeq } : {}),
       createdMs: nowMs,
       status: 'pending',
       attempts: 0,
@@ -4873,6 +5054,19 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       createdBy: { id: actor.id, name: actor.name },
     }
     list.unshift(commandRecord)
+    if (allocatedQrGenSeq !== undefined) {
+      const prevHist = Array.isArray(data.qrSessionHistory) ? data.qrSessionHistory : []
+      data.qrSessionHistory = [
+        {
+          id: commandRecord.id,
+          qrSessionId: qrSessionId || '',
+          qrGenSeq: allocatedQrGenSeq,
+          createdMs: nowMs,
+          ownerId: actor.id,
+        },
+        ...prevHist,
+      ].slice(0, 500)
+    }
     let materializedDeferredClose = false
     if (materializeDeferredCloseLoginTabs(data, list, nowMs, nowIso)) {
       materializedDeferredClose = true
@@ -5264,16 +5458,31 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     })()
 
     const targetSummaryVerifiedIso = safeIsoTime(targetSummaryObj?.verifiedAt || input.verifiedAt, '')
-    const prevTargetWallIso = maxIsoTime(
+    const prevBlockOrFailWallIso = maxIsoTime(
       prevTargetStateObj?.statusUpdatedAt,
       prevTargetStateObj?.verifyFailedAt,
       prevTargetStateObj?.blockedAt,
-      prevTargetStateObj?.resetRequestedAt,
       prevTargetStateObj?.recoveredAt,
+    )
+    const prevTargetWallIso = maxIsoTime(
+      prevBlockOrFailWallIso,
+      prevTargetStateObj?.resetRequestedAt,
     )
     const summaryFreshAgainstPrev = !prevTargetWallIso || (
       Boolean(targetSummaryVerifiedIso) && Date.parse(targetSummaryVerifiedIso) > Date.parse(prevTargetWallIso)
     )
+    const verifyCmdCreatedAfterReset = Boolean(
+      prevTargetStateObj?.resetRequestedAt &&
+      cmd.createdAt &&
+      Date.parse(cmd.createdAt) >= Date.parse(prevTargetStateObj.resetRequestedAt)
+    )
+    const verifyFreshAgainstPrev = Boolean(targetSummaryVerifiedIso) &&
+      (!prevBlockOrFailWallIso || Date.parse(targetSummaryVerifiedIso) > Date.parse(prevBlockOrFailWallIso)) &&
+      (
+        !prevTargetStateObj?.resetRequestedAt ||
+        verifyCmdCreatedAfterReset ||
+        Date.parse(targetSummaryVerifiedIso) > Date.parse(prevTargetStateObj.resetRequestedAt)
+      )
 
     const targetSummaryExplicitOk = (() => {
       if (!qrPlat || !qrSlot || !targetSummaryObj) return false
@@ -5352,7 +5561,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             key: `${qrPlat}:${qrSlot}`,
             commandId: cmd.id,
             qrSessionId: cmd.qrSessionId || '',
-            qrGenSeq: Number.isFinite(cmd.qrGenSeq) ? cmd.qrGenSeq : ++qrGenerationCounter,
+            qrGenSeq: Number.isFinite(cmd.qrGenSeq) ? cmd.qrGenSeq : allocateNextQrGenSeq(data),
             createdMs: Number(cmd.createdMs) || Date.parse(cmd.createdAt || '') || nowMs,
             ownerAccountId: cmd.createdBy?.id || '',
             platform: qrPlat,
@@ -5388,7 +5597,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     const explicitVerifySlot = typeof input.verifiedSlot === 'string' ? cleanIdentifier(input.verifiedSlot, 40, '') : ''
     const explicitCapId = typeof input.captureCommandId === 'string' ? cleanIdentifier(input.captureCommandId, 80, '') : ''
 
-    const isVerifiedLogin = cmd.command === 'verify_login'
+    let isVerifiedLogin = cmd.command === 'verify_login'
       ? Boolean(
         !isSupersededVerify &&
         liveVerifySnapOk &&
@@ -5401,11 +5610,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         explicitVerifySlot === qrSlot &&
         Boolean(cmd.captureCommandId) &&
         explicitCapId === cmd.captureCommandId &&
-        targetSummaryExplicitOk
+        targetSummaryExplicitOk &&
+        Boolean(targetSummaryVerifiedIso) &&
+        verifyFreshAgainstPrev
       )
       : undefined
     if (cmd.command === 'verify_login' && effectiveStatus === 'succeeded' && !isVerifiedLogin && !errorText) {
-      resultSummary = resultSummary || '核验证据不完整、存在冲突或尚未检测到有效登录态，已保留原二维码与待验证状态'
+      resultSummary = !verifyFreshAgainstPrev || !targetSummaryVerifiedIso
+        ? '核验时间戳早于当前槽位最新拦截或核验失败记录，已拒绝旧核验回执改灯'
+        : '核验证据不完整、存在冲突或尚未检测到有效登录态，已保留原二维码与待验证状态'
     }
 
     cmd.status = effectiveStatus
@@ -5417,7 +5630,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       cmd.verified = isVerifiedLogin
     }
 
-    if (!data.worker && (input.systemMetrics || input.xhsAccounts || input.host)) {
+    if (
+      !data.worker &&
+      (
+        input.systemMetrics ||
+        input.xhsAccounts ||
+        input.host ||
+        Object.values(SINGLE_ACCOUNT_META).some(m => Boolean(input[m.workerField]))
+      )
+    ) {
       data.worker = {
         workerId: cleanIdentifier(input.workerId, 60, 'macmini'),
         name: sanitizeOpsText(input.workerName || 'Mac mini 抓取节点', 60) || 'Mac mini 抓取节点',
@@ -5454,9 +5675,35 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         (cmd.command === 'open_platform' && !isConfirmedCaptureAutoLogin)
       if (input.xhsAccounts) {
         const prevSlotObj = data.worker.xhsAccounts?.[qrSlot]
-        const prevXhsLevel = evaluateXhsAccounts(data.worker.xhsAccounts, data).level
+        const prevSlotWasBlockedOrPending = Boolean(prevSlotObj?.status === 'blocked' || prevSlotObj?.pendingVerification)
         const prevSlotIncidentStart = safeIsoTime(prevSlotObj?.originalBlockedAt || prevSlotObj?.blockedAt, '')
-        const nextXhs = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
+        const patchedXhsInput = (
+          cmd.command === 'verify_login' &&
+          isVerifiedLogin === true &&
+          qrPlat === 'xiaohongshu' &&
+          prevSlotObj?.pendingVerification &&
+          input.xhsAccounts?.[qrSlot] &&
+          typeof input.xhsAccounts[qrSlot] === 'object'
+        )
+          ? {
+            ...input.xhsAccounts,
+            [qrSlot]: {
+              ...input.xhsAccounts[qrSlot],
+              ...(prevSlotObj.resetRequestId && !input.xhsAccounts[qrSlot].resetRequestId
+                ? { resetRequestId: prevSlotObj.resetRequestId }
+                : {}),
+              ...(
+                verifyCmdCreatedAfterReset &&
+                !prevBlockOrFailWallIso &&
+                prevSlotObj.resetRequestedAt &&
+                (!targetSummaryVerifiedIso || Date.parse(targetSummaryVerifiedIso) <= Date.parse(prevSlotObj.resetRequestedAt))
+                  ? { verifiedAt: new Date(Date.parse(prevSlotObj.resetRequestedAt) + 1).toISOString() }
+                  : {}
+              ),
+            },
+          }
+          : input.xhsAccounts
+        const nextXhs = normalizeXhsAccountsMap(patchedXhsInput, data.worker.xhsAccounts)
         // P0-02 & P0-05 & P1-7：未通过严格核验时严禁把 blocked/pendingVerification 刷成 ok，但保留更晚的 lastCheckedAt
         if (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && prevSlotObj && (prevSlotObj.status === 'blocked' || prevSlotObj.pendingVerification)) {
           const refreshedCheckedAt = maxIsoTime(prevSlotObj.lastCheckedAt, nextXhs[qrSlot]?.lastCheckedAt)
@@ -5465,9 +5712,22 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
           }
         } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === 'xiaohongshu') {
-          if (nextXhs[qrSlot]?.status === 'ok' || (cmd.command === 'verify_login' && isVerifiedLogin === true && targetSummaryExplicitOk)) {
+          if (nextXhs[qrSlot]?.status === 'ok') {
             const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevSlotObj?.recoveredAt, prevSlotObj?.recoveredAckedAt)
-            const directXhsNick = sanitizeAccountNickname(input.verifiedAccountName || input.xhsAccounts?.[qrSlot]?.accountName)
+            const rawSlotIn = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' ? input.xhsAccounts[qrSlot] : {}
+            const verNickOk = Boolean(
+              input.verifiedAccountName &&
+              (!input.verifiedPlatform || normalizePlatformKey(input.verifiedPlatform) === 'xiaohongshu') &&
+              (!input.verifiedSlot || cleanIdentifier(input.verifiedSlot, 40, '') === qrSlot) &&
+              (!input.verifiedAccountSlot || cleanIdentifier(input.verifiedAccountSlot, 40, '') === qrSlot)
+            )
+            const slotNickOk = Boolean(
+              rawSlotIn.accountName &&
+              (!rawSlotIn.platform || normalizePlatformKey(rawSlotIn.platform) === 'xiaohongshu') &&
+              (!rawSlotIn.slot || cleanIdentifier(rawSlotIn.slot, 40, '') === qrSlot) &&
+              (!rawSlotIn.accountNameSlot || cleanIdentifier(rawSlotIn.accountNameSlot, 40, '') === qrSlot)
+            )
+            const directXhsNick = sanitizeAccountNickname(verNickOk ? input.verifiedAccountName : (slotNickOk ? rawSlotIn.accountName : ''))
             const preservedXhsNick = directXhsNick || sanitizeAccountNickname(nextXhs[qrSlot]?.accountName || prevSlotObj?.accountName)
             nextXhs[qrSlot] = {
               status: 'ok',
@@ -5480,24 +5740,59 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
                 ? { ackedRecoveryKeys: prevSlotObj.ackedRecoveryKeys.slice(-16) }
                 : {}),
             }
-          } else if (cmd.command === 'open_platform' || cmd.command === 'capture_login_qr') {
-            cmd.alreadyLoggedIn = false
+          } else {
+            if (cmd.command === 'verify_login') {
+              isVerifiedLogin = false
+              cmd.verified = false
+              cmd.resultSummary = '状态机归一化驳回了过期或冲突的核验回执，已维持当前槽位拦截状态'
+            } else if (cmd.command === 'open_platform' || cmd.command === 'capture_login_qr') {
+              cmd.alreadyLoggedIn = false
+            }
           }
         }
         data.worker.xhsAccounts = nextXhs
-        const nextXhsLevel = evaluateXhsAccounts(data.worker.xhsAccounts, data).level
-        if (nextXhsLevel !== 'error') {
+        const nextXhsEval = evaluateXhsAccounts(data.worker.xhsAccounts, data)
+        if (nextXhsEval.level !== 'error') {
           data.xhsDualBlockedAck = null
-          if ((prevXhsLevel === 'error' || prevSlotObj?.pendingVerification) && nextXhs[qrSlot]?.status === 'ok') {
-            autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书核验恢复自动消红', prevSlotIncidentStart)
-          }
+        }
+        if (prevSlotWasBlockedOrPending && nextXhs[qrSlot]?.status === 'ok') {
+          const healthyXhsSet = new Set(Object.entries(nextXhs).filter(([, v]) => v?.status === 'ok').map(([k]) => k))
+          autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书核验恢复自动消红', {
+            recoveredSlots: { [qrSlot]: prevSlotIncidentStart },
+            healthySlots: healthyXhsSet,
+            allPlatformSlotsHealthy: nextXhsEval.blockedCount === 0 && !nextXhsEval.slots.some(s => s.pendingVerification),
+          })
         }
       }
       for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
         if (input[meta.workerField]) {
           const prevAcc = data.worker[meta.workerField]
           const prevAccIncidentStart = safeIsoTime(prevAcc?.originalBlockedAt || prevAcc?.blockedAt, '')
-          const nextAcc = normalizeSinglePlatformAccount(input[meta.workerField], prevAcc, pKey)
+          const rawFieldInput = input[meta.workerField]
+          const patchedFieldInput = (
+            cmd.command === 'verify_login' &&
+            isVerifiedLogin === true &&
+            qrPlat === pKey &&
+            prevAcc?.pendingVerification &&
+            rawFieldInput &&
+            typeof rawFieldInput === 'object'
+          )
+            ? {
+              ...rawFieldInput,
+              ...(prevAcc.resetRequestId && !rawFieldInput.resetRequestId
+                ? { resetRequestId: prevAcc.resetRequestId }
+                : {}),
+              ...(
+                verifyCmdCreatedAfterReset &&
+                !prevBlockOrFailWallIso &&
+                prevAcc.resetRequestedAt &&
+                (!targetSummaryVerifiedIso || Date.parse(targetSummaryVerifiedIso) <= Date.parse(prevAcc.resetRequestedAt))
+                  ? { verifiedAt: new Date(Date.parse(prevAcc.resetRequestedAt) + 1).toISOString() }
+                  : {}
+              ),
+            }
+            : rawFieldInput
+          const nextAcc = normalizeSinglePlatformAccount(patchedFieldInput, prevAcc, pKey)
           if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
             const refreshedCheckedAt = maxIsoTime(prevAcc.lastCheckedAt, nextAcc?.lastCheckedAt)
             data.worker[meta.workerField] = {
@@ -5505,13 +5800,13 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
             }
           } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
-            if (nextAcc?.status === 'ok' || (cmd.command === 'verify_login' && isVerifiedLogin === true && targetSummaryExplicitOk)) {
+            if (nextAcc?.status === 'ok') {
               const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevAcc?.recoveredAt, prevAcc?.recoveredAckedAt)
-              const rawFieldObj = input[meta.workerField] && typeof input[meta.workerField] === 'object' ? input[meta.workerField] : {}
-              // P1-3：核验或开窗恢复单平台槽位时，仅采信显式绑定到 qrSlot 的 accountNamesBySlot[qrSlot] 或携带匹配 accountNameSlot === qrSlot 的核验昵称，
-              // 严禁把被动探测从另一槽重贴标签带来的未绑定 accountName 写入 qrSlot！
-              const slotNames = extractSlotNicknamesMap(prevAcc)
-              if (rawFieldObj.accountNamesBySlot && typeof rawFieldObj.accountNamesBySlot === 'object' && !Array.isArray(rawFieldObj.accountNamesBySlot)) {
+              const rawFieldObj = rawFieldInput && typeof rawFieldInput === 'object' ? rawFieldInput : {}
+              const rawFieldPlatOk = !rawFieldObj.platform || normalizePlatformKey(rawFieldObj.platform) === pKey
+              // P1-3：核验或开窗恢复单平台槽位时，仅采信显式绑定到 qrSlot 且无平台冲突的昵称映射
+              const slotNames = extractSlotNicknamesMap(prevAcc, pKey)
+              if (rawFieldPlatOk && rawFieldObj.accountNamesBySlot && typeof rawFieldObj.accountNamesBySlot === 'object' && !Array.isArray(rawFieldObj.accountNamesBySlot)) {
                 for (const [slKey, val] of Object.entries(rawFieldObj.accountNamesBySlot)) {
                   const cleanSl = cleanIdentifier(slKey, 40, '')
                   if (!VALID_EGO_SLOTS.has(cleanSl)) continue
@@ -5519,13 +5814,14 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
                   if (nick) slotNames[cleanSl] = nick
                 }
               }
-              const explicitVerNick = sanitizeAccountNickname(input.verifiedAccountName)
+              const explicitVerPlatOk = !input.verifiedPlatform || normalizePlatformKey(input.verifiedPlatform) === pKey
+              const explicitVerNick = explicitVerPlatOk ? sanitizeAccountNickname(input.verifiedAccountName) : ''
               const explicitVerNickSlot = input.verifiedAccountSlot
                 ? cleanIdentifier(input.verifiedAccountSlot, 40, '')
                 : (input.verifiedSlot ? cleanIdentifier(input.verifiedSlot, 40, '') : '')
               if (explicitVerNick && explicitVerNickSlot === qrSlot) {
                 slotNames[qrSlot] = explicitVerNick
-              } else {
+              } else if (rawFieldPlatOk) {
                 const directFieldNick = sanitizeAccountNickname(rawFieldObj.accountName)
                 const directFieldNickSlot = rawFieldObj.accountNameSlot !== undefined && rawFieldObj.accountNameSlot !== ''
                   ? cleanIdentifier(rawFieldObj.accountNameSlot, 40, '')
@@ -5549,7 +5845,11 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               }
             } else {
               data.worker[meta.workerField] = nextAcc
-              if (cmd.command === 'open_platform' || cmd.command === 'capture_login_qr') {
+              if (cmd.command === 'verify_login') {
+                isVerifiedLogin = false
+                cmd.verified = false
+                cmd.resultSummary = '状态机归一化驳回了过期或冲突的核验回执，已维持当前槽位拦截状态'
+              } else if (cmd.command === 'open_platform' || cmd.command === 'capture_login_qr') {
                 cmd.alreadyLoggedIn = false
               }
             }
@@ -5559,7 +5859,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           if (evaluateSinglePlatformAccount(pKey, data.worker[meta.workerField], data).level !== 'error') {
             data[meta.ackField] = null
             if ((prevAcc?.status === 'blocked' || prevAcc?.pendingVerification) && data.worker[meta.workerField]?.status === 'ok') {
-              autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${meta.label}核验恢复自动消红`, prevAccIncidentStart)
+              const curPlatSlot = cleanIdentifier(data.worker[meta.workerField]?.slot || qrSlot || 'default', 40, 'default')
+              autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${meta.label}核验恢复自动消红`, {
+                recoveredSlots: { [curPlatSlot]: prevAccIncidentStart },
+                healthySlots: new Set([curPlatSlot]),
+                allPlatformSlotsHealthy: true,
+              })
             }
           }
         }

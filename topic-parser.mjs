@@ -801,10 +801,16 @@ export async function promoteTopicVideoProtection(id, currentMediaKey = '') {
   return protectedKey
 }
 
-export async function removeTopicVideoKeys(keys) {
-  if (cloud || !keys.length) return
-  await deleteObjects(keys)
-  removeMediaObjects(keys)
+export async function removeTopicVideoKeys(keys, { detailed = false } = {}) {
+  if (cloud || !keys.length) return detailed ? { deletedKeys: [], failed: [] } : undefined
+  const res = await deleteObjects(keys, { returnDetailed: true })
+  if (res.deletedKeys.length) {
+    removeMediaObjects(res.deletedKeys)
+  }
+  if (detailed) return res
+  if (res.failed.length) {
+    throw new Error(`TOS 删除对象失败：${res.failed.map(f => f.message).join(', ')}`)
+  }
 }
 
 export async function removeTopicMediaArtifacts(id, { keepThumb = false, mediaKey = '', retainedKeys = new Set() } = {}) {
@@ -966,12 +972,11 @@ export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = 
       errors.push(`列举云端选题视频失败：${String(videosSettled.reason?.message || videosSettled.reason || '未知错误').slice(0, 140)}`)
     }
     if (toDelete.length) {
-      try {
-        await removeTopicVideoKeys(toDelete)
-        removed += toDelete.length
-      } catch (delErr) {
-        failedCount += toDelete.length
-        errors.push(`删除云端选题媒体失败：${String(delErr?.message || delErr || '未知错误').slice(0, 140)}`)
+      const delRes = await removeTopicVideoKeys(toDelete, { detailed: true })
+      removed += delRes.deletedKeys.length
+      if (delRes.failed.length > 0) {
+        failedCount += delRes.failed.length
+        errors.push(`删除云端选题媒体部分或全部失败：${delRes.failed.map(f => f.message).join(', ').slice(0, 140)}`)
       }
     }
   }

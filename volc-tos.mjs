@@ -765,14 +765,18 @@ export async function copyObject(sourceKey, destKey, { deleteSource = false, cus
   return { key: dstClean }
 }
 
-export async function deleteObjects(keys, { customDir } = {}) {
-  const list = (Array.isArray(keys) ? keys : [keys])
-    .filter(Boolean)
-    .map(k => normalizeObjectKey(k))
-  if (!list.length) return 0
+export async function deleteObjects(keys, customDirOrOptions) {
+  const opts = (customDirOrOptions && typeof customDirOrOptions === 'object')
+    ? customDirOrOptions
+    : { customDir: customDirOrOptions, returnDetailed: false }
+  const customDir = opts.customDir
+  const returnDetailed = Boolean(opts.returnDetailed)
+  const list = [...new Set((Array.isArray(keys) ? keys : [keys]).filter(Boolean).map(k => normalizeObjectKey(k)))]
+  if (!list.length) return returnDetailed ? { deletedKeys: [], failed: [] } : 0
 
   const cfg = tosConfig()
   if (cfg) {
+    const deletedKeys = []
     const failed = []
     const concurrency = 8
     for (let i = 0; i < list.length; i += concurrency) {
@@ -792,21 +796,40 @@ export async function deleteObjects(keys, { customDir } = {}) {
             signal: AbortSignal.timeout(15000),
           })
           if (!res.ok && res.status !== 404 && res.status !== 204) {
-            failed.push(`${cleanKey}(HTTP ${res.status})`)
+            failed.push({ key: cleanKey, message: `${cleanKey}(HTTP ${res.status})` })
+          } else {
+            deletedKeys.push(cleanKey)
           }
         } catch (error) {
-          failed.push(`${cleanKey}(${error?.message || 'network'})`)
+          failed.push({ key: cleanKey, message: `${cleanKey}(${error?.message || 'network'})` })
         }
       }))
     }
-    if (failed.length) {
-      throw new Error(`TOS 删除对象失败：${failed.join(', ')}`)
+    if (returnDetailed) {
+      return { deletedKeys, failed }
     }
-    return list.length
+    if (failed.length) {
+      throw new Error(`TOS 删除对象失败：${failed.map(f => f.message).join(', ')}`)
+    }
+    return deletedKeys.length
   }
 
   const baseDir = resolveDataDirectory(customDir)
-  await Promise.all(list.map(cleanKey => rm(join(baseDir, cleanKey), { force: true }).catch(() => {})))
+  const deletedKeys = []
+  const failed = []
+  await Promise.all(list.map(async cleanKey => {
+    try {
+      await rm(join(baseDir, cleanKey), { force: true })
+      deletedKeys.push(cleanKey)
+    } catch (err) {
+      if (returnDetailed) {
+        failed.push({ key: cleanKey, message: `${cleanKey}(${err?.message || 'rm_failed'})` })
+      }
+    }
+  }))
+  if (returnDetailed) {
+    return { deletedKeys, failed }
+  }
   return list.length
 }
 
@@ -890,6 +913,81 @@ export async function listObjects(prefix = '', { maxKeys = 1000, customDir } = {
   const out = []
   await walkLocalPrefix(baseDir, startSubdir, cleanPrefix, out, maxKeys)
   return out
+}
+
+export async function listAllObjects(prefix = '', { pageSize = 1000, safetyCap = 50_000, customDir } = {}) {
+  const cleanPrefix = prefix ? String(prefix).replace(/\\/g, '/').replace(/^\/+/, '') : ''
+  const cfg = tosConfig()
+  if (cfg) {
+    const out = []
+    const seenTokens = new Set()
+    let continuationToken = ''
+    let complete = true
+    const effPageSize = Math.max(1, Math.min(1000, Number(pageSize) || 1000))
+    while (true) {
+      if (out.length >= safetyCap) {
+        complete = false
+        break
+      }
+      const query = [
+        ['list-type', '2'],
+        ['max-keys', String(Math.min(effPageSize, safetyCap - out.length))],
+      ]
+      if (cleanPrefix) query.push(['prefix', cleanPrefix])
+      if (continuationToken) query.push(['continuation-token', continuationToken])
+
+      const signed = signS3V4Headers({
+        method: 'GET',
+        endpointSpec: cfg.internalEndpoint,
+        key: '',
+        query,
+        payloadHash: EMPTY_SHA256,
+        cfg,
+      })
+      const res = await fetch(signed.url, {
+        method: 'GET',
+        headers: signed.headers,
+        signal: AbortSignal.timeout(20000),
+      })
+      if (!res.ok) throw new Error(`TOS 列举对象失败（HTTP ${res.status}）`)
+      const xml = await res.text()
+      let pageCount = 0
+      for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+        const block = m[1]
+        const key = extractXmlTag(block, 'Key')
+        if (!key) continue
+        pageCount++
+        out.push({
+          key,
+          size: Number(extractXmlTag(block, 'Size') || 0),
+          lastModified: extractXmlTag(block, 'LastModified') || '',
+        })
+      }
+      const isTrunc = extractXmlTag(xml, 'IsTruncated') === 'true'
+      if (!isTrunc) {
+        complete = true
+        break
+      }
+      const nextToken = extractXmlTag(xml, 'NextContinuationToken')
+      if (!nextToken || seenTokens.has(nextToken) || pageCount === 0) {
+        complete = false
+        break
+      }
+      seenTokens.add(nextToken)
+      continuationToken = nextToken
+    }
+    return { items: out, complete }
+  }
+
+  const baseDir = resolveDataDirectory(customDir)
+  const slashIdx = cleanPrefix.lastIndexOf('/')
+  const startSubdir = slashIdx > 0 ? join(baseDir, cleanPrefix.slice(0, slashIdx)) : baseDir
+  const out = []
+  await walkLocalPrefix(baseDir, startSubdir, cleanPrefix, out, safetyCap + 1)
+  if (out.length > safetyCap) {
+    return { items: out.slice(0, safetyCap), complete: false }
+  }
+  return { items: out, complete: true }
 }
 
 export const tosStorageAdapter = {

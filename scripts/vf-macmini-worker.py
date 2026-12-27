@@ -1025,7 +1025,10 @@ try {
             let linkPath = "";
             try { linkPath = new URL(selfA.href, location.origin).pathname; } catch { linkPath = String(selfA.getAttribute("href") || ""); }
             const m = linkPath.match(/^\/user\/profile\/([A-Za-z0-9_-]{6,64})\/?$/);
-            if (m && (!stateUid || m[1] === stateUid)) {
+            if (m) {
+              if (stateUid && m[1] !== stateUid) {
+                return { onGate: false, nick: "", profileUrl: "", selfUid: "" };
+              }
               selfUid = m[1];
               profileUrl = String(selfA.href);
             }
@@ -1459,7 +1462,7 @@ def probe_all_accounts_health() -> dict:
                 ),
             }
         elif pres.get("has_dir"):
-            if pres.get("read_ok"):
+            if pres.get("read_ok") and not pres.get("read_error"):
                 prev_blocked_at = (
                     prev.get("blockedAt")
                     if prev.get("status") == "blocked" and prev.get("blockedAt")
@@ -1487,7 +1490,7 @@ def probe_all_accounts_health() -> dict:
                     **nick_extra,
                 }
             else:
-                # 会话库文件存在但本次读取失败（如浏览器锁库/IO异常），绝不误报红灯，也不解锁已有红灯
+                # 全部或部分会话库文件本次读取失败（如多 Profile 下空库可读但主库被浏览器锁库/IO异常），绝不误报或落盘新红灯
                 xhs_out[slot] = {
                     "status": "idle",
                     "slot": slot,
@@ -1552,7 +1555,7 @@ def probe_all_accounts_health() -> dict:
             if backup_presence.get(plat_key):
                 return {"status": "ok", "slot": "xhs-backup", "platform": plat_key, "checkedAt": now_iso, "passiveProbe": True, **_nick_extra_for_slot(prev, "xhs-backup")}
         preferred_pres = backup_presence if preferred_slot == "xhs-backup" else default_presence
-        if preferred_pres.get("read_ok"):
+        if preferred_pres.get("read_ok") and not preferred_pres.get("read_error"):
             prev_blocked_at = (
                 prev.get("blockedAt")
                 if prev.get("status") in ("offline", "blocked") and prev.get("blockedAt")
@@ -1626,12 +1629,15 @@ def probe_all_accounts_health() -> dict:
             **({"verifiedAt": bili_ver, **({"resetRequestId": bili_req} if bili_req else {}), **bili_auto_extra} if (bili_ver and bili_slot == "xhs-backup") else {"passiveProbe": True}),
         }
     else:
+        bili_pref_pres = backup_presence if bili_slot == "xhs-backup" else default_presence
+        bili_has_read_err = bool(bili_pref_pres.get("read_error") or default_presence.get("read_error") or backup_presence.get("read_error"))
         bilibili_account = {
             "status": "idle",
             "slot": bili_slot,
             "platform": "bilibili",
             "checkedAt": now_iso,
-            **({"probeUnknown": True} if not any_read_ok else {}),
+            **({"probeUnknown": True} if (not any_read_ok or bili_has_read_err) else {}),
+            **({"readError": True} if bili_has_read_err else {}),
             **_nick_extra_for_slot(bili_prev, bili_slot),
         }
 
@@ -2231,19 +2237,14 @@ _JS_EXTRACT_ACCOUNT_NICK_FN = r"""const extractAccountNicknameInDom = (plat, exp
     if (plat === "xiaohongshu") {
       const rawU = window.__INITIAL_STATE__ && window.__INITIAL_STATE__.user && window.__INITIAL_STATE__.user.userInfo;
       const u = (rawU && (rawU.value || rawU._value || rawU._rawValue)) || rawU;
-      // P1-4：明确检测到游客态（guest=true / isLogin=false）或与期望本人 uid 冲突时立即拒绝，绝不从导航推荐链接误采他人作者名
+      // P1-4：先完整核对游客态与 stateUid / navUid / expectedSelfUid 三方身份一致性，存在任何身份冲突立即返回空串，严禁提前返回旧 state 昵称
       if (u && (u.guest === true || u.isLogin === false)) return "";
       const stateUid = String((u && !u.guest && (u.userId || u.user_id || u.redId || u.red_id)) || "").trim();
       const expUid = String(expectedSelfUid || "").trim();
       if (expUid && stateUid && stateUid !== expUid) return "";
-      if (stateUid) {
-        const fromState = clean(u.nickname || "");
-        if (fromState) return fromState;
-      }
       const sideLinks = [
         ...document.querySelectorAll(".side-bar a[href*='/user/profile/'], .sidebar a[href*='/user/profile/'], .left-side-bar a[href*='/user/profile/'], nav a[href*='/user/profile/']")
       ].filter((a) => !isFeedOrContentNode(a));
-      // 仅采信明确标注为本人入口（「我」「个人主页」「Profile」）的导航链接，禁止 sideLinks.length===1 盲取推荐作者链接，且不直接把导航链接文本当作昵称
       const selfNavLink = sideLinks.find((a) => {
         const txt = (a.textContent || "").trim();
         const aria = (a.getAttribute("aria-label") || "").trim();
@@ -2256,6 +2257,10 @@ _JS_EXTRACT_ACCOUNT_NICK_FN = r"""const extractAccountNicknameInDom = (plat, exp
         const m = navPath.match(/^\/user\/profile\/([A-Za-z0-9_-]{6,64})\/?$/);
         if (m) navUid = m[1];
         if ((stateUid && navUid && navUid !== stateUid) || (expUid && navUid && navUid !== expUid)) return "";
+      }
+      if (stateUid) {
+        const fromState = clean(u.nickname || "");
+        if (fromState) return fromState;
       }
       const verifiedSelfUid = String(expUid || stateUid || navUid || "").trim();
       const pathMatch = String(location.pathname || "").match(/^\/user\/profile\/([^/?#]+)\/?$/);
