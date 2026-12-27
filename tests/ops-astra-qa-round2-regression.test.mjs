@@ -3585,5 +3585,21 @@ test('Round-8 Astra 3 项乱序核验与矛盾摘要全量回归：迟到旧核�
       ? afterStaleHb.xhsAccountsAlert.slots.find(s => s.slot === 'default')
       : afterStaleHb.douyinAccountAlert
     assert.equal(staleHbView.accountName, '最新心跳名', `${plat} older verifiedAt heartbeat must NOT overwrite 最新心跳名`)
+
+    // 生产实测回归：节点携带历史 verifiedAt（如 open_platform 本地记录早于服务端收件 300ms）但本次心跳 checkedAt 更新时，后台补齐的昵称必须正常同步入库
+    const t80Iso = new Date(t + 8000).toISOString()
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', accountName: '补齐真名', verifiedAt: t55Iso, checkedAt: t80Iso } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', accountName: '补齐真名', accountNameSlot: 'default', verifiedAt: t55Iso, checkedAt: t80Iso } }),
+    }, t + 8000)
+    const afterFreshCheckedHb = await opsMod.readOpsMonitor({ nowMs: t + 8100 })
+    const freshHbView = plat === 'xiaohongshu'
+      ? afterFreshCheckedHb.xhsAccountsAlert.slots.find(s => s.slot === 'default')
+      : afterFreshCheckedHb.douyinAccountAlert
+    assert.equal(freshHbView.accountName, '补齐真名', `${plat} fresh heartbeat carrying historical verifiedAt must sync newly discovered nickname`)
   }
 })

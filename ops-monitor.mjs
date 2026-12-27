@@ -3205,11 +3205,15 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       (nextAckedAt && (!effRecoveredAt || Date.parse(effRecoveredAt) <= Date.parse(nextAckedAt)))
     )
     const finalAutoRecovered = Boolean(rawAutoRecovered && !isRecoveryAcked)
+    const prevCleanSlotNick = sanitizeAccountNickname(prevSlot?.accountName)
+    const latestXhsHbObsIso = maxIsoTime(explicitVerifiedIso, safeIsoTime(src.checkedAt, ''))
     const staleVerifiedHb = Boolean(
       !isSeedFromPrev &&
+      prevCleanSlotNick &&
       explicitVerifiedIso &&
       prevLastVerifiedOkAt &&
-      Date.parse(explicitVerifiedIso) < Date.parse(prevLastVerifiedOkAt)
+      latestXhsHbObsIso &&
+      Date.parse(latestXhsHbObsIso) < Date.parse(prevLastVerifiedOkAt)
     )
     const incomingNick = (!reqIdConflict && !staleVerifiedHb)
       ? resolveBoundSlotNickname({
@@ -3742,11 +3746,15 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   // Round-5 P1-4：先完整检查平台、全部显式槽位字段与昵称映射是否存在冲突；若有任何冲突，拒绝写入整批映射与直接昵称，严格回退至写入前可信旧值
   const trustedPrevNamesBySlot = extractSlotNicknamesMap(prevObj, expectedPlatform)
   const nextNamesBySlot = { ...trustedPrevNamesBySlot }
+  const prevSingleSlotNick = sanitizeAccountNickname(trustedPrevNamesBySlot[slot])
+  const latestSingleHbObsIso = maxIsoTime(explicitVerifiedIso, safeIsoTime(src.checkedAt, ''))
   const staleSingleVerifiedHb = Boolean(
     isSameSlotAsPrev &&
+    prevSingleSlotNick &&
     explicitVerifiedIso &&
     prevLastVerifiedOkAt &&
-    Date.parse(explicitVerifiedIso) < Date.parse(prevLastVerifiedOkAt)
+    latestSingleHbObsIso &&
+    Date.parse(latestSingleHbObsIso) < Date.parse(prevLastVerifiedOkAt)
   )
   const singleNickConflict = Boolean(
     slotRejected ||
