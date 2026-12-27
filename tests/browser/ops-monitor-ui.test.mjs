@@ -243,12 +243,10 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     }
     // 验证设备与服务折叠卡片三行触发栏高度严格一致（消除 Card 默认 gap 导致的火山云服务器高度不一致 Bug）
     const infraTriggers = Array.from(document.querySelectorAll('.ops-fold-card .ops-fold-trigger'))
-    if (infraTriggers.length === 3) {
-      const h0 = Math.round(infraTriggers[0].getBoundingClientRect().height)
-      const h1 = Math.round(infraTriggers[1].getBoundingClientRect().height)
-      const h2 = Math.round(infraTriggers[2].getBoundingClientRect().height)
-      if (Math.abs(h0 - h1) > 1 || Math.abs(h1 - h2) > 1) {
-        issues.push('infra fold trigger height mismatch: ' + [h0, h1, h2].join(' vs '))
+    if (infraTriggers.length >= 3) {
+      const heights = infraTriggers.map(el => Math.round(el.getBoundingClientRect().height))
+      if (heights.some(h => Math.abs(h - heights[0]) > 1)) {
+        issues.push('infra fold trigger height mismatch: ' + heights.join(' vs '))
       }
     }
     // 点击展开「任务配置」，显示多条并行规则，且规则行内不重复放“派发/立即抓取”按钮

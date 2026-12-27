@@ -247,16 +247,44 @@ export async function packLocalSkillFolder(rawSlug) {
   if (!entries.length || !entries.some(e => e.path.toLowerCase() === 'skill.md')) {
     fail(`本机目录「${slug}」不存在或缺少 SKILL.md`, 404)
   }
-  const zipBuf = createZipBuffer(entries.map(e => ({
+  const normalizedEntries = entries.map(e => (
+    e.path.toLowerCase() === 'skill.md' && e.path !== 'SKILL.md'
+      ? { ...e, path: 'SKILL.md' }
+      : e
+  ))
+  const zipBuf = createZipBuffer(normalizedEntries.map(e => ({
     ...e,
     path: `${slug}/${e.path}`,
   })))
   return {
     ok: true,
     slug,
-    fileCount: entries.length,
-    contentHash: computeEntriesHash(entries),
+    fileCount: normalizedEntries.length,
+    contentHash: computeEntriesHash(normalizedEntries),
     zipBuffer: zipBuf,
+  }
+}
+
+export async function markLocalSkillSyncedOnDisk(rawSlug, versionHash = '') {
+  const { codexDir } = resolveLocalSkillRoots()
+  const { slug, full: targetDir } = assertSafeLocalSlug(codexDir, rawSlug)
+  const info = await inspectLocalSkillFolder(targetDir, slug)
+  if (!info) fail(`本机目录「${slug}」不存在或缺少 SKILL.md`, 404)
+  const cleanVersion = typeof versionHash === 'string' ? versionHash.trim() : ''
+  const syncedHash = cleanVersion || info.contentHash
+  const syncedAt = new Date().toISOString()
+  await writeFile(
+    join(targetDir, '.vf-sync.json'),
+    JSON.stringify({ slug, syncedHash, localHash: info.contentHash, syncedAt }, null, 2) + '\n',
+    { mode: 0o644 },
+  )
+  return {
+    ok: true,
+    slug,
+    contentHash: info.contentHash,
+    syncedHash,
+    syncedAt,
+    fileCount: info.fileCount,
   }
 }
 
@@ -290,6 +318,9 @@ export async function handleLoopbackLocalSkills(input = {}) {
       contentHash: packed.contentHash,
       zipBase64: packed.zipBuffer.toString('base64'),
     }
+  }
+  if (op === 'markSynced') {
+    return await markLocalSkillSyncedOnDisk(input.slug, input.versionHash)
   }
   fail('未知的本机 Skill 操作')
 }

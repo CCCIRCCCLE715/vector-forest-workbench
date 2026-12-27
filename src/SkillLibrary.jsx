@@ -12,13 +12,13 @@ import {
 } from 'lucide-react'
 import {
   SKILL_CATEGORY_OPTIONS, SKILL_CATEGORY_TABS,
-  skillCategoryLabel, skillSummary, skillUpdateDate,
+  skillCategoryLabel, skillDisplayName, skillSummary, skillUpdateDate, sortSkillsByCategory,
 } from './skill-summary.js'
 import { Button } from './components/ui/button.jsx'
 import { hasNativeCliBridge, runLocalCliChat } from './local-cli-bridge.js'
 import {
   compareSkillWithLocal, downloadSkillPackage, getLocalSkillsSnapshot,
-  isMobileClient, packLocalSkillAsBlob, refreshLocalSkills,
+  isMobileClient, markLocalSkillSynced, packLocalSkillAsBlob, refreshLocalSkills,
   subscribeLocalSkills, syncSkillToLocal,
 } from './local-skills-bridge.js'
 import './skills.css'
@@ -246,6 +246,7 @@ export default function SkillLibrary({ refreshAuth }) {
   const [localSnap, setLocalSnap] = useState(getLocalSkillsSnapshot)
   const [dismissedSyncSig, setDismissedSyncSig] = useState('')
   const [syncingSlugs, setSyncingSlugs] = useState({})
+  const [uploadingSlugs, setUploadingSlugs] = useState({})
   const [syncingAll, setSyncingAll] = useState(false)
   const [checkingGithub, setCheckingGithub] = useState(false)
   const [restoringBuiltins, setRestoringBuiltins] = useState(false)
@@ -344,12 +345,11 @@ export default function SkillLibrary({ refreshAuth }) {
   }, [])
 
   const sortedItems = useMemo(() => {
-    return [...items].sort((a, b) => {
-      const ta = Date.parse(a.updatedAt || '') || 0
-      const tb = Date.parse(b.updatedAt || '') || 0
-      if (tb !== ta) return tb - ta
-      return 0
+    const normalized = items.map(skill => {
+      const displayName = skillDisplayName(skill)
+      return displayName && displayName !== skill.name ? { ...skill, name: displayName } : skill
     })
+    return sortSkillsByCategory(normalized)
   }, [items])
 
   const categoryCounts = useMemo(() => {
@@ -470,6 +470,7 @@ export default function SkillLibrary({ refreshAuth }) {
   }
 
   function cancelOngoingWork() {
+    modalSessionRef.current++
     submitCancelRef.current = true
     uploadAbortRef.current?.abort()
     uploadAbortRef.current = null
@@ -495,7 +496,7 @@ export default function SkillLibrary({ refreshAuth }) {
     setConflictSkill(null)
   }
 
-  async function uploadBlobAsStage(uploadBlob, uploadName, sessionSeq, extraFiltered = 0) {
+  async function uploadBlobAsStage(uploadBlob, uploadName, sessionSeq, extraFiltered = 0, extraMeta = {}) {
     if (uploadBlob.size > MAX_PACKAGE_BYTES) {
       throw new Error('Skill 包体积不能超过 80 MB')
     }
@@ -517,6 +518,7 @@ export default function SkillLibrary({ refreshAuth }) {
 
     setStaged({
       ...json,
+      ...extraMeta,
       filteredCount: (json.filteredCount || 0) + extraFiltered,
       label: uploadName,
     })
@@ -585,18 +587,21 @@ export default function SkillLibrary({ refreshAuth }) {
     }
   }
 
-  async function stageFromLocalCodexDir(slug) {
+  async function stageFromLocalCodexDir(slug, initialWarning = '') {
     const sessionSeq = modalSessionRef.current
     if (staged?.packageToken) {
       discardServerStage(staged.packageToken)
       setStaged(null)
     }
     setUploadingPkg(true)
-    setFormError('')
+    setFormError(initialWarning)
     try {
-      const { blob } = await packLocalSkillAsBlob(slug)
+      const { blob, contentHash } = await packLocalSkillAsBlob(slug)
       if (sessionSeq !== modalSessionRef.current) return
-      await uploadBlobAsStage(blob, `${slug}.zip`, sessionSeq)
+      await uploadBlobAsStage(blob, `${slug}.zip`, sessionSeq, 0, {
+        fromLocalSlug: slug,
+        localContentHash: contentHash || '',
+      })
     } catch (err) {
       if (sessionSeq === modalSessionRef.current) setFormError(err.message || '读取本机 Skill 目录失败')
     } finally {
@@ -642,15 +647,21 @@ export default function SkillLibrary({ refreshAuth }) {
       }
     }
 
+    const startedAt = Date.now()
     setSubmitting(true)
     setFormError('')
     try {
       const keepDescription = Boolean(
         isUpdate &&
-        !refreshAiDesc &&
-        descInput.trim() === (targetSkill?.description || '').trim()
+        !refreshAiDesc && (
+          descInput.trim() === (targetSkill?.description || '').trim() ||
+          (forceOverwriteId && !descInput.trim())
+        )
       )
       const trimmedDesc = keepDescription || (isUpdate && refreshAiDesc) ? '' : descInput.trim()
+      const effectiveSubmitName = forceOverwriteId && !nameInput.trim()
+        ? (targetSkill?.name || '')
+        : nameInput.trim()
       let clientAiDescription = ''
 
       const markdownForAi = staged?.skillMarkdown || (isUpdate ? targetSkill?.skillMarkdown : '')
@@ -680,7 +691,7 @@ export default function SkillLibrary({ refreshAuth }) {
         ...(isUpdate && targetSkill?.id ? { id: targetSkill.id } : {}),
         ...(isUpdate && !forceOverwriteId && targetSkill?.updatedAt ? { expectedUpdatedAt: targetSkill.updatedAt } : {}),
         ...(forceOverwriteId ? { overwriteExisting: true } : {}),
-        name: nameInput.trim(),
+        name: effectiveSubmitName,
         category: categoryInput,
         description: trimmedDesc,
         keepDescription,
@@ -756,6 +767,20 @@ export default function SkillLibrary({ refreshAuth }) {
         }
       }
 
+      const savedSlug = json.saved?.slug || targetSkill?.slug || ''
+      const savedHash = json.saved?.contentHash || ''
+      if (savedSlug && savedHash) {
+        if (staged?.fromLocalSlug === savedSlug && (!staged.localContentHash || staged.localContentHash === savedHash)) {
+          await markLocalSkillSynced(savedSlug, savedHash)
+        } else if (localSnap.supported) {
+          await markLocalSkillSynced(savedSlug, savedHash, { onlyIfContentMatches: true })
+        }
+      }
+      const elapsed = Date.now() - startedAt
+      if (elapsed < 380) {
+        await new Promise(resolve => setTimeout(resolve, 380 - elapsed))
+      }
+
       readVersion.current++
       setLoading(false)
       if (finalItems) setItems(finalItems)
@@ -790,11 +815,89 @@ export default function SkillLibrary({ refreshAuth }) {
     void submitSkillForm()
   }
 
+  async function waitMinVisualFeedback(startedAt, minMs = 420) {
+    const remaining = minMs - (Date.now() - startedAt)
+    if (remaining > 0) {
+      await new Promise(resolve => setTimeout(resolve, remaining))
+    }
+  }
+
+  async function handlePushLocalToCloud(skill) {
+    if (!skill?.slug || !skill?.id || uploadingSlugs[skill.slug] || syncingSlugs[skill.slug]) return
+    const startedAt = Date.now()
+    setUploadingSlugs(prev => ({ ...prev, [skill.slug]: true }))
+    let stagedToken = ''
+    try {
+      const { blob, contentHash } = await packLocalSkillAsBlob(skill.slug)
+      if (blob.size > MAX_PACKAGE_BYTES) {
+        throw new Error('本机 Skill 包体积不能超过 80 MB')
+      }
+      const stageRes = await fetch(`/api/workbench?skillPackage=1&name=${encodeURIComponent(`${skill.slug}.zip`)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: blob,
+      })
+      const stageJson = await stageRes.json().catch(() => ({}))
+      if (stageRes.status === 401) await refreshAuth?.()
+      if (!stageRes.ok) throw new Error(stageJson.error || '上传本机 Skill 包失败')
+      stagedToken = stageJson.packageToken || ''
+
+      const keepDesc = skill.descriptionSource !== 'doc'
+      const saveRes = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'skills.save',
+          input: {
+            id: skill.id,
+            ...(skill.updatedAt ? { expectedUpdatedAt: skill.updatedAt } : {}),
+            name: skill.name,
+            category: skill.category || 'general',
+            description: skill.descriptionSource === 'manual' ? (skill.description || '') : '',
+            keepDescription: keepDesc,
+            packageToken: stagedToken,
+            ...(skill.githubUrl ? { githubUrl: skill.githubUrl } : {}),
+          },
+        }),
+      })
+      const saveJson = await saveRes.json().catch(() => ({}))
+      if (saveRes.status === 401) await refreshAuth?.()
+      if (saveRes.status === 409) {
+        await loadSkills()
+        throw new Error(saveJson.error || '该 Skill 已被其他成员更新，已刷新列表，请确认后再试')
+      }
+      if (!saveRes.ok) throw new Error(saveJson.error || '更新上云失败')
+      stagedToken = ''
+
+      const savedHash = saveJson.saved?.contentHash || contentHash || ''
+      await markLocalSkillSynced(skill.slug, savedHash)
+      await waitMinVisualFeedback(startedAt, 450)
+
+      readVersion.current++
+      setLoading(false)
+      if (Array.isArray(saveJson.items)) setItems(saveJson.items)
+      else await loadSkills()
+      if (saveJson.revision) setMeta(m => ({ ...(m || { canManage: true }), revision: saveJson.revision }))
+      if (saveJson.saved) {
+        setDetailSkill(curr => (curr?.id === skill.id ? saveJson.saved : curr))
+      }
+      showToast(saveJson.unchanged ? `「${skill.name}」与云端内容已一致` : `已将「${saveJson.saved?.name || skill.name}」更新上云`)
+      void refreshLocalSkills()
+    } catch (err) {
+      if (stagedToken) discardServerStage(stagedToken)
+      showToast(err.message || '更新上云失败', true)
+    } finally {
+      setUploadingSlugs(prev => ({ ...prev, [skill.slug]: false }))
+    }
+  }
+
   async function handleSyncOne(skill) {
-    if (!skill?.slug || syncingSlugs[skill.slug]) return
+    if (!skill?.slug || syncingSlugs[skill.slug] || uploadingSlugs[skill.slug]) return
+    const startedAt = Date.now()
     setSyncingSlugs(prev => ({ ...prev, [skill.slug]: true }))
     try {
       await syncSkillToLocal(skill)
+      await waitMinVisualFeedback(startedAt, 380)
       showToast(`已将「${skill.name}」同步到本机`)
     } catch (err) {
       showToast(err.message || '同步到本机失败', true)
@@ -809,6 +912,7 @@ export default function SkillLibrary({ refreshAuth }) {
     let okCount = 0
     let lastErr = ''
     for (const skill of pendingSyncSkills) {
+      if (uploadingSlugs[skill.slug]) continue
       setSyncingSlugs(prev => ({ ...prev, [skill.slug]: true }))
       try {
         await syncSkillToLocal(skill)
@@ -910,6 +1014,7 @@ export default function SkillLibrary({ refreshAuth }) {
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '删除 Skill 失败')
+
       readVersion.current++
       setLoading(false)
       if (Array.isArray(json.items)) setItems(json.items)
@@ -990,7 +1095,7 @@ export default function SkillLibrary({ refreshAuth }) {
               onClick={handleSyncAll}
               title={`将云端不一致或未安装的 Skill 同步至本机 ${localSnap.baseDir}`}
             >
-              <ArrowDownToLine size={15}/>
+              {syncingAll ? <RefreshCw size={14} className="is-spinning"/> : <ArrowDownToLine size={15}/>}
               {syncingAll
                 ? '正在同步…'
                 : outdatedSyncCount > 0
@@ -1050,7 +1155,7 @@ export default function SkillLibrary({ refreshAuth }) {
               稍后
             </Button>
             <Button type="button" size="xs" disabled={syncingAll} onClick={handleSyncAll}>
-              <ArrowDownToLine size={13}/>
+              {syncingAll ? <RefreshCw size={13} className="is-spinning"/> : <ArrowDownToLine size={13}/>}
               {syncingAll ? '同步中…' : '立即同步'}
             </Button>
           </div>
@@ -1090,6 +1195,7 @@ export default function SkillLibrary({ refreshAuth }) {
             const updated = skillUpdateDate(skill)
             const localInfo = localStatusMap.get(skill.id)
             const isSyncing = Boolean(syncingSlugs[skill.slug])
+            const isUploadingLocal = Boolean(uploadingSlugs[skill.slug])
             const matchHint = matchReasonForSkill(skill, trimmedLowerQuery)
             const hasLocalFolder = Boolean(localSnap.skills?.[skill.slug])
 
@@ -1118,7 +1224,12 @@ export default function SkillLibrary({ refreshAuth }) {
 
                 <div className="skill-meta-cell">
                   {localSnap.supported && localInfo && localInfo.status !== 'unsupported' && (
-                    localInfo.needsSync ? (
+                    isUploadingLocal ? (
+                      <span className="skill-sync-pill is-busy" role="status">
+                        <RefreshCw size={12} className="is-spinning"/>
+                        正在更新上云…
+                      </span>
+                    ) : localInfo.needsSync ? (
                       <button
                         type="button"
                         className={'skill-sync-pill' + (localInfo.isUpdate ? ' is-update' : ' is-missing')}
@@ -1126,7 +1237,7 @@ export default function SkillLibrary({ refreshAuth }) {
                         onClick={() => handleSyncOne(skill)}
                         title={localInfo.label}
                       >
-                        <ArrowDownToLine size={12}/>
+                        {isSyncing ? <RefreshCw size={12} className="is-spinning"/> : <ArrowDownToLine size={12}/>}
                         {isSyncing ? '同步中…' : localInfo.isUpdate ? '已更新 · 同步' : '同步到本地'}
                       </button>
                     ) : localInfo.status === 'synced' ? (
@@ -1134,9 +1245,22 @@ export default function SkillLibrary({ refreshAuth }) {
                         <Check size={12}/>已同步
                       </span>
                     ) : localInfo.status === 'local_modified' ? (
-                      <span className="skill-sync-state is-modified" title="本机目录有未上传到云端的改动">
-                        本机有改动
-                      </span>
+                      canManage ? (
+                        <button
+                          type="button"
+                          className="skill-sync-pill is-local-push"
+                          disabled={isUploadingLocal || isSyncing || syncingAll}
+                          onClick={() => handlePushLocalToCloud(skill)}
+                          title="本机目录有未上传到云端的改动，点击直接打包更新上云"
+                        >
+                          <ArrowUpFromLine size={12}/>
+                          本机有改动 · 更新上云
+                        </button>
+                      ) : (
+                        <span className="skill-sync-state is-modified" title="本机目录有未上传到云端的改动">
+                          本机有改动
+                        </span>
+                      )
                     ) : null
                   )}
                   {updated && <time dateTime={updated}>更新于 {updated}</time>}
@@ -1155,7 +1279,7 @@ export default function SkillLibrary({ refreshAuth }) {
                       </DropdownMenu.Item>
                       {localSnap.supported && (
                         <DropdownMenu.Item
-                          disabled={isSyncing || syncingAll}
+                          disabled={isSyncing || isUploadingLocal || syncingAll}
                           onSelect={() => handleSyncOne(skill)}
                         >
                           <ArrowDownToLine size={15}/>
@@ -1173,21 +1297,34 @@ export default function SkillLibrary({ refreshAuth }) {
                       {canManage && (
                         <>
                           <DropdownMenu.Separator className="skill-menu-separator"/>
-                          <DropdownMenu.Item onSelect={() => openUpdateModal(skill)}>
+                          <DropdownMenu.Item
+                            disabled={isUploadingLocal || isSyncing || syncingAll}
+                            onSelect={() => openUpdateModal(skill)}
+                          >
                             <RefreshCw size={15}/>编辑与更新
                           </DropdownMenu.Item>
                           {localSnap.supported && hasLocalFolder && (
                             <DropdownMenu.Item
+                              disabled={isUploadingLocal || isSyncing || syncingAll}
                               onSelect={() => {
-                                openUpdateModal(skill, 'upload')
-                                setTimeout(() => void stageFromLocalCodexDir(skill.slug), 0)
+                                if (localInfo?.status === 'conflict' || localInfo?.status === 'outdated') {
+                                  const warn = localInfo.status === 'outdated'
+                                    ? '注意：云端已有更新版本，确认更新将用当前本机旧目录覆盖云端'
+                                    : '注意：云端与本机均有改动，确认更新将用本机目录覆盖云端'
+                                  openUpdateModal(skill, 'upload')
+                                  setTimeout(() => void stageFromLocalCodexDir(skill.slug, warn), 0)
+                                } else {
+                                  void handlePushLocalToCloud(skill)
+                                }
                               }}
                             >
-                              <ArrowUpFromLine size={15}/>从本机目录更新上云
+                              <ArrowUpFromLine size={15}/>
+                              {isUploadingLocal ? '正在更新上云…' : '从本机目录更新上云'}
                             </DropdownMenu.Item>
                           )}
                           <DropdownMenu.Item
                             className="skill-delete-btn"
+                            disabled={isUploadingLocal || isSyncing || syncingAll}
                             onSelect={() => { setDeleteError(''); setDeleteTarget(skill) }}
                           >
                             <Trash2 size={15}/>删除
@@ -1212,6 +1349,7 @@ export default function SkillLibrary({ refreshAuth }) {
               const dLocal = localStatusMap.get(detailSkill.id)
               const dUpdated = skillUpdateDate(detailSkill)
               const dSyncing = Boolean(syncingSlugs[detailSkill.slug])
+              const dUploading = Boolean(uploadingSlugs[detailSkill.slug])
               const maintainer = detailSkill.updatedBy?.name || detailSkill.uploadedBy?.name || '团队内置'
               return (
                 <>
@@ -1292,6 +1430,7 @@ export default function SkillLibrary({ refreshAuth }) {
                       <Button
                         type="button"
                         variant="ghost"
+                        disabled={dUploading || dSyncing || syncingAll}
                         onClick={() => {
                           const target = detailSkill
                           setDetailSkill(null)
@@ -1304,13 +1443,24 @@ export default function SkillLibrary({ refreshAuth }) {
                     <Button type="button" variant="outline" onClick={() => handleDownload(detailSkill)}>
                       <Download size={14}/>下载压缩包
                     </Button>
+                    {canManage && localSnap.supported && dLocal?.status === 'local_modified' && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={dUploading || dSyncing || syncingAll}
+                        onClick={() => handlePushLocalToCloud(detailSkill)}
+                      >
+                        {dUploading ? <RefreshCw size={14} className="is-spinning"/> : <ArrowUpFromLine size={14}/>}
+                        {dUploading ? '正在更新上云…' : '更新上云'}
+                      </Button>
+                    )}
                     {localSnap.supported && (
                       <Button
                         type="button"
-                        disabled={dSyncing}
+                        disabled={dSyncing || dUploading || syncingAll}
                         onClick={() => handleSyncOne(detailSkill)}
                       >
-                        <ArrowDownToLine size={14}/>
+                        {dSyncing ? <RefreshCw size={14} className="is-spinning"/> : <ArrowDownToLine size={14}/>}
                         {dSyncing ? '同步中…' : dLocal?.status === 'synced' ? '重新同步到本地' : '同步到本地'}
                       </Button>
                     )}
@@ -1458,7 +1608,8 @@ export default function SkillLibrary({ refreshAuth }) {
                   ) : (
                     <>
                       <p className="skill-dropzone-title">
-                        {uploadingPkg ? '正在读取并校验 Skill 包…' : (mobileMode ? '选择压缩包或 SKILL.md 文件' : '拖入 Skill 文件夹或压缩包')}
+                        {uploadingPkg && <RefreshCw size={15} className="is-spinning"/>}
+                        <span>{uploadingPkg ? '正在读取并打包 Skill 文件…' : (mobileMode ? '选择压缩包或 SKILL.md 文件' : '拖入 Skill 文件夹或压缩包')}</span>
                       </p>
                       <p className="skill-dropzone-hint">必须包含 SKILL.md，支持文件夹、.zip、.skill、.md（自动剔除 .env 等密钥文件，最大 80 MB）</p>
                     </>
@@ -1493,7 +1644,8 @@ export default function SkillLibrary({ refreshAuth }) {
                         disabled={uploadingPkg || submitting}
                         onClick={() => stageFromLocalCodexDir(modal.skill.slug)}
                       >
-                        <ArrowUpFromLine size={14}/>读取本机目录
+                        {uploadingPkg ? <RefreshCw size={14} className="is-spinning"/> : <ArrowUpFromLine size={14}/>}
+                        {uploadingPkg ? '正在读取…' : '读取本机目录'}
                       </Button>
                     )}
                   </div>
@@ -1551,7 +1703,7 @@ export default function SkillLibrary({ refreshAuth }) {
                       type="text"
                       maxLength={100}
                       disabled={submitting || uploadingPkg}
-                      placeholder={(sourceMode === 'upload' && staged?.detectedName) || '例如，黄白写稿'}
+                      placeholder={(sourceMode === 'upload' && staged?.detectedName) || '例如，成片剪辑'}
                       value={nameInput}
                       onChange={event => setNameInput(event.target.value)}
                     />
@@ -1632,11 +1784,14 @@ export default function SkillLibrary({ refreshAuth }) {
                   </Button>
                 )}
                 <Button type="submit" disabled={submitting || uploadingPkg}>
-                  {submitting
-                    ? (submitStatus || '处理中…')
-                    : modal?.kind === 'update'
-                      ? '确认更新'
-                      : (sourceMode === 'github' ? '导入' : '上传')}
+                  {(submitting || uploadingPkg) && <RefreshCw size={14} className="is-spinning"/>}
+                  {uploadingPkg
+                    ? '正在读取文件…'
+                    : submitting
+                      ? (submitStatus || '正在更新上云…')
+                      : modal?.kind === 'update'
+                        ? '确认更新'
+                        : (sourceMode === 'github' ? '导入' : '上传')}
                 </Button>
               </div>
             </form>

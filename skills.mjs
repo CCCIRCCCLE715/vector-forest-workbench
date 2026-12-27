@@ -16,6 +16,7 @@ import {
   putObject as ossPut,
 } from './volc-tos.mjs'
 import { cloud, directory, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cleanSkillDisplayName, skillDisplayName, sortSkillsByCategory } from './src/skill-summary.js'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const skillsFile = storagePrefix + 'skills.json'
@@ -1035,7 +1036,7 @@ async function fetchGithubSkillPackage(rawUrl) {
     githubUrl: canonicalUrl,
     githubCommit,
     detectedSlug,
-    detectedName: inspected.headingTitle || inspected.frontmatterName || fallbackSlug,
+    detectedName: cleanSkillDisplayName(inspected.headingTitle || inspected.frontmatterName || fallbackSlug),
     ...inspected,
   }
 }
@@ -1182,7 +1183,7 @@ export async function acceptSkillPackage(request, rawHintName = '', actor = null
   const fallbackName = nonGenericHint || inspected.wrapperName || 'custom-skill'
   const detectedSlug = toSlug(inspected.frontmatterName || nonGenericHint || inspected.wrapperName || inspected.headingTitle || fallbackName)
   const normalizedZip = wrapEntriesWithSlug(inspected.entries, detectedSlug)
-  const detectedName = clean(inspected.headingTitle || inspected.frontmatterName || fallbackName, 100)
+  const detectedName = clean(cleanSkillDisplayName(inspected.headingTitle || inspected.frontmatterName || fallbackName), 100)
   const detectedCategory = normalizeSkillCategory(inspected.frontmatterCategory, {
     name: detectedName,
     slug: detectedSlug,
@@ -1311,18 +1312,23 @@ async function loadBuiltinCatalog() {
 }
 
 function decorateRecord(item) {
-  const category = normalizeSkillCategory(item.category, item)
+  const name = skillDisplayName(item) || item.name
+  const category = normalizeSkillCategory(item.category, { ...item, name })
   const versionHash = item.contentHash || item.versionHash || fallbackVersionHash(item)
   return {
     ...item,
+    name,
     category,
     versionHash,
   }
 }
 
 function needsCatalogSync(data, builtins) {
-  if (!builtins.length) return false
   const items = Array.isArray(data.items) ? data.items : []
+  if (items.some(i => !SKILL_CATEGORIES.includes(i.category) || !i.versionHash || (skillDisplayName(i) && skillDisplayName(i) !== i.name))) {
+    return true
+  }
+  if (!builtins.length) return false
   const deletedSet = new Set(Array.isArray(data.deletedBuiltinIds) ? data.deletedBuiltinIds : [])
   const seededSet = new Set(Array.isArray(data.seededBuiltinIds) ? data.seededBuiltinIds : [])
   const existingIds = new Set(items.map(i => i.id))
@@ -1336,7 +1342,6 @@ function needsCatalogSync(data, builtins) {
     }
   }
   if (!data.seededBuiltins || !Array.isArray(data.seededBuiltinIds)) return true
-  if (items.some(i => !SKILL_CATEGORIES.includes(i.category) || !i.versionHash)) return true
   return false
 }
 
@@ -1344,13 +1349,13 @@ async function ensureSkillsInitialized() {
   const loaded = await readJson(skillsFile, emptySkills)
   const builtins = await loadBuiltinCatalog()
   if (!needsCatalogSync(loaded.data, builtins)) {
-    loaded.data.items = (loaded.data.items || []).map(decorateRecord)
+    loaded.data.items = sortSkillsByCategory((loaded.data.items || []).map(decorateRecord))
     return loaded.data
   }
   return queueWrite(async () => {
     const { data, etag } = await readJson(skillsFile, emptySkills, true)
     if (!needsCatalogSync(data, builtins)) {
-      data.items = (data.items || []).map(decorateRecord)
+      data.items = sortSkillsByCategory((data.items || []).map(decorateRecord))
       return data
     }
     const items = Array.isArray(data.items) ? [...data.items] : []
@@ -1381,7 +1386,7 @@ async function ensureSkillsInitialized() {
       }
     }
 
-    data.items = items.map(decorateRecord)
+    data.items = sortSkillsByCategory(items.map(decorateRecord))
     data.seededBuiltins = true
     data.seededBuiltinIds = [...seededSet]
     data.deletedBuiltinIds = [...deletedSet]
@@ -1411,7 +1416,7 @@ export async function restoreBuiltinSkills(actor) {
     data.deletedBuiltinIds = []
     data.seededBuiltins = true
     data.seededBuiltinIds = builtins.map(b => b.id)
-    data.items = items.map(decorateRecord)
+    data.items = sortSkillsByCategory(items.map(decorateRecord))
     if (restored > 0) {
       data.revision = (data.revision || 0) + 1
       await writeJson(skillsFile, data, etag)
@@ -1444,7 +1449,7 @@ export async function readSkills(actor = null, options = {}) {
     }
   }
 
-  const rawItems = Array.isArray(data.items) ? data.items.map(decorateRecord) : []
+  const rawItems = sortSkillsByCategory(Array.isArray(data.items) ? data.items.map(decorateRecord) : [])
   const items = options.summary ? rawItems.map(summarizeItem) : rawItems
   return {
     revision,
@@ -1642,11 +1647,11 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
         }
 
         if (appliedCount > 0) {
-          data.items = items.map(decorateRecord)
+          data.items = sortSkillsByCategory(items.map(decorateRecord))
           data.revision = (data.revision || 0) + 1
           await writeJson(skillsFile, data, etag)
         } else {
-          data.items = items.map(decorateRecord)
+          data.items = sortSkillsByCategory(items.map(decorateRecord))
         }
 
         const latestLinked = data.items.filter(row => row.githubUrl)
@@ -1753,26 +1758,38 @@ export async function saveSkill(input, actor) {
       }
     }
 
-    const effectiveName = inputName
+    const rawEffectiveName = inputName
       || (existing && pkg && Object.prototype.hasOwnProperty.call(input || {}, 'name') ? pkg.detectedName : '')
       || existing?.name
       || pkg?.detectedName
       || '未命名 Skill'
+    const effectiveName = (skillDisplayName({ name: rawEffectiveName, builtin: Boolean(existing?.builtin) }) || rawEffectiveName).trim()
     const desiredSlug = existing?.slug || pkg?.detectedSlug || toSlug(effectiveName)
 
     if (!existing) {
-      const conflict = items.find(item =>
-        item.slug.toLowerCase() === desiredSlug.toLowerCase() ||
-        item.name.trim().toLowerCase() === effectiveName.trim().toLowerCase()
-      )
+      const conflict = items.find(item => {
+        const itemCleanName = (skillDisplayName(item) || item.name || '').trim().toLowerCase()
+        return item.slug.toLowerCase() === desiredSlug.toLowerCase() ||
+          itemCleanName === effectiveName.toLowerCase()
+      })
       if (conflict) {
+        const cleanConflict = decorateRecord(conflict)
         if (!overwriteExisting) {
           throw Object.assign(
-            new Error(`库中已存在同名 Skill「${conflict.name}」，请直接更新该 Skill 或修改名称`),
-            { status: 409, code: 'SKILL_EXISTS', existingSkill: summarizeItem(conflict) },
+            new Error(`库中已存在同名 Skill「${cleanConflict.name}」，请直接更新该 Skill 或修改名称`),
+            { status: 409, code: 'SKILL_EXISTS', existingSkill: summarizeItem(cleanConflict) },
           )
         }
         existing = conflict
+      }
+    } else {
+      const renameCollision = items.find(item =>
+        item.id !== existing.id &&
+        (skillDisplayName(item) || item.name || '').trim().toLowerCase() === effectiveName.toLowerCase()
+      )
+      if (renameCollision) {
+        const cleanCollision = decorateRecord(renameCollision)
+        fail(`库中已存在同名 Skill「${cleanCollision.name}」，请使用其他名称`, 409)
       }
     }
 
@@ -1827,13 +1844,21 @@ export async function saveSkill(input, actor) {
         descriptionSource = 'doc'
       }
     } else if (pkg && existing.descriptionSource === 'builtin') {
+      const prevDocDesc = existing.skillMarkdown
+        ? synthesizePurposeFromSkillDoc({
+            skillMarkdown: existing.skillMarkdown,
+            files: existing.files || [],
+            fileCount: existing.fileCount || 0,
+            name: existing.name,
+          })
+        : ''
       const nextDocDesc = synthesizePurposeFromSkillDoc({
         skillMarkdown: effectiveMarkdown,
         files: effectiveFiles,
         fileCount: effectiveFileCount,
         name: effectiveName,
       })
-      if (nextDocDesc && nextDocDesc !== existing.description) {
+      if (nextDocDesc && nextDocDesc !== existing.description && (!prevDocDesc || nextDocDesc !== prevDocDesc)) {
         description = nextDocDesc
         descriptionSource = 'doc'
       }
@@ -1876,7 +1901,7 @@ export async function saveSkill(input, actor) {
         githubCommit !== (existing.githubCommit || '')
       )
       if (!packageChanged && !metaChanged) {
-        const decorated = items.map(decorateRecord)
+        const decorated = sortSkillsByCategory(items.map(decorateRecord))
         return {
           revision: data.revision || 0,
           items: decorated,
@@ -1920,7 +1945,7 @@ export async function saveSkill(input, actor) {
       const idx = items.findIndex(item => item.id === targetId)
       if (idx >= 0) items[idx] = record
       else items.unshift(record)
-      data.items = items.map(decorateRecord)
+      data.items = sortSkillsByCategory(items.map(decorateRecord))
       data.revision = (data.revision || 0) + 1
       await writeJson(skillsFile, data, etag)
       if (repoSwitchedWithoutNewPkg && !finalZipBuffer) {
@@ -1960,7 +1985,7 @@ export async function deleteSkill(input, actor) {
       deleted.add(removed.id)
       data.deletedBuiltinIds = [...deleted]
     }
-    data.items = items.map(decorateRecord)
+    data.items = sortSkillsByCategory(items.map(decorateRecord))
     data.revision = (data.revision || 0) + 1
     await writeJson(skillsFile, data, etag)
     await deletePackageStored(id)

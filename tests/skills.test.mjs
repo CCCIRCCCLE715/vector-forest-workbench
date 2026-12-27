@@ -2,7 +2,7 @@ import './team-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { lstat, readdir, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -71,9 +71,13 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
 
     for (const item of adminView.data.items) {
       assert.ok(['planning', 'production', 'operations', 'general'].includes(item.category), item.slug)
+      assert.doesNotMatch(item.name, /^黄白/, `${item.slug} 名称不应带“黄白”前缀`)
       assert.ok(item.versionHash)
       assert.equal(item.skillMarkdown, undefined) // summary=1 轻量返回不含正文
     }
+    const rank = { planning: 0, production: 1, operations: 2, general: 3 }
+    const catRanks = adminView.data.items.map(i => rank[i.category])
+    assert.deepEqual(catRanks, [...catRanks].sort((a, b) => a - b), '列表应严格按 策划→制作→运营→通用 类型顺序排列')
 
     // sinceRevision 未变化时返回轻量 unchanged
     const unchangedRes = await get(`?skills=1&summary=1&sinceRevision=${adminView.data.revision}`, adminCookie)
@@ -314,7 +318,7 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
 
       const ghCheck = await post('skills.checkGithub', {}, adminCookie)
       assert.equal(ghCheck.status, 200)
-      assert.ok(ghCheck.data.updatedNames.includes('黄白写稿'))
+      assert.ok(ghCheck.data.updatedNames.includes('写稿'))
       const updatedScript = ghCheck.data.items.find(i => i.id === 'builtin-huangbai-script')
       assert.equal(updatedScript.githubCommit, '9999999')
 
@@ -394,5 +398,53 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
     assert.equal(restored.status, 200)
     assert.equal(restored.data.restored, 1)
     assert.ok(restored.data.items.some(item => item.id === 'builtin-video-collect'))
+  })
+
+  await t.test('旧前缀重名拦截、内置仅改脚本保持简洁摘要、小写 skill.md 哈希一致与空白 versionHash 防护', async () => {
+    // 1. 新建上传手填旧前缀名称“黄白写稿”，应命中与“写稿”的 409 重名保护
+    const dupZip = createZipBuffer([{ path: 'other-script-slug/SKILL.md', data: Buffer.from('# 测试脚本\n说明内容超过十二个字用于测试') }])
+    const stagedDup = await fetch(endpoint + '?skillPackage=1&name=other.zip', {
+      method: 'PUT', headers: { cookie: adminCookie, 'Content-Type': 'application/octet-stream' }, body: dupZip,
+    })
+    assert.equal(stagedDup.status, 201)
+    const dupToken = (await stagedDup.json()).packageToken
+    const dupSave = await post('skills.save', { name: '黄白写稿', packageToken: dupToken }, adminCookie)
+    assert.equal(dupSave.status, 409)
+    assert.equal(dupSave.data.code, 'SKILL_EXISTS')
+    await post('skills.discardStage', { packageToken: dupToken }, adminCookie)
+
+    // 2. 内置 Skill（如封面设计与文案）仅更新附属脚本、未改 SKILL.md 用途时，keepDescription 保持 builtin 摘要来源
+    const listBefore = await get('?skills=1', adminCookie)
+    const coverBuiltin = listBefore.data.items.find(i => i.id === 'builtin-huangbai-cover-and-copy')
+    assert.equal(coverBuiltin.descriptionSource, 'builtin')
+    const sameMdNewScriptZip = createZipBuffer([
+      { path: 'huangbai-cover-and-copy/SKILL.md', data: Buffer.from(coverBuiltin.skillMarkdown, 'utf8') },
+      { path: 'huangbai-cover-and-copy/scripts/extra.py', data: Buffer.from('print("v2")\n', 'utf8') },
+    ])
+    const stagedCover = await fetch(endpoint + '?skillPackage=1&name=cover.zip', {
+      method: 'PUT', headers: { cookie: adminCookie, 'Content-Type': 'application/octet-stream' }, body: sameMdNewScriptZip,
+    })
+    const coverSave = await post('skills.save', {
+      id: coverBuiltin.id,
+      name: coverBuiltin.name,
+      category: coverBuiltin.category,
+      description: '',
+      keepDescription: true,
+      packageToken: (await stagedCover.json()).packageToken,
+    }, adminCookie)
+    assert.equal(coverSave.status, 200)
+    assert.equal(coverSave.data.saved.descriptionSource, 'builtin')
+
+    // 3. 本地目录仅含小写 skill.md 时，list 与 packLocal 的 contentHash 完全一致，且 markSynced 忽略纯空白 versionHash
+    const lowerDir = join(localCodexDir, 'lower-case-skill')
+    await mkdir(lowerDir, { recursive: true })
+    await writeFile(join(lowerDir, 'skill.md'), '---\nname: lower-case-skill\ndescription: 小写文件名一致性验证\n---\n# 小写技能\n')
+    const listLower = await post('skills.localBridge', { op: 'list' }, adminCookie)
+    const packLower = await post('skills.localBridge', { op: 'packLocal', slug: 'lower-case-skill' }, adminCookie)
+    assert.equal(listLower.data.skills['lower-case-skill'].contentHash, packLower.data.contentHash)
+
+    const markBlank = await post('skills.localBridge', { op: 'markSynced', slug: 'lower-case-skill', versionHash: '   ' }, adminCookie)
+    assert.equal(markBlank.status, 200)
+    assert.equal(markBlank.data.syncedHash, packLower.data.contentHash)
   })
 })
