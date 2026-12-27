@@ -155,59 +155,28 @@ def collect_battery():
 
 
 def probe_local_ego_login_readiness():
-    """轻量只读统计备用机本机 Ego Lite 默认槽与备用槽 Cookie 就绪度（绝不写库或弹窗）。"""
-    citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
-    default_db = citro_base / "Ego" / "Default" / "Cookies"
-    backup_db = citro_base / "ego-lite-backup" / "Default" / "Cookies"
+    """复用 vf_overseas_collector.snapshot_slot_cookie_presence 只读统计备用机本机 7 槽位登录就绪度。"""
+    kb_scripts = str(Path.home() / "orca/projects/Home/topic-reference-kb/scripts")
+    try:
+        if kb_scripts not in sys.path:
+            sys.path.insert(0, kb_scripts)
+        from vf_overseas_collector import snapshot_slot_cookie_presence  # type: ignore
 
-    def check_db_cookies(db_path, checks):
-        if not db_path.is_file():
-            return {k: False for k in checks}
-        tmp_dir = tempfile.mkdtemp(prefix="vf-sb-ck-")
-        try:
-            dst = Path(tmp_dir) / "Cookies"
-            shutil.copy2(db_path, dst)
-            for ext in ("-wal", "-shm"):
-                src_ext = Path(str(db_path) + ext)
-                if src_ext.is_file():
-                    shutil.copy2(src_ext, Path(str(dst) + ext))
-            conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True, timeout=1.5)
-            try:
-                out = {}
-                for key, (host_like, names) in checks.items():
-                    q_marks = ",".join("?" for _ in names)
-                    cur = conn.execute(
-                        f"SELECT COUNT(1) FROM cookies WHERE host_key LIKE ? AND name IN ({q_marks})",
-                        (host_like, *names),
-                    )
-                    row = cur.fetchone()
-                    out[key] = bool(row and row[0] > 0)
-                return out
-            finally:
-                conn.close()
-        except Exception:
-            return {k: False for k in checks}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def_checks = {
-        "小红书1号": ("%xiaohongshu.com%", ("web_session",)),
-        "抖音": ("%douyin.com%", ("sessionid", "sessionid_ss", "sid_tt")),
-        "B站": ("%bilibili.com%", ("SESSDATA",)),
-        "X": ("%.x.com%", ("auth_token",)),
-        "TikTok": ("%tiktok.com%", ("sessionid", "sessionid_ss", "sid_tt")),
-        "Instagram": ("%instagram.com%", ("sessionid",)),
-    }
-    res_def = check_db_cookies(default_db, def_checks)
-    if not res_def.get("X"):
-        res_tw = check_db_cookies(default_db, {"X": ("%.twitter.com%", ("auth_token",))})
-        res_def["X"] = bool(res_tw.get("X"))
-    res_bkp = check_db_cookies(backup_db, {"小红书2号": ("%xiaohongshu.com%", ("web_session",))})
-
-    all_slots = {**res_def, **res_bkp}
-    missing = [label for label, ok in all_slots.items() if not ok]
-    ready_cnt = len(all_slots) - len(missing)
-    return ready_cnt, len(all_slots), missing
+        def_pres = snapshot_slot_cookie_presence("default")
+        bkp_pres = snapshot_slot_cookie_presence("xhs-backup")
+        slot_checks = [
+            ("小红书1号", bool(def_pres.get("xiaohongshu"))),
+            ("小红书2号", bool(bkp_pres.get("xiaohongshu"))),
+            ("抖音", bool(def_pres.get("douyin") or bkp_pres.get("douyin"))),
+            ("B站", bool(def_pres.get("bilibili"))),
+            ("X", bool(def_pres.get("x"))),
+            ("TikTok", bool(def_pres.get("tiktok"))),
+            ("Instagram", bool(def_pres.get("instagram"))),
+        ]
+        missing = [label for label, ok in slot_checks if not ok]
+        return len(slot_checks) - len(missing), len(slot_checks), missing
+    except Exception:
+        return None, 7, []
 
 
 def collect_services_and_ts_ip():
@@ -263,7 +232,9 @@ def collect_services_and_ts_ip():
     elif worker_ready:
         ready_cnt, total_cnt, missing_slots = probe_local_ego_login_readiness()
         worker_status = "ready"
-        if not missing_slots:
+        if ready_cnt is None:
+            worker_detail = "已预备待命（不抢主队列）"
+        elif not missing_slots:
             worker_detail = f"已预备待命 · {ready_cnt}/{total_cnt} 槽位已就绪"
         else:
             short_miss = "、".join(missing_slots[:2]) + ("等" if len(missing_slots) > 2 else "")
