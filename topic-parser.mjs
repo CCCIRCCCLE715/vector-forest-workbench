@@ -801,10 +801,16 @@ export async function promoteTopicVideoProtection(id, currentMediaKey = '') {
   return protectedKey
 }
 
-export async function removeTopicVideoKeys(keys) {
-  if (cloud || !keys.length) return
-  await deleteObjects(keys)
-  removeMediaObjects(keys)
+export async function removeTopicVideoKeys(keys, { detailed = false } = {}) {
+  if (cloud || !keys.length) return detailed ? { deletedKeys: [], failed: [] } : undefined
+  const res = await deleteObjects(keys, { returnDetailed: true })
+  if (res.deletedKeys.length) {
+    removeMediaObjects(res.deletedKeys)
+  }
+  if (detailed) return res
+  if (res.failed.length) {
+    throw new Error(`TOS 删除对象失败：${res.failed.map(f => f.message).join(', ')}`)
+  }
 }
 
 export async function removeTopicMediaArtifacts(id, { keepThumb = false, mediaKey = '', retainedKeys = new Set() } = {}) {
@@ -931,34 +937,59 @@ export async function resolveTopicSignedMediaInfo(item, requestOrigin = '') {
   }
 }
 
-export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null } = {}) {
-  if (cloud) return 0
+export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null, detailed = false } = {}) {
+  if (cloud) return detailed ? { cleanedCount: 0, failedCount: 0, errors: [] } : 0
   const keep = validIds instanceof Set ? validIds : new Set(validIds)
   const keepVideos = activeVideoKeepIds instanceof Set ? activeVideoKeepIds : keep
   let removed = 0
+  let failedCount = 0
+  const errors = []
 
   if (isTosEnabled()) {
-    const [thumbs, videos] = await Promise.all([
-      listObjects('topic-media/thumbs/').catch(() => []),
-      listObjects('topic-media/videos/').catch(() => []),
+    const [thumbsSettled, videosSettled] = await Promise.allSettled([
+      listObjects('topic-media/thumbs/'),
+      listObjects('topic-media/videos/'),
     ])
     const toDelete = []
-    for (const obj of thumbs) {
-      const m = /^topic-media\/thumbs\/([\w-]+)\.jpg$/.exec(obj.key)
-      if (m && !keep.has(m[1])) toDelete.push(obj.key)
+    if (thumbsSettled.status === 'fulfilled') {
+      for (const obj of Array.isArray(thumbsSettled.value) ? thumbsSettled.value : []) {
+        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
+        const m = /^topic-media\/thumbs\/([\w-]+)\.jpg$/.exec(key)
+        if (m && !keep.has(m[1])) toDelete.push(key)
+      }
+    } else {
+      failedCount++
+      errors.push(`列举云端缩略图失败：${String(thumbsSettled.reason?.message || thumbsSettled.reason || '未知错误').slice(0, 140)}`)
     }
-    for (const obj of videos) {
-      const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(obj.key)
-      if (m && !keepVideos.has(m[1])) toDelete.push(obj.key)
+    if (videosSettled.status === 'fulfilled') {
+      for (const obj of Array.isArray(videosSettled.value) ? videosSettled.value : []) {
+        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
+        const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(key)
+        if (m && !keepVideos.has(m[1])) toDelete.push(key)
+      }
+    } else {
+      failedCount++
+      errors.push(`列举云端选题视频失败：${String(videosSettled.reason?.message || videosSettled.reason || '未知错误').slice(0, 140)}`)
     }
     if (toDelete.length) {
-      await removeTopicVideoKeys(toDelete)
-      removed += toDelete.length
+      const delRes = await removeTopicVideoKeys(toDelete, { detailed: true })
+      removed += delRes.deletedKeys.length
+      if (delRes.failed.length > 0) {
+        failedCount += delRes.failed.length
+        errors.push(`删除云端选题媒体部分或全部失败：${delRes.failed.map(f => f.message).join(', ').slice(0, 140)}`)
+      }
     }
   }
 
   let files = []
-  try { files = await readdir(thumbDir()) } catch {}
+  try {
+    files = await readdir(thumbDir())
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      failedCount++
+      errors.push(`读取本地缩略图目录失败：${String(err?.message || err).slice(0, 120)}`)
+    }
+  }
   for (const name of files) {
     if (!name.endsWith('.jpg')) continue
     const id = name.slice(0, -4)
@@ -967,12 +998,24 @@ export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = 
       await unlink(join(thumbDir(), name))
       removeMediaObjects([`topic-thumbs/${name}`])
       removed++
-    } catch {}
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        failedCount++
+        errors.push(`删除缩略图 ${name} 失败：${String(err?.message || err).slice(0, 120)}`)
+      }
+    }
   }
 
   const localVideosDir = join(getDataDirectory(), 'topic-media', 'videos')
   let vFiles = []
-  try { vFiles = await readdir(localVideosDir) } catch {}
+  try {
+    vFiles = await readdir(localVideosDir)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      failedCount++
+      errors.push(`读取本地选题视频目录失败：${String(err?.message || err).slice(0, 120)}`)
+    }
+  }
   for (const name of vFiles) {
     if (!name.endsWith('.mp4')) continue
     const id = name.slice(0, -4)
@@ -981,9 +1024,20 @@ export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = 
       await unlink(join(localVideosDir, name))
       removeMediaObjects([`topic-media/videos/${name}`])
       removed++
-    } catch {}
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        failedCount++
+        errors.push(`删除选题视频 ${name} 失败：${String(err?.message || err).slice(0, 120)}`)
+      }
+    }
   }
 
+  if (detailed) {
+    return { cleanedCount: removed, failedCount, errors }
+  }
+  if (failedCount > 0 && removed === 0 && errors.length > 0) {
+    throw new Error(errors.join('；'))
+  }
   return removed
 }
 

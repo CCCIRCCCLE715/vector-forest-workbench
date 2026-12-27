@@ -1,15 +1,26 @@
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gzipSync } from 'node:zlib'
+import { Worker } from 'node:worker_threads'
 import { backupSkillPackages } from './skill-backup.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
+const backupWorkerUrl = new URL('./db-backup-worker.mjs', import.meta.url)
 const instances = new Map()
+const storageSummaryCache = new Map()
+const inflightDatabaseBackups = new Map()
+
+export function invalidateStorageSummaryCache(customDir) {
+  if (!customDir && !process.env.WORKBENCH_DATA) {
+    storageSummaryCache.clear()
+    return
+  }
+  storageSummaryCache.delete(resolveDataDirectory(customDir))
+}
 
 const skipMigrationDirs = new Set([
   'backups',
@@ -389,6 +400,7 @@ function initDatabase(dataDir) {
     CREATE INDEX IF NOT EXISTS idx_topics_library_kind ON topics_index(is_deleted, library_kind, collected_on DESC);
     CREATE INDEX IF NOT EXISTS idx_topics_month ON topics_index(is_deleted, month);
     CREATE INDEX IF NOT EXISTS idx_topics_post_id ON topics_index(source_post_id);
+    CREATE INDEX IF NOT EXISTS idx_topics_active ON topics_index(is_deleted);
 
     CREATE TABLE IF NOT EXISTS media_objects (
       object_key TEXT PRIMARY KEY,
@@ -402,6 +414,7 @@ function initDatabase(dataDir) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_media_category_status ON media_objects(category, status);
+    CREATE INDEX IF NOT EXISTS idx_media_active_summary ON media_objects(status, category, size_bytes);
     CREATE INDEX IF NOT EXISTS idx_media_owner ON media_objects(owner_id);
     CREATE INDEX IF NOT EXISTS idx_media_expire ON media_objects(status, expire_after_at);
   `)
@@ -451,9 +464,11 @@ export function closeDatabase(customDir) {
       try { entry.db.close() } catch {}
       instances.delete(key)
     }
+    storageSummaryCache.clear()
     return
   }
   const dataDir = resolveDataDirectory(customDir)
+  storageSummaryCache.delete(dataDir)
   const cached = instances.get(dataDir)
   if (cached) {
     try { cached.db.close() } catch {}
@@ -580,8 +595,10 @@ function applySingleKvWriteInTx(db, key, data, etag, nowIso) {
 
   if (key === 'topics.json' || key.endsWith('/topics.json')) {
     syncTopicsIndexInTx(db, data, nowIso)
+    storageSummaryCache.clear()
   } else if (key === 'workbench.json' || key.endsWith('/workbench.json')) {
     syncProjectLinksToTopicsIndexInTx(db, data)
+    storageSummaryCache.clear()
   }
   return { conflict: false, etag: nextEtag }
 }
@@ -824,11 +841,15 @@ export function upsertMediaObject({
   status = 'active',
   expireAfterAt = '',
   createdAt,
+  updatedAt,
 }, customDir) {
   if (!objectKey || !category) return null
   const db = getDb(customDir)
   const nowIso = new Date().toISOString()
-  const created = createdAt || nowIso
+  const hasExplicitCreated = typeof createdAt === 'string' && createdAt.trim() !== ''
+  const hasExplicitUpdated = typeof updatedAt === 'string' && updatedAt.trim() !== ''
+  const created = hasExplicitCreated ? createdAt.trim() : (hasExplicitUpdated ? updatedAt.trim() : nowIso)
+  const updated = hasExplicitUpdated ? updatedAt.trim() : nowIso
   const safeSize = Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) >= 0 ? Math.floor(Number(sizeBytes)) : 0
   db.prepare(`
     INSERT INTO media_objects (object_key, category, owner_id, size_bytes, status, expire_after_at, created_at, updated_at)
@@ -839,8 +860,20 @@ export function upsertMediaObject({
       size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE media_objects.size_bytes END,
       status = excluded.status,
       expire_after_at = excluded.expire_after_at,
+      created_at = CASE WHEN ? = 1 THEN excluded.created_at ELSE media_objects.created_at END,
       updated_at = excluded.updated_at
-  `).run(String(objectKey), String(category), String(ownerId || ''), safeSize, String(status), String(expireAfterAt || ''), created, nowIso)
+  `).run(
+    String(objectKey),
+    String(category),
+    String(ownerId || ''),
+    safeSize,
+    String(status),
+    String(expireAfterAt || ''),
+    created,
+    updated,
+    hasExplicitCreated ? 1 : 0,
+  )
+  invalidateStorageSummaryCache(customDir)
   return getMediaObject(objectKey, customDir)
 }
 
@@ -864,6 +897,7 @@ export function removeMediaObjects(objectKeys, { hardDelete = false, customDir }
     const res = hardDelete ? stmt.run(String(key)) : stmt.run(nowIso, String(key))
     changed += Number(res.changes || 0)
   }
+  if (changed > 0) invalidateStorageSummaryCache(customDir)
   return changed
 }
 
@@ -894,10 +928,20 @@ export function listMediaObjects({ category = '', ownerId = '', status = 'active
     .map(r => ({ ...r }))
 }
 
-export function getMediaUsageSummary(customDir) {
-  const dataDir = resolveDataDirectory(customDir)
-  if (!hasDatabaseOrLegacyJson(dataDir)) return { totalBytes: 0, totalFiles: 0, byCategory: {} }
+function readCachedBaseStorageSummary(dataDir) {
+  if (!hasDatabaseOrLegacyJson(dataDir)) {
+    return {
+      topicsIndexedCount: 0,
+      mediaUsage: { totalBytes: 0, totalFiles: 0, byCategory: {} },
+      dbBackups: [],
+      skillBackups: [],
+    }
+  }
+  const hit = storageSummaryCache.get(dataDir)
+  if (hit) return hit
   const db = getDb(dataDir)
+  const tRow = db.prepare('SELECT COUNT(*) AS cnt FROM topics_index WHERE is_deleted = 0').get()
+  const topicsIndexedCount = Number(tRow?.cnt) || 0
   const rows = db.prepare(`
     SELECT category, COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes
     FROM media_objects
@@ -914,7 +958,69 @@ export function getMediaUsageSummary(customDir) {
     totalBytes += bytes
     totalFiles += count
   }
-  return { totalBytes, totalFiles, byCategory }
+  const dbBackups = db.prepare(`
+    SELECT object_key, size_bytes, created_at, updated_at
+    FROM media_objects
+    WHERE category = 'db-backup' AND status = 'active'
+    ORDER BY object_key ASC
+  `).all().map(r => ({
+    objectKey: String(r.object_key || ''),
+    sizeBytes: Number(r.size_bytes) || 0,
+    createdAt: String(r.created_at || ''),
+    updatedAt: String(r.updated_at || ''),
+  }))
+  const skillBackups = db.prepare(`
+    SELECT object_key, size_bytes, created_at, updated_at
+    FROM media_objects
+    WHERE category = 'skill-backup' AND status = 'active'
+    ORDER BY object_key ASC
+  `).all().map(r => ({
+    objectKey: String(r.object_key || ''),
+    sizeBytes: Number(r.size_bytes) || 0,
+    createdAt: String(r.created_at || ''),
+    updatedAt: String(r.updated_at || ''),
+  }))
+  const computed = {
+    topicsIndexedCount,
+    mediaUsage: { totalBytes, totalFiles, byCategory },
+    dbBackups,
+    skillBackups,
+  }
+  if (storageSummaryCache.size >= 16) storageSummaryCache.clear()
+  storageSummaryCache.set(dataDir, computed)
+  return computed
+}
+
+export function getMediaUsageSummary(customDir) {
+  const dataDir = resolveDataDirectory(customDir)
+  return readCachedBaseStorageSummary(dataDir).mediaUsage
+}
+
+export function getFastOpsStorageLedger(nowIso = new Date().toISOString(), customDir) {
+  const dataDir = resolveDataDirectory(customDir)
+  if (!hasDatabaseOrLegacyJson(dataDir)) {
+    return {
+      topicsIndexedCount: 0,
+      mediaUsage: { totalBytes: 0, totalFiles: 0, byCategory: {} },
+      dbBackups: [],
+      skillBackups: [],
+      expiredPendingFiles: 0,
+      expiredPendingBytes: 0,
+    }
+  }
+  const base = readCachedBaseStorageSummary(dataDir)
+  const db = getDb(dataDir)
+  const expRow = db.prepare(
+    "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM media_objects WHERE status = 'active' AND expire_after_at > '' AND expire_after_at <= ?"
+  ).get(nowIso)
+  return {
+    topicsIndexedCount: base.topicsIndexedCount,
+    mediaUsage: base.mediaUsage,
+    dbBackups: base.dbBackups,
+    skillBackups: base.skillBackups,
+    expiredPendingFiles: Number(expRow?.cnt) || 0,
+    expiredPendingBytes: Number(expRow?.bytes) || 0,
+  }
 }
 
 function shanghaiDayString(dateInput = new Date()) {
@@ -927,6 +1033,50 @@ function shanghaiDayString(dateInput = new Date()) {
   }).format(d)
 }
 
+function runBackupWorkerTask({ dbPath, tempSqlite, tempGz, level = 6 }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const worker = new Worker(backupWorkerUrl, {
+      workerData: { dbPath, tempSqlite, tempGz, level },
+    })
+    let settled = false
+    worker.once('message', msg => {
+      if (settled) return
+      settled = true
+      if (msg?.ok) {
+        resolvePromise(msg)
+      } else {
+        const err = new Error(msg?.error || '后台生成数据库快照失败')
+        if (msg?.code) err.code = msg.code
+        rejectPromise(err)
+      }
+    })
+    worker.once('error', err => {
+      if (settled) return
+      settled = true
+      rejectPromise(err)
+    })
+    worker.once('exit', code => {
+      if (settled) return
+      settled = true
+      if (code !== 0) {
+        rejectPromise(new Error(`后台数据库备份线程异常退出（code ${code}）`))
+      } else {
+        rejectPromise(new Error('后台数据库备份线程未返回结果'))
+      }
+    })
+  })
+}
+
+async function moveFileAcrossDevices(src, dest) {
+  try {
+    await rename(src, dest)
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err
+    await copyFile(src, dest)
+    await unlink(src).catch(() => {})
+  }
+}
+
 export async function createDatabaseBackupSnapshot({
   date = new Date(),
   keepCount = 14,
@@ -936,79 +1086,113 @@ export async function createDatabaseBackupSnapshot({
   const dataDir = resolveDataDirectory(customDir)
   const skipped = { skipped: true, reason: 'empty-database' }
   if (!hasDatabaseOrLegacyJson(dataDir)) return skipped
-  const db = getDb(dataDir)
+  const { db, dbPath } = getDbInstance(dataDir)
   if (!db.prepare('SELECT 1 FROM kv_documents LIMIT 1').get()) return skipped
   if (!Number.isSafeInteger(keepCount) || keepCount < 1) throw new Error('备份保留数量必须是正整数')
   const day = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : shanghaiDayString(date)
-  const objectKey = `backups/db/workbench-${day}.sqlite.gz`
-  const tempDir = await mkdtemp(join(tmpdir(), 'workbench-backup-'))
-  const tempSqlite = join(tempDir, 'snapshot.sqlite')
+  const adapterEnabled = Boolean(storageAdapter?.isEnabled?.())
+  const flightKey = `${dataDir}::${day}::${keepCount}::${adapterEnabled ? 'cloud' : 'local'}`
+  const existingFlight = inflightDatabaseBackups.get(flightKey)
+  if (existingFlight) return existingFlight
 
-  try {
-    db.prepare('VACUUM INTO ?').run(tempSqlite)
-    const snapshot = new DatabaseSync(tempSqlite, { readOnly: true })
+  const taskPromise = (async () => {
+    const objectKey = `backups/db/workbench-${day}.sqlite.gz`
+    const tempDir = await mkdtemp(join(tmpdir(), 'workbench-backup-'))
+    const tempSqlite = join(tempDir, 'snapshot.sqlite')
+    const tempGz = join(tempDir, 'snapshot.sqlite.gz')
+
     try {
-      if (!snapshot.prepare('SELECT 1 FROM kv_documents LIMIT 1').get()) return skipped
+      const workerOut = await runBackupWorkerTask({ dbPath, tempSqlite, tempGz, level: 6 })
+      if (workerOut?.skipped) return skipped
+      const gzBytes = Number(workerOut.gzBytes) || 0
+      const rawBytes = Number(workerOut.rawBytes) || 0
+
+      let removedKeys = []
+      let skillBackup = { keys: [], removedKeys: [] }
+      if (adapterEnabled) {
+        skillBackup = await backupSkillPackages(dataDir, storageAdapter)
+        const compressedBuffer = await readFile(tempGz)
+        await storageAdapter.putObject(objectKey, compressedBuffer, 'application/gzip')
+        if (skillBackup.removedKeys.length) await storageAdapter.deleteObjects(skillBackup.removedKeys)
+        const existing = await storageAdapter.listObjects('backups/db/workbench-')
+        const sorted = existing
+          .map(entry => (typeof entry === 'string' ? entry : entry.key))
+          .filter(k => /^backups\/db\/workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(k))
+          .sort()
+        if (sorted.length > keepCount) {
+          removedKeys = sorted.slice(0, sorted.length - keepCount)
+          await storageAdapter.deleteObjects(removedKeys)
+        }
+      } else {
+        const localBackupDir = join(dataDir, 'backups', 'db')
+        await mkdir(localBackupDir, { recursive: true, mode: 0o700 })
+        const targetFile = join(dataDir, objectKey)
+        const staging = `${targetFile}.${randomUUID()}.tmp`
+        try {
+          await moveFileAcrossDevices(tempGz, staging)
+          await rename(staging, targetFile)
+        } finally {
+          await rm(staging, { force: true })
+        }
+        const names = (await readdir(localBackupDir).catch(() => []))
+          .filter(n => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(n))
+          .sort()
+        if (names.length > keepCount) {
+          const toDrop = names.slice(0, names.length - keepCount)
+          removedKeys = toDrop.map(n => `backups/db/${n}`)
+          await Promise.all(toDrop.map(n => unlink(join(localBackupDir, n)).catch(() => {})))
+        }
+      }
+
+      const snapNowIso = new Date().toISOString()
+      upsertMediaObject({
+        objectKey,
+        category: 'db-backup',
+        sizeBytes: gzBytes,
+        status: 'active',
+        createdAt: snapNowIso,
+        updatedAt: snapNowIso,
+      }, customDir)
+      if (Array.isArray(skillBackup.items) && skillBackup.items.length > 0) {
+        for (const item of skillBackup.items) {
+          if (!item?.key) continue
+          const itemTs = item.lastModified || snapNowIso
+          upsertMediaObject({
+            objectKey: item.key,
+            category: 'skill-backup',
+            sizeBytes: Number(item.sizeBytes) || 0,
+            status: 'active',
+            createdAt: itemTs,
+            updatedAt: itemTs,
+          }, customDir)
+        }
+      }
+      const allRemovedBackupKeys = [
+        ...removedKeys,
+        ...(Array.isArray(skillBackup.removedKeys) ? skillBackup.removedKeys : []),
+      ]
+      if (allRemovedBackupKeys.length) {
+        removeMediaObjects(allRemovedBackupKeys, { hardDelete: true, customDir })
+      }
+
+      return {
+        objectKey,
+        sizeBytes: gzBytes,
+        rawBytes,
+        removedKeys,
+        skillBackup,
+      }
     } finally {
-      snapshot.close()
+      await rm(tempDir, { recursive: true, force: true })
     }
-    const rawBuffer = readFileSync(tempSqlite)
-    const compressed = gzipSync(rawBuffer, { level: 6 })
+  })()
 
-    let removedKeys = []
-    let skillBackup = { keys: [], removedKeys: [] }
-    if (storageAdapter?.isEnabled?.()) {
-      skillBackup = await backupSkillPackages(dataDir, storageAdapter)
-      await storageAdapter.putObject(objectKey, compressed, 'application/gzip')
-      if (skillBackup.removedKeys.length) await storageAdapter.deleteObjects(skillBackup.removedKeys)
-      const existing = await storageAdapter.listObjects('backups/db/workbench-')
-      const sorted = existing
-        .map(entry => (typeof entry === 'string' ? entry : entry.key))
-        .filter(k => /^backups\/db\/workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(k))
-        .sort()
-      if (sorted.length > keepCount) {
-        removedKeys = sorted.slice(0, sorted.length - keepCount)
-        await storageAdapter.deleteObjects(removedKeys)
-      }
-    } else {
-      const localBackupDir = join(dataDir, 'backups', 'db')
-      await mkdir(localBackupDir, { recursive: true, mode: 0o700 })
-      const targetFile = join(dataDir, objectKey)
-      const staging = `${targetFile}.${randomUUID()}.tmp`
-      try {
-        await writeFile(staging, compressed, { mode: 0o600 })
-        await rename(staging, targetFile)
-      } finally {
-        await rm(staging, { force: true })
-      }
-      const names = (await readdir(localBackupDir).catch(() => []))
-        .filter(n => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(n))
-        .sort()
-      if (names.length > keepCount) {
-        const toDrop = names.slice(0, names.length - keepCount)
-        removedKeys = toDrop.map(n => `backups/db/${n}`)
-        await Promise.all(toDrop.map(n => unlink(join(localBackupDir, n)).catch(() => {})))
-      }
-    }
-
-    upsertMediaObject({
-      objectKey,
-      category: 'db-backup',
-      sizeBytes: compressed.length,
-      status: 'active',
-    }, customDir)
-    if (removedKeys.length) {
-      removeMediaObjects(removedKeys, { hardDelete: true, customDir })
-    }
-
-    return {
-      objectKey,
-      sizeBytes: compressed.length,
-      rawBytes: rawBuffer.length,
-      removedKeys,
-      skillBackup,
-    }
+  inflightDatabaseBackups.set(flightKey, taskPromise)
+  try {
+    return await taskPromise
   } finally {
-    await rm(tempDir, { recursive: true, force: true })
+    if (inflightDatabaseBackups.get(flightKey) === taskPromise) {
+      inflightDatabaseBackups.delete(flightKey)
+    }
   }
 }

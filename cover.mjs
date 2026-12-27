@@ -342,17 +342,20 @@ export async function cleanupExpiredCoverHistory(now = Date.now()) {
 
     // Delete underlying files FIRST and verify deletion before removing metadata records.
     const confirmedRemoved = new Set()
+    let failedCount = 0
     for (const item of candidates) {
       const urlsToDelete = [...new Set([...collectRecordUrls(item), item.faceImageUrl].filter(u => u && !survivingUrls.has(u)))]
       const results = await Promise.all(urlsToDelete.map(u => removeCoverImageUrl(u)))
       if (results.every(Boolean)) {
         confirmedRemoved.add(item)
+      } else {
+        failedCount++
       }
     }
-    if (!confirmedRemoved.size) return { cleanedCount: 0 }
+    if (!confirmedRemoved.size) return { cleanedCount: 0, failedCount }
 
     await writeJson(historyFile, { items: items.filter(item => !confirmedRemoved.has(item)) }, etag)
-    return { cleanedCount: confirmedRemoved.size }
+    return { cleanedCount: confirmedRemoved.size, failedCount }
   })
 }
 

@@ -765,14 +765,18 @@ export async function copyObject(sourceKey, destKey, { deleteSource = false, cus
   return { key: dstClean }
 }
 
-export async function deleteObjects(keys, { customDir } = {}) {
-  const list = (Array.isArray(keys) ? keys : [keys])
-    .filter(Boolean)
-    .map(k => normalizeObjectKey(k))
-  if (!list.length) return 0
+export async function deleteObjects(keys, customDirOrOptions) {
+  const opts = (customDirOrOptions && typeof customDirOrOptions === 'object')
+    ? customDirOrOptions
+    : { customDir: customDirOrOptions, returnDetailed: false }
+  const customDir = opts.customDir
+  const returnDetailed = Boolean(opts.returnDetailed)
+  const list = [...new Set((Array.isArray(keys) ? keys : [keys]).filter(Boolean).map(k => normalizeObjectKey(k)))]
+  if (!list.length) return returnDetailed ? { deletedKeys: [], failed: [] } : 0
 
   const cfg = tosConfig()
   if (cfg) {
+    const deletedKeys = []
     const failed = []
     const concurrency = 8
     for (let i = 0; i < list.length; i += concurrency) {
@@ -792,21 +796,40 @@ export async function deleteObjects(keys, { customDir } = {}) {
             signal: AbortSignal.timeout(15000),
           })
           if (!res.ok && res.status !== 404 && res.status !== 204) {
-            failed.push(`${cleanKey}(HTTP ${res.status})`)
+            failed.push({ key: cleanKey, message: `${cleanKey}(HTTP ${res.status})` })
+          } else {
+            deletedKeys.push(cleanKey)
           }
         } catch (error) {
-          failed.push(`${cleanKey}(${error?.message || 'network'})`)
+          failed.push({ key: cleanKey, message: `${cleanKey}(${error?.message || 'network'})` })
         }
       }))
     }
-    if (failed.length) {
-      throw new Error(`TOS 删除对象失败：${failed.join(', ')}`)
+    if (returnDetailed) {
+      return { deletedKeys, failed }
     }
-    return list.length
+    if (failed.length) {
+      throw new Error(`TOS 删除对象失败：${failed.map(f => f.message).join(', ')}`)
+    }
+    return deletedKeys.length
   }
 
   const baseDir = resolveDataDirectory(customDir)
-  await Promise.all(list.map(cleanKey => rm(join(baseDir, cleanKey), { force: true }).catch(() => {})))
+  const deletedKeys = []
+  const failed = []
+  await Promise.all(list.map(async cleanKey => {
+    try {
+      await rm(join(baseDir, cleanKey), { force: true })
+      deletedKeys.push(cleanKey)
+    } catch (err) {
+      if (returnDetailed) {
+        failed.push({ key: cleanKey, message: `${cleanKey}(${err?.message || 'rm_failed'})` })
+      }
+    }
+  }))
+  if (returnDetailed) {
+    return { deletedKeys, failed }
+  }
   return list.length
 }
 
@@ -834,6 +857,270 @@ async function walkLocalPrefix(baseDir, currentDir, prefix, out, maxKeys) {
         }
       }
     }
+  }
+}
+
+function isLegalXml10CodePoint(cp) {
+  return Number.isInteger(cp) && (
+    cp === 0x09 ||
+    cp === 0x0A ||
+    cp === 0x0D ||
+    (cp >= 0x20 && cp <= 0xD7FF) ||
+    (cp >= 0xE000 && cp <= 0xFFFD) ||
+    (cp >= 0x10000 && cp <= 0x10FFFF)
+  )
+}
+
+function decodeBasicXmlEntities(str = '') {
+  return String(str).replace(/&(?:(lt|gt|quot|apos|amp)|#(\d+)|#x([0-9a-fA-F]+));/g, (full, named, dec, hex) => {
+    if (named === 'lt') return '<'
+    if (named === 'gt') return '>'
+    if (named === 'quot') return '"'
+    if (named === 'apos') return "'"
+    if (named === 'amp') return '&'
+    const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16)
+    return isLegalXml10CodePoint(cp) ? String.fromCodePoint(cp) : full
+  })
+}
+
+function hasValidXmlEntities(str = '') {
+  if (typeof str !== 'string') return false
+  if (str.includes('<') || str.includes(']]>')) return false
+  let idx = 0
+  while (idx < str.length) {
+    const amp = str.indexOf('&', idx)
+    if (amp < 0) break
+    const rest = str.slice(amp)
+    const m = rest.match(/^&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-fA-F]+));/)
+    if (!m) return false
+    if (m[2] !== undefined) {
+      const sigDec = m[2].replace(/^0+/, '') || '0'
+      if (sigDec.length > 7) return false
+      const cp = Number.parseInt(sigDec, 10)
+      if (!isLegalXml10CodePoint(cp)) return false
+    } else if (m[3] !== undefined) {
+      const sigHex = m[3].replace(/^0+/, '') || '0'
+      if (sigHex.length > 6) return false
+      const cp = Number.parseInt(sigHex, 16)
+      if (!isLegalXml10CodePoint(cp)) return false
+    }
+    idx = amp + m[0].length
+  }
+  return true
+}
+
+function findTagCloseQuoteAware(xml, startIdx) {
+  let quote = ''
+  for (let i = startIdx; i < xml.length; i++) {
+    const ch = xml[i]
+    if (quote) {
+      if (ch === quote) quote = ''
+      else if (ch === '<') return -1
+    } else {
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '<') return -1
+      else if (ch === '>') return i
+    }
+  }
+  return -1
+}
+
+function validateXmlAttributesSegment(attrSegment) {
+  if (attrSegment === '') return true
+  if (!/^[\s]/.test(attrSegment)) return false
+  const seen = new Set()
+  let pos = 0
+  let prevEnd = 0
+  const n = attrSegment.length
+  while (pos < n) {
+    const wsStart = pos
+    while (pos < n && /\s/.test(attrSegment[pos])) pos++
+    if (pos >= n) break
+    if (pos === wsStart && prevEnd > 0) return false
+    const nameMatch = attrSegment.slice(pos).match(/^([A-Za-z_][A-Za-z0-9._:-]*)/)
+    if (!nameMatch) return false
+    const attrName = nameMatch[1]
+    if (seen.has(attrName)) return false
+    seen.add(attrName)
+    pos += attrName.length
+    while (pos < n && /\s/.test(attrSegment[pos])) pos++
+    if (pos >= n || attrSegment[pos] !== '=') return false
+    pos++
+    while (pos < n && /\s/.test(attrSegment[pos])) pos++
+    if (pos >= n || (attrSegment[pos] !== '"' && attrSegment[pos] !== "'")) return false
+    const q = attrSegment[pos]
+    const closeQ = attrSegment.indexOf(q, pos + 1)
+    if (closeQ < 0) return false
+    const attrVal = attrSegment.slice(pos + 1, closeQ)
+    if (!hasValidXmlEntities(attrVal)) return false
+    prevEnd = closeQ + 1
+    pos = prevEnd
+  }
+  return true
+}
+
+export function parseStrictListBucketXml(rawXml) {
+  if (typeof rawXml !== 'string') return { valid: false, reason: 'not_string' }
+  const cleanedRaw = rawXml.replace(/^\uFEFF/, '')
+  for (const ch of cleanedRaw) {
+    if (!isLegalXml10CodePoint(ch.codePointAt(0))) {
+      return { valid: false, reason: 'illegal_xml_char' }
+    }
+  }
+  let xml = cleanedRaw.trim()
+  if (xml.startsWith('<?xml')) {
+    const gt = findTagCloseQuoteAware(xml, 5)
+    if (gt < 6 || xml[gt - 1] !== '?') return { valid: false, reason: 'unclosed_xml_decl' }
+    const declAttrs = xml.slice(5, gt - 1)
+    if (!validateXmlAttributesSegment(declAttrs)) return { valid: false, reason: 'invalid_xml_decl_attrs' }
+    xml = xml.slice(gt + 1).trim()
+  }
+  if (!xml.startsWith('<ListBucketResult') || !xml.endsWith('</ListBucketResult>')) {
+    return { valid: false, reason: 'missing_root_bounds' }
+  }
+
+  const stack = []
+  let rootNode = null
+  let rootCount = 0
+  let cursor = 0
+  const len = xml.length
+
+  while (cursor < len) {
+    const lt = xml.indexOf('<', cursor)
+    if (lt < 0) {
+      if (xml.slice(cursor).trim() !== '') return { valid: false, reason: 'trailing_text' }
+      break
+    }
+    const textChunk = xml.slice(cursor, lt)
+    if (stack.length === 0) {
+      if (textChunk.trim() !== '') return { valid: false, reason: 'outside_root_text' }
+    } else {
+      if (!hasValidXmlEntities(textChunk)) return { valid: false, reason: 'invalid_text_entities' }
+      stack[stack.length - 1].text += textChunk
+    }
+
+    if (xml.startsWith('<!--', lt)) {
+      const cEnd = xml.indexOf('-->', lt + 4)
+      if (cEnd < 0 || xml.slice(lt + 4, cEnd).includes('--')) return { valid: false, reason: 'unclosed_or_invalid_comment' }
+      cursor = cEnd + 3
+      continue
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      if (stack.length === 0) return { valid: false, reason: 'cdata_outside_root' }
+      const cdEnd = xml.indexOf(']]>', lt + 9)
+      if (cdEnd < 0) return { valid: false, reason: 'unclosed_cdata' }
+      stack[stack.length - 1].text += xml.slice(lt + 9, cdEnd)
+      cursor = cdEnd + 3
+      continue
+    }
+    if (xml.startsWith('<?', lt) || xml.startsWith('<!', lt)) {
+      return { valid: false, reason: 'unexpected_pi_or_dtd' }
+    }
+
+    const gt = findTagCloseQuoteAware(xml, lt + 1)
+    if (gt < 0) return { valid: false, reason: 'unclosed_tag' }
+    const rawTag = xml.slice(lt + 1, gt).trim()
+    if (!rawTag) return { valid: false, reason: 'malformed_tag' }
+
+    if (rawTag.startsWith('/')) {
+      const closeName = rawTag.slice(1).trim()
+      if (!/^[A-Za-z_][A-Za-z0-9._:-]*$/.test(closeName) || stack.length === 0) {
+        return { valid: false, reason: 'unexpected_close_tag' }
+      }
+      const popped = stack.pop()
+      if (popped.name !== closeName) {
+        return { valid: false, reason: 'mismatched_close_tag' }
+      }
+      if (stack.length === 0) {
+        rootNode = popped
+      }
+    } else {
+      const isSelfClosing = rawTag.endsWith('/')
+      const body = isSelfClosing ? rawTag.slice(0, -1) : rawTag
+      const nameMatch = body.match(/^([A-Za-z_][A-Za-z0-9._:-]*)([\s\S]*)$/)
+      if (!nameMatch) return { valid: false, reason: 'invalid_open_tag' }
+      const tagName = nameMatch[1]
+      const attrPart = nameMatch[2] || ''
+      if (!validateXmlAttributesSegment(attrPart)) {
+        return { valid: false, reason: 'invalid_tag_attributes' }
+      }
+      const node = { name: tagName, text: '', children: [] }
+      if (stack.length === 0) {
+        rootCount++
+        if (rootCount > 1 || tagName !== 'ListBucketResult') {
+          return { valid: false, reason: 'invalid_root_element' }
+        }
+      } else {
+        stack[stack.length - 1].children.push(node)
+      }
+      if (isSelfClosing) {
+        if (stack.length === 0) rootNode = node
+      } else {
+        stack.push(node)
+      }
+    }
+    cursor = gt + 1
+  }
+
+  if (stack.length !== 0 || !rootNode || rootCount !== 1 || rootNode.name !== 'ListBucketResult') {
+    return { valid: false, reason: 'unclosed_elements' }
+  }
+
+  const getChildVal = (parent, childName) => {
+    const found = parent.children.filter(c => c.name === childName)
+    if (found.length === 0) return undefined
+    if (found.length > 1) return null
+    if (found[0].children.length > 0) return null
+    return decodeBasicXmlEntities(found[0].text)
+  }
+
+  const rawTrunc = getChildVal(rootNode, 'IsTruncated')
+  if (rawTrunc !== 'true' && rawTrunc !== 'false') {
+    return { valid: false, reason: 'missing_or_invalid_is_truncated' }
+  }
+  const isTruncated = rawTrunc === 'true'
+  const nextTokenRaw = getChildVal(rootNode, 'NextContinuationToken')
+  if (nextTokenRaw === null) return { valid: false, reason: 'duplicate_continuation_token' }
+  const nextContinuationToken = (nextTokenRaw || '').trim()
+  if (isTruncated && !nextContinuationToken) {
+    return { valid: false, reason: 'truncated_without_token' }
+  }
+
+  const keyCountRaw = getChildVal(rootNode, 'KeyCount')
+  if (keyCountRaw === null || (keyCountRaw !== undefined && !/^\d+$/.test(keyCountRaw.trim()))) {
+    return { valid: false, reason: 'invalid_key_count' }
+  }
+
+  const items = []
+  let commonPrefixesCount = 0
+  for (const child of rootNode.children) {
+    if (child.name === 'CommonPrefixes') {
+      commonPrefixesCount++
+      continue
+    }
+    if (child.name !== 'Contents') continue
+    const keyVal = getChildVal(child, 'Key')
+    const sizeVal = getChildVal(child, 'Size')
+    const modVal = getChildVal(child, 'LastModified')
+    if (!keyVal || sizeVal === undefined || sizeVal === null || !/^\d+$/.test(sizeVal.trim()) || modVal === null) {
+      return { valid: false, reason: 'incomplete_contents_entry' }
+    }
+    items.push({
+      key: keyVal,
+      size: Number(sizeVal.trim()),
+      lastModified: (modVal || '').trim(),
+    })
+  }
+
+  if (keyCountRaw !== undefined && Number(keyCountRaw.trim()) !== (items.length + commonPrefixesCount)) {
+    return { valid: false, reason: 'key_count_mismatch' }
+  }
+
+  return {
+    valid: true,
+    isTruncated,
+    nextContinuationToken,
+    items,
   }
 }
 
@@ -867,18 +1154,16 @@ export async function listObjects(prefix = '', { maxKeys = 1000, customDir } = {
       })
       if (!res.ok) throw new Error(`TOS 列举对象失败（HTTP ${res.status}）`)
       const xml = await res.text()
-      for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-        const block = m[1]
-        const key = extractXmlTag(block, 'Key')
-        if (!key) continue
-        out.push({
-          key,
-          size: Number(extractXmlTag(block, 'Size') || 0),
-          lastModified: extractXmlTag(block, 'LastModified') || '',
-        })
+      const parsed = parseStrictListBucketXml(xml)
+      if (!parsed.valid) {
+        throw new Error(`TOS 列举对象返回残缺或非法 XML（${parsed.reason}）`)
       }
-      if (extractXmlTag(xml, 'IsTruncated') !== 'true') break
-      continuationToken = extractXmlTag(xml, 'NextContinuationToken')
+      for (const item of parsed.items) {
+        if (out.length >= maxKeys) break
+        out.push(item)
+      }
+      if (!parsed.isTruncated) break
+      continuationToken = parsed.nextContinuationToken
       if (!continuationToken) break
     }
     return out
@@ -890,6 +1175,77 @@ export async function listObjects(prefix = '', { maxKeys = 1000, customDir } = {
   const out = []
   await walkLocalPrefix(baseDir, startSubdir, cleanPrefix, out, maxKeys)
   return out
+}
+
+export async function listAllObjects(prefix = '', { pageSize = 1000, safetyCap = 50_000, customDir } = {}) {
+  const cleanPrefix = prefix ? String(prefix).replace(/\\/g, '/').replace(/^\/+/, '') : ''
+  const cfg = tosConfig()
+  if (cfg) {
+    const out = []
+    const seenTokens = new Set()
+    let continuationToken = ''
+    let complete = true
+    const effPageSize = Math.max(1, Math.min(1000, Number(pageSize) || 1000))
+    while (true) {
+      if (out.length >= safetyCap) {
+        complete = false
+        break
+      }
+      const query = [
+        ['list-type', '2'],
+        ['max-keys', String(Math.min(effPageSize, safetyCap - out.length))],
+      ]
+      if (cleanPrefix) query.push(['prefix', cleanPrefix])
+      if (continuationToken) query.push(['continuation-token', continuationToken])
+
+      const signed = signS3V4Headers({
+        method: 'GET',
+        endpointSpec: cfg.internalEndpoint,
+        key: '',
+        query,
+        payloadHash: EMPTY_SHA256,
+        cfg,
+      })
+      const res = await fetch(signed.url, {
+        method: 'GET',
+        headers: signed.headers,
+        signal: AbortSignal.timeout(20000),
+      })
+      if (!res.ok) throw new Error(`TOS 列举对象失败（HTTP ${res.status}）`)
+      const xml = await res.text()
+      const parsed = parseStrictListBucketXml(xml)
+      if (!parsed.valid) {
+        complete = false
+        break
+      }
+      const pageCount = parsed.items.length
+      for (const item of parsed.items) {
+        out.push(item)
+      }
+      if (!parsed.isTruncated) {
+        complete = true
+        break
+      }
+      const nextToken = parsed.nextContinuationToken
+      if (!nextToken || seenTokens.has(nextToken) || pageCount === 0) {
+        complete = false
+        break
+      }
+      seenTokens.add(nextToken)
+      continuationToken = nextToken
+    }
+    return { items: out, complete }
+  }
+
+  const baseDir = resolveDataDirectory(customDir)
+  const slashIdx = cleanPrefix.lastIndexOf('/')
+  const startSubdir = slashIdx > 0 ? join(baseDir, cleanPrefix.slice(0, slashIdx)) : baseDir
+  const out = []
+  await walkLocalPrefix(baseDir, startSubdir, cleanPrefix, out, safetyCap + 1)
+  if (out.length > safetyCap) {
+    return { items: out.slice(0, safetyCap), complete: false }
+  }
+  return { items: out, complete: true }
 }
 
 export const tosStorageAdapter = {

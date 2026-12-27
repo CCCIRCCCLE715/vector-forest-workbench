@@ -236,16 +236,90 @@ def claim_next_xhs_slot() -> tuple[str, dict[str, Any]]:
     return picked["slot"], latest
 
 
+_SCRAPER_GENERIC_NON_NICK_RE = re.compile(
+    r"^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|创作服务|"
+    r"小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|"
+    r"Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages|More|Post)$",
+    re.IGNORECASE,
+)
+_SCRAPER_DISALLOWED_NICK_RE = re.compile(
+    r"<[a-z!/]|</[a-z]|https?://|data:image/|[\{\}\[\]]|"
+    r"\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{3,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
+    r"\b(?:cookie|set-cookie|authorization|bearer|basic|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|"
+    r"csrf[-_]?token|web[-_]?session|sessionid(?:_ss)?|sid_tt|uid_tt|sessdata|bili_jct|auth_token|ct0|ds_user_id|"
+    r"csrftoken|workbench_account|password|passwd|secret|token)\b\s*[:=]|"
+    r"\[已过滤页面HTML\]|\[已脱敏凭据\]|\[已脱敏参数\]|\*\*\*REDACTED\*\*\*|\[REDACTED\]",
+    re.IGNORECASE,
+)
+_SCRAPER_RECOVERY_FIELDS = (
+    "autoRecovered",
+    "recoveredAt",
+    "recoveredFromBlockedAt",
+    "recoveredKeyword",
+    "recoveredReason",
+    "verifiedAt",
+)
+
+
+def sanitize_account_nickname(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    collapsed = re.sub(r"[\r\n\t]+", " ", raw).strip()
+    if not collapsed or len(collapsed) > 80 or "<" in collapsed or ">" in collapsed:
+        return ""
+    if _SCRAPER_DISALLOWED_NICK_RE.search(collapsed) or _SCRAPER_GENERIC_NON_NICK_RE.match(collapsed):
+        return ""
+    return collapsed[:48]
+
+
+def _extract_plat_slot_nick_map(rec: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(rec, dict):
+        return out
+    by_slot = rec.get("accountNamesBySlot")
+    if isinstance(by_slot, dict):
+        for sl_k, raw_v in by_slot.items():
+            if sl_k not in ("default", "xhs-backup"):
+                continue
+            nick = sanitize_account_nickname(raw_v)
+            if nick:
+                out[sl_k] = nick
+    direct_nick = sanitize_account_nickname(rec.get("accountName"))
+    if direct_nick:
+        explicit_sl = rec.get("accountNameSlot")
+        rec_sl = rec.get("slot")
+        if not explicit_sl or not rec_sl or explicit_sl == rec_sl:
+            bound_sl = explicit_sl or rec_sl or "default"
+            clean_bound = "xhs-backup" if bound_sl == "xhs-backup" else "default"
+            if clean_bound not in out:
+                out[clean_bound] = direct_nick
+    return out
+
+
 def update_single_xhs_slot_state(slot_key: str, slot_info: dict[str, Any]) -> dict[str, Any]:
-    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新，绝不把待核验槽覆盖回旧 ok (P1-15)。"""
+    """在文件锁内仅更新指定单槽（如 xhs-backup），保留另一槽（如 default）的并发更新、本槽已清洗昵称与恢复元数据；新增 blocked 清理旧恢复字段，绝不把待核验槽覆盖回旧 ok (P1-15 / P2-1)。"""
     def _merge_slot(cur: dict[str, Any]) -> dict[str, Any]:
         slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
         prev = slots.get(slot_key) if isinstance(slots.get(slot_key), dict) else {}
         merged = dict(slot_info)
-        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-            merged["blockedAt"] = prev["blockedAt"]
-        if merged.get("status") == "ok" and prev.get("status") == "pending_verify":
-            return cur
+        if merged.get("status") == "blocked":
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                merged.pop(k, None)
+            if prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+                merged["blockedAt"] = prev["blockedAt"]
+        elif merged.get("status") == "ok":
+            if prev.get("status") == "pending_verify":
+                return cur
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                if k not in merged and k in prev:
+                    merged[k] = prev[k]
+        incoming_nick = sanitize_account_nickname(merged.get("accountName"))
+        prev_nick = sanitize_account_nickname(prev.get("accountName"))
+        eff_nick = incoming_nick or prev_nick
+        if eff_nick:
+            merged["accountName"] = eff_nick
+        else:
+            merged.pop("accountName", None)
         slots[slot_key] = merged
         cur["slots"] = slots
         return cur
@@ -268,10 +342,45 @@ def update_platform_state(platform: str, info: dict[str, Any]) -> dict[str, Any]
     def _merge_plat(st: dict[str, Any]) -> dict[str, Any]:
         prev = st.get(platform) if isinstance(st.get(platform), dict) else {}
         merged = dict(info)
-        if merged.get("status") == "blocked" and prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
-            merged["blockedAt"] = prev["blockedAt"]
-        if prev.get("status") == "pending_verify" and merged.get("status") == "ok" and not merged.get("verifiedAt"):
+        if platform == "_meta":
+            st[platform] = {**prev, **merged}
             return st
+        if merged.get("status") == "blocked":
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                merged.pop(k, None)
+            if prev.get("status") in ("blocked", "pending_verify") and prev.get("blockedAt"):
+                merged["blockedAt"] = prev["blockedAt"]
+        elif merged.get("status") == "ok":
+            if prev.get("status") == "pending_verify" and not merged.get("verifiedAt"):
+                return st
+            for k in _SCRAPER_RECOVERY_FIELDS:
+                if k not in merged and k in prev:
+                    merged[k] = prev[k]
+        raw_slot = merged.get("slot") if "slot" in merged else (prev.get("slot") or "default")
+        clean_slot = "xhs-backup" if raw_slot == "xhs-backup" else "default"
+        merged["slot"] = clean_slot
+        by_slot = _extract_plat_slot_nick_map(prev)
+        if isinstance(merged.get("accountNamesBySlot"), dict):
+            for sl_k, raw_v in merged["accountNamesBySlot"].items():
+                if sl_k in ("default", "xhs-backup"):
+                    c_nick = sanitize_account_nickname(raw_v)
+                    if c_nick:
+                        by_slot[sl_k] = c_nick
+        incoming_nick = sanitize_account_nickname(merged.get("accountName"))
+        incoming_nick_slot = merged.get("accountNameSlot") or clean_slot
+        if incoming_nick and incoming_nick_slot == clean_slot:
+            by_slot[clean_slot] = incoming_nick
+        if by_slot:
+            merged["accountNamesBySlot"] = by_slot
+        else:
+            merged.pop("accountNamesBySlot", None)
+        active_nick = by_slot.get(clean_slot, "")
+        if active_nick:
+            merged["accountName"] = active_nick
+            merged["accountNameSlot"] = clean_slot
+        else:
+            merged.pop("accountName", None)
+            merged.pop("accountNameSlot", None)
         st[platform] = merged
         return st
 
@@ -718,9 +827,10 @@ def main() -> int:
                 cur_plat_state = load_platform_state()
                 prev_p = cur_plat_state.get(plat) if isinstance(cur_plat_state.get(plat), dict) else {}
                 if prev_p.get("status") in ("blocked", "pending_verify", "offline"):
+                    prev_p_slot = "xhs-backup" if prev_p.get("slot") == "xhs-backup" else "default"
                     msg = f"[{plat}] 账号当前处于需验证挂起状态（{prev_p.get('reason') or '待人工验证恢复'}），已跳过访问保护账号"
                     risk_errors.append(msg)
-                    platform_logs.append({"platform": plat, "keyword": "前置风控保护", "status": "blocked", "error": msg})
+                    platform_logs.append({"platform": plat, "slot": prev_p_slot, "keyword": "前置风控保护", "status": "blocked", "error": msg})
                     log("⚠️ " + msg)
                     continue
 
@@ -812,7 +922,7 @@ def main() -> int:
                         except Exception as exc:
                             err_msg = f"[x] 浏览器巡航调用异常: {str(exc)[:160]}"
                             exec_errors.append(err_msg)
-                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "failed", "error": err_msg})
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"周高赞:{kw_label}", "status": "failed", "error": err_msg})
                             log("❌ " + err_msg)
                             x_failed = True
                             if report_progress_and_check_cancel("[x] 检索阶段已检查取消状态", pct):
@@ -827,7 +937,7 @@ def main() -> int:
                         if x_res.get("nav_failed"):
                             err_msg = f"[x] {x_res.get('reason') or '导航失败'}"
                             exec_errors.append(err_msg)
-                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "failed", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": err_msg})
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"周高赞:{kw_label}", "status": "failed", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                             x_failed = True
                             if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
                                 task_stopped = True
@@ -847,10 +957,10 @@ def main() -> int:
                             x_blocked = True
                             if report_progress_and_check_cancel(f"已完成 [x] 检索「{kw_label}」", pct):
                                 task_stopped = True
-                                platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": msg})
+                                platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": msg})
                                 break
                             kept_pre = ingest_overseas_batch(x_res.get("items") or [], f"周高赞:{kw_label}", call_max)
-                            platform_logs.append({"platform": "x", "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or kept_pre), "kept": kept_pre, "error": msg})
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"周高赞:{kw_label}", "status": "blocked", "found": int(x_res.get("scanned") or kept_pre), "kept": kept_pre, "error": msg})
                             log("⚠️ " + msg)
                             break
 
@@ -862,6 +972,7 @@ def main() -> int:
                         kept_pre = ingest_overseas_batch(x_res.get("items") or [], f"周高赞:{kw_label}", call_max)
                         platform_logs.append({
                             "platform": "x",
+                            "slot": ov_slot,
                             "keyword": f"周高赞:{kw_label}",
                             "status": "ok",
                             "found": int(x_res.get("scanned") or kept_pre),
@@ -905,7 +1016,7 @@ def main() -> int:
                             if xf_res.get("nav_failed"):
                                 err_msg = f"[x] 首页刷流导航失败: {xf_res.get('reason') or ''}"
                                 exec_errors.append(err_msg)
-                                platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "failed", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": err_msg})
+                                platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": "刷流推荐", "status": "failed", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                                 x_failed = True
                                 if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
                                     task_stopped = True
@@ -924,10 +1035,10 @@ def main() -> int:
                                 x_blocked = True
                                 if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
                                     task_stopped = True
-                                    platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": msg})
+                                    platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or 0), "kept": 0, "error": msg})
                                     break
                                 kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
-                                platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or kept_xf), "kept": kept_xf, "error": msg})
+                                platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": "刷流推荐", "status": "blocked", "found": int(xf_res.get("scanned") or kept_xf), "kept": kept_xf, "error": msg})
                             else:
                                 if report_progress_and_check_cancel("已完成 [x] For You 推荐流巡航", pct):
                                     task_stopped = True
@@ -936,6 +1047,7 @@ def main() -> int:
                                 kept_xf = ingest_overseas_batch(xf_res.get("items") or [], "刷流推荐", call_max)
                                 platform_logs.append({
                                     "platform": "x",
+                                    "slot": ov_slot,
                                     "keyword": "刷流推荐",
                                     "status": "ok",
                                     "found": int(xf_res.get("scanned") or kept_xf),
@@ -945,7 +1057,7 @@ def main() -> int:
                         except Exception as exc:
                             err_msg = f"[x] For You 刷流异常: {str(exc)[:160]}"
                             exec_errors.append(err_msg)
-                            platform_logs.append({"platform": "x", "keyword": "刷流推荐", "status": "failed", "error": err_msg})
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": "刷流推荐", "status": "failed", "error": err_msg})
                             log("❌ " + err_msg)
                             x_failed = True
                             if report_progress_and_check_cancel("[x] 推荐流异常后检查取消状态", pct):
@@ -982,7 +1094,7 @@ def main() -> int:
                 except Exception as exc:
                     err_msg = f"[{plat}] 刷流浏览器调用异常: {str(exc)[:160]}"
                     exec_errors.append(err_msg)
-                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "error": err_msg})
+                    platform_logs.append({"platform": plat, "slot": ov_slot, "keyword": feed_label, "status": "failed", "error": err_msg})
                     log("❌ " + err_msg)
                     if report_progress_and_check_cancel(f"[{plat}] 异常后检查取消状态", pct):
                         task_stopped = True
@@ -992,7 +1104,7 @@ def main() -> int:
                 if ov_res.get("nav_failed"):
                     err_msg = f"[{plat}] {ov_res.get('reason') or '页面导航失败'}"
                     exec_errors.append(err_msg)
-                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "failed", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": err_msg})
+                    platform_logs.append({"platform": plat, "slot": ov_slot, "keyword": feed_label, "status": "failed", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": err_msg})
                     log("❌ " + err_msg)
                     if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
                         task_stopped = True
@@ -1013,10 +1125,10 @@ def main() -> int:
                     log("⚠️ " + msg)
                     if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
                         task_stopped = True
-                        platform_logs.append({"platform": plat, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": msg})
+                        platform_logs.append({"platform": plat, "slot": ov_slot, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or 0), "kept": 0, "error": msg})
                         break
                     kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
-                    platform_logs.append({"platform": plat, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or kept_ov), "kept": kept_ov, "error": msg})
+                    platform_logs.append({"platform": plat, "slot": ov_slot, "keyword": feed_label, "status": "blocked", "found": int(ov_res.get("scanned") or kept_ov), "kept": kept_ov, "error": msg})
                     continue
 
                 if report_progress_and_check_cancel(f"已完成 [{plat}] {feed_label}", pct):
@@ -1035,6 +1147,7 @@ def main() -> int:
                     })
                 platform_logs.append({
                     "platform": plat,
+                    "slot": ov_slot,
                     "keyword": feed_label,
                     "status": "ok",
                     "found": scanned_ov,
@@ -1071,12 +1184,21 @@ def main() -> int:
                     if not avail_slots:
                         msg = "[xiaohongshu] 2 个小红书小号均处于需验证/待核验状态，已停止小红书抓取等待人工扫码恢复"
                         risk_errors.append(msg)
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked", "error": msg})
+                        for b_sl in XHS_ACCOUNT_SLOTS:
+                            clean_bsl = "xhs-backup" if b_sl == "xhs-backup" else "default"
+                            platform_logs.append({
+                                "platform": plat,
+                                "slot": clean_bsl,
+                                "keyword": kw,
+                                "status": "blocked",
+                                "error": f"[xiaohongshu:{clean_bsl}] 处于需验证/待核验状态，已停止抓取等待扫码恢复",
+                            })
                         log("⚠️ " + msg)
                         break
 
                     ego_res = None
                     chosen_slot = ""
+                    blocked_slots_this_kw: list[tuple[str, str]] = []
                     for _ in range(len(avail_slots)):
                         chosen_slot, xhs_state = claim_next_xhs_slot()
                         slots_meta = xhs_state.setdefault("slots", {})
@@ -1107,6 +1229,21 @@ def main() -> int:
                             })
                             slots_meta = xhs_state.setdefault("slots", {})
                             risk_errors.append(bmsg)
+                            blocked_slots_this_kw.append((chosen_slot, bmsg))
+                            if not any(
+                                r.get("platform") == plat
+                                and r.get("slot") == chosen_slot
+                                and r.get("keyword") == kw
+                                and r.get("status") == "blocked"
+                                for r in platform_logs
+                            ):
+                                platform_logs.append({
+                                    "platform": plat,
+                                    "slot": chosen_slot,
+                                    "keyword": kw,
+                                    "status": "blocked",
+                                    "error": bmsg,
+                                })
                             _safe_close_domestic_once(srv_name)
                             log("⚠️ " + bmsg)
                             if report_progress_and_check_cancel(f"已完成 [xiaohongshu:{chosen_slot}] 检索「{kw}」", pct):
@@ -1138,7 +1275,25 @@ def main() -> int:
                     if task_stopped:
                         break
                     if ego_res is None:
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked"})
+                        if blocked_slots_this_kw:
+                            for b_sl, b_err in blocked_slots_this_kw:
+                                if not any(
+                                    r.get("platform") == plat
+                                    and r.get("slot") == b_sl
+                                    and r.get("keyword") == kw
+                                    and r.get("status") == "blocked"
+                                    for r in platform_logs
+                                ):
+                                    platform_logs.append({
+                                        "platform": plat,
+                                        "slot": b_sl,
+                                        "keyword": kw,
+                                        "status": "blocked",
+                                        "error": b_err,
+                                    })
+                        elif not any(r.get("platform") == plat and r.get("keyword") == kw for r in platform_logs):
+                            fb_sl = chosen_slot if chosen_slot in ("default", "xhs-backup") else "default"
+                            platform_logs.append({"platform": plat, "slot": fb_sl, "keyword": kw, "status": "blocked"})
                         break
 
                     if ego_res.get("filter_failed"):
@@ -1173,7 +1328,7 @@ def main() -> int:
                     except Exception as exc:
                         err_msg = f"[{plat}] 小号浏览器调用异常: {str(exc)[:160]}"
                         exec_errors.append(err_msg)
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "failed", "error": err_msg})
+                        platform_logs.append({"platform": plat, "slot": douyin_slot, "keyword": kw, "status": "failed", "error": err_msg})
                         log(err_msg)
                         break
 
@@ -1186,7 +1341,7 @@ def main() -> int:
                             "reason": f"搜索「{kw}」触发验证",
                         })
                         risk_errors.append(msg)
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked", "error": msg})
+                        platform_logs.append({"platform": plat, "slot": douyin_slot, "keyword": kw, "status": "blocked", "error": msg})
                         log("⚠️ " + msg)
                         _safe_close_domestic_once(dy_srv)
                         if report_progress_and_check_cancel(f"已完成 [douyin] 检索「{kw}」", pct):
@@ -1207,7 +1362,7 @@ def main() -> int:
                     if ego_res.get("filter_failed"):
                         msg = f"[{plat}]「{kw}」筛选条件核验未通过: {ego_res.get('reason', '')}"
                         exec_errors.append(msg)
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "filter_failed", "error": msg})
+                        platform_logs.append({"platform": plat, "slot": douyin_slot, "keyword": kw, "status": "filter_failed", "error": msg})
                         log(msg)
                         continue
 
@@ -1221,7 +1376,7 @@ def main() -> int:
                             kept_here += 1
                             if kept_here >= call_max or len(collected_by_id) >= max_per_run:
                                 break
-                    platform_logs.append({"platform": plat, "keyword": kw, "status": "ok", "kept": kept_here})
+                    platform_logs.append({"platform": plat, "slot": douyin_slot, "keyword": kw, "status": "ok", "kept": kept_here})
                     log(f"✅ [{plat}]「{kw}」达标收录 {kept_here} 条")
 
                 elif plat == "bilibili":
@@ -1235,7 +1390,7 @@ def main() -> int:
                             "reason": f"搜索「{kw}」触发验证",
                         })
                         risk_errors.append(msg)
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "blocked", "error": msg})
+                        platform_logs.append({"platform": plat, "slot": "default", "keyword": kw, "status": "blocked", "error": msg})
                         log("⚠️ " + msg)
                         if report_progress_and_check_cancel(f"已完成 [bilibili] 检索「{kw}」", pct):
                             task_stopped = True
@@ -1246,7 +1401,7 @@ def main() -> int:
                     if bres["status"] != "ok":
                         err_b = bres.get("error", "B站采集失败")
                         exec_errors.append(f"[bilibili] {err_b}")
-                        platform_logs.append({"platform": plat, "keyword": kw, "status": "failed", "error": err_b})
+                        platform_logs.append({"platform": plat, "slot": "default", "keyword": kw, "status": "failed", "error": err_b})
                         log(f"❌ [bilibili]「{kw}」失败: {err_b}")
                         continue
                     if bres.get("items"):
@@ -1259,7 +1414,7 @@ def main() -> int:
                             kept_here += 1
                             if kept_here >= call_max or len(collected_by_id) >= max_per_run:
                                 break
-                    platform_logs.append({"platform": plat, "keyword": kw, "status": "ok", "kept": kept_here})
+                    platform_logs.append({"platform": plat, "slot": "default", "keyword": kw, "status": "ok", "kept": kept_here})
                     log(f"✅ [bilibili]「{kw}」达标收录 {kept_here} 条")
     finally:
         for srv in list(open_domestic_spaces):
@@ -1379,6 +1534,7 @@ def main() -> int:
                             "platformResults": [
                                 {
                                     "platform": r.get("platform"),
+                                    **({"slot": r["slot"]} if r.get("slot") else {}),
                                     "keyword": r.get("keyword", ""),
                                     "status": r.get("status", "failed"),
                                     "found": r.get("found", 0),
@@ -1622,6 +1778,7 @@ def main() -> int:
                         "platformResults": [
                             {
                                 "platform": r.get("platform"),
+                                **({"slot": r["slot"]} if r.get("slot") else {}),
                                 "keyword": r.get("keyword", ""),
                                 "status": r.get("status", "ok"),
                                 "found": r.get("found", r.get("kept", 0)),

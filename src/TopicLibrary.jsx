@@ -10,9 +10,10 @@ import { Card } from './components/ui/card.jsx'
 import './topics.css'
 import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
-import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
+import { formatWeeklyHotSchedule } from './WeeklyHotConfigPanel.jsx'
 import { instagramCode } from './favorite-rules.js'
 import { useAccount, usePageState } from './Account.jsx'
+import { mergeTopicsLibrarySnapshot } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import { topicReferenced, topicReferences } from './studio-links.js'
 import { TopicPlan } from './ProjectPlans.jsx'
@@ -32,6 +33,8 @@ const externalLibrary = import.meta.env.VITE_WORKBENCH_TOPICS_URL?.trim()
 const PAGE_BATCH_SIZE = 40
 const isPlainEnter = event =>
   event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229
+
+export { mergeTopicsLibrarySnapshot }
 
 const primaryOwner = item =>
   item.owner?.name ||
@@ -541,13 +544,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     try {
       const res = await uploadTopicSupplementVideo(targetItem.id, file, setSupplementPct)
       if (res?.items && Number.isFinite(res.revision)) {
-        setLibrary(cur => cur && cur.revision > res.revision
-          ? cur
-          : {
-            revision: res.revision,
-            items: res.items,
-            weeklyHotConfig: res.weeklyHotConfig || cur?.weeklyHotConfig,
-          })
+        setLibrary(cur => mergeTopicsLibrarySnapshot(cur, res))
       }
       setNotice('已补档视频并存入云存储桶，现在支持站内秒播与 AI 助手极速拉片')
     } catch (err) {
@@ -584,17 +581,33 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
   }, [currentWeek, selectedWeek])
 
-  async function refresh(signal) {
+  const refreshAbortRef = useRef(null)
+
+  async function refresh(externalSignal = null) {
+    if (refreshAbortRef.current) {
+      try { refreshAbortRef.current.abort() } catch {}
+    }
+    const localAbort = new AbortController()
+    refreshAbortRef.current = localAbort
+    const onExtAbort = () => localAbort.abort()
+    if (externalSignal) {
+      if (externalSignal.aborted) return
+      externalSignal.addEventListener('abort', onExtAbort, { once: true })
+    }
     try {
       const topicsEntry = typeof pages === 'function' ? pages('topics') : null
       const forceFull = Boolean(topicsEntry?.needsFullRefresh)
       const tracker = revTrackerRef.current
+      const liveStoredCfgRev = Number(topicsEntry?.read?.()?.weeklyHotConfig?.revision) || 0
+      const effCfgRev = Math.max(Number(tracker.cfgRevision) || 0, liveStoredCfgRev)
       const pollQuery = !forceFull && tracker.hasItems && pendingOwnWatchRef.current.size === 0
-        ? `${endpoint}&sinceRevision=${tracker.revision}&sinceConfigRevision=${tracker.cfgRevision}`
+        ? `${endpoint}&sinceRevision=${tracker.revision}&sinceConfigRevision=${effCfgRev}`
         : endpoint
-      const response = await fetch(pollQuery, { signal })
+      const response = await fetch(pollQuery, { signal: localAbort.signal })
+      if (localAbort.signal.aborted) return
       if (response.status === 401) { await refreshAuth(); return }
       const result = await response.json()
+      if (localAbort.signal.aborted) return
       if (!response.ok) throw new Error(result.error || '暂时无法读取选题')
       if (result.unchanged) {
         setLoadProblem('')
@@ -613,17 +626,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           }
         }
       }
-      setLibrary(current => {
-        if (!current) return result
-        if (current.revision < result.revision || (forceFull && current.revision === result.revision)) return result
-        if (result.weeklyHotConfig && result.weeklyHotConfig.revision !== current.weeklyHotConfig?.revision) {
-          return { ...current, weeklyHotConfig: result.weeklyHotConfig }
-        }
-        return current
-      })
+      setLibrary(current => mergeTopicsLibrarySnapshot(current, result, { forceFull }))
       setLoadProblem('')
     } catch (error) {
-      if (error.name !== 'AbortError') setLoadProblem(error.message)
+      if (error.name !== 'AbortError' && !localAbort.signal.aborted) setLoadProblem(error.message)
+    } finally {
+      if (externalSignal) externalSignal.removeEventListener('abort', onExtAbort)
+      if (refreshAbortRef.current === localAbort) refreshAbortRef.current = null
     }
   }
 
@@ -634,6 +643,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     const stop = watchRefresh(update, 12000)
     return () => {
       controller.abort()
+      if (refreshAbortRef.current) {
+        try { refreshAbortRef.current.abort() } catch {}
+        refreshAbortRef.current = null
+      }
       stop()
     }
   }, [])
@@ -641,12 +654,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const hasParsing = Boolean(library?.items?.some(item => item.parseStatus === 'parsing'))
   useEffect(() => {
     if (!hasParsing) return
+    const parseAbort = new AbortController()
     const started = Date.now()
     const timer = setInterval(() => {
       if (Date.now() - started > 50000) { clearInterval(timer); return }
-      if (!document.hidden) void refresh()
+      if (!document.hidden) void refresh(parseAbort.signal)
     }, 2500)
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      parseAbort.abort()
+    }
   }, [hasParsing])
 
   useLayoutEffect(() => () => setPlayingId(null), [])
@@ -661,13 +678,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     if (response.status === 401) await refreshAuth()
     if (!response.ok) throw Object.assign(new Error(result.error || '操作失败，请稍后重试'), { status: response.status })
     if (result.items && Number.isFinite(result.revision)) {
-      setLibrary(current => current && current.revision > result.revision
-        ? current
-        : {
-          revision: result.revision,
-          items: result.items,
-          weeklyHotConfig: result.weeklyHotConfig || current?.weeklyHotConfig,
-        })
+      setLibrary(current => mergeTopicsLibrarySnapshot(current, result))
     }
     return result
   }
@@ -1217,13 +1228,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       }
       if (!response.ok) throw new Error(res.error || '定题立项失败')
       if (res.topics) {
-        setLibrary(cur => cur && cur.revision > res.topics.revision
-          ? cur
-          : {
-            revision: res.topics.revision,
-            items: res.topics.items,
-            weeklyHotConfig: res.topics.weeklyHotConfig || cur?.weeklyHotConfig,
-          })
+        setLibrary(cur => mergeTopicsLibrarySnapshot(cur, res.topics))
       }
       if (res.workspace) onWorkspaceUpdated?.(res.workspace)
       setPromoteDraft(null)
@@ -1419,20 +1424,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           {collectProblem && <p className="form-error" role="alert">{collectProblem}</p>}
         </fieldset>
 
-        {(notice || externalLibrary?.startsWith('https://')) && <div className="topic-collect-foot">
+        <div className="topic-collect-foot">
           {notice && <span className="topic-notice-inline" role="status"><Check size={14}/>{notice}</span>}
+          <a href="#monitor" className="topic-ops-rule-link">
+            自动抓取：{formatWeeklyHotSchedule(library?.weeklyHotConfig)}（运维配置 →）
+          </a>
           {externalLibrary?.startsWith('https://') && <a href={externalLibrary} target="_blank" rel="noopener noreferrer">原团队选题库<ArrowUpRight size={14}/></a>}
-        </div>}
+        </div>
       </form>
     </Card>
-
-    <WeeklyHotConfigPanel
-      config={library?.weeklyHotConfig}
-      refreshAuth={refreshAuth}
-      onSaved={nextConfig => {
-        setLibrary(cur => cur ? { ...cur, weeklyHotConfig: nextConfig } : { revision: 0, items: [], weeklyHotConfig: nextConfig })
-      }}
-    />
 
     {loadProblem && <div className="topic-error" role="alert">{loadProblem}<Button size="sm" variant="outline" onClick={() => void refresh()}>重新读取</Button></div>}
 
@@ -1792,13 +1792,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   onRefreshMedia={target => enrichItem(target, { force: true, silent: true })}
                   onMediaUploaded={res => {
                     if (res?.items && Number.isFinite(res.revision)) {
-                      setLibrary(cur => cur && cur.revision > res.revision
-                        ? cur
-                        : {
-                          revision: res.revision,
-                          items: res.items,
-                          weeklyHotConfig: res.weeklyHotConfig || cur?.weeklyHotConfig,
-                        })
+                      setLibrary(cur => mergeTopicsLibrarySnapshot(cur, res))
                     }
                   }}/>
               </div>

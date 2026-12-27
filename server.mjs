@@ -11,7 +11,7 @@ import {
   switchHorizontalVariant, verifyProjectCoverArtifact,
 } from './cover.mjs'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { createDatabaseBackupSnapshot, kvReadRevision, resolveDataDirectory } from './db.mjs'
+import { createDatabaseBackupSnapshot, getFastOpsStorageLedger, kvReadRevision, resolveDataDirectory } from './db.mjs'
 import { tosStorageAdapter } from './volc-tos.mjs'
 import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
@@ -42,10 +42,10 @@ import {
   readTopics, readTopicsRevision, readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, assertSingleOpsInstance, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
-  pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig,
-  releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand,
-  updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
+  invalidateOpsInfraCache, manageWorkerQueue, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
+  readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
+  sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -572,7 +572,7 @@ export async function api(request, response) {
       if (query.has('skillDetail')) return json(response, 200, await readSkillDetail(query.get('skillDetail')))
       if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
-      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id }))
+      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id, actor }))
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('trafficTags')) return json(response, 200, await trafficTags.read())
@@ -1390,6 +1390,29 @@ export async function api(request, response) {
       activityTarget = [body.input?.platform, body.input?.slot].filter(Boolean).join(':') || (body.input?.all ? 'all' : '')
       return await success(await clearQrSnapshot(body.input, actor))
     }
+    if (body.action === 'ops.backupDatabase') {
+      assertOpsSystemAdminAccess(actor)
+      const backup = await runDatabaseBackup()
+      await calibrateTosDatabaseBackups(undefined, { force: true }).catch(() => {})
+      invalidateOpsInfraCache()
+      activityTarget = backup?.objectKey || '数据库手动快照'
+      return await success({
+        ok: true,
+        backup: backup || { skipped: true },
+        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+      })
+    }
+    if (body.action === 'ops.cleanupExpiredMedia') {
+      assertOpsSystemAdminAccess(actor)
+      const cleanup = await runMediaCleanup()
+      invalidateOpsInfraCache()
+      activityTarget = `审片 ${cleanup.reviewCleaned || 0} · 封面 ${cleanup.coverCleaned || 0} · 附件 ${cleanup.studioCleaned || 0}`
+      return await success({
+        ok: true,
+        cleanup,
+        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+      })
+    }
     if (body.action === 'skills.save') {
       try {
         const result = await saveSkill(body.input, actor)
@@ -1723,14 +1746,15 @@ const mime = {
   '.mobileconfig': 'application/x-apple-aspen-config',
 }
 
-export async function runMediaCleanup(now = Date.now()) {
+export async function runMediaCleanup(now = Date.now(), { overrides = null } = {}) {
+  const errors = []
   let latestDataSnapshot = null
-  const reviewOp = persistWrite(async () => {
+  const reviewRunner = overrides?.review || (() => persistWrite(async () => {
     const { data, etag } = await loadData(true)
     latestDataSnapshot = data
     // 归档不改变审片文件已有的清理期限；逐条确认物理文件删除成功后再标记为已清理，删除失败自动保留待下次重试
     const archivedStages = (data.deletedProjects || []).flatMap(entry => entry.stages)
-    const { cleanedCount, repairedCount } = await cleanupExpiredReviewVideos(
+    const { cleanedCount, repairedCount, failedCount = 0 } = await cleanupExpiredReviewVideos(
       { stages: [...data.stages, ...archivedStages] },
       now,
       { deferFileRemoval: false }
@@ -1739,15 +1763,72 @@ export async function runMediaCleanup(now = Date.now()) {
       data.revision++
       await persist(data, etag)
     }
-    return cleanedCount
-  })
-  const [reviewCleaned, coverRes, topicThumbsCleaned] = await Promise.all([
-    reviewOp.catch(() => 0),
-    cleanupExpiredCoverHistory(now).catch(() => ({ cleanedCount: 0 })),
-    cleanupTopicMedia().catch(() => 0),
+    return { cleanedCount, failedCount }
+  }))
+  const coverRunner = overrides?.cover || (() => cleanupExpiredCoverHistory(now))
+  const topicRunner = overrides?.topicMedia || (() => cleanupTopicMedia({ detailed: true }))
+  const studioRunner = overrides?.studio || (async () => cleanupExpiredStudioFiles(latestDataSnapshot || (await loadData()).data, now))
+
+  const wrapScope = async (scope, label, fn) => {
+    try {
+      const out = await fn()
+      if (typeof out === 'number') {
+        return { cleanedCount: Math.max(0, out), failedCount: 0 }
+      }
+      const failedCount = Math.max(0, Number(out?.failedCount) || 0)
+      if (Array.isArray(out?.errors) && out.errors.length > 0) {
+        for (const msg of out.errors) {
+          errors.push({ scope, label, message: String(msg || '执行异常').slice(0, 180) })
+        }
+      } else if (failedCount > 0) {
+        errors.push({ scope, label, message: `${failedCount} 项文件清理未成功` })
+      }
+      return {
+        cleanedCount: Math.max(0, Number(out?.cleanedCount) || 0),
+        failedCount,
+      }
+    } catch (err) {
+      errors.push({ scope, label, message: String(err?.message || '执行异常').slice(0, 180) })
+      return { cleanedCount: 0, failedCount: 1 }
+    }
+  }
+
+  const [reviewRes, coverRes, topicRes] = await Promise.all([
+    wrapScope('review', '审片视频', reviewRunner),
+    wrapScope('cover', '封面草稿', coverRunner),
+    wrapScope('topicMedia', '选题缩略图与视频', topicRunner),
   ])
-  const studioRes = await cleanupExpiredStudioFiles(latestDataSnapshot || (await loadData()).data, now).catch(() => ({ cleanedCount: 0 }))
-  return { reviewCleaned, coverCleaned: coverRes.cleanedCount || 0, studioCleaned: studioRes.cleanedCount || 0, topicThumbsCleaned }
+  const studioRes = await wrapScope('studio', '协作附件', studioRunner)
+
+  const reviewCleaned = reviewRes.cleanedCount
+  const coverCleaned = coverRes.cleanedCount
+  const studioCleaned = studioRes.cleanedCount
+  const topicThumbsCleaned = topicRes.cleanedCount
+  const totalCleaned = reviewCleaned + coverCleaned + studioCleaned + topicThumbsCleaned
+  const failedItemsCount = reviewRes.failedCount + coverRes.failedCount + studioRes.failedCount + topicRes.failedCount
+
+  let remainingExpiredFiles = 0
+  let remainingExpiredBytes = 0
+  if (!cloud) {
+    try {
+      const postLedger = getFastOpsStorageLedger(new Date(now).toISOString())
+      remainingExpiredFiles = postLedger.expiredPendingFiles
+      remainingExpiredBytes = postLedger.expiredPendingBytes
+    } catch {}
+  }
+
+  return {
+    reviewCleaned,
+    coverCleaned,
+    studioCleaned,
+    topicThumbsCleaned,
+    totalCleaned,
+    failedItemsCount,
+    errors,
+    partialFailure: errors.length > 0 || failedItemsCount > 0,
+    remainingExpiredFiles,
+    remainingExpiredBytes,
+  }
 }
 
 export async function runDatabaseBackup(date = new Date()) {

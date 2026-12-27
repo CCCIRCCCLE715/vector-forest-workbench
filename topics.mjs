@@ -329,7 +329,7 @@ async function saveWithProtection(data, etag, items) {
   }
 }
 
-export function cleanupTopicMedia() {
+export function cleanupTopicMedia({ detailed = false } = {}) {
   return runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const linked = await projectSourceIds()
@@ -350,7 +350,7 @@ export function cleanupTopicMedia() {
       const owner = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(item.mediaKey || '')
       if (owner) activeVideoKeepIds.add(owner[1])
     }
-    return cleanupOrphanTopicThumbs(thumbKeepIds, { activeVideoKeepIds })
+    return cleanupOrphanTopicThumbs(thumbKeepIds, { activeVideoKeepIds, detailed })
   })
 }
 
@@ -1200,6 +1200,7 @@ export async function importWeeklyHot(input = {}) {
     if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
       platformResults = input.platformLogs.map(logRow => ({
         platform: logRow?.platform,
+        ...(logRow?.slot ? { slot: logRow.slot } : {}),
         keyword: logRow?.keyword,
         status: logRow?.status || 'ok',
         found: logRow?.found ?? logRow?.kept ?? 0,

@@ -1,25 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
 import {
-  Activity, AlertTriangle, ArrowUp, Check, CheckCheck, Clock, Cpu, ExternalLink,
-  HardDrive, ListOrdered, Monitor, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw,
-  Server, ShieldAlert, ShieldCheck, Trash2, X, Zap,
+  AlertTriangle, ArrowUp, Check, CheckCheck, ChevronRight, Database, ExternalLink,
+  Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Trash2, X, Zap,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
-import { usePageState } from './Account.jsx'
-import { pageResult } from './page-data.js'
+import { useAccount, usePageState } from './Account.jsx'
+import {
+  buildAccountHistory, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
+  mergeMonotonicWeeklyConfig, pageResult, resolvePlatformRowSlot,
+  resolvePlatformRowSlotTargets, resolveXhsRowSlot,
+} from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
-import { formatWeeklyHotSchedule } from './WeeklyHotConfigPanel.jsx'
+import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
 import './ops-monitor.css'
-
-const DEFAULT_PLATFORMS = [
-  { platform: 'xiaohongshu', label: '小红书', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
-  { platform: 'douyin', label: '抖音', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
-  { platform: 'bilibili', label: 'B站', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
-  { platform: 'x', label: 'X', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
-  { platform: 'tiktok', label: 'TikTok', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
-  { platform: 'instagram', label: 'Instagram', status: 'idle', lamp: 'idle', healthy: true, unresolvedErrors: 0 },
-]
 
 const PLATFORM_NAMES = {
   xiaohongshu: '小红书',
@@ -40,45 +35,34 @@ const dateTimeFormatter = new Intl.DateTimeFormat('sv-SE', {
   hour12: false,
 })
 
-function formatMonitorTime(iso) {
+const shortTimeFormatter = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+
+function formatMonitorTime(iso, short = false) {
   if (!iso) return '暂无记录'
   const ms = Date.parse(iso)
   if (!Number.isFinite(ms)) return '暂无记录'
-  return dateTimeFormatter.format(new Date(ms))
+  return (short ? shortTimeFormatter : dateTimeFormatter).format(new Date(ms))
 }
 
 function statusLabel(status) {
   if (status === 'ok') return '正常'
+  if (status === 'recovered') return '曾异常·已恢复'
   if (status === 'degraded') return '单号需验证'
-  if (status === 'blocked') return '风控 / 需验证'
+  if (status === 'blocked') return '需验证'
   if (status === 'filter_failed') return '筛选校验失败'
   if (status === 'empty_or_failed') return '空结果 / 校验异常'
-  if (status === 'partial') return '部分平台报错'
+  if (status === 'partial') return '部分异常'
   if (status === 'failed') return '执行报错'
-  if (status === 'canceled_partial') return '已取消，部分入库'
+  if (status === 'canceled_partial') return '已取消（部分入库）'
   if (status === 'canceled') return '已取消'
-  return '待首次运行'
-}
-
-function workerStatusMeta(worker) {
-  const st = worker?.status || 'never_connected'
-  const lamp = worker?.lamp || 'idle'
-  if (st === 'online_busy') return { label: '在线 · 正在执行', lamp: 'is-blue' }
-  if (st === 'online_idle') {
-    if (lamp === 'red') return { label: '在线 · 账号需验证', lamp: 'is-red' }
-    if (lamp === 'yellow') return { label: '在线 · 单号需验证', lamp: 'is-yellow' }
-    return { label: '在线空闲', lamp: 'is-green' }
-  }
-  if (st === 'offline') return { label: '已掉线', lamp: 'is-red' }
-  return { label: '待首次心跳接入', lamp: 'is-idle' }
-}
-
-function queueTaskStatusMeta(task) {
-  if (task.status === 'running') return { label: '正在执行', cls: 'is-running' }
-  if (task.status === 'queued') return { label: `#${task.queuePosition || 1} 排队中`, cls: 'is-queued' }
-  if (task.status === 'succeeded') return { label: '已完成', cls: 'is-ok' }
-  if (task.status === 'failed') return { label: '执行失败', cls: 'is-err' }
-  return { label: '已取消', cls: 'is-canceled' }
+  return '待运行'
 }
 
 function triggerLabel(triggerSource) {
@@ -96,6 +80,23 @@ function formatUptime(seconds) {
   return `${Math.max(1, mins)} 分钟`
 }
 
+function formatBytesCompact(bytes) {
+  const b = Number(bytes)
+  if (!Number.isFinite(b) || b <= 0) return '0 MB'
+  const gb = b / (1024 ** 3)
+  if (gb >= 1) return `${Math.round(gb * 10) / 10} GB`
+  const mb = b / (1024 ** 2)
+  if (mb >= 0.1) return `${Math.round(mb * 10) / 10} MB`
+  return `${Math.max(1, Math.round(b / 1024))} KB`
+}
+
+function formatStorageGbOrTb(gbVal) {
+  const g = Number(gbVal)
+  if (!Number.isFinite(g) || g < 0) return '--'
+  if (g >= 1024) return `${Math.round((g / 1024) * 100) / 100} TB`
+  return `${Math.round(g * 10) / 10} GB`
+}
+
 function metricBarTone(percent, warnAt = 75, highAt = 88) {
   const p = Number(percent)
   if (!Number.isFinite(p)) return 'is-idle'
@@ -104,25 +105,21 @@ function metricBarTone(percent, warnAt = 75, highAt = 88) {
   return 'is-green'
 }
 
-function controlCmdStatusMeta(cmd) {
-  if (cmd.status === 'succeeded') {
-    if (cmd.command === 'verify_login' && cmd.verified === false) {
-      return { label: '核验未登录', cls: 'is-canceled' }
-    }
-    return { label: '已执行', cls: 'is-ok' }
-  }
-  if (cmd.status === 'executing') return { label: '节点执行中…', cls: 'is-running' }
-  if (cmd.status === 'pending') return { label: '等待 Mac mini 响应…', cls: 'is-queued' }
-  if (cmd.status === 'expired') return { label: '响应超时', cls: 'is-canceled' }
-  if (cmd.status === 'canceled') return { label: '已取消', cls: 'is-canceled' }
-  return { label: '执行失败', cls: 'is-err' }
+function lampToDotClass(lamp) {
+  if (lamp === 'red' || lamp === 'is-red') return 'is-red'
+  if (lamp === 'yellow' || lamp === 'is-yellow') return 'is-yellow'
+  if (lamp === 'blue' || lamp === 'is-blue') return 'is-blue'
+  if (lamp === 'green' || lamp === 'is-green') return 'is-green'
+  return 'is-idle'
 }
 
-function formatSlotBadge(slot) {
-  return slot === 'xhs-backup' ? '备用槽 · ego-lite-backup' : '默认槽 · ego lite'
+export {
+  buildAccountHistory, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
+  resolvePlatformRowSlot, resolvePlatformRowSlotTargets, resolveXhsRowSlot,
 }
 
 export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAlertCountChange, onWarningStateChange }) {
+  const { pages: pageStore } = useAccount()
   const [snapshot, setSnapshot, refreshOnShow] = usePageState('opsMonitor', null)
   const data = snapshot ?? {
     revision: 0,
@@ -142,15 +139,27 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     tiktokAccountAlert: null,
     instagramAccountAlert: null,
     worker: null,
+    serverStatus: null,
+    storageStatus: null,
     queue: { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
     controlCommands: [],
     activeQrSnapshots: [],
     config: null,
-    platforms: DEFAULT_PLATFORMS,
+    platforms: [],
     jobs: [],
     runs: [],
   }
-  const [activeTab, setActiveTab] = useState('runs')
+
+  // 渐进式露出视图状态：设备列表默认全部收起，队列/运行记录默认单行收起
+  const [openInfraKeys, setOpenInfraKeys] = useState(() => new Set())
+  const autoExpandedAlarmsRef = useRef(new Set())
+  const [listTab, setListTab] = useState('queue')
+  const [openQueueIds, setOpenQueueIds] = useState(() => new Set())
+  const [showFinishedQueueHistory, setShowFinishedQueueHistory] = useState(false)
+  const [openRunIds, setOpenRunIds] = useState(() => new Set())
+  const [selectedAccountId, setSelectedAccountId] = useState('')
+  const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false)
+
   const [loading, setLoading] = useState(!snapshot)
   useEffect(() => {
     if (snapshot !== null) setLoading(false)
@@ -160,6 +169,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [ackingId, setAckingId] = useState('')
   const [queueBusyKey, setQueueBusyKey] = useState('')
   const [cmdBusyKey, setCmdBusyKey] = useState('')
+  const [infraBusyKey, setInfraBusyKey] = useState('')
   const [cmdNotice, setCmdNotice] = useState('')
   const [cardCmdFeedback, setCardCmdFeedback] = useState({})
   const [qrCleanupNotice, setQrCleanupNotice] = useState('')
@@ -169,7 +179,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [qrCaptureError, setQrCaptureError] = useState('')
   const [qrVerifying, setQrVerifying] = useState(false)
   const [qrFeedback, setQrFeedback] = useState('')
-  const [customDispatchOpen, setCustomDispatchOpen] = useState(false)
+  const [qrAutoCatchup, setQrAutoCatchup] = useState(true)
   const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
   const [dispatchKeywords, setDispatchKeywords] = useState('')
   const [dispatchPrioritize, setDispatchPrioritize] = useState(false)
@@ -177,6 +187,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
   const readVersion = useRef(0)
   const latestRevisionRef = useRef(Number(snapshot?.revision) || 0)
+  const latestConfigRef = useRef(snapshot?.config || null)
   const isVisibleRef = useRef(active)
   const fastPollTimers = useRef([])
   const qrSessionSeqRef = useRef(0)
@@ -197,6 +208,33 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   qrSnapshotRef.current = qrSnapshot
   qrCaptureErrorRef.current = qrCaptureError
   latestWorkerBusyRef.current = (data.worker?.status === 'online_busy') || ((data.queue?.runningCount || 0) > 0)
+
+  function toggleInfra(key) {
+    setOpenInfraKeys(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  function toggleQueueRow(id) {
+    setOpenQueueIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleRunRow(id) {
+    setOpenRunIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
 
   function abortActiveQrRequests() {
     if (qrAbortRef.current) {
@@ -252,6 +290,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     fastPollTimers.current = []
   }
 
+  function syncTopicsConfigStore(bestConfig) {
+    if (!bestConfig || typeof bestConfig !== 'object') return
+    try {
+      const topicsEntry = pageStore?.('topics')
+      const curTopics = topicsEntry?.read?.()
+      if (curTopics && typeof curTopics === 'object') {
+        const mergedCfg = mergeMonotonicWeeklyConfig(curTopics.weeklyHotConfig, bestConfig)
+        if (mergedCfg !== curTopics.weeklyHotConfig) {
+          topicsEntry.write({ ...curTopics, weeklyHotConfig: mergedCfg })
+        }
+      }
+    } catch {}
+  }
+
   function applySnapshot(next) {
     if (!next || typeof next !== 'object') return false
     const rawRev = Number(next.revision)
@@ -263,6 +315,16 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       latestRevisionRef.current = rawRev
     }
     const normalized = pageResult('opsMonitor', next)
+    const curTopicsCfg = pageStore?.('topics')?.read?.()?.weeklyHotConfig || null
+    const bestConfig = mergeMonotonicWeeklyConfig(
+      mergeMonotonicWeeklyConfig(latestConfigRef.current, mergeMonotonicWeeklyConfig(snapshot?.config, curTopicsCfg)),
+      normalized.config,
+    )
+    if (bestConfig) {
+      latestConfigRef.current = bestConfig
+      normalized.config = bestConfig
+      syncTopicsConfigStore(bestConfig)
+    }
     setSnapshot(normalized)
     onAlertCountChange?.(normalized.unresolvedErrorCount || 0)
     onWarningStateChange?.(normalized.warningCount || 0, normalized.warningSummary || '')
@@ -338,13 +400,46 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (qrAutoCloseTimerRef.current) clearTimeout(qrAutoCloseTimerRef.current)
       if (qrExpiryTimerRef.current) clearTimeout(qrExpiryTimerRef.current)
       if (qrModalRef.current) {
-        void burnServerQrWithRetry(qrModalRef.current, true)
+        void burnServerQrWithRetry(qrModalRef.current, true, { burnOwnedSlot: true })
       }
       stop()
     }
   }, [])
 
-  // 独立到期硬定时器：无需等轮询返回，二维码满有效期瞬间立即清图并禁用核验 (P0-01)
+  function expireActiveQrSnapshot(reasonMsg, targetOverride = null) {
+    const modalNow = qrModalRef.current
+    const snapNow = qrSnapshotRef.current
+    const burnTarget = targetOverride || (modalNow ? {
+      platform: modalNow.platform,
+      slot: modalNow.slot,
+      ...(snapNow?.commandId || modalNow.commandId ? { commandId: snapNow?.commandId || modalNow.commandId } : {}),
+      ...(snapNow?.qrSessionId || modalNow.qrSessionId ? { qrSessionId: snapNow?.qrSessionId || modalNow.qrSessionId } : {}),
+    } : null)
+    qrSessionSeqRef.current++
+    abortActiveQrRequests()
+    if (qrExpiryTimerRef.current) {
+      clearTimeout(qrExpiryTimerRef.current)
+      qrExpiryTimerRef.current = null
+    }
+    setQrVerifying(false)
+    setQrSnapshot(null)
+    qrSnapshotRef.current = null
+    setQrImageDecoded(false)
+    setQrFeedback('')
+    setCmdBusyKey(cur => (cur.startsWith('qr:') || cur.startsWith('verify:') ? '' : cur))
+    qrCaptureErrorRef.current = reasonMsg
+    setQrCaptureError(reasonMsg)
+    if (modalNow) {
+      const resetModal = { ...modalNow, commandId: '' }
+      qrModalRef.current = resetModal
+      setQrModal(resetModal)
+    }
+    if (burnTarget && burnTarget.platform) {
+      void burnServerQrWithRetry(burnTarget, true, { burnOwnedSlot: true })
+    }
+  }
+
+  // 独立到期硬定时器：二维码满 3 分钟有效期立即清图、取消核验轮询并同步向服务端发送销毁与关页指令
   useEffect(() => {
     if (qrExpiryTimerRef.current) {
       clearTimeout(qrExpiryTimerRef.current)
@@ -353,13 +448,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     if (!qrSnapshot?.available || !qrSnapshot?.expiresAt) return undefined
     const expMs = Date.parse(qrSnapshot.expiresAt)
     if (!Number.isFinite(expMs)) return undefined
+    const targetForExpiry = {
+      platform: qrSnapshot.platform || qrModalRef.current?.platform || '',
+      slot: qrSnapshot.slot || qrModalRef.current?.slot || 'default',
+      ...(qrSnapshot.commandId ? { commandId: qrSnapshot.commandId } : {}),
+      ...(qrSnapshot.qrSessionId || qrModalRef.current?.qrSessionId
+        ? { qrSessionId: qrSnapshot.qrSessionId || qrModalRef.current?.qrSessionId }
+        : {}),
+    }
     const delayMs = Math.max(0, expMs - Date.now())
     qrExpiryTimerRef.current = setTimeout(() => {
-      setQrSnapshot(null)
-      qrSnapshotRef.current = null
-      setQrImageDecoded(false)
-      qrCaptureErrorRef.current = '该二维码临时截图已到期自动销毁，请点击「刷新二维码截图」获取新码'
-      setQrCaptureError(qrCaptureErrorRef.current)
+      expireActiveQrSnapshot('该二维码临时截图已到期自动销毁，请点击「刷新二维码」获取新码', targetForExpiry)
     }, delayMs)
     return () => {
       if (qrExpiryTimerRef.current) {
@@ -369,21 +468,49 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }, [qrSnapshot?.commandId, qrSnapshot?.expiresAt, qrSnapshot?.available])
 
-  // 离开运维监控页或切走「负载与账号控制」标签时，统一停止快速轮询并立即销毁内存扫码截图
   useEffect(() => {
     if (!active) {
       clearFastPollTimers()
+      setSelectedAccountId('')
+      setDispatchDialogOpen(false)
       if (qrModalRef.current) {
         void closeAndBurnQrModal({ closeRemoteTab: true, restoreFocus: false })
       }
     }
   }, [active])
 
+  // 设备与云服务平时默认全收起；仅当某一项首次出现红灯严重异常时自动展开该项提醒
+  const macOfflineOrRed = data.worker?.status === 'offline' || data.worker?.systemMetrics?.lamp === 'red'
+  const volcRed = data.serverStatus?.lamp === 'red'
+  const dbRed = data.storageStatus?.lamp === 'red'
   useEffect(() => {
-    if (activeTab !== 'node' && qrModalRef.current) {
-      void closeAndBurnQrModal({ closeRemoteTab: true, restoreFocus: false })
+    const toOpen = []
+    if (macOfflineOrRed && !autoExpandedAlarmsRef.current.has('mac')) {
+      autoExpandedAlarmsRef.current.add('mac')
+      toOpen.push('mac')
+    } else if (!macOfflineOrRed) {
+      autoExpandedAlarmsRef.current.delete('mac')
     }
-  }, [activeTab])
+    if (volcRed && !autoExpandedAlarmsRef.current.has('volc')) {
+      autoExpandedAlarmsRef.current.add('volc')
+      toOpen.push('volc')
+    } else if (!volcRed) {
+      autoExpandedAlarmsRef.current.delete('volc')
+    }
+    if (dbRed && !autoExpandedAlarmsRef.current.has('db')) {
+      autoExpandedAlarmsRef.current.add('db')
+      toOpen.push('db')
+    } else if (!dbRed) {
+      autoExpandedAlarmsRef.current.delete('db')
+    }
+    if (toOpen.length > 0) {
+      setOpenInfraKeys(prev => {
+        const next = new Set(prev)
+        for (const k of toOpen) next.add(k)
+        return next
+      })
+    }
+  }, [macOfflineOrRed, volcRed, dbRed])
 
   async function acknowledge(input, busyKey) {
     if (ackingId) return
@@ -410,22 +537,34 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
-  async function enqueueTask(mode = 'default') {
+  async function enqueueTask(mode = 'default', customPlatforms = null) {
     if (queueBusyKey) return
-    setQueueBusyKey(mode === 'overseas' ? 'enqueue_overseas' : 'enqueue')
+    const key = mode === 'single' ? `single:${(customPlatforms || [])[0] || ''}` : (mode === 'overseas' ? 'enqueue_overseas' : 'enqueue')
+    setQueueBusyKey(key)
     setError('')
     try {
       readVersion.current++
-      const input = mode === 'custom'
-        ? {
+      let input
+      if (mode === 'single' && Array.isArray(customPlatforms) && customPlatforms.length > 0) {
+        const p = customPlatforms[0]
+        const isOverseasFeed = p === 'tiktok' || p === 'instagram'
+        input = {
+          kind: isOverseasFeed ? 'overseas_feed' : 'weekly_hot',
+          platforms: [p],
+          prioritize: true,
+        }
+      } else if (mode === 'custom') {
+        input = {
           kind: 'weekly_hot',
           platforms: dispatchPlats,
           ...(dispatchKeywords.trim() ? { keywords: dispatchKeywords } : {}),
           prioritize: dispatchPrioritize,
         }
-        : mode === 'overseas'
-          ? { kind: 'overseas_feed', platforms: ['x', 'tiktok', 'instagram'] }
-          : { kind: 'weekly_hot' }
+      } else if (mode === 'overseas') {
+        input = { kind: 'overseas_feed', platforms: ['x', 'tiktok', 'instagram'] }
+      } else {
+        input = { kind: 'weekly_hot' }
+      }
       const res = await fetch('/api/workbench', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -439,11 +578,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (!res.ok) throw new Error(json.error || '派发任务失败')
       if (json.monitor) applySnapshot(json.monitor)
       else await load()
+      setDispatchDialogOpen(false)
       if (mode === 'custom') {
-        setCustomDispatchOpen(false)
         setDispatchKeywords('')
         setDispatchPrioritize(false)
       }
+      setListTab('queue')
+      setCmdNotice(`已加入排队：${json.task?.title || '抓取任务'}`)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -480,6 +621,58 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
+  async function runStorageAction(actionName, label) {
+    if (infraBusyKey) return
+    setInfraBusyKey(actionName)
+    setError('')
+    try {
+      readVersion.current++
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: actionName, input: {} }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await safeRefreshAuthBounded()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || `${label}失败`)
+      if (json.monitor) applySnapshot(json.monitor)
+      else await load()
+      if (actionName === 'ops.backupDatabase') {
+        setCmdNotice(json.backup?.skipped ? '当前数据库为空，无需生成快照' : '已完成一次数据库在线快照备份')
+      } else {
+        const c = json.cleanup || {}
+        const total = typeof c.totalCleaned === 'number'
+          ? c.totalCleaned
+          : ((c.reviewCleaned || 0) + (c.coverCleaned || 0) + (c.studioCleaned || 0) + (c.topicThumbsCleaned || 0))
+        const rem = Number(c.remainingExpiredFiles) || 0
+        if (c.partialFailure) {
+          const scopeText = Array.isArray(c.errors) && c.errors.length > 0
+            ? c.errors.map(e => `${e.label || e.scope}：${e.message || '执行失败'}`).join('；')
+            : `${c.failedItemsCount || 1} 项文件未能完成删除`
+          const remSuffix = rem > 0 ? `（仍剩 ${rem} 项到期文件待重试）` : ''
+          setError(total > 0
+            ? `已清理 ${total} 项到期媒体，但部分子项失败（${scopeText}）${remSuffix}`
+            : `清理到期媒体遇到失败（${scopeText}）${remSuffix}`)
+        } else if (total > 0) {
+          setCmdNotice(rem > 0
+            ? `已清理 ${total} 项到期临时媒体文件（另有 ${rem} 项因审阅或引用保护暂保留）`
+            : `已清理 ${total} 项到期临时媒体文件`)
+        } else if (rem > 0) {
+          setCmdNotice(`巡检完成，当前有 ${rem} 项到期记录处于保护状态暂不删除`)
+        } else {
+          setCmdNotice('巡检完成，当前没有待清理的到期媒体')
+        }
+      }
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setInfraBusyKey('')
+    }
+  }
+
   function scheduleFastFollowupLoads() {
     clearFastPollTimers()
     if (!isVisibleRef.current || (typeof document !== 'undefined' && document.hidden)) return
@@ -493,14 +686,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   function buildDispatchNoticeText(cmdTitle, deduplicated) {
     const wStatus = data.worker?.status || 'never_connected'
     const isBusy = wStatus === 'online_busy' || (data.queue?.runningCount || 0) > 0
-    if (deduplicated) return `指令已在队列等待响应：${cmdTitle}（有效期 10 分钟）`
+    if (deduplicated) return `指令已在队列等待响应：${cmdTitle}`
     if (wStatus === 'offline' || wStatus === 'never_connected') {
-      return `指令已入队（${cmdTitle}）：当前 Mac mini 离线或未接入，指令保留 10 分钟（超时失效后可重新下发）`
+      return `指令已入队（${cmdTitle}）：等待 Mac mini 上线后执行（保留 10 分钟）`
     }
     if (isBusy) {
-      return `指令已入队（${cmdTitle}）：Mac mini 正在执行抓取任务（只读刷新将实时响应，浏览器类操作在任务完成后且 10 分钟有效期内执行）`
+      return `指令已入队（${cmdTitle}）：当前抓取完成后自动执行`
     }
-    return `已发送给 Mac mini：${cmdTitle}（节点空闲，约 1~3 秒内响应）`
+    return `已发送给 Mac mini：${cmdTitle}`
   }
 
   async function sendControlCommand(input, busyKey, { silentNotice = false, deadlineMs = 0, signal = null } = {}) {
@@ -585,7 +778,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         const c = json.command
         if (c.status === 'pending' || c.status === 'executing') continue
         if (c.status === 'succeeded') {
-          const okText = c.resultSummary || `已在 Mac mini 弹出 ${acc.title} 登录窗口`
+          const okText = c.resultSummary || `已在 Mac mini 弹出 ${acc.title} 窗口`
           setCardCmdFeedback(cur => ({ ...cur, [acc.id]: { tone: 'ok', text: okText } }))
           setCmdNotice(okText)
           void load({ silentError: true })
@@ -646,6 +839,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   async function requestQrCapture(acc, triggerEl = null) {
     const target = acc || qrModalRef.current
     if (!target) return
+    setSelectedAccountId('')
     if (triggerEl instanceof HTMLElement) {
       lastFocusElRef.current = triggerEl
     } else if (!qrModalRef.current && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
@@ -664,7 +858,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     const mySeq = ++qrSessionSeqRef.current
     const qrSessionId = `qrs-${Date.now().toString(36)}-${mySeq}`
 
-    // 每次打开或刷新先立即清空旧图片与解码标记，杜绝在等待新截图期间展示或误扫旧二维码
     setQrSnapshot(null)
     qrSnapshotRef.current = null
     setQrImageDecoded(false)
@@ -673,8 +866,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     qrCaptureErrorRef.current = ''
     setQrCaptureError('')
     setQrVerifying(false)
+    if (!prevModal) {
+      setQrAutoCatchup(Boolean(target.isBlocked))
+    }
 
-    // 若是从另一个槽位切换过来，先销毁旧槽位全部己方会话
     if (prevModal && (prevModal.platform !== target.platform || prevModal.slot !== target.slot)) {
       void burnServerQrWithRetry(prevModal, true, { burnOwnedSlot: true })
     }
@@ -695,7 +890,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       platform: target.platform,
       slot: target.slot,
       title: target.title,
-      slotBadge: target.slotBadge,
+      accountName: target.accountName || '',
+      isBlocked: Boolean(target.isBlocked),
     })
 
     const sent = await sendControlCommand(
@@ -704,7 +900,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       { silentNotice: true, deadlineMs: captureDeadline, signal: sessionAbort.signal }
     )
 
-    // 若在请求返回前用户已关闭弹窗或又发起了下一次刷新，立即按会话编号与指令编号作废销毁
     if (qrSessionSeqRef.current !== mySeq) {
       void burnServerQrWithRetry({
         platform: target.platform,
@@ -716,10 +911,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
 
     if (!sent?.command?.id) {
-      const errMsg = sent?.__dispatchError || '发送远程截图指令失败，请检查连接后点击「刷新二维码截图」重试'
+      const errMsg = sent?.__dispatchError || '发送远程截图指令失败，请检查连接后点击「刷新二维码」重试'
       qrCaptureErrorRef.current = errMsg
       setQrCaptureError(errMsg)
-      // P2-22 & P1-13：仅在网络超时/响应丢失（非明确 4xx/429 服务端拒绝）时按 qrSessionId 请求撤销，既防止在途请求滞后入队，又不在 429 时误发多余撤销
       if (!sent?.__unauthorized && !sent?.__httpRejected) {
         void burnServerQrWithRetry({
           platform: target.platform,
@@ -777,18 +971,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
     const expMs = Date.parse(currentSnap.expiresAt || '')
     if (Number.isFinite(expMs) && Date.now() >= expMs) {
-      setQrSnapshot(null)
-      qrSnapshotRef.current = null
-      setQrImageDecoded(false)
-      setQrCaptureError('该二维码临时截图已到期自动销毁，请点击「刷新二维码截图」获取新码')
+      expireActiveQrSnapshot('该二维码临时截图已到期自动销毁，请点击「刷新二维码」获取新码')
       return
     }
 
     const mySeq = currentModal.sessionSeq
+    const shouldAutoCatchup = qrAutoCatchup
+    const targetPlat = currentModal.platform
     const sessionSignal = qrAbortRef.current?.signal
     const deadline = Date.now() + 22_000
     setQrVerifying(true)
-    setQrFeedback('已通知 Mac mini 实时核验该槽位登录会话…')
+    setQrFeedback('正在通知 Mac mini 实时核验登录态…')
     try {
       const sent = await sendControlCommand(
         {
@@ -834,18 +1027,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           }
           hadNetworkError = false
           const vCmd = json.command
-          if (vCmd.status === 'pending' || vCmd.status === 'executing') {
-            continue
-          }
+          if (vCmd.status === 'pending' || vCmd.status === 'executing') continue
           finished = true
           if (vCmd.status === 'succeeded' && vCmd.verified === true) {
-            // P1-08：先立即更新弹窗并释放按钮，再异步刷新监控面板，绝不因后续监控列表请求慢或超时卡死弹窗
             setQrVerifying(false)
             setQrSnapshot(null)
             qrSnapshotRef.current = null
             setQrImageDecoded(false)
-            setQrFeedback('扫码核验通过！登录态已恢复正常，内存截图已自动销毁。')
-            void load({ silentError: true })
+            setQrFeedback(shouldAutoCatchup
+              ? '扫码核验通过！已自动恢复正常并派发补抓，内存截图已销毁。'
+              : '扫码核验通过！登录态已恢复正常，内存截图已销毁。')
+            if (shouldAutoCatchup && targetPlat) {
+              void enqueueTask('single', [targetPlat])
+            } else {
+              void load({ silentError: true })
+            }
             qrAutoCloseTimerRef.current = setTimeout(() => {
               if (qrSessionSeqRef.current === mySeq && isVisibleRef.current) {
                 void closeAndBurnQrModal({ closeRemoteTab: false })
@@ -874,7 +1070,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
-  // 弹窗初始焦点与 Tab 焦点环管理
   useEffect(() => {
     if (!qrModal) return undefined
     const dlg = qrDialogRef.current
@@ -908,7 +1103,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [Boolean(qrModal)])
 
-  // 严格串行、带剩余截止中止且不重复下载整图/完整监控数据的二维码轮询循环 (P0-01 / P1-08)
   useEffect(() => {
     if (!qrModal || !qrModal.commandId || !active) return undefined
     const { sessionSeq, commandId, qrSessionId, platform, slot } = qrModal
@@ -930,15 +1124,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       while (!cancelled && qrSessionSeqRef.current === sessionSeq && isVisibleRef.current && !sessionSignal?.aborted) {
         if (qrCaptureErrorRef.current) return
         const currentSnap = qrSnapshotRef.current
-        // 1. 已有本次有效图片后：仅做极轻量 checkOnly=1 存活校验（一旦解码失败或到期，立即退出循环不重新取图 P1-08）
         if (currentSnap && currentSnap.commandId === commandId && currentSnap.available) {
           const expMs = Date.parse(currentSnap.expiresAt || '')
           if (Number.isFinite(expMs) && Date.now() >= expMs) {
-            setQrSnapshot(null)
-            qrSnapshotRef.current = null
-            setQrImageDecoded(false)
-            qrCaptureErrorRef.current = '该二维码临时截图已满 3 分钟自动销毁，请点击「刷新二维码截图」获取新码'
-            setQrCaptureError(qrCaptureErrorRef.current)
+            expireActiveQrSnapshot('该二维码临时截图已满 3 分钟自动销毁，请点击「刷新二维码」获取新码', {
+              platform,
+              slot,
+              commandId,
+              qrSessionId,
+            })
             return
           }
           await new Promise(r => setTimeout(r, 3000))
@@ -964,11 +1158,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               return
             }
             if (chkRes.ok && chkJson && !chkJson.available) {
-              setQrSnapshot(null)
-              qrSnapshotRef.current = null
-              setQrImageDecoded(false)
-              qrCaptureErrorRef.current = '临时二维码截图已被销毁或失效，如需继续扫码请点击「刷新二维码截图」'
-              setQrCaptureError(qrCaptureErrorRef.current)
+              expireActiveQrSnapshot('临时二维码截图已被销毁或到期失效，如需继续扫码请点击「刷新二维码」', {
+                platform,
+                slot,
+                commandId,
+                qrSessionId,
+              })
               return
             }
           } catch {}
@@ -980,13 +1175,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         if (Date.now() >= activeDeadline) {
           abortAndBurnOnTimeout(
             stayQueuedForBusyWorker && !hasSeenExecuting
-              ? '扫码排队等待已超过 10 分钟有效期，已自动撤销请求，请点击「刷新二维码截图」重试'
-              : '等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请检查节点在线后点击「刷新二维码截图」重试'
+              ? '扫码排队等待已超过 10 分钟有效期，已自动撤销请求，请点击「刷新二维码」重试'
+              : '等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请检查节点在线后点击「刷新二维码」重试'
           )
           return
         }
 
-        // 2. 尚未拿到本次图片时：单轮查询设 8 秒时限且不超过当前总截止时间
         const pollReqDeadline = Math.min(activeDeadline, Date.now() + 8000)
         try {
           const q = new URLSearchParams({
@@ -1022,7 +1216,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
           const cmdState = cmdJson?.command
           if (cmdState?.status === 'executing' && !hasSeenExecuting) {
-            // P2-22：节点已结束前序抓取并实际认领截图指令，切换为「正在截取」状态并从认领时刻起算 32 秒执行时限
             hasSeenExecuting = true
             stayQueuedForBusyWorker = false
             execDeadline = Date.now() + 32_000
@@ -1036,8 +1229,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           }
 
           if (cmdState?.alreadyLoggedIn) {
-            // P1-08：先更新弹窗与反馈、释放等待态，再后台异步刷新面板
-            setQrFeedback(cmdState.resultSummary || '检测到该槽位已处于有效登录态，已自动恢复正常！')
+            setQrFeedback(cmdState.resultSummary || '检测到该账号已处于有效登录态，已自动恢复正常！')
             void load({ silentError: true })
             qrAutoCloseTimerRef.current = setTimeout(() => {
               if (qrSessionSeqRef.current === sessionSeq && isVisibleRef.current) {
@@ -1050,22 +1242,22 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             setQrSnapshot(null)
             qrSnapshotRef.current = null
             setQrImageDecoded(false)
-            qrCaptureErrorRef.current = cmdState.error || 'Mac mini 截取二维码画面失败，请点击「刷新二维码截图」重试'
+            qrCaptureErrorRef.current = cmdState.error || 'Mac mini 截取二维码画面失败，请点击「刷新二维码」重试'
             setQrCaptureError(qrCaptureErrorRef.current)
             return
           }
-        } catch (err) {
+        } catch {
           if (sessionSignal?.aborted) return
           const nextBoundary = (stayQueuedForBusyWorker && !hasSeenExecuting) ? queueTtlDeadline : execDeadline
           if (Date.now() >= nextBoundary) {
-            abortAndBurnOnTimeout('等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请点击「刷新二维码截图」重试')
+            abortAndBurnOnTimeout('等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请点击「刷新二维码」重试')
             return
           }
         }
 
         const postBoundary = (stayQueuedForBusyWorker && !hasSeenExecuting) ? queueTtlDeadline : execDeadline
         if (Date.now() >= postBoundary) {
-          abortAndBurnOnTimeout('等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请点击「刷新二维码截图」重试')
+          abortAndBurnOnTimeout('等待 Mac mini 回传二维码截图超时（32 秒），已同步撤销本次请求，请点击「刷新二维码」重试')
           return
         }
         const pollGap = (stayQueuedForBusyWorker && !hasSeenExecuting) ? 1800 : 1200
@@ -1078,9 +1270,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     return () => { cancelled = true }
   }, [qrModal?.sessionSeq, qrModal?.commandId, active])
 
-  const platforms = data.platforms?.length ? data.platforms : DEFAULT_PLATFORMS
+  // 数据汇总
   const runs = Array.isArray(data.runs) ? data.runs : []
   const errorRunsCount = useMemo(() => runs.filter(r => r.hasError).length, [runs])
+  const unresolvedRunCount = useMemo(() => runs.filter(r => r.hasError && !r.acknowledgedAt).length, [runs])
   const visibleRuns = useMemo(() => (onlyErrors ? runs.filter(r => r.hasError) : runs), [runs, onlyErrors])
   const unresolvedCount = Number(data.unresolvedErrorCount) || 0
   const overdue = data.overdueAlert
@@ -1092,1155 +1285,1217 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const xAlert = data.xAccountAlert || data.worker?.xAccount || null
   const tiktokAlert = data.tiktokAccountAlert || data.worker?.tiktokAccount || null
   const instagramAlert = data.instagramAccountAlert || data.worker?.instagramAccount || null
-  const singlePlatformErrorAlerts = [
-    { key: 'douyin', label: '抖音', alert: douyinAlert },
-    { key: 'bilibili', label: 'B站', alert: bilibiliAlert },
-    { key: 'x', label: 'X', alert: xAlert },
-    { key: 'tiktok', label: 'TikTok', alert: tiktokAlert },
-    { key: 'instagram', label: 'Instagram', alert: instagramAlert },
-  ].filter(entry => entry.alert?.level === 'error')
   const worker = data.worker || {}
-  const workerMeta = workerStatusMeta(worker)
   const metrics = worker.systemMetrics || null
+  const serverStatus = data.serverStatus || null
+  const storageStatus = data.storageStatus || null
   const controlCommands = Array.isArray(data.controlCommands) ? data.controlCommands : []
   const queue = data.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, tasks: [] }
   const queueTasks = Array.isArray(queue.tasks) ? queue.tasks : []
-  const hbInterval = worker.heartbeatIntervalMinutes || data.config?.heartbeatIntervalMinutes || 60
-  const hbJitter = worker.heartbeatJitterMinutes ?? data.config?.heartbeatJitterMinutes ?? 10
 
   const xhsSlot1 = xhsSlots.find(s => s.slot === 'default') || xhsSlots[0] || {
-    slot: 'default', shortLabel: '1号', status: 'idle', statusText: '待检测', lamp: 'idle',
+    slot: 'default', shortLabel: '1号', accountName: '', status: 'idle', lamp: 'idle',
   }
   const xhsSlot2 = xhsSlots.find(s => s.slot === 'xhs-backup') || xhsSlots[1] || {
-    slot: 'xhs-backup', shortLabel: '2号', status: 'idle', statusText: '待检测', lamp: 'idle',
+    slot: 'xhs-backup', shortLabel: '2号', accountName: '', status: 'idle', lamp: 'idle',
   }
 
-  const singleIdleText = alertObj => (alertObj?.pendingVerification ? '待核验' : '待检测')
-
-  const accountMatrix = [
-    {
-      id: 'xiaohongshu:default',
+  const buildXhsCard = (slotObj, id, slot, title) => {
+    const isBlocked = slotObj.status === 'blocked'
+    const isAutoRecovered = Boolean(slotObj.status === 'ok' && slotObj.autoRecovered)
+    const lamp = isBlocked ? 'red' : isAutoRecovered ? 'yellow' : slotObj.status === 'ok' ? 'green' : 'idle'
+    const hbTime = slotObj.lastCheckedAt || slotObj.lastSuccessAt
+    const checkedSuffix = hbTime ? ` · 最近检测：${formatMonitorTime(hbTime)}` : ''
+    const detail = isBlocked
+      ? `${slotObj.keyword ? `在关键词「${slotObj.keyword}」触发验证` : '触发登录或安全验证'}，请扫码恢复${checkedSuffix}`
+      : slotObj.pendingVerification
+        ? `等待 Mac mini 实时核验会话${checkedSuffix}`
+        : isAutoRecovered
+          ? `曾异常·已恢复（自动恢复于 ${formatMonitorTime(slotObj.recoveredAt || hbTime)}）${checkedSuffix}`
+          : (hbTime ? `最近检测：${formatMonitorTime(hbTime)}` : '等待节点首次检测')
+    return {
+      id,
       platform: 'xiaohongshu',
-      slot: 'default',
-      title: '小红书 · 小号 1',
-      slotBadge: '默认槽 · ego lite',
-      lamp: xhsSlot1.status === 'blocked' ? 'red' : xhsSlot1.status === 'ok' ? 'green' : 'idle',
-      statusText: xhsSlot1.status === 'blocked' ? '需扫码验证' : xhsSlot1.status === 'ok' ? '已登录正常' : (xhsSlot1.pendingVerification ? '待核验' : '待检测'),
-      detail: xhsSlot1.status === 'blocked'
-        ? (xhsSlot1.keyword ? `在关键词「${xhsSlot1.keyword}」触发验证，请点下方打开窗口扫码` : '触发登录或安全验证，请打开窗口扫码恢复')
-        : xhsSlot1.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验该槽位会话'
-          : (xhsSlot1.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot1.lastSuccessAt)}` : '独立默认槽浏览器会话'),
-      isBlocked: xhsSlot1.status === 'blocked',
-      onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'default' }),
-    },
-    {
-      id: 'xiaohongshu:xhs-backup',
-      platform: 'xiaohongshu',
-      slot: 'xhs-backup',
-      title: '小红书 · 小号 2',
-      slotBadge: '备用槽 · ego-lite-backup',
-      lamp: xhsSlot2.status === 'blocked' ? 'red' : xhsSlot2.status === 'ok' ? 'green' : 'idle',
-      statusText: xhsSlot2.status === 'blocked' ? '需扫码验证' : xhsSlot2.status === 'ok' ? '已登录正常' : (xhsSlot2.pendingVerification ? '待核验' : '待检测'),
-      detail: xhsSlot2.status === 'blocked'
-        ? (xhsSlot2.keyword ? `在关键词「${xhsSlot2.keyword}」触发验证，请点下方打开备用槽扫码` : '触发登录或安全验证，请打开备用槽扫码恢复')
-        : xhsSlot2.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验备用槽会话'
-          : (xhsSlot2.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot2.lastSuccessAt)}` : '独立备用槽浏览器会话（防串号隔离）'),
-      isBlocked: xhsSlot2.status === 'blocked',
-      onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'xhs-backup' }),
-    },
-    {
-      id: 'douyin:default',
-      platform: 'douyin',
-      slot: douyinAlert?.slot || 'default',
-      title: '抖音（飞翔的海燕）',
-      slotBadge: formatSlotBadge(douyinAlert?.slot || 'default'),
-      lamp: douyinAlert?.lamp || 'idle',
-      statusText: douyinAlert?.status === 'blocked' ? '未登录 / 需验证' : douyinAlert?.status === 'ok' ? '已登录正常' : singleIdleText(douyinAlert),
-      detail: douyinAlert?.status === 'blocked'
-        ? (douyinAlert.reason || '未检测到有效抖音会话或触发验证码')
-        : douyinAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (douyinAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
-      isBlocked: douyinAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'douyin', slot: douyinAlert?.slot || 'default' }),
-    },
-    {
-      id: 'bilibili:default',
-      platform: 'bilibili',
-      slot: bilibiliAlert?.slot || 'default',
-      title: 'B站（哔哩哔哩）',
-      slotBadge: formatSlotBadge(bilibiliAlert?.slot || 'default'),
-      lamp: bilibiliAlert?.lamp || 'idle',
-      statusText: bilibiliAlert?.status === 'blocked' ? '未登录 / 需验证' : bilibiliAlert?.status === 'ok' ? '已登录正常' : singleIdleText(bilibiliAlert),
-      detail: bilibiliAlert?.status === 'blocked'
-        ? (bilibiliAlert.reason || '未检测到有效 B站会话，请扫码恢复')
-        : bilibiliAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (bilibiliAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
-      isBlocked: bilibiliAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'bilibili', slot: bilibiliAlert?.slot || 'default' }),
-    },
-    {
-      id: 'x:default',
-      platform: 'x',
-      slot: xAlert?.slot || 'default',
-      title: 'X (Twitter)',
-      slotBadge: formatSlotBadge(xAlert?.slot || 'default'),
-      lamp: xAlert?.lamp || 'idle',
-      statusText: xAlert?.status === 'blocked' ? '未登录 / 需验证' : xAlert?.status === 'ok' ? '已登录正常' : singleIdleText(xAlert),
-      detail: xAlert?.status === 'blocked'
-        ? (xAlert.reason || '未检测到有效 X 会话，请打开窗口登录')
-        : xAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (xAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(xAlert.lastCheckedAt)}` : '海外周高赞搜索与自动书签账号'),
-      isBlocked: xAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'x', slot: xAlert?.slot || 'default' }),
-    },
-    {
-      id: 'tiktok:default',
-      platform: 'tiktok',
-      slot: tiktokAlert?.slot || 'default',
-      title: 'TikTok',
-      slotBadge: formatSlotBadge(tiktokAlert?.slot || 'default'),
-      lamp: tiktokAlert?.lamp || 'idle',
-      statusText: tiktokAlert?.status === 'blocked' ? '未登录 / 需验证' : tiktokAlert?.status === 'ok' ? '已登录正常' : singleIdleText(tiktokAlert),
-      detail: tiktokAlert?.status === 'blocked'
-        ? (tiktokAlert.reason || '触发滑块或登录失效，请打开窗口处理')
-        : tiktokAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (tiktokAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(tiktokAlert.lastCheckedAt)}` : '海外 For You 慢速刷流与收藏账号'),
-      isBlocked: tiktokAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'tiktok', slot: tiktokAlert?.slot || 'default' }),
-    },
-    {
-      id: 'instagram:default',
-      platform: 'instagram',
-      slot: instagramAlert?.slot || 'default',
-      title: 'Instagram',
-      slotBadge: formatSlotBadge(instagramAlert?.slot || 'default'),
-      lamp: instagramAlert?.lamp || 'idle',
-      statusText: instagramAlert?.status === 'blocked' ? '未登录 / 需验证' : instagramAlert?.status === 'ok' ? '已登录正常' : singleIdleText(instagramAlert),
-      detail: instagramAlert?.status === 'blocked'
-        ? (instagramAlert.reason || '未检测到有效 Instagram 会话，请打开窗口登录')
-        : instagramAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (instagramAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(instagramAlert.lastCheckedAt)}` : '海外 Reels 慢速刷流与收藏账号'),
-      isBlocked: instagramAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'instagram', slot: instagramAlert?.slot || 'default' }),
-    },
-  ]
+      slot,
+      title,
+      accountName: slotObj.accountName || '',
+      lamp,
+      statusText: isBlocked ? '需验证' : slotObj.pendingVerification ? '待核验' : isAutoRecovered ? '曾异常·已恢复' : slotObj.status === 'ok' ? '正常' : '待检测',
+      detail,
+      isBlocked,
+      isAutoRecovered,
+      pendingVerification: Boolean(slotObj.pendingVerification),
+      lastCheckedAt: hbTime || null,
+      recoveredAt: slotObj.recoveredAt || null,
+      onRecover: () => manageQueue('resetXhsSlot', '', { slot }),
+      onAckRecovered: () => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot }),
+    }
+  }
 
-  const blockedAccountsCount = accountMatrix.filter(a => a.lamp === 'red').length
-  const nodeTabLamp = worker.status === 'offline' || blockedAccountsCount >= 2 || metrics?.lamp === 'red'
+  const buildSingleCard = (platform, title, alertObj) => {
+    const isBlocked = alertObj?.status === 'blocked'
+    const isAutoRecovered = Boolean(alertObj?.status === 'ok' && alertObj?.autoRecovered)
+    const slot = alertObj?.slot || 'default'
+    const lamp = isBlocked ? 'red' : isAutoRecovered ? 'yellow' : (alertObj?.lamp || 'idle')
+    const hbTime = alertObj?.lastCheckedAt || null
+    const checkedSuffix = hbTime ? ` · 最近检测：${formatMonitorTime(hbTime)}` : ''
+    const detail = isBlocked
+      ? `${alertObj.reason || '未检测到有效会话或触发验证，请扫码恢复'}${checkedSuffix}`
+      : alertObj?.pendingVerification
+        ? `等待 Mac mini 实时核验会话${checkedSuffix}`
+        : isAutoRecovered
+          ? `曾异常·已恢复（自动恢复于 ${formatMonitorTime(alertObj.recoveredAt || hbTime)}）${checkedSuffix}`
+          : (hbTime ? `最近检测：${formatMonitorTime(hbTime)}` : '等待节点首次检测')
+    return {
+      id: `${platform}:${slot}`,
+      platform,
+      slot,
+      title,
+      accountName: alertObj?.accountName || '',
+      accountNamesBySlot: alertObj?.accountNamesBySlot || {},
+      lamp,
+      statusText: isBlocked ? '掉线 / 需验证' : alertObj?.pendingVerification ? '待核验' : isAutoRecovered ? '曾异常·已恢复' : alertObj?.status === 'ok' ? '正常' : '待检测',
+      detail,
+      isBlocked,
+      isAutoRecovered,
+      pendingVerification: Boolean(alertObj?.pendingVerification),
+      lastCheckedAt: hbTime,
+      recoveredAt: alertObj?.recoveredAt || null,
+      onRecover: () => manageQueue('resetPlatformAccount', '', { platform, slot }),
+      onAckRecovered: () => manageQueue('ackRecoveredAccount', '', { platform, slot }),
+    }
+  }
+
+  const accountMatrix = useMemo(() => {
+    const raw = [
+      buildXhsCard(xhsSlot1, 'xiaohongshu:default', 'default', '小红书 1号'),
+      buildXhsCard(xhsSlot2, 'xiaohongshu:xhs-backup', 'xhs-backup', '小红书 2号'),
+      buildSingleCard('douyin', '抖音', douyinAlert),
+      buildSingleCard('bilibili', 'B站', bilibiliAlert),
+      buildSingleCard('x', 'X', xAlert),
+      buildSingleCard('tiktok', 'TikTok', tiktokAlert),
+      buildSingleCard('instagram', 'Instagram', instagramAlert),
+    ]
+    const rank = lamp => (lamp === 'red' ? 0 : lamp === 'yellow' ? 1 : lamp === 'green' ? 2 : 3)
+    return [...raw].sort((a, b) => rank(a.lamp) - rank(b.lamp))
+  }, [xhsSlot1, xhsSlot2, douyinAlert, bilibiliAlert, xAlert, tiktokAlert, instagramAlert])
+
+  const selectedAccount = useMemo(
+    () => accountMatrix.find(a => a.id === selectedAccountId) || null,
+    [accountMatrix, selectedAccountId]
+  )
+
+  const selectedAccountHistory = useMemo(
+    () => (selectedAccount ? buildAccountHistory(selectedAccount, runs) : []),
+    [selectedAccount, runs]
+  )
+
+  // 设备与云服务外层一行极简摘要
+  const macDot = worker.status === 'offline' || metrics?.lamp === 'red'
     ? 'is-red'
-    : (blockedAccountsCount > 0 || metrics?.lamp === 'yellow')
-      ? 'is-yellow'
-      : (worker.lastHeartbeatAt ? 'is-green' : 'is-idle')
+    : worker.status === 'online_busy'
+      ? 'is-blue'
+      : metrics?.lamp === 'yellow'
+        ? 'is-yellow'
+        : worker.lastHeartbeatAt
+          ? 'is-green'
+          : 'is-idle'
 
-  return <section className="ops-monitor-workspace">
-    <div className="ops-top-tabs-bar">
-      <div className="tabs ops-view-tabs" role="tablist" aria-label="运维视图切换">
-        <button type="button" role="tab"
-          className={activeTab === 'runs' ? 'active' : ''}
-          aria-selected={activeTab === 'runs'}
-          onClick={() => setActiveTab('runs')}>
-          <span>抓取运行与队列</span>
-          {unresolvedCount > 0 && <span className="ops-tab-alert-pill numeric">{unresolvedCount}</span>}
-        </button>
-        <button type="button" role="tab"
-          className={'ops-node-tab-btn' + (activeTab === 'node' ? ' active' : '')}
-          aria-selected={activeTab === 'node'}
-          onClick={() => setActiveTab('node')}>
-          <i className={'ops-lamp-dot ' + nodeTabLamp} aria-hidden="true"/>
-          <span>Mac mini 负载与账号控制</span>
-          {blockedAccountsCount > 0 && (
-            <span className="ops-tab-warn-pill numeric">{blockedAccountsCount} 待登录</span>
+  const macSummaryText = useMemo(() => {
+    if (worker.status === 'offline') return '已掉线'
+    if (!worker.lastHeartbeatAt) return '待心跳接入'
+    const parts = []
+    if (typeof metrics?.memPercent === 'number') parts.push(`内存 ${Math.round(metrics.memPercent)}%`)
+    if (metrics?.nasStatus === 'timeout') parts.push('素材盘超时')
+    else if (metrics?.nasStatus === 'access_error') parts.push('素材盘受限')
+    else if (metrics?.nasMounted === true) parts.push('素材盘已挂载')
+    else if (metrics?.nasMounted === false) parts.push('素材盘未挂载')
+    return parts.join(' · ') || '在线'
+  }, [worker.status, worker.lastHeartbeatAt, metrics])
+
+  const volcDot = lampToDotClass(serverStatus?.lamp || 'green')
+  const volcSummaryText = typeof serverStatus?.diskFreeGb === 'number'
+    ? `系统盘剩 ${serverStatus.diskFreeGb} GB`
+    : '运行中'
+
+  const dbDot = lampToDotClass(storageStatus?.lamp || 'green')
+  const dbSummaryText = useMemo(() => {
+    if (!storageStatus) return '读取中'
+    const parts = []
+    if (storageStatus.backupState === 'unknown') parts.push('云端快照待校准')
+    else if (storageStatus.backedUpToday) parts.push('今日已备份')
+    else if (storageStatus.latestBackupDay) parts.push(`备份 ${storageStatus.latestBackupDay}`)
+    else if (storageStatus.backupState === 'none') parts.push('暂无备份快照')
+    else if (typeof storageStatus.sqliteSizeMb === 'number') parts.push(`本地库 ${storageStatus.sqliteSizeMb} MB`)
+    const storagePrefixLabel = storageStatus.tosEnabled ? '云存储' : '本地媒体'
+    if (storageStatus.mediaTotalBytes > 0) {
+      parts.push(`${storagePrefixLabel} ${formatBytesCompact(storageStatus.mediaTotalBytes)}`)
+    }
+    return parts.join(' · ') || `本地库 ${storageStatus.sqliteSizeMb ?? 0} MB`
+  }, [storageStatus])
+
+  // 合并抓取队列与远程控制指令流：所有在途任务与在途远控完整保留并按队列顺位排序，仅已完成历史默认折叠
+  const { activeQueueStream, finishedQueueStream } = useMemo(() => {
+    const activeItems = []
+    const finishedItems = []
+    for (const task of queueTasks) {
+      if (!task) continue
+      const isRunning = task.status === 'running'
+      const isQueued = task.status === 'queued'
+      const isFailed = task.status === 'failed'
+      const isCanceled = task.status === 'canceled'
+      const dot = isRunning ? 'is-blue' : isFailed ? 'is-red' : isQueued ? 'is-idle' : isCanceled ? 'is-idle' : 'is-green'
+      const qPos = Number(task.queuePosition) || 999999
+      const rightText = isRunning
+        ? `${Math.max(5, Number(task.progressPercent) || 5)}%`
+        : isQueued
+          ? `排第 ${Number(task.queuePosition) || 1} 位`
+          : isFailed
+            ? '失败'
+            : isCanceled
+              ? '已取消'
+              : '已完成'
+      const entry = {
+        uid: `task:${task.id}`,
+        kind: 'task',
+        orderGroup: isRunning ? 0 : isQueued ? 1 : 3,
+        queuePosition: qPos,
+        createdTime: task.createdAt || '',
+        sortTime: task.finishedAt || task.updatedAt || task.createdAt || '',
+        dot,
+        title: task.title || '抓取任务',
+        rightText,
+        progressPercent: isRunning ? Math.max(5, Number(task.progressPercent) || 5) : null,
+        rawTask: task,
+      }
+      if (isRunning || isQueued) activeItems.push(entry)
+      else finishedItems.push(entry)
+    }
+
+    for (const cmd of controlCommands) {
+      if (!cmd) continue
+      const activeCmd = cmd.status === 'pending' || cmd.status === 'executing'
+      const finishedMs = Date.parse(cmd.finishedAt || cmd.createdAt || '')
+      if (!activeCmd && cmd.command === 'refresh_metrics' && Number.isFinite(finishedMs) && (Date.now() - finishedMs > 60_000)) {
+        continue
+      }
+      if (!activeCmd && Number.isFinite(finishedMs) && (Date.now() - finishedMs > 30 * 60_000)) {
+        continue
+      }
+      const isFailed = cmd.status === 'failed' || cmd.status === 'expired'
+      const dot = cmd.status === 'executing'
+        ? 'is-blue'
+        : cmd.status === 'pending'
+          ? 'is-yellow'
+          : isFailed
+            ? 'is-red'
+            : 'is-green'
+      const rightText = cmd.status === 'executing'
+        ? '执行中'
+        : cmd.status === 'pending'
+          ? '等待响应'
+          : cmd.status === 'succeeded'
+            ? (cmd.command === 'verify_login' && cmd.verified === false ? '未登录' : '已执行')
+            : cmd.status === 'expired'
+              ? '超时'
+              : cmd.status === 'canceled'
+                ? '已取消'
+                : '失败'
+      const entry = {
+        uid: `cmd:${cmd.id}`,
+        kind: 'cmd',
+        orderGroup: cmd.status === 'executing' ? 0.3 : (activeCmd ? 0.5 : 3.5),
+        queuePosition: 0,
+        createdTime: cmd.createdAt || '',
+        sortTime: cmd.finishedAt || cmd.createdAt || '',
+        dot,
+        title: cmd.title || '远程控制指令',
+        rightText,
+        progressPercent: null,
+        rawCmd: cmd,
+      }
+      if (activeCmd) activeItems.push(entry)
+      else finishedItems.push(entry)
+    }
+
+    activeItems.sort((a, b) => {
+      if (a.orderGroup !== b.orderGroup) return a.orderGroup - b.orderGroup
+      if (a.orderGroup === 1) {
+        return (a.queuePosition - b.queuePosition) || (a.createdTime || '').localeCompare(b.createdTime || '')
+      }
+      return (a.createdTime || '').localeCompare(b.createdTime || '')
+    })
+    finishedItems.sort((a, b) => (b.sortTime || '').localeCompare(a.sortTime || ''))
+    return { activeQueueStream: activeItems, finishedQueueStream: finishedItems }
+  }, [queueTasks, controlCommands])
+
+  const unifiedQueueStream = useMemo(
+    () => (showFinishedQueueHistory ? [...activeQueueStream, ...finishedQueueStream] : activeQueueStream),
+    [activeQueueStream, finishedQueueStream, showFinishedQueueHistory],
+  )
+
+  const activeQueueCount = (queue.runningCount || 0) + (queue.queuedCount || 0) +
+    controlCommands.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
+
+  return (
+    <section className="ops-monitor-workspace">
+      {/* 极简顶栏（不重复主标题） */}
+      <div className="ops-clean-topbar">
+        <div className="ops-clean-topbar-left">
+          <span className="ops-clean-section-label">设备与服务</span>
+          {overdue?.active && overdue.unresolved && (
+            <span className="ops-inline-overdue">
+              <i className="ops-lamp-dot is-red" aria-hidden="true"/>
+              <span>定时抓取已超期</span>
+              <button type="button" disabled={Boolean(ackingId)}
+                onClick={() => acknowledge({ runId: overdue.runId }, overdue.runId)}>
+                标为已处理
+              </button>
+            </span>
           )}
-        </button>
-      </div>
-
-      <div className="ops-top-tabs-meta">
-        {metrics && (
-          <span className="ops-quick-load-chip numeric">
-            CPU {metrics.cpuPercent !== null ? `${Math.round(metrics.cpuPercent)}%` : '--'} · 内存 {metrics.memPercent !== null ? `${Math.round(metrics.memPercent)}%` : '--'}
-            {metrics.nasStatus === 'timeout'
-              ? ' · 素材盘访问超时'
-              : metrics.nasStatus === 'access_error'
-                ? ' · 素材盘读取受限'
-                : metrics.nasMounted === false
-                  ? ' · 素材盘未挂载'
-                  : ''}
-          </span>
-        )}
+        </div>
         <button type="button" className="ops-monitor-refresh-btn" disabled={refreshing}
-          onClick={() => load({ manual: true })} title="刷新运维面板数据">
+          onClick={() => load({ manual: true })} title="刷新全部状态">
           <RefreshCw size={13} className={refreshing ? 'spin' : ''}/>
-          <span>刷新面板</span>
+          <span>刷新</span>
         </button>
       </div>
-    </div>
 
-    {error && <p className="ops-monitor-error" role="alert">{error}</p>}
-    {qrCleanupNotice && (
-      <div className="ops-cmd-notice" role="alert">
-        <span>{qrCleanupNotice}</span>
-        <button type="button" onClick={() => setQrCleanupNotice('')} aria-label="关闭清理提示"><X size={13}/></button>
-      </div>
-    )}
-    {cmdNotice && (
-      <div className="ops-cmd-notice" role="status">
-        <span>{cmdNotice}</span>
-        <button type="button" onClick={() => setCmdNotice('')} aria-label="关闭提示"><X size={13}/></button>
-      </div>
-    )}
+      {error && <p className="ops-monitor-error" role="alert">{error}</p>}
+      {qrCleanupNotice && (
+        <div className="ops-cmd-notice" role="alert">
+          <span>{qrCleanupNotice}</span>
+          <button type="button" onClick={() => setQrCleanupNotice('')} aria-label="关闭清理提示"><X size={13}/></button>
+        </div>
+      )}
+      {cmdNotice && (
+        <div className="ops-cmd-notice" role="status">
+          <span>{cmdNotice}</span>
+          <button type="button" onClick={() => setCmdNotice('')} aria-label="关闭提示"><X size={13}/></button>
+        </div>
+      )}
 
-    {activeTab === 'node' ? (
-      <div className="ops-node-control-view">
-        <Card className="panel ops-node-metrics-panel">
-          <div className="ops-node-hero-head">
-            <div className="ops-node-hero-title">
-              <div className="ops-worker-title">
-                <Server size={17}/>
-                <strong>{worker.name || 'Mac mini 抓取节点'}</strong>
-                {worker.host && <code className="ops-worker-host">{worker.host}</code>}
-                <span className={'ops-worker-status-pill ' + workerMeta.lamp}>
-                  <i className={'ops-lamp-dot ' + workerMeta.lamp} aria-hidden="true"/>
-                  {workerMeta.label}
+      {/* 1. 设备与云服务折叠卡片（Mac mini + 火山云服务器 + 数据库与云存储，默认全部收起） */}
+      <Card className="ops-fold-card">
+        {/* Mac mini */}
+        <div className={'ops-fold-row' + (openInfraKeys.has('mac') ? ' is-open' : '')}>
+          <button type="button" className="ops-fold-trigger"
+            aria-expanded={openInfraKeys.has('mac')}
+            onClick={() => toggleInfra('mac')}>
+            <span className="ops-fold-left">
+              <i className={'ops-lamp-dot ' + macDot} aria-hidden="true"/>
+              <strong>Mac mini</strong>
+            </span>
+            <span className="ops-fold-right numeric">
+              <span>{macSummaryText}</span>
+              <ChevronRight size={14} className="ops-fold-arrow"/>
+            </span>
+          </button>
+
+          {openInfraKeys.has('mac') && (
+            <div className="ops-fold-body">
+              {workerOffline?.active && (
+                <div className="ops-fold-inline-alert" role="alert">
+                  <span>{workerOffline.message}</span>
+                  {workerOffline.unresolved && (
+                    <Button type="button" size="xs" variant="outline"
+                      disabled={Boolean(ackingId)}
+                      onClick={() => acknowledge({ runId: workerOffline.runId }, workerOffline.runId)}>
+                      <Check size={12}/>标为已处理
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              <div className="ops-mini-stats-grid numeric">
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>CPU</span>
+                    <strong>{typeof metrics?.cpuPercent === 'number' ? `${metrics.cpuPercent}%` : '--'}</strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.cpuPercent, 70, 85)}
+                      style={{ width: `${typeof metrics?.cpuPercent === 'number' ? Math.max(4, Math.min(100, metrics.cpuPercent)) : 0}%` }}/>
+                  </div>
+                  <small>
+                    {metrics?.loadAvg1m !== null && metrics?.loadAvg1m !== undefined
+                      ? `均值 ${metrics.loadAvg1m}${metrics.cpuCores ? ` / ${metrics.cpuCores} 核` : ''}`
+                      : '等待上报'}
+                  </small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>内存</span>
+                    <strong>
+                      {typeof metrics?.memUsedGb === 'number' && metrics?.memTotalGb
+                        ? `${metrics.memUsedGb} / ${metrics.memTotalGb} GB`
+                        : (typeof metrics?.memPercent === 'number' ? `${metrics.memPercent}%` : '--')}
+                    </strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.memPercent, 78, 88)}
+                      style={{ width: `${typeof metrics?.memPercent === 'number' ? Math.max(4, Math.min(100, metrics.memPercent)) : 0}%` }}/>
+                  </div>
+                  <small>
+                    {metrics?.egoMemMb !== null && metrics?.egoMemMb !== undefined
+                      ? `浏览器驻留 ${metrics.egoMemMb} MB`
+                      : '内存与浏览器占用'}
+                  </small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>本机磁盘</span>
+                    <strong>{typeof metrics?.diskFreeGb === 'number' ? `剩 ${metrics.diskFreeGb} GB` : '--'}</strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.diskUsedPercent, 80, 92)}
+                      style={{ width: `${typeof metrics?.diskUsedPercent === 'number' ? Math.max(4, Math.min(100, metrics.diskUsedPercent)) : 0}%` }}/>
+                  </div>
+                  <small>{metrics?.diskTotalGb ? `总计 ${metrics.diskTotalGb} GB` : '系统磁盘'}</small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>外接素材盘</span>
+                    <strong>
+                      {metrics?.nasMounted === true
+                        ? `剩 ${formatStorageGbOrTb(metrics.nasFreeGb)}`
+                        : metrics?.nasStatus === 'timeout'
+                          ? '访问超时'
+                          : metrics?.nasMounted === false
+                            ? '未挂载'
+                            : '--'}
+                    </strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + (metrics?.nasMounted === true ? 'is-green' : metrics?.nasMounted === false ? 'is-yellow' : 'is-idle')}
+                      style={{
+                        width: metrics?.nasMounted === true && metrics?.nasTotalGb && typeof metrics?.nasFreeGb === 'number'
+                          ? `${Math.max(4, Math.min(100, Math.round(((metrics.nasTotalGb - metrics.nasFreeGb) / metrics.nasTotalGb) * 100)))}%`
+                          : '0%',
+                      }}/>
+                  </div>
+                  <small>{metrics?.nasName || 'SANDISK ELE'}</small>
+                </div>
+              </div>
+
+              <div className="ops-fold-foot numeric">
+                <span>
+                  上次心跳 {formatMonitorTime(worker.lastHeartbeatAt, true)}
+                  {metrics?.uptimeSeconds ? ` · 连续运行 ${formatUptime(metrics.uptimeSeconds)}` : ''}
+                </span>
+                <div className="ops-fold-foot-btns">
+                  <Button type="button" size="xs" variant="outline"
+                    disabled={Boolean(cmdBusyKey) || queue.runningCount > 0 || worker.status === 'online_busy'}
+                    onClick={() => sendControlCommand({ command: 'recycle_browsers' }, 'recycle_browsers')}>
+                    <Zap size={12}/>
+                    {cmdBusyKey === 'recycle_browsers' ? '释放中…' : '释放浏览器内存'}
+                  </Button>
+                  <Button type="button" size="xs" variant="outline"
+                    disabled={Boolean(cmdBusyKey)}
+                    onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
+                    <RefreshCw size={12} className={cmdBusyKey === 'refresh_metrics' ? 'spin' : ''}/>
+                    {cmdBusyKey === 'refresh_metrics' ? '采样中…' : '实时采样'}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 火山云服务器 */}
+        <div className={'ops-fold-row' + (openInfraKeys.has('volc') ? ' is-open' : '')}>
+          <button type="button" className="ops-fold-trigger"
+            aria-expanded={openInfraKeys.has('volc')}
+            onClick={() => toggleInfra('volc')}>
+            <span className="ops-fold-left">
+              <i className={'ops-lamp-dot ' + volcDot} aria-hidden="true"/>
+              <strong>火山云服务器</strong>
+            </span>
+            <span className="ops-fold-right numeric">
+              <span>{volcSummaryText}</span>
+              <ChevronRight size={14} className="ops-fold-arrow"/>
+            </span>
+          </button>
+
+          {openInfraKeys.has('volc') && (
+            <div className="ops-fold-body">
+              {serverStatus?.warnings?.length > 0 && (
+                <div className="ops-fold-inline-alert" role="status">
+                  <span>{serverStatus.warnings.join('；')}</span>
+                </div>
+              )}
+
+              <div className="ops-mini-stats-grid numeric">
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>CPU</span>
+                    <strong>{typeof serverStatus?.cpuPercent === 'number' ? `${serverStatus.cpuPercent}%` : '--'}</strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(serverStatus?.cpuPercent, 75, 90)}
+                      style={{ width: `${typeof serverStatus?.cpuPercent === 'number' ? Math.max(4, Math.min(100, serverStatus.cpuPercent)) : 0}%` }}/>
+                  </div>
+                  <small>
+                    {serverStatus?.loadAvg1m !== null && serverStatus?.loadAvg1m !== undefined
+                      ? `均值 ${serverStatus.loadAvg1m}${serverStatus.cpuCores ? ` / ${serverStatus.cpuCores} 核` : ''}`
+                      : '线上主机 CPU'}
+                  </small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>内存</span>
+                    <strong>
+                      {typeof serverStatus?.memUsedGb === 'number' && serverStatus?.memTotalGb
+                        ? `${serverStatus.memUsedGb} / ${serverStatus.memTotalGb} GB`
+                        : '--'}
+                    </strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(serverStatus?.memPercent, 82, 92)}
+                      style={{ width: `${typeof serverStatus?.memPercent === 'number' ? Math.max(4, Math.min(100, serverStatus.memPercent)) : 0}%` }}/>
+                  </div>
+                  <small>{serverStatus?.processRssMb ? `工作台进程 ${serverStatus.processRssMb} MB` : '线上主机内存'}</small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>系统盘</span>
+                    <strong>{typeof serverStatus?.diskFreeGb === 'number' ? `剩 ${serverStatus.diskFreeGb} GB` : '--'}</strong>
+                  </div>
+                  <div className="ops-metric-bar-track">
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(serverStatus?.diskUsedPercent, 82, 92)}
+                      style={{ width: `${typeof serverStatus?.diskUsedPercent === 'number' ? Math.max(4, Math.min(100, serverStatus.diskUsedPercent)) : 0}%` }}/>
+                  </div>
+                  <small>{serverStatus?.diskTotalGb ? `总计 ${serverStatus.diskTotalGb} GB` : '服务器磁盘'}</small>
+                </div>
+              </div>
+
+              <div className="ops-fold-foot numeric">
+                <span>
+                  {serverStatus?.host ? `${serverStatus.host} · ` : ''}
+                  连续在线 {formatUptime(serverStatus?.uptimeSeconds)}
                 </span>
               </div>
-              <small className="ops-node-hero-sub numeric">
-                上次采样：{formatMonitorTime(metrics?.collectedAt || worker.lastHeartbeatAt)}
-                {metrics?.uptimeSeconds ? ` · 连续开机 ${formatUptime(metrics.uptimeSeconds)}` : ''}
-                {worker.nextScheduledRunAt ? ` · 下次定时抓取 ${formatMonitorTime(worker.nextScheduledRunAt)}` : ''}
-              </small>
-            </div>
-
-            <div className="ops-node-hero-actions">
-              <Button type="button" size="sm" variant="outline"
-                disabled={Boolean(cmdBusyKey) || queue.runningCount > 0 || worker.status === 'online_busy'}
-                title={queue.runningCount > 0 || worker.status === 'online_busy'
-                  ? '当前有抓取任务执行中，任务跑完后可安全释放空闲浏览器内存'
-                  : '温和关闭空闲 Ego Lite 浏览器进程以释放驻留内存，保留所有已登录 Cookie'}
-                onClick={() => sendControlCommand({ command: 'recycle_browsers' }, 'recycle_browsers')}>
-                <Zap size={13}/>
-                {cmdBusyKey === 'recycle_browsers' ? '释放内存中…' : '释放空闲浏览器内存'}
-              </Button>
-              <Button type="button" size="sm"
-                disabled={Boolean(cmdBusyKey)}
-                onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
-                <RefreshCw size={13} className={cmdBusyKey === 'refresh_metrics' ? 'spin' : ''}/>
-                {cmdBusyKey === 'refresh_metrics' ? '发送指令中…' : '立即刷新负载与登录态'}
-              </Button>
-            </div>
-          </div>
-
-          {metrics?.warnings?.length > 0 && (
-            <div className="ops-node-load-warnings" role="status">
-              <AlertTriangle size={15}/>
-              <span>负载提醒：{metrics.warnings.join('；')}</span>
             </div>
           )}
+        </div>
 
-          <div className="ops-metrics-grid">
-            <div className="ops-metric-card">
-              <div className="ops-metric-top">
-                <span><Cpu size={14}/> CPU 与系统负载</span>
-                <strong className="numeric">
-                  {typeof metrics?.cpuPercent === 'number' ? `${metrics.cpuPercent}%` : '待采集'}
-                </strong>
-              </div>
-              <div className="ops-metric-bar-track">
-                <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.cpuPercent, 70, 85)}
-                  style={{ width: `${typeof metrics?.cpuPercent === 'number' ? Math.max(4, Math.min(100, metrics.cpuPercent)) : 0}%` }}/>
-              </div>
-              <small className="numeric">
-                {metrics && (metrics.loadAvg1m !== null || metrics.cpuPercent !== null)
-                  ? `1m / 5m 均值：${metrics.loadAvg1m ?? '--'} / ${metrics.loadAvg5m ?? '--'}${metrics.cpuCores ? `（${metrics.cpuCores} 核）` : ''}`
-                  : '等待 Mac mini 上报实时 CPU 负载'}
-              </small>
-            </div>
+        {/* 数据库与云存储 */}
+        <div className={'ops-fold-row' + (openInfraKeys.has('db') ? ' is-open' : '')}>
+          <button type="button" className="ops-fold-trigger"
+            aria-expanded={openInfraKeys.has('db')}
+            onClick={() => toggleInfra('db')}>
+            <span className="ops-fold-left">
+              <i className={'ops-lamp-dot ' + dbDot} aria-hidden="true"/>
+              <strong>数据库与云存储</strong>
+            </span>
+            <span className="ops-fold-right numeric">
+              <span>{dbSummaryText}</span>
+              <ChevronRight size={14} className="ops-fold-arrow"/>
+            </span>
+          </button>
 
-            <div className="ops-metric-card">
-              <div className="ops-metric-top">
-                <span><Activity size={14}/> 物理内存与浏览器</span>
-                <strong className="numeric">
-                  {typeof metrics?.memPercent === 'number' ? `${metrics.memPercent}%` : '待采集'}
-                </strong>
-              </div>
-              <div className="ops-metric-bar-track">
-                <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.memPercent, 78, 88)}
-                  style={{ width: `${typeof metrics?.memPercent === 'number' ? Math.max(4, Math.min(100, metrics.memPercent)) : 0}%` }}/>
-              </div>
-              <small className="numeric">
-                {typeof metrics?.memUsedGb === 'number' && metrics?.memTotalGb
-                  ? `已用 ${metrics.memUsedGb} / ${metrics.memTotalGb} GB · Ego Lite ${metrics.egoProcessCount ?? '--'} 进程 (${metrics.egoMemMb ?? '--'} MB)`
-                  : '等待 Mac mini 上报内存与浏览器进程占用'}
-              </small>
-            </div>
+          {openInfraKeys.has('db') && (
+            <div className="ops-fold-body">
+              {storageStatus?.warnings?.length > 0 && (
+                <div className="ops-fold-inline-alert" role="status">
+                  <span>{storageStatus.warnings.join('；')}</span>
+                </div>
+              )}
 
-            <div className="ops-metric-card">
-              <div className="ops-metric-top">
-                <span><HardDrive size={14}/> 本机磁盘空间</span>
-                <strong className="numeric">
-                  {typeof metrics?.diskFreeGb === 'number' ? `剩 ${metrics.diskFreeGb} GB` : '待采集'}
-                </strong>
-              </div>
-              <div className="ops-metric-bar-track">
-                <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.diskUsedPercent, 80, 92)}
-                  style={{ width: `${typeof metrics?.diskUsedPercent === 'number' ? Math.max(4, Math.min(100, metrics.diskUsedPercent)) : 0}%` }}/>
-              </div>
-              <small className="numeric">
-                {metrics?.diskTotalGb
-                  ? `总容量 ${metrics.diskTotalGb} GB · 已用 ${metrics.diskUsedPercent ?? '--'}%`
-                  : '等待 Mac mini 上报系统盘空间'}
-              </small>
-            </div>
+              <div className="ops-mini-stats-grid numeric">
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>本地数据库</span>
+                    <strong>{storageStatus?.sqliteSizeMb ?? 0} MB</strong>
+                  </div>
+                  <small>
+                    选题索引 {storageStatus?.topicsIndexedCount ?? 0} 条
+                    {storageStatus?.latestBackupDay ? ` · 快照 ${storageStatus.latestBackupDay}` : ''}
+                  </small>
+                </div>
 
-            <div className={'ops-metric-card' + ((metrics?.nasMounted === false || metrics?.nasStatus === 'timeout' || metrics?.nasStatus === 'access_error') ? ' is-warn' : '')}>
-              <div className="ops-metric-top">
-                <span><Monitor size={14}/> 外接素材盘 ({metrics?.nasName || 'SANDISK ELE'})</span>
-                <strong className={'ops-nas-badge ' + (metrics?.nasMounted === true ? 'is-ok' : (metrics?.nasMounted === false || metrics?.nasStatus === 'timeout' || metrics?.nasStatus === 'access_error') ? 'is-warn' : 'is-idle')}>
-                  {metrics?.nasStatus === 'timeout'
-                    ? '访问超时'
-                    : metrics?.nasStatus === 'access_error'
-                      ? '读取受限'
-                      : metrics?.nasMounted === true
-                        ? '已挂载'
-                        : metrics?.nasMounted === false
-                          ? '未挂载'
-                          : '待采集'}
-                </strong>
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>审片视频存储</span>
+                    <strong>{formatBytesCompact(storageStatus?.reviewBytes)}</strong>
+                  </div>
+                  <small>
+                    {storageStatus?.expiredPendingFiles > 0
+                      ? `待清理到期媒体 ${formatBytesCompact(storageStatus.expiredPendingBytes)}`
+                      : '过审满 3 天自动清理'}
+                  </small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>参考视频存储</span>
+                    <strong>{formatBytesCompact(storageStatus?.topicMediaBytes)}</strong>
+                  </div>
+                  <small>{storageStatus?.tosEnabled ? '火山云对象存储桶已启用' : '当前使用服务器本地目录'}</small>
+                </div>
+
+                <div className="ops-mini-stat">
+                  <div className="ops-mini-stat-top">
+                    <span>封面与协作附件</span>
+                    <strong>{formatBytesCompact((storageStatus?.coverBytes || 0) + (storageStatus?.studioBytes || 0))}</strong>
+                  </div>
+                  <small>
+                    {storageStatus?.tosEnabled ? '云端媒体' : '本地媒体'} {storageStatus?.mediaTotalFiles ?? 0} 个
+                    {(storageStatus?.backupBytes || 0) > 0 ? ` · 备份归档 ${formatBytesCompact(storageStatus.backupBytes)}` : ''}
+                  </small>
+                </div>
               </div>
-              <div className="ops-metric-bar-track">
-                <div className={'ops-metric-bar-fill ' + (metrics?.nasMounted === true ? 'is-green' : (metrics?.nasMounted === false || metrics?.nasStatus === 'timeout' || metrics?.nasStatus === 'access_error') ? 'is-yellow' : 'is-idle')}
-                  style={{
-                    width: metrics?.nasMounted === true && metrics?.nasTotalGb && typeof metrics?.nasFreeGb === 'number'
-                      ? `${Math.max(4, Math.min(100, Math.round(((metrics.nasTotalGb - metrics.nasFreeGb) / metrics.nasTotalGb) * 100)))}%`
-                      : '0%',
-                  }}/>
+
+              <div className="ops-fold-foot numeric">
+                <span>
+                  {storageStatus?.backupState === 'unknown'
+                    ? `云端备份快照状态未知（待与存储桶校准${storageStatus?.cachedBackup?.latestBackupDay ? ` · 上次缓存 ${storageStatus.cachedBackup.latestBackupDay}` : ''}）`
+                    : storageStatus?.backupCount > 0
+                      ? `已保留 ${storageStatus.backupCount} 份${storageStatus?.tosEnabled ? '云端' : '本地'}快照`
+                      : '暂未生成数据库快照（每日自动保留近 14 份）'}
+                </span>
+                {!storageStatus?.cloud && storageStatus?.canManage && (
+                  <div className="ops-fold-foot-btns">
+                    <Button type="button" size="xs" variant="outline"
+                      disabled={Boolean(infraBusyKey)}
+                      onClick={() => runStorageAction('ops.backupDatabase', '数据库备份')}>
+                      <Database size={12}/>
+                      {infraBusyKey === 'ops.backupDatabase' ? '备份中…' : '立即备份'}
+                    </Button>
+                    <Button type="button" size="xs" variant="outline"
+                      disabled={Boolean(infraBusyKey)}
+                      onClick={() => runStorageAction('ops.cleanupExpiredMedia', '清理到期媒体')}>
+                      <Trash2 size={12}/>
+                      {infraBusyKey === 'ops.cleanupExpiredMedia' ? '清理中…' : '清理到期媒体'}
+                    </Button>
+                  </div>
+                )}
               </div>
-              <small className="numeric">
-                {metrics?.nasStatus === 'timeout'
-                  ? '外接盘响应超时，已隔离保护主循环，请检查硬盘连接'
-                  : metrics?.nasStatus === 'access_error'
-                    ? '外接盘权限或容量读取受限，请检查磁盘挂载权限'
-                    : metrics?.nasMounted === true
-                      ? `可用 ${metrics.nasFreeGb ?? '--'} GB / 总计 ${metrics.nasTotalGb ?? '--'} GB`
-                      : metrics?.nasMounted === false
-                        ? '未检测到共享存储盘挂载，请检查外接硬盘连接'
-                        : '随心跳检测 /Volumes/SANDISK ELE 挂载状态'}
-              </small>
             </div>
+          )}
+        </div>
+      </Card>
+
+      {/* 2. 平台账号矩阵：外层仅保留「颜色圆点 + 平台名」和「灰色账号名」，点击查看历史与操作 */}
+      <Card className="panel ops-clean-accounts-card">
+        <div className="ops-clean-section-head">
+          <h3>平台账号</h3>
+          <small className="ops-clean-hint">点击账号查看历史记录或扫码</small>
+        </div>
+
+        <div className="ops-clean-acc-grid">
+          {accountMatrix.map(acc => {
+            const dotCls = lampToDotClass(acc.lamp)
+            return (
+              <button
+                key={acc.id}
+                type="button"
+                title={acc.detail}
+                className={'ops-clean-acc-tile' + (acc.lamp === 'red' ? ' is-err' : acc.lamp === 'yellow' ? ' is-warn' : '')}
+                onClick={e => {
+                  lastFocusElRef.current = e.currentTarget
+                  setSelectedAccountId(acc.id)
+                }}>
+                <span className="ops-clean-acc-title">
+                  <i className={'ops-lamp-dot ' + dotCls} aria-hidden="true"/>
+                  <strong>{acc.title}</strong>
+                </span>
+                <span className="ops-clean-acc-nick">
+                  {acc.accountName || '待同步昵称'}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </Card>
+
+      {/* 3. 自动抓取规则：外层仅保留状态圆点 + 最核心时间 + 配置弹窗按钮 */}
+      <Card className="ops-clean-rule-card">
+        <WeeklyHotConfigPanel
+          variant="ops-minimal"
+          config={data.config}
+          refreshAuth={refreshAuth}
+          onSaved={nextConfig => {
+            readVersion.current++
+            abortInFlightMonitorLoad()
+            const bestCfg = mergeMonotonicWeeklyConfig(latestConfigRef.current, nextConfig)
+            latestConfigRef.current = bestCfg
+            setSnapshot(cur => cur ? { ...cur, config: bestCfg } : cur)
+            syncTopicsConfigStore(bestCfg)
+          }}
+          onEnqueued={nextMonitor => {
+            applySnapshot(nextMonitor)
+            setListTab('queue')
+          }}
+        />
+      </Card>
+
+      {/* 4. 排队中 & 运行记录：外层单行极简列表，点击某行展开详情 */}
+      <Card className="ops-clean-stream-card">
+        <div className="ops-clean-stream-head">
+          <div className="ops-clean-subtabs" role="tablist" aria-label="队列与记录切换">
+            <button type="button" role="tab"
+              className={'ops-clean-subtab' + (listTab === 'queue' ? ' is-active' : '')}
+              aria-selected={listTab === 'queue'}
+              onClick={() => setListTab('queue')}>
+              <span>排队中</span>
+              <span className="ops-clean-count numeric">{activeQueueCount}</span>
+            </button>
+            <button type="button" role="tab"
+              className={'ops-clean-subtab' + (listTab === 'runs' ? ' is-active' : '')}
+              aria-selected={listTab === 'runs'}
+              onClick={() => setListTab('runs')}>
+              <span>运行记录</span>
+              {unresolvedRunCount > 0 && (
+                <span className="ops-clean-alert-count numeric">{unresolvedRunCount}</span>
+              )}
+            </button>
           </div>
-        </Card>
 
-        <Card className="panel ops-accounts-control-panel">
-          <div className="ops-accounts-control-head">
-            <div>
-              <h2>多平台多账号状态与远程一键登录 <span className="count-tag">{accountMatrix.length} 个槽位</span></h2>
-              <p>每个账号绑定固定隔离的 Ego Lite 浏览器目录。当某平台未登录或触发验证时，点击「在 Mac mini 打开登录」即可直接在 Mac mini 桌面拉起对应小号浏览器窗口供扫码，不会混用主号。</p>
-            </div>
+          <div className="ops-clean-stream-actions">
+            {listTab === 'queue' && queue.paused && (
+              <Button type="button" size="xs" variant="outline"
+                disabled={Boolean(queueBusyKey)}
+                onClick={() => manageQueue('resume')}>
+                <Play size={12}/>恢复接单
+              </Button>
+            )}
+            {listTab === 'runs' && errorRunsCount > 0 && (
+              <Button type="button" size="xs" variant={onlyErrors ? 'default' : 'ghost'}
+                onClick={() => setOnlyErrors(v => !v)}>
+                仅看异常 ({errorRunsCount})
+              </Button>
+            )}
+            {listTab === 'runs' && unresolvedCount > 0 && (
+              <Button type="button" size="xs" variant="outline"
+                disabled={Boolean(ackingId)}
+                onClick={() => acknowledge({ all: true }, 'all')}>
+                <CheckCheck size={12}/>全部标为已处理
+              </Button>
+            )}
+            <Button type="button" size="xs"
+              onClick={() => setDispatchDialogOpen(true)}>
+              <Plus size={13}/>派发抓取
+            </Button>
           </div>
+        </div>
 
-          <div className="ops-accounts-matrix-grid">
-            {accountMatrix.map(acc => {
-              const lampCls = acc.lamp === 'red' ? 'is-red' : acc.lamp === 'green' ? 'is-green' : 'is-idle'
-              const busyOpenKey = `open:${acc.platform}:${acc.slot}`
+        {listTab === 'queue' ? (
+          <div className="ops-clean-lines">
+            {unifiedQueueStream.length === 0 ? (
+              <div className="ops-clean-empty">
+                当前没有排队任务，节点将按自动抓取时间表运行
+              </div>
+            ) : unifiedQueueStream.map(item => {
+              const isOpen = openQueueIds.has(item.uid)
+              const task = item.rawTask
+              const cmd = item.rawCmd
+              const platLabels = task
+                ? (task.platforms || []).map(p => PLATFORM_NAMES[p] || p).join(' / ')
+                : (cmd?.platform ? (PLATFORM_NAMES[cmd.platform] || cmd.platform) : '')
               return (
-                <div key={acc.id} className={'ops-account-control-card ' + lampCls}>
-                  <div className="ops-account-card-top">
-                    <div className="ops-account-card-title">
-                      <i className={'ops-lamp-dot ' + lampCls} aria-hidden="true"/>
-                      <strong>{acc.title}</strong>
+                <div key={item.uid} className={'ops-line-row' + (isOpen ? ' is-open' : '')}>
+                  <button type="button" className="ops-line-summary"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleQueueRow(item.uid)}>
+                    <span className="ops-line-left">
+                      <i className={'ops-lamp-dot ' + item.dot} aria-hidden="true"/>
+                      <span className="ops-line-title">{item.title}</span>
+                    </span>
+                    <span className="ops-line-right numeric">
+                      {item.progressPercent !== null && (
+                        <span className="ops-mini-progress">
+                          <i style={{ width: `${item.progressPercent}%` }}/>
+                        </span>
+                      )}
+                      <span>{item.rightText}</span>
+                      <ChevronRight size={13} className="ops-fold-arrow"/>
+                    </span>
+                  </button>
+
+                  {isOpen && (
+                    <div className="ops-line-detail">
+                      <div className="ops-line-detail-main">
+                        <div className="ops-line-detail-text">
+                          {platLabels && <strong>{platLabels} · </strong>}
+                          <span>
+                            {task
+                              ? (task.error || task.resultSummary || task.progress || '等待执行')
+                              : (cmd?.error || cmd?.resultSummary || '等待 Mac mini 响应')}
+                          </span>
+                          {task && Array.isArray(task.keywords) && task.keywords.length > 0 && (
+                            <small>关键词：{task.keywords.slice(0, 6).join('、')}{task.keywords.length > 6 ? ` 等 ${task.keywords.length} 个` : ''}</small>
+                          )}
+                          <small className="numeric">
+                            {(task?.createdBy?.name || cmd?.createdBy?.name || '系统')} · {formatMonitorTime(task?.startedAt || task?.createdAt || cmd?.finishedAt || cmd?.createdAt)}
+                          </small>
+                        </div>
+
+                        {task && (
+                          <div className="ops-line-detail-btns">
+                            {task.status === 'queued' && (task.queuePosition || 1) > 1 && (
+                              <Button type="button" size="xs" variant="outline"
+                                disabled={Boolean(queueBusyKey)}
+                                onClick={() => manageQueue('prioritize', task.id)}>
+                                <ArrowUp size={12}/>插队
+                              </Button>
+                            )}
+                            {(task.status === 'queued' || task.status === 'running') && (
+                              <Button type="button" size="xs" variant="outline"
+                                disabled={Boolean(queueBusyKey)}
+                                onClick={() => manageQueue('cancel', task.id)}>
+                                <X size={12}/>取消
+                              </Button>
+                            )}
+                            {(task.status === 'failed' || task.status === 'canceled') && (
+                              <Button type="button" size="xs" variant="outline"
+                                disabled={Boolean(queueBusyKey)}
+                                onClick={() => manageQueue('retry', task.id)}>
+                                <RotateCcw size={12}/>重新排队
+                              </Button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <span className={'ops-account-state-tag ' + lampCls}>{acc.statusText}</span>
-                  </div>
+                  )}
+                </div>
+              )
+            })}
+            {finishedQueueStream.length > 0 && (
+              <div className="ops-queue-history-toggle-wrap">
+                <button
+                  type="button"
+                  className="ops-queue-history-toggle"
+                  onClick={() => setShowFinishedQueueHistory(v => !v)}>
+                  {showFinishedQueueHistory
+                    ? `收起已结束记录 (${finishedQueueStream.length})`
+                    : `展开已结束记录 (${finishedQueueStream.length})`}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="ops-clean-lines">
+            {loading ? (
+              <div className="ops-clean-empty">正在读取运行记录…</div>
+            ) : visibleRuns.length === 0 ? (
+              <div className="ops-clean-empty">{onlyErrors ? '当前没有异常记录' : '暂无抓取运行记录'}</div>
+            ) : visibleRuns.map(run => {
+              const isOpen = openRunIds.has(run.runId)
+              const isUnresolved = Boolean(run.hasError && !run.acknowledgedAt)
+              const isCanceled = !run.hasError && (run.status === 'canceled' || run.status === 'canceled_partial')
+              const dot = isUnresolved ? 'is-red' : (run.hasError || isCanceled) ? 'is-idle' : 'is-green'
+              const stats = run.stats || {}
+              const addedNum = stats.cumulativeAdded > (stats.added ?? 0) ? stats.cumulativeAdded : (stats.added ?? 0)
+              const pResults = Array.isArray(run.platformResults) ? run.platformResults : []
+              const errPlatCount = pResults.filter(r => r.status !== 'ok' || Boolean(r.error)).length
+              const reasons = Array.isArray(run.errorReasons) && run.errorReasons.length
+                ? run.errorReasons
+                : (run.errorSummary ? [run.errorSummary] : [])
 
-                  <div className="ops-account-slot-row">
-                    <code>{acc.slotBadge}</code>
-                  </div>
+              const rightSummary = isCanceled
+                ? statusLabel(run.status)
+                : isUnresolved
+                  ? `入库 ${addedNum} · ${errPlatCount > 0 ? `${errPlatCount} 项异常` : statusLabel(run.status)}`
+                  : `入库 ${addedNum}`
 
-                  <p className="ops-account-detail">{acc.detail}</p>
+              return (
+                <div key={run.runId} className={'ops-line-row' + (isOpen ? ' is-open' : '')}>
+                  <button type="button" className="ops-line-summary"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleRunRow(run.runId)}>
+                    <span className="ops-line-left">
+                      <i className={'ops-lamp-dot ' + dot} aria-hidden="true"/>
+                      <span className="ops-line-title numeric">
+                        {formatMonitorTime(run.finishedAt || run.startedAt, true)} · {triggerLabel(run.triggerSource)}
+                      </span>
+                    </span>
+                    <span className={'ops-line-right numeric' + (isUnresolved ? ' is-err' : '')}>
+                      <span>{rightSummary}</span>
+                      <ChevronRight size={13} className="ops-fold-arrow"/>
+                    </span>
+                  </button>
 
-                  <div className="ops-account-actions">
-                    <Button type="button" size="xs"
-                      variant={acc.isBlocked ? 'default' : 'outline'}
-                      disabled={Boolean(cmdBusyKey)}
-                      onClick={e => requestQrCapture(acc, e.currentTarget)}>
-                      <QrCode size={12}/>
-                      {cmdBusyKey === `qr:${acc.platform}:${acc.slot}` ? '截图中…' : '隔空扫码'}
-                    </Button>
+                  {isOpen && (
+                    <div className="ops-line-detail">
+                      <div className="ops-run-detail-bar numeric">
+                        <span>发现 <b>{stats.found ?? 0}</b> · 达标 <b>{stats.aboveThreshold ?? 0}</b> · 入库 <b>{addedNum}</b> · 去重 <b>{stats.duplicates ?? 0}</b></span>
+                        {isUnresolved ? (
+                          <Button type="button" size="xs" variant="outline"
+                            disabled={Boolean(ackingId)}
+                            onClick={() => acknowledge({ runId: run.runId }, run.runId)}>
+                            <Check size={12}/>标为已处理
+                          </Button>
+                        ) : run.acknowledgedAt ? (
+                          <small>{run.acknowledgedBy?.name || '管理员'} 已处理</small>
+                        ) : null}
+                      </div>
 
-                    <Button type="button" size="xs"
-                      variant="outline"
-                      disabled={Boolean(cmdBusyKey)}
-                      onClick={() => handleOpenPlatformOnNode(acc, busyOpenKey)}>
-                      <ExternalLink size={12}/>
-                      {cmdBusyKey === busyOpenKey
-                        ? '唤醒中…'
-                        : (acc.isBlocked ? '在 Mac mini 打开登录' : '在 Mac mini 打开页面')}
-                    </Button>
+                      {reasons.length > 0 && pResults.length === 0 && (
+                        <div className="ops-run-reason-list">
+                          {reasons.map((r, i) => <p key={i}>{r}</p>)}
+                        </div>
+                      )}
 
-                    {acc.isBlocked && acc.onRecover && (
-                      <Button type="button" size="xs" variant="ghost"
-                        disabled={Boolean(queueBusyKey)}
-                        onClick={acc.onRecover}>
-                        <Check size={12}/>已登录恢复
-                      </Button>
-                    )}
-                  </div>
-
-                  {cardCmdFeedback[acc.id]?.text && (
-                    <small
-                      role="status"
-                      style={{
-                        display: 'block',
-                        marginTop: '6px',
-                        lineHeight: 1.4,
-                        wordBreak: 'break-word',
-                        color: cardCmdFeedback[acc.id].tone === 'err'
-                          ? '#dc2626'
-                          : cardCmdFeedback[acc.id].tone === 'ok'
-                            ? '#15803d'
-                            : 'var(--muted-foreground, #64748b)',
-                      }}>
-                      {cardCmdFeedback[acc.id].text}
-                    </small>
+                      {pResults.length > 0 && (
+                        <div className="ops-plat-breakdown">
+                          {pResults.map((row, idx) => {
+                            const rowErr = row.status !== 'ok' || Boolean(row.error)
+                            const runErrStr = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
+                            const slotTargets = resolvePlatformRowSlotTargets(row, accountMatrix, runErrStr)
+                            const targetAcc = slotTargets.primary
+                            const basePLabel = PLATFORM_NAMES[row.platform] || row.platform
+                            const pLabel = row.platform === 'xiaohongshu'
+                              ? (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
+                              : (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
+                            return (
+                              <div key={idx} className={'ops-plat-breakdown-row' + (rowErr ? ' is-err' : '')}>
+                                <div className="ops-plat-breakdown-left">
+                                  <i className={'ops-lamp-dot ' + (rowErr ? 'is-red' : 'is-green')} aria-hidden="true"/>
+                                  <strong>{pLabel}{targetAcc?.accountName ? `（${targetAcc.accountName}）` : ''}</strong>
+                                  <span>
+                                    {row.keyword ? `关键词「${row.keyword}」 · ` : ''}
+                                    {rowErr ? (row.error || statusLabel(row.status)) : `抓取 ${row.found ?? 0} · 达标 ${row.aboveThreshold ?? 0}`}
+                                  </span>
+                                </div>
+                                {rowErr && (
+                                  <div className="ops-plat-breakdown-btns">
+                                    {targetAcc ? (
+                                      <Button type="button" size="xs"
+                                        disabled={Boolean(cmdBusyKey)}
+                                        onClick={e => requestQrCapture(targetAcc, e.currentTarget)}>
+                                        扫码恢复
+                                      </Button>
+                                    ) : slotTargets.ambiguous && slotTargets.candidates.length > 0 ? (
+                                      slotTargets.candidates.map(cand => (
+                                        <Button key={cand.id} type="button" size="xs" variant="outline"
+                                          disabled={Boolean(cmdBusyKey)}
+                                          onClick={e => requestQrCapture(cand, e.currentTarget)}>
+                                          {row.platform === 'xiaohongshu'
+                                            ? `扫码 ${cand.slot === 'xhs-backup' ? '2号' : '1号'}`
+                                            : `扫码 ${cand.slot === 'xhs-backup' ? '备用槽' : '默认槽'}`}
+                                        </Button>
+                                      ))
+                                    ) : null}
+                                    <Button type="button" size="xs" variant="outline"
+                                      disabled={Boolean(queueBusyKey)}
+                                      onClick={() => enqueueTask('single', [row.platform])}>
+                                      重抓
+                                    </Button>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               )
             })}
           </div>
-        </Card>
+        )}
+      </Card>
 
-        <Card className="panel ops-commands-log-panel">
-          <div className="ops-accounts-control-head">
-            <div>
-              <h3>最近远程控制指令回执 <span className="count-tag">{controlCommands.length}</span></h3>
-              <p>工作台下发给 Mac mini 的打开浏览器与实时刷新记录（Mac mini 守护进程通过轻量长轮询秒级接收）。</p>
-            </div>
-          </div>
-
-          {controlCommands.length === 0 ? (
-            <div className="ops-queue-empty">
-              暂无远程控制指令记录。点击上方「在 Mac mini 打开登录」或「立即刷新负载与登录态」即可实时下发。
-            </div>
-          ) : (
-            <div className="ops-commands-list">
-              {controlCommands.slice(0, 8).map(cmd => {
-                const meta = controlCmdStatusMeta(cmd)
-                return (
-                  <div key={cmd.id} className={'ops-queue-item ' + meta.cls}>
-                    <div className="ops-queue-item-main">
-                      <div className="ops-queue-item-top">
-                        <span className={'ops-queue-badge ' + meta.cls}>{meta.label}</span>
-                        <strong>{cmd.title}</strong>
-                        <small className="ops-queue-by numeric">
-                          {cmd.createdBy?.name || '管理员'} · {formatMonitorTime(cmd.finishedAt || cmd.createdAt)}
-                        </small>
-                      </div>
-                      {(cmd.resultSummary || cmd.error) && (
-                        <div className="ops-queue-item-sub">
-                          <span>{cmd.error || cmd.resultSummary}</span>
-                        </div>
-                      )}
-                    </div>
+      {/* 弹窗 A：点击账号卡片查看历史记录与扫码/开窗操作 */}
+      <Dialog.Root open={Boolean(selectedAccount)} onOpenChange={open => { if (!open) setSelectedAccountId('') }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Content className="dialog-content ops-acc-detail-dialog">
+            {selectedAccount && (
+              <>
+                <div className="ops-acc-dialog-head">
+                  <div>
+                    <Dialog.Title className="ops-acc-dialog-title">
+                      <i className={'ops-lamp-dot ' + lampToDotClass(selectedAccount.lamp)} aria-hidden="true"/>
+                      <span>{selectedAccount.title}</span>
+                    </Dialog.Title>
+                    <Dialog.Description className={'ops-acc-dialog-nick' + (selectedAccount.lamp === 'red' ? ' is-err' : selectedAccount.lamp === 'yellow' ? ' is-warn' : '')}>
+                      {selectedAccount.accountName || '待节点自动同步昵称'} · {selectedAccount.detail}
+                    </Dialog.Description>
                   </div>
-                )
-              })}
-            </div>
-          )}
-        </Card>
-      </div>
-    ) : <>
-    <div className="ops-monitor-overview">
-      <Card className="panel ops-monitor-summary-card">
-        <div className="ops-monitor-card-label">
-          <Clock size={15}/>
-          <span>上次抓取时间</span>
-        </div>
-        <strong className="ops-monitor-card-val numeric">{formatMonitorTime(data.lastRunAt)}</strong>
-        <small className="ops-monitor-card-sub">
-          {data.lastSuccessAt ? `最近完整成功：${formatMonitorTime(data.lastSuccessAt)}` : '尚无完整成功运行记录'}
-        </small>
-        <small className="ops-monitor-card-rule">
-          <span>规则：{formatWeeklyHotSchedule(data.config)}</span>
-          <a href="#topics">修改规则 →</a>
-        </small>
-      </Card>
+                  <Dialog.Close asChild>
+                    <button type="button" className="ops-dialog-close" aria-label="关闭"><X size={16}/></button>
+                  </Dialog.Close>
+                </div>
 
-      <Card className={'panel ops-monitor-summary-card' + (unresolvedCount > 0 ? ' is-alert' : ' is-healthy')}>
-        <div className="ops-monitor-card-label">
-          {unresolvedCount > 0 ? <ShieldAlert size={15}/> : <ShieldCheck size={15}/>}
-          <span>未处理报错</span>
-        </div>
-        <div className="ops-monitor-alert-row">
-          <strong className="ops-monitor-card-val numeric">{unresolvedCount}</strong>
-          {unresolvedCount > 0 && (
-            <Button type="button" size="xs" variant="destructive"
-              disabled={Boolean(ackingId)}
-              onClick={() => acknowledge({ all: true }, 'all')}>
-              <CheckCheck size={13}/>
-              {ackingId === 'all' ? '处理中…' : '全部标为已处理'}
-            </Button>
-          )}
-        </div>
-        <small className="ops-monitor-card-sub">
-          {unresolvedCount > 0 ? '侧边栏红点提醒中，排查恢复后请标为已处理' : '当前节点心跳、定时抓取与国内外六平台均无未处理告警'}
-        </small>
-      </Card>
+                <div className="ops-acc-dialog-actions">
+                  <Button type="button" size="sm"
+                    variant={selectedAccount.isBlocked ? 'default' : 'outline'}
+                    disabled={Boolean(cmdBusyKey)}
+                    onClick={() => requestQrCapture(selectedAccount, lastFocusElRef.current)}>
+                    <QrCode size={13}/>
+                    {cmdBusyKey === `qr:${selectedAccount.platform}:${selectedAccount.slot}` ? '截图中…' : '隔空扫码'}
+                  </Button>
 
-      <Card className="panel ops-monitor-platforms-card">
-        <div className="ops-monitor-card-label">
-          <span>国内外六平台当前健康状态</span>
-          <button type="button" className="ops-monitor-refresh-btn" disabled={refreshing}
-            onClick={() => load({ manual: true })} title="刷新监控状态">
-            <RefreshCw size={13} className={refreshing ? 'spin' : ''}/>
-            <span>刷新</span>
-          </button>
-        </div>
-        <div className="ops-monitor-lamps">
-          {platforms.map(plat => {
-            const lampClass = plat.lamp === 'red'
-              ? 'is-red'
-              : plat.lamp === 'yellow'
-                ? 'is-yellow'
-                : plat.lamp === 'green'
-                  ? 'is-green'
-                  : 'is-idle'
-            return <div key={plat.platform} className={'ops-platform-pill ' + lampClass}>
-              <div className="ops-platform-pill-top">
-                <i className={'ops-lamp-dot ' + lampClass} aria-hidden="true"/>
-                <strong>{plat.label}</strong>
-                <span className="ops-platform-status-text">{statusLabel(plat.status)}</span>
-              </div>
-              <small className="ops-platform-pill-meta">
-                {plat.lamp === 'idle'
-                  ? '暂无上报数据'
-                  : plat.error
-                    ? (plat.acknowledged ? `已确认：${plat.error}` : plat.error)
-                    : plat.xhsSummary
-                      ? `小号状态：${plat.xhsSummary}${plat.found || plat.aboveThreshold ? ` · 最近达标 ${plat.aboveThreshold || 0} 条` : ''}`
-                      : plat.accountSummary
-                        ? `${plat.accountSummary}${plat.found || plat.aboveThreshold ? ` · 最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条` : ''}`
-                        : `最近抓取 ${plat.found || 0} 条 · 达标 ${plat.aboveThreshold || 0} 条`}
-              </small>
-            </div>
-          })}
-        </div>
-      </Card>
-    </div>
+                  <Button type="button" size="sm" variant="outline"
+                    disabled={Boolean(cmdBusyKey)}
+                    onClick={() => handleOpenPlatformOnNode(selectedAccount, `open:${selectedAccount.platform}:${selectedAccount.slot}`)}>
+                    <ExternalLink size={13}/>
+                    {cmdBusyKey === `open:${selectedAccount.platform}:${selectedAccount.slot}` ? '唤醒中…' : '在 Mac mini 打开窗口'}
+                  </Button>
 
-    {workerOffline?.active && (
-      <div className={'ops-overdue-banner' + (workerOffline.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
-        <div className="ops-overdue-main">
-          <AlertTriangle size={17}/>
-          <div>
-            <strong>{workerOffline.message}</strong>
-            <small>
-              上次收到心跳：{formatMonitorTime(workerOffline.lastHeartbeatAt)} · Mac mini 恢复发来心跳后将自动解除告警
-              {workerOffline.acknowledgedAt && ` · 已由 ${workerOffline.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(workerOffline.acknowledgedAt)} 确认`}
-            </small>
-          </div>
-        </div>
-        {workerOffline.unresolved && (
-          <Button type="button" size="xs" variant="outline"
-            disabled={Boolean(ackingId)}
-            onClick={() => acknowledge({ runId: workerOffline.runId }, workerOffline.runId)}>
-            <Check size={13}/>{ackingId === workerOffline.runId ? '处理中…' : '标为已处理'}
-          </Button>
-        )}
-      </div>
-    )}
+                  <Button type="button" size="sm" variant="outline"
+                    disabled={Boolean(queueBusyKey)}
+                    onClick={() => {
+                      void enqueueTask('single', [selectedAccount.platform])
+                      setSelectedAccountId('')
+                    }}>
+                    <RefreshCw size={13}/>单独补抓
+                  </Button>
 
-    {singlePlatformErrorAlerts.map(({ key, label, alert }) => (
-      <div key={key} className={'ops-overdue-banner' + (alert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
-        <div className="ops-overdue-main">
-          <AlertTriangle size={17}/>
-          <div>
-            <strong>{alert.message}</strong>
-            <small>
-              {label} 心跳状态：{alert.summary}
-              {alert.acknowledgedAt && ` · 已由 ${alert.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(alert.acknowledgedAt)} 确认`}
-            </small>
-          </div>
-        </div>
-        <div className="ops-banner-btns">
-          <Button type="button" size="xs" variant="outline"
-            disabled={Boolean(queueBusyKey)}
-            onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
-            已登录恢复 {label}
-          </Button>
-          {alert.unresolved && (
-            <Button type="button" size="xs" variant="outline"
-              disabled={Boolean(ackingId)}
-              onClick={() => acknowledge({ runId: alert.runId }, alert.runId)}>
-              <Check size={13}/>{ackingId === alert.runId ? '处理中…' : '标为已处理'}
-            </Button>
-          )}
-        </div>
-      </div>
-    ))}
+                  {selectedAccount.isBlocked && selectedAccount.onRecover && (
+                    <Button type="button" size="sm" variant="ghost"
+                      disabled={Boolean(queueBusyKey)}
+                      onClick={selectedAccount.onRecover}>
+                      <Check size={13}/>已登录恢复
+                    </Button>
+                  )}
 
-    {xhsAlert?.level === 'error' && (
-      <div className={'ops-overdue-banner' + (xhsAlert.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
-        <div className="ops-overdue-main">
-          <AlertTriangle size={17}/>
-          <div>
-            <strong>{xhsAlert.message}</strong>
-            <small>
-              双号状态：{xhsAlert.detail}
-              {xhsAlert.acknowledgedAt && ` · 已由 ${xhsAlert.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(xhsAlert.acknowledgedAt)} 确认`}
-            </small>
-          </div>
-        </div>
-        <div className="ops-banner-btns">
-          <Button type="button" size="xs" variant="outline"
-            disabled={Boolean(queueBusyKey)}
-            onClick={() => manageQueue('resetXhsSlot', '', { slot: 'all' })}>
-            已扫码恢复双号
-          </Button>
-          {xhsAlert.unresolved && (
-            <Button type="button" size="xs" variant="outline"
-              disabled={Boolean(ackingId)}
-              onClick={() => acknowledge({ runId: xhsAlert.runId }, xhsAlert.runId)}>
-              <Check size={13}/>{ackingId === xhsAlert.runId ? '处理中…' : '标为已处理'}
-            </Button>
-          )}
-        </div>
-      </div>
-    )}
+                  {selectedAccount.isAutoRecovered && selectedAccount.onAckRecovered && (
+                    <Button type="button" size="sm" variant="outline"
+                      disabled={Boolean(queueBusyKey)}
+                      onClick={selectedAccount.onAckRecovered}>
+                      <Check size={13}/>确认恢复绿灯
+                    </Button>
+                  )}
+                </div>
 
-    {xhsAlert?.level === 'warning' && (
-      <div className="ops-overdue-banner is-warning" role="status">
-        <div className="ops-overdue-main">
-          <AlertTriangle size={17}/>
-          <div>
-            <strong>{xhsAlert.message}</strong>
-            <small>侧边栏已亮黄点提醒；可在空闲时打开 Mac mini 对应 Ego Lite 小号窗口扫码恢复，不影响当前自动抓取。</small>
-          </div>
-        </div>
-        <Button type="button" size="xs" variant="outline"
-          disabled={Boolean(queueBusyKey)}
-          onClick={() => manageQueue('resetXhsSlot', '', { slot: 'all' })}>
-          已扫码恢复小号
-        </Button>
-      </div>
-    )}
+                {cardCmdFeedback[selectedAccount.id]?.text && (
+                  <p className={'ops-acc-feedback ' + (cardCmdFeedback[selectedAccount.id].tone || '')} role="status">
+                    {cardCmdFeedback[selectedAccount.id].text}
+                  </p>
+                )}
 
-    {overdue?.active && (
-      <div className={'ops-overdue-banner' + (overdue.unresolved ? ' is-unresolved' : ' is-acked')} role="alert">
-        <div className="ops-overdue-main">
-          <AlertTriangle size={17}/>
-          <div>
-            <strong>{overdue.message}</strong>
-            <small>
-              上次基准时间：{formatMonitorTime(overdue.lastReferenceAt)}
-              {overdue.acknowledgedAt && ` · 已由 ${overdue.acknowledgedBy?.name || '管理员'} 于 ${formatMonitorTime(overdue.acknowledgedAt)} 确认`}
-            </small>
-          </div>
-        </div>
-        {overdue.unresolved && (
-          <Button type="button" size="xs" variant="outline"
-            disabled={Boolean(ackingId)}
-            onClick={() => acknowledge({ runId: overdue.runId }, overdue.runId)}>
-            <Check size={13}/>{ackingId === overdue.runId ? '处理中…' : '标为已处理'}
-          </Button>
-        )}
-      </div>
-    )}
-
-    {/* Mac mini 节点状态可视化 + 串行任务排队管理 */}
-    <Card className="panel ops-worker-panel">
-      <div className="ops-worker-grid">
-        <div className={'ops-worker-node-card ' + workerMeta.lamp}>
-          <div className="ops-worker-node-head">
-            <div className="ops-worker-title">
-              <Cpu size={16}/>
-              <strong>{worker.name || 'Mac mini 抓取节点'}</strong>
-              {worker.host && <code className="ops-worker-host">{worker.host}</code>}
-            </div>
-            <div className="ops-worker-head-right">
-              <span className={'ops-worker-status-pill ' + workerMeta.lamp}>
-                <i className={'ops-lamp-dot ' + workerMeta.lamp} aria-hidden="true"/>
-                {workerMeta.label}
-              </span>
-              <button type="button" className="ops-goto-node-link" onClick={() => setActiveTab('node')}>
-                负载与登录控制 →
-              </button>
-            </div>
-          </div>
-
-          <div className="ops-worker-kv-list numeric">
-            <div>
-              <span>上次心跳</span>
-              <strong>{formatMonitorTime(worker.lastHeartbeatAt)}</strong>
-            </div>
-            <div>
-              <span>预计下次心跳</span>
-              <strong>{worker.nextExpectedHeartbeatAt ? formatMonitorTime(worker.nextExpectedHeartbeatAt) : `每 ${hbInterval} 分钟 (±${hbJitter}分浮动)`}</strong>
-            </div>
-            <div>
-              <span>下次定时抓取</span>
-              <strong>{worker.nextScheduledRunAt ? `${formatMonitorTime(worker.nextScheduledRunAt)}（含浮动）` : formatWeeklyHotSchedule(data.config)}</strong>
-            </div>
-            <div>
-              <span>掉线告警阈值</span>
-              <strong>连续 {Math.round((worker.offlineThresholdMinutes || 140) / 60 * 10) / 10} 小时无心跳亮红点</strong>
-            </div>
-          </div>
-
-          {xhsSlots.length > 0 && (
-            <div className="ops-xhs-accounts-box">
-              <div className="ops-xhs-accounts-head">
-                <span>国内外六平台账号心跳池</span>
-                <strong className={'ops-xhs-summary-tag is-' + (xhsAlert?.lamp || 'idle')}>
-                  小红书 {xhsAlert?.summary || '1号待检测 / 2号待检测'}
-                </strong>
-              </div>
-              <div className="ops-xhs-slots-grid">
-                {xhsSlots.map(slot => {
-                  const slotLamp = slot.status === 'blocked' ? 'is-red' : slot.status === 'ok' ? 'is-green' : 'is-idle'
-                  return (
-                    <div key={slot.slot} className={'ops-xhs-slot-pill ' + slotLamp}>
-                      <div className="ops-xhs-slot-top">
-                        <i className={'ops-lamp-dot ' + slotLamp} aria-hidden="true"/>
-                        <strong>小红书{slot.shortLabel}</strong>
-                        <span>{slot.statusText}</span>
-                      </div>
-                      {slot.status === 'blocked' ? (
-                        <div className="ops-xhs-slot-sub">
-                          <small>{slot.keyword ? `于「${slot.keyword}」触发验证` : '需扫码验证'}</small>
-                          <button type="button" className="ops-xhs-recover-link"
-                            disabled={Boolean(queueBusyKey)}
-                            onClick={() => manageQueue('resetXhsSlot', '', { slot: slot.slot })}>
-                            已恢复
-                          </button>
+                <div className="ops-acc-history-section">
+                  <span className="ops-acc-history-label">近期记录</span>
+                  {selectedAccountHistory.length === 0 ? (
+                    <div className="ops-acc-history-empty">暂无该账号的抓取或报错记录</div>
+                  ) : (
+                    <div className="ops-acc-history-list">
+                      {selectedAccountHistory.map(item => (
+                        <div key={item.id} className={'ops-acc-history-row' + (item.err ? ' is-err' : '')}>
+                          <span className="ops-acc-history-main">
+                            <i className={'ops-lamp-dot ' + (item.err ? 'is-red' : 'is-green')} aria-hidden="true"/>
+                            <span>{item.text}</span>
+                          </span>
+                          <time className="numeric">{item.time}</time>
                         </div>
-                      ) : slot.lastSuccessAt ? (
-                        <small className="ops-xhs-slot-time numeric">心跳正常：{formatMonitorTime(slot.lastSuccessAt)}</small>
-                      ) : (
-                        <small className="ops-xhs-slot-time">{slot.pendingVerification ? '等待节点实时核验' : '独立实例待检测'}</small>
-                      )}
+                      ))}
                     </div>
-                  )
-                })}
+                  )}
+                </div>
+              </>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
-                {[
-                  { key: 'douyin', title: '抖音小号', alert: douyinAlert },
-                  { key: 'bilibili', title: 'B站通道', alert: bilibiliAlert },
-                  { key: 'x', title: 'X (Twitter)', alert: xAlert },
-                  { key: 'tiktok', title: 'TikTok', alert: tiktokAlert },
-                  { key: 'instagram', title: 'Instagram', alert: instagramAlert },
-                ].map(({ key, title, alert, readOnly }) => {
-                  const cls = alert?.lamp === 'red' ? 'is-red' : alert?.lamp === 'green' ? 'is-green' : 'is-idle'
-                  return (
-                    <div key={key} className={'ops-xhs-slot-pill ' + cls}>
-                      <div className="ops-xhs-slot-top">
-                        <i className={'ops-lamp-dot ' + cls} aria-hidden="true"/>
-                        <strong>{title}</strong>
-                        <span>{alert?.summary || '待检测'}</span>
-                      </div>
-                      {!readOnly && alert?.status === 'blocked' ? (
-                        <div className="ops-xhs-slot-sub">
-                          <small>{alert.reason || '需确认登录态'}</small>
-                          <button type="button" className="ops-xhs-recover-link"
-                            disabled={Boolean(queueBusyKey)}
-                            onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
-                            已恢复
-                          </button>
-                        </div>
-                      ) : (
-                        <small className="ops-xhs-slot-time numeric">
-                          {alert?.lastCheckedAt ? `心跳正常：${formatMonitorTime(alert.lastCheckedAt)}` : '随 1 小时心跳检测'}
-                        </small>
-                      )}
-                    </div>
-                  )
-                })}
+      {/* 弹窗 B：派发抓取任务（外层只留 1 个按钮，点开按需选择） */}
+      <Dialog.Root open={dispatchDialogOpen} onOpenChange={setDispatchDialogOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Content className="dialog-content ops-dispatch-dialog">
+            <div className="ops-acc-dialog-head">
+              <div>
+                <Dialog.Title className="ops-acc-dialog-title">派发抓取任务</Dialog.Title>
+                <Dialog.Description className="ops-acc-dialog-nick">
+                  单机串行排队执行，避免多任务同时抢浏览器触发验证
+                </Dialog.Description>
               </div>
-            </div>
-          )}
-
-          {queue.activeTask && (
-            <div className="ops-worker-active-box">
-              <div className="ops-worker-active-top">
-                <strong>正在执行：{queue.activeTask.title}</strong>
-                <span className="numeric">{queue.activeTask.progressPercent || 5}%</span>
-              </div>
-              <div className="ops-worker-progress-track">
-                <div className="ops-worker-progress-bar" style={{ width: `${Math.max(5, queue.activeTask.progressPercent || 5)}%` }}/>
-              </div>
-              <small>{queue.activeTask.progress || '正在串行执行抓取任务…'}</small>
-            </div>
-          )}
-        </div>
-
-        <div className="ops-queue-box">
-          <div className="ops-queue-head">
-            <div>
-              <h3>
-                <ListOrdered size={15}/>
-                <span>Mac mini 任务队列</span>
-                <span className="count-tag">{queue.queuedCount || 0} 排队 · {queue.runningCount || 0} 执行中</span>
-                {queue.paused && <span className="ops-queue-paused-tag">已暂停接单</span>}
-              </h3>
-              <p>所有抓取任务单机串行排队执行，避免多任务同时抢浏览器触发验证码；Mac mini 每 {hbInterval} 分钟（±{hbJitter}分浮动）心跳领单，跑完当前单自动顺延领下一单。</p>
+              <Dialog.Close asChild>
+                <button type="button" className="ops-dialog-close" aria-label="关闭"><X size={16}/></button>
+              </Dialog.Close>
             </div>
 
-            <div className="ops-queue-actions">
-              <Button type="button" size="xs"
+            <div className="ops-dispatch-presets">
+              <button type="button" className="ops-dispatch-preset-btn"
                 disabled={Boolean(queueBusyKey)}
                 onClick={() => enqueueTask('default')}>
-                <Plus size={13}/>{queueBusyKey === 'enqueue' ? '派发中…' : '派发默认抓取'}
-              </Button>
-              <Button type="button" size="xs" variant="outline"
-                disabled={Boolean(queueBusyKey)}
-                title="派发一次海外三平台（X 周高赞 + TikTok / INS 慢速刷流与自动收藏）串行任务"
-                onClick={() => enqueueTask('overseas')}>
-                <Plus size={13}/>{queueBusyKey === 'enqueue_overseas' ? '派发中…' : '派发海外刷流'}
-              </Button>
-              <Button type="button" size="xs" variant="outline"
-                disabled={Boolean(queueBusyKey)}
-                aria-expanded={customDispatchOpen}
-                onClick={() => setCustomDispatchOpen(v => !v)}>
-                自选补抓
-              </Button>
-              <Button type="button" size="xs" variant="outline"
-                disabled={Boolean(queueBusyKey)}
-                onClick={() => manageQueue(queue.paused ? 'resume' : 'pause')}>
-                {queue.paused ? <><Play size={12}/>恢复接单</> : <><Pause size={12}/>暂停接单</>}
-              </Button>
-              {(queue.finishedCount > 0) && (
-                <Button type="button" size="xs" variant="ghost"
-                  disabled={Boolean(queueBusyKey)}
-                  onClick={() => manageQueue('clearFinished')}>
-                  <Trash2 size={12}/>清理已结束
-                </Button>
-              )}
-            </div>
-          </div>
+                <strong>国内三平台默认抓取</strong>
+                <span>小红书 / 抖音 / B站（按当前规则关键词）</span>
+              </button>
 
-          {customDispatchOpen && (
-            <div className="ops-custom-dispatch">
-              <div className="ops-custom-dispatch-row">
-                <div className="ops-custom-plat-checks">
-                  {['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram'].map(key => {
-                    const checked = dispatchPlats.includes(key)
-                    return (
-                      <label key={key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
-                        <input type="checkbox" checked={checked}
-                          onChange={() => setDispatchPlats(cur => checked ? cur.filter(k => k !== key) : [...cur, key])}/>
-                        <span>{PLATFORM_NAMES[key]}</span>
-                      </label>
-                    )
-                  })}
-                </div>
-                <input type="text" className="ops-custom-kw-input"
-                  placeholder="可选：临时指定关键词（逗号分隔，留空则用当前规则全部关键词）"
-                  value={dispatchKeywords}
-                  onChange={e => setDispatchKeywords(e.target.value)}/>
+              <button type="button" className="ops-dispatch-preset-btn"
+                disabled={Boolean(queueBusyKey)}
+                onClick={() => enqueueTask('overseas')}>
+                <strong>海外三平台慢速刷流</strong>
+                <span>X 周高赞 + TikTok / Instagram 刷流收藏</span>
+              </button>
+            </div>
+
+            <div className="ops-dispatch-custom-box">
+              <span className="ops-acc-history-label">自选平台或临时关键词补抓</span>
+              <div className="ops-custom-plat-checks">
+                {['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram'].map(key => {
+                  const checked = dispatchPlats.includes(key)
+                  return (
+                    <label key={key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
+                      <input type="checkbox" checked={checked}
+                        onChange={() => setDispatchPlats(cur => checked ? cur.filter(k => k !== key) : [...cur, key])}/>
+                      <span>{PLATFORM_NAMES[key]}</span>
+                    </label>
+                  )
+                })}
+              </div>
+              <input type="text" className="ops-custom-kw-input"
+                placeholder="可选：临时指定关键词（逗号分隔，留空则用当前规则）"
+                value={dispatchKeywords}
+                onChange={e => setDispatchKeywords(e.target.value)}/>
+              <div className="ops-dispatch-custom-foot">
                 <label className="ops-plat-check">
                   <input type="checkbox" checked={dispatchPrioritize}
                     onChange={e => setDispatchPrioritize(e.target.checked)}/>
                   <span>优先插队到第 1 位</span>
                 </label>
-                <Button type="button" size="xs"
+                <Button type="button" size="sm"
                   disabled={Boolean(queueBusyKey) || dispatchPlats.length === 0}
                   onClick={() => enqueueTask('custom')}>
                   确认入队
                 </Button>
               </div>
             </div>
-          )}
 
-          <div className="ops-queue-list">
-            {queueTasks.length === 0 ? (
-              <div className="ops-queue-empty">
-                当前队列为空，Mac mini 将按定时浮动计划自动执行，也可点击右上角随时派发任务排队。
-              </div>
-            ) : queueTasks.slice(0, 12).map(task => {
-              const meta = queueTaskStatusMeta(task)
-              const platLabels = (task.platforms || []).map(p => PLATFORM_NAMES[p] || p).join(' / ')
-              return (
-                <div key={task.id} className={'ops-queue-item ' + meta.cls}>
-                  <div className="ops-queue-item-main">
-                    <div className="ops-queue-item-top">
-                      <span className={'ops-queue-badge ' + meta.cls}>{meta.label}</span>
-                      <strong>{task.title}</strong>
-                      {platLabels && <small className="ops-queue-plat">{platLabels}</small>}
-                      <small className="ops-queue-by">
-                        {task.createdBy?.name || '系统'} · {formatMonitorTime(task.startedAt || task.createdAt)}
-                      </small>
-                    </div>
-                    <div className="ops-queue-item-sub">
-                      <span>{task.error || task.resultSummary || task.progress || '等待执行'}</span>
-                      {Array.isArray(task.keywords) && task.keywords.length > 0 && (
-                        <small>关键词：{task.keywords.slice(0, 4).join('、')}{task.keywords.length > 4 ? ` 等 ${task.keywords.length} 个` : ''}</small>
-                      )}
-                    </div>
-                  </div>
+            <div className="ops-dispatch-maint-foot">
+              <Button type="button" size="xs" variant="ghost"
+                disabled={Boolean(queueBusyKey)}
+                onClick={() => manageQueue(queue.paused ? 'resume' : 'pause')}>
+                {queue.paused ? <><Play size={12}/>恢复队列接单</> : <><Pause size={12}/>暂停队列接单</>}
+              </Button>
+              {queue.finishedCount > 0 && (
+                <Button type="button" size="xs" variant="ghost"
+                  disabled={Boolean(queueBusyKey)}
+                  onClick={() => manageQueue('clearFinished')}>
+                  <Trash2 size={12}/>清理已结束记录 ({queue.finishedCount})
+                </Button>
+              )}
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
-                  <div className="ops-queue-item-btns">
-                    {task.status === 'queued' && (task.queuePosition || 1) > 1 && (
-                      <Button type="button" size="xs" variant="ghost"
-                        disabled={Boolean(queueBusyKey)}
-                        title="插队置顶到第 1 顺位"
-                        onClick={() => manageQueue('prioritize', task.id)}>
-                        <ArrowUp size={12}/>插队
-                      </Button>
-                    )}
-                    {(task.status === 'queued' || task.status === 'running') && (
-                      <Button type="button" size="xs" variant="ghost"
-                        disabled={Boolean(queueBusyKey)}
-                        onClick={() => manageQueue('cancel', task.id)}>
-                        <X size={12}/>取消
-                      </Button>
-                    )}
-                    {(task.status === 'failed' || task.status === 'canceled') && (
-                      <Button type="button" size="xs" variant="outline"
-                        disabled={Boolean(queueBusyKey)}
-                        onClick={() => manageQueue('retry', task.id)}>
-                        <RotateCcw size={12}/>重新排队
-                      </Button>
-                    )}
-                  </div>
+      {/* 弹窗 C：纯内存用完即焚远程隔空扫码 */}
+      {active && qrModal && (
+        <div className="ops-qr-backdrop" role="dialog" aria-modal="true" aria-label={`隔空扫码 · ${qrModal.title}`}
+          onClick={e => { if (e.target === e.currentTarget) void closeAndBurnQrModal() }}>
+          <div className="ops-qr-dialog" ref={qrDialogRef}>
+            <div className="ops-qr-head">
+              <div className="ops-qr-head-main">
+                <div className="ops-qr-title-row">
+                  <QrCode size={16}/>
+                  <strong>隔空扫码 · {qrModal.title}</strong>
+                  {qrModal.accountName && <span className="ops-qr-acc-sub">{qrModal.accountName}</span>}
                 </div>
-              )
-            })}
-          </div>
-        </div>
-      </div>
-    </Card>
-
-    <Card className="panel ops-monitor-runs-panel">
-      <div className="panel-head ops-monitor-list-head">
-        <div>
-          <h2>运行记录与报错列表 <span className="count-tag">{visibleRuns.length}</span></h2>
-          <p>记录每次定时或手动抓取的各平台发现/达标/入库/去重统计、筛选校验重试次数与异常原因（已自动脱敏）。</p>
-        </div>
-        <div className="ops-monitor-list-actions">
-          <div className="tabs" role="tablist" aria-label="记录筛选">
-            <button type="button" className={!onlyErrors ? 'active' : ''} aria-pressed={!onlyErrors}
-              onClick={() => setOnlyErrors(false)}>
-              全部记录（{runs.length}）
-            </button>
-            <button type="button" className={onlyErrors ? 'active' : ''} aria-pressed={onlyErrors}
-              onClick={() => setOnlyErrors(true)}>
-              仅看报错（{errorRunsCount}）
-            </button>
-          </div>
-          {unresolvedCount > 0 && (
-            <Button type="button" size="sm" variant="outline"
-              disabled={Boolean(ackingId)}
-              onClick={() => acknowledge({ all: true }, 'all')}>
-              <CheckCheck size={14}/>全部标为已处理
-            </Button>
-          )}
-        </div>
-      </div>
-
-      <div className="ops-runs-list">
-        {loading ? (
-          <div className="empty">正在读取监控记录…</div>
-        ) : visibleRuns.length === 0 ? (
-          <div className="empty">
-            <ShieldCheck size={24}/>
-            <p>{onlyErrors ? '当前没有报错记录' : '暂无抓取任务运行记录'}</p>
-          </div>
-        ) : visibleRuns.map(run => {
-          const isUnresolved = run.hasError && !run.acknowledgedAt
-          const stats = run.stats || {}
-          const pResults = Array.isArray(run.platformResults) ? run.platformResults : []
-          const reasons = Array.isArray(run.errorReasons) && run.errorReasons.length
-            ? run.errorReasons
-            : (run.errorSummary ? [run.errorSummary] : [])
-
-          const isCanceledRun = !run.hasError && (run.status === 'canceled_partial' || run.status === 'canceled')
-          return <article key={run.runId} className={'ops-run-card' + (isUnresolved ? ' is-unresolved' : run.hasError ? ' is-acked-error' : '')}>
-            <div className="ops-run-head">
-              <div className="ops-run-meta">
-                <span className={'ops-run-badge ' + (isUnresolved ? 'is-err' : (run.hasError || isCanceledRun) ? 'is-acked' : 'is-ok')}>
-                  <i aria-hidden="true"/>
-                  {isUnresolved ? `未处理 · ${statusLabel(run.status)}` : run.hasError ? `已处理 · ${statusLabel(run.status)}` : isCanceledRun ? statusLabel(run.status) : '运行正常'}
-                </span>
-                <span className="ops-run-trigger">{triggerLabel(run.triggerSource)}</span>
-                <time className="ops-run-time numeric">{formatMonitorTime(run.finishedAt || run.startedAt)}</time>
-                <code className="ops-run-id" title="任务运行唯一 ID">{run.runId}</code>
-              </div>
-
-              <div className="ops-run-actions">
-                {isUnresolved ? (
-                  <Button type="button" size="xs" variant="outline"
-                    disabled={Boolean(ackingId)}
-                    onClick={() => acknowledge({ runId: run.runId }, run.runId)}>
-                    <Check size={13}/>
-                    {ackingId === run.runId ? '处理中…' : '标为已处理'}
-                  </Button>
-                ) : run.acknowledgedAt ? (
-                  <span className="ops-run-ack-info">
-                    <Check size={12}/>
-                    {run.acknowledgedBy?.name || '管理员'} 已于 {formatMonitorTime(run.acknowledgedAt)} 处理
-                  </span>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="ops-run-metrics numeric">
-              <span>抓取发现 <b>{stats.found ?? 0}</b></span>
-              <span>高赞达标 <b>{stats.aboveThreshold ?? 0}</b></span>
-              <span>{stats.cumulativeAdded > (stats.added ?? 0)
-                ? <>本次新增 <b>{stats.added ?? 0}</b>（累计入库 <b>{stats.cumulativeAdded}</b>）</>
-                : <>新增入库 <b>{stats.added ?? 0}</b></>}
-              </span>
-              <span>跨源去重 <b>{stats.duplicates ?? 0}</b></span>
-              {(stats.skipped > 0) && <span>本人/低赞过滤 <b>{stats.skipped}</b></span>}
-              <span>筛选校验重试 <b>{stats.maxFilterVerifyAttempts ?? 0}/10</b></span>
-            </div>
-
-            {reasons.length > 0 && (
-              <div className="ops-run-errors" role="status">
-                {reasons.map((reason, idx) => (
-                  <p key={idx}><AlertTriangle size={13}/><span>{reason}</span></p>
-                ))}
-              </div>
-            )}
-
-            {pResults.length > 0 && (
-              <div className="ops-run-subrows">
-                {pResults.map((row, idx) => {
-                  const rowErr = row.status !== 'ok' || Boolean(row.error)
-                  const pLabel = PLATFORM_NAMES[row.platform] || row.platform
-                  return <div key={idx} className={'ops-subrow' + (rowErr ? ' is-err' : '')}>
-                    <span className="ops-subrow-plat">{pLabel}</span>
-                    {row.keyword && <span className="ops-subrow-kw">关键词：{row.keyword}</span>}
-                    <span className={'ops-subrow-status ' + (rowErr ? 'is-err' : 'is-ok')}>{statusLabel(row.status)}</span>
-                    <span className="numeric">抓取 {row.found ?? 0} · 达标 {row.aboveThreshold ?? 0}</span>
-                    <span className="numeric">校验 {row.filterVerifyAttempts ?? 0}/10</span>
-                    {row.error && <span className="ops-subrow-err">{row.error}</span>}
-                  </div>
-                })}
-              </div>
-            )}
-          </article>
-        })}
-      </div>
-    </Card>
-    </>}
-
-    {active && qrModal && (
-      <div className="ops-qr-backdrop" role="dialog" aria-modal="true" aria-label={`远程隔空扫码 · ${qrModal.title}`}
-        onClick={e => { if (e.target === e.currentTarget) void closeAndBurnQrModal() }}>
-        <div className="ops-qr-dialog" ref={qrDialogRef}>
-          <div className="ops-qr-head">
-            <div className="ops-qr-head-main">
-              <div className="ops-qr-title-row">
-                <QrCode size={16}/>
-                <strong>远程隔空扫码 · {qrModal.title}</strong>
-                <code>{qrModal.slotBadge}</code>
-              </div>
-              <small className="ops-qr-burn-tag">
-                纯内存截取与暂存 · 用完即焚（全程 0 临时文件落盘，关闭弹窗或 3 分钟到期立即销毁）
-              </small>
-            </div>
-            <button type="button" className="ops-qr-close-btn" onClick={() => void closeAndBurnQrModal()} aria-label="关闭并销毁截图">
-              <X size={16}/>
-            </button>
-          </div>
-
-          <div className="ops-qr-body">
-            {qrSnapshot?.available && qrSnapshot.commandId === qrModal.commandId && qrSnapshot.imageDataUrl ? (
-              <div className="ops-qr-preview-wrap">
-                <img
-                  src={qrSnapshot.imageDataUrl}
-                  alt={`${qrModal.title} 远程登录截图`}
-                  className="ops-qr-image"
-                  onLoad={e => {
-                    const valid = e.currentTarget.naturalWidth > 0 && e.currentTarget.naturalHeight > 0
-                    setQrImageDecoded(valid)
-                    if (!valid) {
-                      setQrSnapshot(null)
-                      qrSnapshotRef.current = null
-                      qrCaptureErrorRef.current = '远程二维码截图尺寸异常，请点击「刷新二维码截图」重试'
-                      setQrCaptureError(qrCaptureErrorRef.current)
-                    }
-                  }}
-                  onError={() => {
-                    setQrImageDecoded(false)
-                    setQrSnapshot(null)
-                    qrSnapshotRef.current = null
-                    qrCaptureErrorRef.current = '远程二维码图片解码失败，请点击「刷新二维码截图」重试'
-                    setQrCaptureError(qrCaptureErrorRef.current)
-                  }}
-                />
-                <small className="ops-qr-time numeric">
-                  实时画面截取于：{formatMonitorTime(qrSnapshot.capturedAt)} · 手机扫码确认登录后点击下方「我已扫码，立即核验」
+                <small className="ops-qr-burn-tag">
+                  纯内存截取 · 关闭弹窗或满 3 分钟立即销毁
                 </small>
               </div>
-            ) : qrCaptureError ? (
-              <div className="ops-qr-waiting is-error" role="alert">
-                <AlertTriangle size={22}/>
-                <strong>{qrCaptureError}</strong>
-                <small>点击左下角「刷新二维码截图」可重新向 Mac mini 请求实时画面。</small>
-              </div>
-            ) : qrFeedback ? null : (
-              <div className="ops-qr-waiting">
-                <RefreshCw size={22} className="spin"/>
-                {qrWaitStage === 'queued_busy' ? (
-                  <>
-                    <strong>Mac mini 正在执行抓取任务，本次扫码请求已入队等待…</strong>
-                    <small>指令在队列保留 10 分钟；当前抓取完成后节点将自动认领并在 32 秒内回传二维码画面，也可随时关闭取消。</small>
-                  </>
-                ) : qrWaitStage === 'queued_offline' ? (
-                  <>
-                    <strong>Mac mini 当前离线或未连接，扫码请求等待节点响应中…</strong>
-                    <small>若 32 秒内节点未上线认领将自动终止并撤销本次请求（队列保留上限 10 分钟）。</small>
-                  </>
-                ) : (
-                  <>
-                    <strong>正在唤醒 Mac mini 对应浏览器槽位并纯内存截取画面…</strong>
-                    <small>Mac mini 节点空闲认领后约 2～5 秒自动回传画面（单次截取最长等待 32 秒）。</small>
-                  </>
-                )}
-              </div>
-            )}
+              <button type="button" className="ops-qr-close-btn" onClick={() => void closeAndBurnQrModal()} aria-label="关闭并销毁截图">
+                <X size={16}/>
+              </button>
+            </div>
 
-            {qrFeedback && (
-              <div className={'ops-qr-feedback' + (qrFeedback.includes('核验通过') || qrFeedback.includes('恢复正常') ? ' is-ok' : '')} role="status">
-                {qrFeedback}
-              </div>
-            )}
-          </div>
+            <div className="ops-qr-body">
+              {qrSnapshot?.available && qrSnapshot.commandId === qrModal.commandId && qrSnapshot.imageDataUrl ? (
+                <div className="ops-qr-preview-wrap">
+                  <img
+                    src={qrSnapshot.imageDataUrl}
+                    alt={`${qrModal.title} 远程登录截图`}
+                    className="ops-qr-image"
+                    onLoad={e => {
+                      const valid = e.currentTarget.naturalWidth > 0 && e.currentTarget.naturalHeight > 0
+                      setQrImageDecoded(valid)
+                      if (!valid) {
+                        setQrSnapshot(null)
+                        qrSnapshotRef.current = null
+                        qrCaptureErrorRef.current = '远程二维码截图尺寸异常，请点击「刷新二维码」重试'
+                        setQrCaptureError(qrCaptureErrorRef.current)
+                      }
+                    }}
+                    onError={() => {
+                      setQrImageDecoded(false)
+                      setQrSnapshot(null)
+                      qrSnapshotRef.current = null
+                      qrCaptureErrorRef.current = '远程二维码图片解码失败，请点击「刷新二维码」重试'
+                      setQrCaptureError(qrCaptureErrorRef.current)
+                    }}
+                  />
+                  <small className="ops-qr-time numeric">
+                    截取于 {formatMonitorTime(qrSnapshot.capturedAt, true)} · 手机扫码确认登录后点击「我已扫码，立即核验」
+                  </small>
+                </div>
+              ) : qrCaptureError ? (
+                <div className="ops-qr-waiting is-error" role="alert">
+                  <AlertTriangle size={22}/>
+                  <strong>{qrCaptureError}</strong>
+                  <small>点击左下角「刷新二维码」可重新向 Mac mini 请求实时画面。</small>
+                </div>
+              ) : qrFeedback ? null : (
+                <div className="ops-qr-waiting">
+                  <RefreshCw size={22} className="spin"/>
+                  {qrWaitStage === 'queued_busy' ? (
+                    <>
+                      <strong>Mac mini 正在执行抓取任务，扫码请求已排队等待…</strong>
+                      <small>当前抓取完成后节点将自动认领并回传二维码画面，也可随时关闭取消。</small>
+                    </>
+                  ) : qrWaitStage === 'queued_offline' ? (
+                    <>
+                      <strong>Mac mini 当前离线或未连接，等待节点响应中…</strong>
+                      <small>若 32 秒内节点未上线认领将自动终止并撤销本次请求。</small>
+                    </>
+                  ) : (
+                    <>
+                      <strong>正在唤醒 Mac mini 对应小号窗口并纯内存截取画面…</strong>
+                      <small>约 2～5 秒自动回传二维码（最长等待 32 秒）。</small>
+                    </>
+                  )}
+                </div>
+              )}
 
-          <div className="ops-qr-foot">
-            <Button type="button" size="sm" variant="outline"
-              disabled={Boolean(cmdBusyKey) || qrVerifying}
-              onClick={() => void requestQrCapture(qrModal)}>
-              <RefreshCw size={13} className={cmdBusyKey === `qr:${qrModal.platform}:${qrModal.slot}` ? 'spin' : ''}/>
-              刷新二维码截图
-            </Button>
+              {qrFeedback && (
+                <div className={'ops-qr-feedback' + (qrFeedback.includes('核验通过') || qrFeedback.includes('恢复正常') ? ' is-ok' : '')} role="status">
+                  {qrFeedback}
+                </div>
+              )}
 
-            <div className="ops-qr-foot-right">
-              <Button type="button" size="sm" variant="ghost"
-                disabled={qrVerifying}
-                onClick={() => void closeAndBurnQrModal()}>
-                <Trash2 size={13}/>关闭并销毁截图
+              <label className="ops-qr-auto-catchup">
+                <input type="checkbox" checked={qrAutoCatchup} onChange={e => setQrAutoCatchup(e.target.checked)}/>
+                <span>核验通过后自动派发一次该平台补抓任务</span>
+              </label>
+            </div>
+
+            <div className="ops-qr-foot">
+              <Button type="button" size="sm" variant="outline"
+                disabled={Boolean(cmdBusyKey) || qrVerifying}
+                onClick={() => void requestQrCapture(qrModal)}>
+                <RefreshCw size={13} className={cmdBusyKey === `qr:${qrModal.platform}:${qrModal.slot}` ? 'spin' : ''}/>
+                刷新二维码
               </Button>
-              <Button type="button" size="sm"
-                disabled={qrVerifying || !qrImageDecoded || !qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId}
-                title={(!qrImageDecoded || !qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId)
-                  ? '请等待本次实时二维码画面加载并解码完成后再执行核验'
-                  : '实时校验 Mac mini 目标槽位会话是否已登录成功'}
-                onClick={() => void verifyScannedQrLogin()}>
-                <Check size={13}/>
-                {qrVerifying ? '正在核验登录态…' : '我已扫码，立即核验'}
-              </Button>
+
+              <div className="ops-qr-foot-right">
+                <Button type="button" size="sm" variant="ghost"
+                  disabled={qrVerifying}
+                  onClick={() => void closeAndBurnQrModal()}>
+                  关闭
+                </Button>
+                <Button type="button" size="sm"
+                  disabled={qrVerifying || !qrImageDecoded || !qrSnapshot?.available || qrSnapshot.commandId !== qrModal.commandId}
+                  onClick={() => void verifyScannedQrLogin()}>
+                  <Check size={13}/>
+                  {qrVerifying ? '核验中…' : '我已扫码，立即核验'}
+                </Button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-    )}
-  </section>
+      )}
+    </section>
+  )
 }

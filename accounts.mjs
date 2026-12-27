@@ -267,6 +267,10 @@ export async function setMemberAccess(actor, input = {}) {
     const target = data.users.find(item => (targetId && item.id === targetId) || (targetEmail && item.username === targetEmail))
     if (!target) fail('找不到该成员账号', 404)
     if (target.id === actor.id && input.disabled === true) fail('不能撤销当前登录管理员自己的权限', 400)
+    const actorIsAdmin = (me?.role || actor?.role) === 'admin'
+    if (!actorIsAdmin && (input.role === 'admin' || target.role === 'admin')) {
+      fail('仅系统管理员可授予或变更管理员角色与权限', 403)
+    }
     if (input.role && ['admin', 'reviewer', 'member'].includes(input.role)) {
       if (target.id === actor.id && input.role !== 'admin') {
         const otherAdmins = data.users.filter(item => item.id !== actor.id && !item.disabled && item.role === 'admin')

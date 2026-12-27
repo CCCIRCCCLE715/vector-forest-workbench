@@ -17,13 +17,25 @@ const versionName = /^(\d{13})-([a-f0-9]{64})\.zip$/
 export async function backupSkillPackages(dataDir, storage) {
   const root = join(dataDir, 'skill-packages')
   const keys = []
+  const items = []
   const removedKeys = []
   for (const entry of await entries(root)) {
     if (!entry.isFile() || !/^[a-zA-Z0-9_-]+\.zip$/.test(entry.name)) continue
     const id = entry.name.slice(0, -4)
     const prefix = `backups/skills/${id}/`
-    const remote = (await storage.listObjects(prefix))
-      .map(item => typeof item === 'string' ? item : item.key)
+    const remoteRaw = await storage.listObjects(prefix)
+    const remoteMetaByKey = new Map()
+    for (const item of Array.isArray(remoteRaw) ? remoteRaw : []) {
+      const k = typeof item === 'string' ? item : String(item?.key || '')
+      if (!k) continue
+      remoteMetaByKey.set(k, {
+        sizeBytes: Math.max(0, Number(item?.size) || 0),
+        lastModified: typeof item?.lastModified === 'string' && Number.isFinite(Date.parse(item.lastModified))
+          ? new Date(Date.parse(item.lastModified)).toISOString()
+          : '',
+      })
+    }
+    const remote = [...remoteMetaByKey.keys()]
       .filter(key => key.startsWith(prefix) && versionName.test(key.slice(prefix.length)))
       .sort().reverse()
     const history = join(root, 'versions', id)
@@ -31,6 +43,7 @@ export async function backupSkillPackages(dataDir, storage) {
       .filter(file => file.isFile() && versionName.test(file.name))
       .map(file => file.name).sort().reverse()
     const keep = new Map()
+    const sizeByKey = new Map()
     for (const name of [entry.name, ...versions]) {
       const current = name === entry.name
       const handle = await open(join(current ? root : history, name), 'r')
@@ -48,6 +61,7 @@ export async function backupSkillPackages(dataDir, storage) {
         const key = `${prefix}${stamp}-${hash}.zip`
         if (!remote.includes(key)) await storage.putObject(key, bytes, 'application/zip')
         keep.set(hash, key)
+        sizeByKey.set(key, bytes.length)
         if (keep.size === 3) break
       } finally {
         await handle.close()
@@ -60,7 +74,15 @@ export async function backupSkillPackages(dataDir, storage) {
     }
     const retained = [...keep.values()]
     keys.push(...retained)
+    for (const key of retained) {
+      const rMeta = remoteMetaByKey.get(key)
+      items.push({
+        key,
+        sizeBytes: sizeByKey.get(key) ?? (rMeta?.sizeBytes || 0),
+        ...(rMeta?.lastModified ? { lastModified: rMeta.lastModified } : {}),
+      })
+    }
     removedKeys.push(...remote.filter(key => !retained.includes(key)))
   }
-  return { keys, removedKeys }
+  return { keys, items, removedKeys }
 }
