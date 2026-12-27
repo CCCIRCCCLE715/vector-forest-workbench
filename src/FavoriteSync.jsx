@@ -228,7 +228,7 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
       open={modalOpen}
       onOpenChange={setModalOpen}
       title="一键读取收藏夹"
-      description={`读取本机 Ego Lite 中 ${since} 起发布的小红书（视频/图文）与抖音收藏，自动跳过重复与本人作品，并归入「参考视频库」。`}
+      description={`读取本机 Ego Lite 中 ${since} 起发布的小红书（视频/图文）与抖音收藏，自动跳过重复与本人作品，并归入「参考库」。`}
       footer={<>
         <Button type="button" variant="outline" size="sm" onClick={() => setModalOpen(false)}>取消</Button>
         <Button type="button" size="sm" disabled={!hasBridge || Boolean(sync?.running) || !library} onClick={triggerSync}>
@@ -292,10 +292,10 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
         <strong>{own.error ? '未完成同步' : own.stopped ? '已停止' : own.stopping ? '正在停止本机收藏同步…' : own.running ? '正在同步本机收藏' : partial ? '部分读取' : '同步完成'}
           {!!rows.length && ` · 新增 ${own.saved} 条参考内容`}</strong>
         {!!own.repaired && <span> · 补齐 {own.repaired} 条原帖链接</span>}
-        {!!own.saved && <button type="button" onClick={() => { refresh(); showWeek() }}>去参考视频库查看</button>}
+        {!!own.saved && <button type="button" onClick={() => { refresh(); showWeek() }}>去参考库查看</button>}
         {own.error && <p>{own.error}</p>}
         {own.install && <a href="https://lite.ego.app/" target="_blank" rel="noreferrer">下载 Ego Lite</a>}
-        {!own.error && <p>{since} 起发布 · {own.skipThemeFilter ? '不限主题关键词' : 'AI、影视、编程与网页设计'} · 含小红书图文 · 自动归入参考视频库</p>}
+        {!own.error && <p>{since} 起发布 · {own.skipThemeFilter ? '不限主题关键词' : 'AI、影视、编程与网页设计'} · 含小红书图文 · 自动归入参考库</p>}
         {rows.map(row => <p key={row.platform}>{row.platform === 'douyin' ? '抖音' : '小红书'} · 已读 {row.read} 条 · {row.message}</p>)}
         {!!rows.length && <p>已收录 {sum('duplicates') + own.repeated} 条 · 已筛除 {sum('filtered') + own.rejected} 条 · 信息不全 {sum('unknown')} 条</p>}
       </div>

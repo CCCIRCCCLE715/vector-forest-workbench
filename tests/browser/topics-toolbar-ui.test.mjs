@@ -59,7 +59,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 const issues = []
 while (!document.querySelector('.topic-toolbar')) await sleep(25)
 await sleep(40)
-const refTab = Array.from(document.querySelectorAll('.topic-library-tab')).find(b => b.textContent.includes('参考视频库'))
+const refTab = Array.from(document.querySelectorAll('.topic-library-tab')).find(b => b.textContent.includes('参考库'))
 refTab?.click()
 await sleep(60)
 

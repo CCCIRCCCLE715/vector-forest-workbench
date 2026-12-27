@@ -21,7 +21,7 @@ import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, platforms as allPlatforms, todayDate, topicDecisions } from './model.js'
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
-  TOPIC_TYPE_TAGS, extractVideoShare, formatLikes, isAutoSyncedTopic, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType,
+  TOPIC_TYPE_TAGS, extractVideoShare, formatLikes, isAiProposedTopic, isAutoSyncedTopic, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType,
   isTopicFavorited, isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth,
   itemWeekStart, matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
   normalizeTopicTags, normalizeTopicTypeTags, orderedMemberNames, ownManualRecommendation, sourceLabel, topicCategoryLabel,
@@ -37,11 +37,19 @@ const isPlainEnter = event =>
 
 export { mergeTopicsLibrarySnapshot }
 
-const primaryOwner = item =>
-  item.owner?.name ||
-  (Array.isArray(item.contributors) && item.contributors[0]) ||
-  item.recommendations?.[0]?.author ||
-  '未知成员'
+const primaryOwner = item => {
+  if (!item) return '未知成员'
+  const rawName = item.owner?.name || ''
+  if (item.owner?.id === 'weekly-hot' || ['AI', '每周高赞', '海外高赞'].includes(rawName) || (!rawName && isAiProposedTopic(item))) {
+    return 'AI'
+  }
+  return (
+    rawName ||
+    (Array.isArray(item.contributors) && item.contributors[0]) ||
+    (item.recommendations?.[0]?.sourceType === 'weekly-hot' ? 'AI' : item.recommendations?.[0]?.author) ||
+    '未知成员'
+  )
+}
 
 function hasValidXsecInUrl(rawUrl) {
   return typeof rawUrl === 'string' && rawUrl.includes('xsec_token=')
@@ -380,10 +388,11 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
       {recs.length === 0 ? <p className="topic-comments-empty">暂无推荐理由，点击右上角补充你的看法。</p>
         : recs.map(entry => {
           const isMine = !isSystemTopicSourceType(entry.sourceType) && matchesAccount(entry.accountId, entry.author, user)
+          const authorDisplay = (entry.sourceType === 'weekly-hot' || ['每周高赞', '海外高赞'].includes(entry.author)) ? 'AI' : (entry.author || '未知')
           return <article className="topic-recommendation" key={entry.id}>
             <div>
-              <span className="topic-avatar" title={entry.author}>{entry.author.slice(-2)}</span>
-              <strong>{entry.author}</strong>
+              <span className="topic-avatar" title={authorDisplay}>{authorDisplay.slice(-2)}</span>
+              <strong>{authorDisplay}</strong>
               {entry.sourceType === 'browser-favorite' && <em className="topic-sync-tag">自动同步</em>}
               {entry.sourceType === 'weekly-hot' && <em className="topic-sync-tag is-weekly">每周高赞</em>}
               <time>{itemCollectedDate({ createdAt: entry.createdAt })}</time>
@@ -765,7 +774,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     if (periodMode === 'favorites') {
       const myList = activeItems.filter(item => matchesTopicScope(item, period, 'all', user.name, user.id, members))
       const teamList = activeItems.filter(item => matchesTopicScope(item, period, 'team', user.name, user.id, members))
-      const others = memberNames.filter(name => name !== user.name).map(name => {
+      const others = memberNames.filter(name => name !== user.name && name !== 'AI').map(name => {
         const list = activeItems.filter(item => matchesTopicScope(item, period, name, user.name, user.id, members))
         const topics = list.filter(i => i.category === '选题').length
         return { name, label: `${name} 的收藏`, topics, references: list.length - topics, total: list.length }
@@ -1028,7 +1037,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
       if (result.keptReferenceCategory) {
         setPartitionPref('参考')
-        setNotice('该链接已在「参考视频库」中，已更新你的推荐理由；如需立为正式选题，请点击卡片上的「转为选题」并填写选题描述')
+        setNotice('该链接已在「参考库」中，已更新你的推荐理由；如需立为正式选题，请点击卡片上的「转为选题」并填写选题描述')
       } else {
         if (collected) setPartitionPref(collected.category)
         if (periodMode === 'deleted') setPeriodMode('week')
@@ -1037,7 +1046,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             ? '已从回收站恢复该记录并更新理由'
             : result.duplicate
               ? `已更新推荐理由，本周周表（${topicWeekLabel(currentWeek)}）可直接查看`
-              : `已加入${draftCategory === '选题' ? '选题库' : '参考视频库'} · 本周（${topicWeekLabel(currentWeek)}）`
+              : `已加入${draftCategory === '选题' ? '选题库' : '参考库'} · 本周（${topicWeekLabel(currentWeek)}）`
         )
       }
     } catch (error) {
@@ -1282,8 +1291,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         onClick={() => { setAgentResult(null); setPartitionPref('参考'); if (!url && !title) setDraftCategory('参考') }}>
         <span className="topic-library-tab-icon is-ref"><Film size={17}/></span>
         <span className="topic-library-tab-body">
-          <strong>参考视频库 <em>{totalRefsCount}</em></strong>
-          <small>日常视频与图文灵感 · 每周高赞与收藏夹默认归入</small>
+          <strong>参考库 <em>{totalRefsCount}</em></strong>
+          <small>日常视频与图文灵感 · AI 自动抓取与收藏夹默认归入</small>
         </span>
       </button>
     </div>
@@ -1330,9 +1339,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             setQuery('')
             setPlatformFilter('')
           }}/>
-          <Tooltip label={`自动抓取规则：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}（前往运维配置）`}>
+          <Tooltip label={`任务配置：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}（前往运维配置）`}>
             <Button asChild variant="outline" size="icon" className="topic-ops-rule-link">
-              <a href="#monitor" aria-label={`自动抓取规则：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}，前往运维配置`}>
+              <a href="#monitor" aria-label={`任务配置：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}，前往运维配置`}>
                 <SlidersHorizontal size={16}/>
               </a>
             </Button>
@@ -1355,7 +1364,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               placeholder="标签（用顿号或逗号分隔，如：实测、对比）" maxLength={200}
               value={tagsInput} onChange={event => setTagsInput(event.target.value)}/>
             <Select aria-label="入库目标" className="topic-category-input" value={draftCategory} onChange={event => setDraftCategory(event.target.value)}>
-              <option value="参考">存入：参考视频库</option>
+              <option value="参考">存入：参考库</option>
               <option value="选题">存入：选题库（需填描述）</option>
             </Select>
           </div>
@@ -1399,7 +1408,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 {reason && reasonIssue && <small id="topic-reason-issue" className="is-issue" role="status">{reasonIssue}</small>}
               </label>
               <Button type="submit" disabled={busy || !canSubmitCollect || hasTypedUnrecognizedLink}>
-                <Plus size={16}/>{busy ? '正在收集…' : '添加到参考视频库'}
+                <Plus size={16}/>{busy ? '正在收集…' : '添加到参考库'}
               </Button>
             </div>
           )}
@@ -1460,7 +1469,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       <div className="topic-board-main">
         {agentResult ? <div className="topic-agent-results" ref={resultHeader}>
           <div role="status">
-            <strong><Search size={14}/> {activePartition === '选题' ? (agentResult.related ? '相关选题' : '选题库智能搜索结果') : (agentResult.related ? '相关参考视频' : '参考视频库智能搜索结果')} · {shown.length} 条</strong>
+            <strong><Search size={14}/> {activePartition === '选题' ? (agentResult.related ? '相关选题' : '选题库智能搜索结果') : (agentResult.related ? '相关参考内容' : '参考库智能搜索结果')} · {shown.length} 条</strong>
             <span title={agentResult.prompt}>{agentResult.prompt}</span>
           </div>
           <Button type="button" size="sm" variant="outline" onClick={() => setAgentResult(null)}><RotateCcw size={13}/>恢复原筛选</Button>
@@ -1588,12 +1597,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
-                  {isWeeklyHot
-                    ? <span className="topic-weekly-hot-chip"><Flame size={11}/>{isOverseasTopic(item) ? `${isOverseasFeedTopic(item) ? '海外刷流' : '海外高赞'}${item.sourceBookmarked ? '·已藏' : ''}` : '每周高赞'}</span>
-                    : <span className="topic-owner-chip" title={contributorsList.length > 1 ? `推荐人：${contributorsList.join('、')}` : owner}>
-                      <span className="topic-avatar">{owner.slice(-2)}</span>
-                      {contributorsList.length > 1 ? contributorsList.slice(0, 2).join('、') : (owner.length > 2 && owner)}
-                    </span>}
+                  <span className="topic-owner-chip" title={owner === 'AI' ? 'AI 自动抓取提报' : (contributorsList.length > 1 ? `推荐人：${contributorsList.join('、')}` : owner)}>
+                    <span className="topic-avatar">{owner === 'AI' ? 'AI' : owner.slice(-2)}</span>
+                    {owner === 'AI' ? 'AI' : (contributorsList.length > 1 ? contributorsList.slice(0, 2).join('、') : (owner.length > 2 && owner))}
+                  </span>
+                  {isWeeklyHot && (
+                    <span className="topic-weekly-hot-chip">
+                      <Flame size={11}/>
+                      {isOverseasTopic(item) ? `${isOverseasFeedTopic(item) ? '海外刷流' : '海外高赞'}${item.sourceBookmarked ? '·已藏' : ''}` : '每周高赞'}
+                    </span>
+                  )}
                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                   {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}><Heart size={11}/>{likesText}</span>}
@@ -1702,18 +1715,18 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           ) : (
             <div className="topic-empty">
               <span className="topic-empty-icon"><Bookmark size={28} strokeWidth={1.3}/></span>
-              <h2>{agentResult ? '选题中台没有匹配的记录' : `当前${activePartition === '选题' ? '「选题库」' : activePartition === '参考' ? '「参考视频库」' : '筛选'}下暂无记录`}</h2>
+              <h2>{agentResult ? '选题中台没有匹配的记录' : `当前${activePartition === '选题' ? '「选题库」' : activePartition === '参考' ? '「参考库」' : '筛选'}下暂无记录`}</h2>
               <p>{agentResult
                 ? '可以换个关键词，或补充作者、平台和画面细节。'
                 : activePartition === '选题' && totalRefsCount > 0
-                  ? `「参考视频库」中有 ${totalRefsCount} 条素材，可切过去挑好内容点击「转为选题」并填写选题描述，或点击上方「填写选题描述」新建正式选题。`
+                  ? `「参考库」中有 ${totalRefsCount} 条素材，可切过去挑好内容点击「转为选题」并填写选题描述，或点击上方「填写选题描述」新建正式选题。`
                   : periodMode === 'week' && selectedWeek !== 'all'
                     ? `${topicWeekLabel(selectedWeek)} 暂无符合条件的内容，试试切换左侧周表或调整筛选。`
                     : '换个成员、日期或关键词试试。'}</p>
               {!agentResult && activePartition === '选题' && totalRefsCount > 0 && (
                 <div className="topic-empty-actions">
                   <Button type="button" size="sm" onClick={startNewTopicForm}><Plus size={14}/>新建正式选题</Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => setPartitionPref('参考')}>浏览参考视频库（{totalRefsCount}）<ArrowRight size={14}/></Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setPartitionPref('参考')}>浏览参考库（{totalRefsCount}）<ArrowRight size={14}/></Button>
                 </div>
               )}
             </div>
@@ -1821,7 +1834,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <div className="dialog-head">
               <Dialog.Title>{selected.title || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
               <Dialog.Description>
-                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : '参考视频库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
+                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : '参考库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
                 {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
               </Dialog.Description>
             </div>
@@ -1976,7 +1989,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <label>所属分区
               <Select value={editItem.category} disabled={!editItem.url}
                 onChange={e => setEditItem(prev => ({ ...prev, category: e.target.value }))}>
-                {editItem.url && <option value="参考">参考视频库</option>}
+                {editItem.url && <option value="参考">参考库</option>}
                 <option value="选题">选题库（正式选题）</option>
               </Select>
             </label>

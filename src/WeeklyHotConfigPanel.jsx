@@ -1,10 +1,66 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  Check, ChevronRight, Flame, Play, Plus, SlidersHorizontal, Sparkles, X,
+  Check, ChevronRight, Flame, Globe, Play, Plus, SlidersHorizontal, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import './topics.css'
+
+export const RULE_MODE_OPTIONS = [
+  { value: 'search', label: '关键词检索', hint: '按搜索词抓高赞内容' },
+  { value: 'feed', label: '慢速刷流', hint: '刷推荐流 + 自动收藏养号' },
+  { value: 'target', label: '特定博主 / 网站', hint: '定点追更指定主页或网页' },
+]
+
+export const SEARCH_PLATFORM_OPTIONS = [
+  { key: 'xiaohongshu', label: '小红书', placeholder: '1000', modeHint: '关键词周高赞' },
+  { key: 'douyin', label: '抖音', placeholder: '5000', modeHint: '关键词周高赞' },
+  { key: 'bilibili', label: 'B站', placeholder: '2000', modeHint: '关键词周高赞' },
+  { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: '关键词高赞检索', overseas: true },
+]
+
+export const FEED_PLATFORM_OPTIONS = [
+  { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: 'For You 推荐流 + 自动书签', overseas: true },
+  { key: 'tiktok', label: 'TikTok', placeholder: '5000', modeHint: 'For You 慢速刷流 + 自动收藏', overseas: true },
+  { key: 'instagram', label: 'Instagram', placeholder: '2000', modeHint: 'Reels 慢速刷流 + 自动收藏', overseas: true },
+]
+
+export const TARGET_PLATFORM_CHOICES = [
+  { key: 'auto', label: '自动识别链接' },
+  { key: 'x', label: 'X 博主账号' },
+  { key: 'website', label: '公开网站 / RSS' },
+]
+
+const ALL_PLATFORM_LABELS = {
+  xiaohongshu: '小红书',
+  douyin: '抖音',
+  bilibili: 'B站',
+  x: 'X',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
+  website: '网站',
+}
+
+const DEFAULT_THRESHOLDS = {
+  minLikes: {
+    xiaohongshu: 1000,
+    douyin: 5000,
+    bilibili: 2000,
+    x: 500,
+    tiktok: 5000,
+    instagram: 2000,
+  },
+  publishWindowDays: 7,
+  maxItemsPerKeyword: 10,
+  maxItemsPerRun: 50,
+  enforceMinLikes: true,
+}
+
+const DEFAULT_OVERSEAS = {
+  autoBookmark: true,
+  feedStepsPerPlatform: 16,
+  xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
+}
 
 export const DEFAULT_WEEKLY_HOT_CONFIG = {
   revision: 0,
@@ -17,25 +73,9 @@ export const DEFAULT_WEEKLY_HOT_CONFIG = {
   heartbeatJitterMinutes: 10,
   platforms: ['xiaohongshu', 'douyin', 'bilibili'],
   keywords: ['AI', 'AI教程', 'AI工具', 'Coding', '编程', 'Vibe Coding', 'AI 视频', 'AI 视频教程', 'AIGC', 'AI 设计'],
-  thresholds: {
-    minLikes: {
-      xiaohongshu: 1000,
-      douyin: 5000,
-      bilibili: 2000,
-      x: 500,
-      tiktok: 5000,
-      instagram: 2000,
-    },
-    publishWindowDays: 7,
-    maxItemsPerKeyword: 10,
-    maxItemsPerRun: 50,
-    enforceMinLikes: true,
-  },
-  overseas: {
-    autoBookmark: true,
-    feedStepsPerPlatform: 16,
-    xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
-  },
+  thresholds: DEFAULT_THRESHOLDS,
+  overseas: DEFAULT_OVERSEAS,
+  rules: [],
   updatedAt: null,
   updatedBy: null,
 }
@@ -58,23 +98,165 @@ const WEEKDAY_OPTIONS = [
   { value: 7, short: '日', full: '周日' },
 ]
 
-const PLATFORM_OPTIONS = [
-  { key: 'xiaohongshu', label: '小红书', placeholder: '1000', modeHint: '关键词周高赞' },
-  { key: 'douyin', label: '抖音', placeholder: '5000', modeHint: '关键词周高赞' },
-  { key: 'bilibili', label: 'B站', placeholder: '2000', modeHint: '关键词周高赞' },
-  { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: '周高赞检索 + 刷流自动书签', overseas: true },
-  { key: 'tiktok', label: 'TikTok', placeholder: '5000', modeHint: 'For You 慢速刷流 + 自动收藏', overseas: true },
-  { key: 'instagram', label: 'Instagram', placeholder: '2000', modeHint: 'Reels 慢速刷流 + 自动收藏', overseas: true },
-]
-
 const WINDOW_PRESETS = [7, 14, 30]
 
-function mergeWithDefaults(raw) {
-  const base = DEFAULT_WEEKLY_HOT_CONFIG
-  if (!raw || typeof raw !== 'object') return base
-  const thresh = raw.thresholds && typeof raw.thresholds === 'object' ? raw.thresholds : {}
+function defaultRuleName(mode) {
+  if (mode === 'feed') return '海外慢速刷流'
+  if (mode === 'target') return '特定博主与网站追更'
+  return '关键词高赞检索'
+}
+
+function normalizeThresholdsObj(raw) {
+  const thresh = raw && typeof raw === 'object' ? raw : {}
   const minLikes = thresh.minLikes && typeof thresh.minLikes === 'object' ? thresh.minLikes : {}
   return {
+    minLikes: {
+      xiaohongshu: Number.isFinite(Number(minLikes.xiaohongshu)) ? Number(minLikes.xiaohongshu) : DEFAULT_THRESHOLDS.minLikes.xiaohongshu,
+      douyin: Number.isFinite(Number(minLikes.douyin)) ? Number(minLikes.douyin) : DEFAULT_THRESHOLDS.minLikes.douyin,
+      bilibili: Number.isFinite(Number(minLikes.bilibili)) ? Number(minLikes.bilibili) : DEFAULT_THRESHOLDS.minLikes.bilibili,
+      x: Number.isFinite(Number(minLikes.x)) ? Number(minLikes.x) : DEFAULT_THRESHOLDS.minLikes.x,
+      tiktok: Number.isFinite(Number(minLikes.tiktok)) ? Number(minLikes.tiktok) : DEFAULT_THRESHOLDS.minLikes.tiktok,
+      instagram: Number.isFinite(Number(minLikes.instagram)) ? Number(minLikes.instagram) : DEFAULT_THRESHOLDS.minLikes.instagram,
+    },
+    publishWindowDays: Number.isFinite(Number(thresh.publishWindowDays)) ? Number(thresh.publishWindowDays) : DEFAULT_THRESHOLDS.publishWindowDays,
+    maxItemsPerKeyword: Number.isFinite(Number(thresh.maxItemsPerKeyword)) ? Number(thresh.maxItemsPerKeyword) : DEFAULT_THRESHOLDS.maxItemsPerKeyword,
+    maxItemsPerRun: Number.isFinite(Number(thresh.maxItemsPerRun)) ? Number(thresh.maxItemsPerRun) : DEFAULT_THRESHOLDS.maxItemsPerRun,
+    enforceMinLikes: thresh.enforceMinLikes !== undefined ? Boolean(thresh.enforceMinLikes) : DEFAULT_THRESHOLDS.enforceMinLikes,
+  }
+}
+
+function inferTargetMeta(rawVal, explicitPlatform = 'auto') {
+  const val = String(rawVal || '').trim()
+  if (/^https?:\/\//i.test(val)) {
+    try {
+      const host = new URL(val).hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+      const matchesDom = dom => host === dom || host.endsWith('.' + dom)
+      if (matchesDom('xiaohongshu.com') || host === 'xhslink.com') return { platform: 'xiaohongshu', type: 'creator' }
+      if (matchesDom('douyin.com') || matchesDom('iesdouyin.com')) return { platform: 'douyin', type: 'creator' }
+      if (matchesDom('bilibili.com') || host === 'b23.tv') return { platform: 'bilibili', type: 'creator' }
+      if (host === 'x.com' || host === 'twitter.com') return { platform: 'x', type: 'creator' }
+      if (matchesDom('tiktok.com')) return { platform: 'tiktok', type: 'creator' }
+      if (matchesDom('instagram.com')) return { platform: 'instagram', type: 'creator' }
+    } catch {}
+    if (explicitPlatform && explicitPlatform !== 'auto' && explicitPlatform !== 'website') {
+      return { platform: explicitPlatform, type: 'creator' }
+    }
+    return { platform: 'website', type: 'website' }
+  }
+  const plat = explicitPlatform && explicitPlatform !== 'auto' ? explicitPlatform : 'x'
+  return { platform: plat, type: plat === 'website' ? 'website' : 'creator' }
+}
+
+function normalizeSingleRule(raw, idx = 0) {
+  const mode = ['search', 'feed', 'target'].includes(raw?.mode) ? raw.mode : 'search'
+  const weekdays = Array.isArray(raw?.weekdays) && raw.weekdays.length > 0
+    ? [...new Set(raw.weekdays.map(Number).filter(n => n >= 1 && n <= 7))].sort((a, b) => a - b)
+    : [3]
+  const defaultPlats = mode === 'feed'
+    ? ['x', 'tiktok', 'instagram']
+    : mode === 'search'
+      ? ['xiaohongshu', 'douyin', 'bilibili']
+      : []
+  const allowedKeys = mode === 'feed'
+    ? ['x', 'tiktok', 'instagram']
+    : mode === 'search'
+      ? ['xiaohongshu', 'douyin', 'bilibili', 'x']
+      : ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram']
+  const rawPlats = Array.isArray(raw?.platforms) ? raw.platforms.filter(p => allowedKeys.includes(p)) : defaultPlats
+  const targets = mode === 'target' && Array.isArray(raw?.targets)
+    ? raw.targets
+      .map((t, tIdx) => {
+        if (!t) return null
+        const val = typeof t === 'string' ? t.trim() : String(t.value || t.url || '').trim()
+        if (!val) return null
+        const meta = inferTargetMeta(val, typeof t === 'object' ? (t.platform || 'auto') : 'auto')
+        return {
+          id: (typeof t === 'object' && t.id) || `tgt-${tIdx + 1}`,
+          type: (typeof t === 'object' && t.type) || meta.type,
+          platform: meta.platform,
+          value: val,
+          label: (typeof t === 'object' && t.label) || val,
+        }
+      })
+      .filter(Boolean)
+    : []
+
+  return {
+    id: (typeof raw?.id === 'string' && raw.id.trim()) || `rule-${mode}-${idx + 1}`,
+    name: (typeof raw?.name === 'string' && raw.name.trim()) || defaultRuleName(mode),
+    mode,
+    enabled: raw?.enabled !== undefined ? Boolean(raw.enabled) : true,
+    frequency: ALL_FREQUENCY_VALUES.includes(raw?.frequency) ? raw.frequency : 'weekly',
+    weekdays,
+    runTime: typeof raw?.runTime === 'string' && /^\d{2}:\d{2}$/.test(raw.runTime) ? raw.runTime : '09:00',
+    scheduleJitterMinutes: Number.isFinite(Number(raw?.scheduleJitterMinutes)) ? Number(raw.scheduleJitterMinutes) : 30,
+    platforms: mode === 'target'
+      ? [...new Set(targets.map(t => t.platform).filter(p => p !== 'website'))]
+      : rawPlats,
+    keywords: mode === 'search'
+      ? (Array.isArray(raw?.keywords) ? raw.keywords : DEFAULT_WEEKLY_HOT_CONFIG.keywords)
+      : [],
+    targets,
+    thresholds: normalizeThresholdsObj(raw?.thresholds),
+    overseas: {
+      autoBookmark: raw?.overseas?.autoBookmark !== undefined ? Boolean(raw.overseas.autoBookmark) : true,
+      feedStepsPerPlatform: Number.isFinite(Number(raw?.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : 16,
+      xSearchKeywords: mode === 'search'
+        ? (Array.isArray(raw?.overseas?.xSearchKeywords) ? raw.overseas.xSearchKeywords : DEFAULT_OVERSEAS.xSearchKeywords)
+        : [],
+    },
+  }
+}
+
+function deriveFallbackRules(flat) {
+  const plats = Array.isArray(flat.platforms) ? flat.platforms : ['xiaohongshu', 'douyin', 'bilibili']
+  const xKws = Array.isArray(flat.overseas?.xSearchKeywords) ? flat.overseas.xSearchKeywords : DEFAULT_OVERSEAS.xSearchKeywords
+  const hasDomestic = plats.some(p => !['x', 'tiktok', 'instagram'].includes(p))
+  const hasXSearch = plats.includes('x') && xKws.length > 0
+  const searchPlats = plats.filter(p => ['xiaohongshu', 'douyin', 'bilibili', 'x'].includes(p) && (p !== 'x' || hasXSearch))
+  const feedPlats = plats.filter(p => ['x', 'tiktok', 'instagram'].includes(p))
+  const hasFeed = plats.some(p => p === 'tiktok' || p === 'instagram') || (plats.includes('x') && (!hasXSearch || !hasDomestic))
+
+  const sched = {
+    frequency: flat.frequency || 'weekly',
+    weekdays: flat.weekdays || [3],
+    runTime: flat.runTime || '09:00',
+    scheduleJitterMinutes: flat.scheduleJitterMinutes ?? 30,
+  }
+
+  return [
+    normalizeSingleRule({
+      id: 'rule-search-default',
+      name: '关键词高赞检索',
+      mode: 'search',
+      enabled: Boolean(flat.enabled && searchPlats.length > 0),
+      ...sched,
+      platforms: searchPlats.length > 0 ? searchPlats : ['xiaohongshu', 'douyin', 'bilibili'],
+      keywords: flat.keywords || DEFAULT_WEEKLY_HOT_CONFIG.keywords,
+      thresholds: flat.thresholds,
+      overseas: flat.overseas,
+    }, 0),
+    normalizeSingleRule({
+      id: 'rule-feed-default',
+      name: '海外慢速刷流',
+      mode: 'feed',
+      enabled: Boolean(flat.enabled && hasFeed && feedPlats.length > 0),
+      ...sched,
+      platforms: feedPlats.length > 0 ? feedPlats : ['x', 'tiktok', 'instagram'],
+      keywords: [],
+      thresholds: flat.thresholds,
+      overseas: { ...(flat.overseas || DEFAULT_OVERSEAS), xSearchKeywords: [] },
+    }, 1),
+  ]
+}
+
+export function mergeWithDefaults(raw) {
+  const base = DEFAULT_WEEKLY_HOT_CONFIG
+  if (!raw || typeof raw !== 'object') {
+    const derived = deriveFallbackRules(base)
+    return { ...base, rules: derived }
+  }
+  const flat = {
     revision: Number(raw.revision) || 0,
     enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : base.enabled,
     frequency: ALL_FREQUENCY_VALUES.includes(raw.frequency) ? raw.frequency : base.frequency,
@@ -87,20 +269,7 @@ function mergeWithDefaults(raw) {
     heartbeatJitterMinutes: Number.isFinite(Number(raw.heartbeatJitterMinutes)) ? Number(raw.heartbeatJitterMinutes) : base.heartbeatJitterMinutes,
     platforms: Array.isArray(raw.platforms) ? raw.platforms : base.platforms,
     keywords: Array.isArray(raw.keywords) ? raw.keywords : base.keywords,
-    thresholds: {
-      minLikes: {
-        xiaohongshu: Number.isFinite(Number(minLikes.xiaohongshu)) ? Number(minLikes.xiaohongshu) : base.thresholds.minLikes.xiaohongshu,
-        douyin: Number.isFinite(Number(minLikes.douyin)) ? Number(minLikes.douyin) : base.thresholds.minLikes.douyin,
-        bilibili: Number.isFinite(Number(minLikes.bilibili)) ? Number(minLikes.bilibili) : base.thresholds.minLikes.bilibili,
-        x: Number.isFinite(Number(minLikes.x)) ? Number(minLikes.x) : base.thresholds.minLikes.x,
-        tiktok: Number.isFinite(Number(minLikes.tiktok)) ? Number(minLikes.tiktok) : base.thresholds.minLikes.tiktok,
-        instagram: Number.isFinite(Number(minLikes.instagram)) ? Number(minLikes.instagram) : base.thresholds.minLikes.instagram,
-      },
-      publishWindowDays: Number.isFinite(Number(thresh.publishWindowDays)) ? Number(thresh.publishWindowDays) : base.thresholds.publishWindowDays,
-      maxItemsPerKeyword: Number.isFinite(Number(thresh.maxItemsPerKeyword)) ? Number(thresh.maxItemsPerKeyword) : base.thresholds.maxItemsPerKeyword,
-      maxItemsPerRun: Number.isFinite(Number(thresh.maxItemsPerRun)) ? Number(thresh.maxItemsPerRun) : base.thresholds.maxItemsPerRun,
-      enforceMinLikes: thresh.enforceMinLikes !== undefined ? Boolean(thresh.enforceMinLikes) : base.thresholds.enforceMinLikes,
-    },
+    thresholds: normalizeThresholdsObj(raw.thresholds),
     overseas: {
       autoBookmark: raw.overseas?.autoBookmark !== undefined ? Boolean(raw.overseas.autoBookmark) : base.overseas.autoBookmark,
       feedStepsPerPlatform: Number.isFinite(Number(raw.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : base.overseas.feedStepsPerPlatform,
@@ -109,21 +278,56 @@ function mergeWithDefaults(raw) {
     updatedAt: raw.updatedAt || null,
     updatedBy: raw.updatedBy || null,
   }
+  const rules = Array.isArray(raw.rules) && raw.rules.length > 0
+    ? raw.rules.map((r, i) => normalizeSingleRule(r, i))
+    : deriveFallbackRules(flat)
+  return { ...flat, rules }
+}
+
+export function normalizeFrontendRules(cfg) {
+  return mergeWithDefaults(cfg).rules
+}
+
+export function formatRuleSchedule(rule) {
+  if (!rule || !rule.enabled) return '已暂停'
+  const time = rule.runTime || '09:00'
+  if (rule.frequency === 'daily') return `每天 ${time}`
+  if (rule.frequency === 'every_3_days') return `每 3 天 ${time}`
+  const dayNames = (rule.weekdays || [3])
+    .map(d => WEEKDAY_OPTIONS.find(w => w.value === d)?.full)
+    .filter(Boolean)
+  if (rule.frequency === 'weekly') {
+    return `每${dayNames[0] || '周三'} ${time}`
+  }
+  return `每${dayNames.join('、') || '周三'} ${time}`
 }
 
 export function formatWeeklyHotSchedule(cfg) {
   const normalized = mergeWithDefaults(cfg)
-  if (!normalized.enabled) return '已暂停自动抓取'
-  const time = normalized.runTime || '09:00'
-  if (normalized.frequency === 'daily') return `每天 ${time}`
-  if (normalized.frequency === 'every_3_days') return `每 3 天 ${time}`
-  const dayNames = (normalized.weekdays || [3])
-    .map(d => WEEKDAY_OPTIONS.find(w => w.value === d)?.full)
-    .filter(Boolean)
-  if (normalized.frequency === 'weekly') {
-    return `每${dayNames[0] || '周三'} ${time}`
+  const enabledRules = normalized.rules.filter(r => r.enabled)
+  if (!normalized.enabled || enabledRules.length === 0) return '已暂停定时规则'
+  if (enabledRules.length === 1) {
+    return formatRuleSchedule(enabledRules[0])
   }
-  return `每${dayNames.join('、') || '周三'} ${time}`
+  return `已启用 ${enabledRules.length} 条并行规则 · ${formatRuleSchedule(enabledRules[0])}`
+}
+
+export function formatRuleScopeBrief(rule) {
+  if (!rule) return ''
+  if (rule.mode === 'target') {
+    const count = Array.isArray(rule.targets) ? rule.targets.length : 0
+    return count > 0 ? `${count} 个博主/网站目标` : '待添加监控目标'
+  }
+  const platLabels = (rule.platforms || []).map(k => ALL_PLATFORM_LABELS[k] || k).join(' / ')
+  if (rule.mode === 'feed') {
+    return `${platLabels || '未选平台'}${rule.overseas?.autoBookmark ? ' · 自动收藏' : ''}`
+  }
+  const domesticCount = (rule.platforms || []).some(p => !['x', 'tiktok', 'instagram'].includes(p))
+    ? (rule.keywords || []).length
+    : 0
+  const xCount = (rule.platforms || []).includes('x') ? (rule.overseas?.xSearchKeywords || []).length : 0
+  const kwTotal = domesticCount + xCount
+  return `${platLabels || '未选平台'}${kwTotal > 0 ? ` · ${kwTotal} 个词` : ''}`
 }
 
 function formatCompactCount(num) {
@@ -139,14 +343,46 @@ function parseInputKeywords(raw) {
     .filter(Boolean)
 }
 
+function createFreshRuleDraft(mode = 'search', seedConfig = null) {
+  const base = seedConfig || DEFAULT_WEEKLY_HOT_CONFIG
+  const uid = `rule-${mode}-${Date.now().toString(36).slice(-5)}`
+  return normalizeSingleRule({
+    id: uid,
+    name: defaultRuleName(mode),
+    mode,
+    enabled: true,
+    frequency: 'weekly',
+    weekdays: [3],
+    runTime: mode === 'feed' ? '14:00' : '09:00',
+    scheduleJitterMinutes: 30,
+    platforms: mode === 'feed' ? ['x', 'tiktok', 'instagram'] : mode === 'search' ? ['xiaohongshu', 'douyin', 'bilibili'] : [],
+    keywords: mode === 'search' ? (base.keywords?.length ? [...base.keywords] : [...DEFAULT_WEEKLY_HOT_CONFIG.keywords]) : [],
+    targets: [],
+    thresholds: base.thresholds || DEFAULT_THRESHOLDS,
+    overseas: {
+      autoBookmark: true,
+      feedStepsPerPlatform: base.overseas?.feedStepsPerPlatform ?? 16,
+      xSearchKeywords: mode === 'search' ? [...(base.overseas?.xSearchKeywords || DEFAULT_OVERSEAS.xSearchKeywords)] : [],
+    },
+  })
+}
+
 export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onEnqueued, variant = 'default' }) {
   const savedConfig = useMemo(() => mergeWithDefaults(config), [config])
+  const rulesList = savedConfig.rules
+
+  const [rulesExpanded, setRulesExpanded] = useState(false)
   const [open, setOpen] = useState(false)
+  const [editingIsNew, setEditingIsNew] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [draft, setDraft] = useState(savedConfig)
+  const [ruleDraft, setRuleDraft] = useState(() => rulesList[0] || createFreshRuleDraft('search'))
+  const [baselineRuleJson, setBaselineRuleJson] = useState('')
   const [keywordInput, setKeywordInput] = useState('')
   const [xKeywordInput, setXKeywordInput] = useState('')
+  const [targetPlatformChoice, setTargetPlatformChoice] = useState('auto')
+  const [targetInput, setTargetInput] = useState('')
   const [saving, setSaving] = useState(false)
+  const [togglingRuleId, setTogglingRuleId] = useState('')
   const [enqueueing, setEnqueueing] = useState(false)
   const [queueFeedback, setQueueFeedback] = useState('')
   const [error, setError] = useState('')
@@ -154,33 +390,97 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
   useEffect(() => {
     if (!open) {
-      setDraft(savedConfig)
       setKeywordInput('')
       setXKeywordInput('')
+      setTargetInput('')
       setAdvancedOpen(false)
       setError('')
     }
-  }, [savedConfig, open])
+  }, [open])
+
+  function openEditRuleModal(targetRule) {
+    const clean = normalizeSingleRule(targetRule)
+    setEditingIsNew(false)
+    setRuleDraft(clean)
+    setBaselineRuleJson(JSON.stringify(clean))
+    setKeywordInput('')
+    setXKeywordInput('')
+    setTargetInput('')
+    setAdvancedOpen(false)
+    setError('')
+    setSavedNotice('')
+    setOpen(true)
+  }
+
+  function openCreateRuleModal(initialMode = 'search') {
+    const fresh = createFreshRuleDraft(initialMode, savedConfig)
+    setEditingIsNew(true)
+    setRuleDraft(fresh)
+    setBaselineRuleJson('')
+    setKeywordInput('')
+    setXKeywordInput('')
+    setTargetInput('')
+    setAdvancedOpen(false)
+    setError('')
+    setSavedNotice('')
+    setOpen(true)
+  }
+
+  const currentModePlatformOptions = ruleDraft.mode === 'feed' ? FEED_PLATFORM_OPTIONS : SEARCH_PLATFORM_OPTIONS
 
   const activePlatformSummaries = useMemo(() => {
-    return PLATFORM_OPTIONS
-      .filter(p => savedConfig.platforms.includes(p.key))
-      .map(p => `${p.label} ≥${formatCompactCount(savedConfig.thresholds.minLikes[p.key])}赞`)
-  }, [savedConfig])
-
-  const savedHasDomestic = useMemo(() =>
-    savedConfig.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k)),
-  [savedConfig.platforms])
+    if (ruleDraft.mode === 'target') {
+      return ruleDraft.targets.length > 0 ? [`已配置 ${ruleDraft.targets.length} 个监控目标`] : []
+    }
+    return currentModePlatformOptions
+      .filter(p => ruleDraft.platforms.includes(p.key))
+      .map(p => `${p.label} ≥${formatCompactCount(ruleDraft.thresholds.minLikes[p.key])}赞`)
+  }, [ruleDraft, currentModePlatformOptions])
 
   const isDirty = useMemo(() => {
-    const a = JSON.stringify({ ...draft, revision: 0, updatedAt: null, updatedBy: null })
-    const b = JSON.stringify({ ...savedConfig, revision: 0, updatedAt: null, updatedBy: null })
-    return a !== b || Boolean(keywordInput.trim()) || Boolean(xKeywordInput.trim())
-  }, [draft, savedConfig, keywordInput, xKeywordInput])
+    if (editingIsNew) return true
+    return JSON.stringify(ruleDraft) !== baselineRuleJson ||
+      Boolean(keywordInput.trim()) ||
+      Boolean(xKeywordInput.trim()) ||
+      Boolean(targetInput.trim())
+  }, [editingIsNew, ruleDraft, baselineRuleJson, keywordInput, xKeywordInput, targetInput])
+
+  function switchRuleMode(nextMode) {
+    if (nextMode === ruleDraft.mode) return
+    setSavedNotice('')
+    setError('')
+    setRuleDraft(cur => {
+      const isDefaultName = ['关键词高赞检索', '海外慢速刷流', '特定博主与网站追更'].includes(cur.name.trim())
+      const allowedKeys = nextMode === 'feed'
+        ? ['x', 'tiktok', 'instagram']
+        : nextMode === 'search'
+          ? ['xiaohongshu', 'douyin', 'bilibili', 'x']
+          : []
+      let nextPlats = cur.platforms.filter(k => allowedKeys.includes(k))
+      if (nextPlats.length === 0 && nextMode !== 'target') {
+        nextPlats = nextMode === 'feed' ? ['x', 'tiktok', 'instagram'] : ['xiaohongshu', 'douyin', 'bilibili']
+      }
+      return {
+        ...cur,
+        mode: nextMode,
+        name: isDefaultName ? defaultRuleName(nextMode) : cur.name,
+        platforms: nextPlats,
+        keywords: nextMode === 'search'
+          ? (cur.keywords?.length ? cur.keywords : [...DEFAULT_WEEKLY_HOT_CONFIG.keywords])
+          : [],
+        overseas: {
+          ...cur.overseas,
+          xSearchKeywords: nextMode === 'search'
+            ? (cur.overseas?.xSearchKeywords?.length ? cur.overseas.xSearchKeywords : [...DEFAULT_OVERSEAS.xSearchKeywords])
+            : [],
+        },
+      }
+    })
+  }
 
   function handleFrequencyChange(nextFreq) {
     setSavedNotice('')
-    setDraft(cur => {
+    setRuleDraft(cur => {
       let nextDays = cur.weekdays
       if (nextFreq === 'weekly' && nextDays.length > 1) {
         nextDays = [nextDays[0]]
@@ -193,7 +493,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
   function toggleWeekday(day) {
     setSavedNotice('')
-    setDraft(cur => {
+    setRuleDraft(cur => {
       if (cur.frequency === 'weekly') {
         return { ...cur, weekdays: [day] }
       }
@@ -208,11 +508,12 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
   function togglePlatform(key) {
     setSavedNotice('')
-    setDraft(cur => {
+    setRuleDraft(cur => {
       const exists = cur.platforms.includes(key)
+      const order = currentModePlatformOptions.map(p => p.key)
       const next = exists
         ? cur.platforms.filter(k => k !== key)
-        : PLATFORM_OPTIONS.map(p => p.key).filter(k => k === key || cur.platforms.includes(k))
+        : order.filter(k => k === key || cur.platforms.includes(k))
       return { ...cur, platforms: next }
     })
   }
@@ -231,16 +532,16 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
   function updateTopInt(field, rawVal) {
     setSavedNotice('')
-    setDraft(cur => ({ ...cur, [field]: sanitizeDigitDraft(rawVal) }))
+    setRuleDraft(cur => ({ ...cur, [field]: sanitizeDigitDraft(rawVal) }))
   }
 
   function blurTopInt(field, min, max, fallback) {
-    setDraft(cur => ({ ...cur, [field]: clampIntValue(cur[field], min, max, fallback) }))
+    setRuleDraft(cur => ({ ...cur, [field]: clampIntValue(cur[field], min, max, fallback) }))
   }
 
   function updateMinLikes(key, rawVal) {
     setSavedNotice('')
-    setDraft(cur => ({
+    setRuleDraft(cur => ({
       ...cur,
       thresholds: {
         ...cur.thresholds,
@@ -253,7 +554,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
   }
 
   function blurMinLikes(key, fallback = 0) {
-    setDraft(cur => ({
+    setRuleDraft(cur => ({
       ...cur,
       thresholds: {
         ...cur.thresholds,
@@ -267,7 +568,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
   function updateThresholdField(field, rawVal) {
     setSavedNotice('')
-    setDraft(cur => ({
+    setRuleDraft(cur => ({
       ...cur,
       thresholds: {
         ...cur.thresholds,
@@ -277,7 +578,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
   }
 
   function blurThresholdField(field, min, max, fallback) {
-    setDraft(cur => ({
+    setRuleDraft(cur => ({
       ...cur,
       thresholds: {
         ...cur.thresholds,
@@ -286,47 +587,11 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
     }))
   }
 
-  function appendXKeywords(rawText) {
-    const incoming = parseInputKeywords(rawText)
-    if (!incoming.length) return
-    setSavedNotice('')
-    setDraft(cur => {
-      const baseList = Array.isArray(cur.overseas?.xSearchKeywords) ? cur.overseas.xSearchKeywords : []
-      const seen = new Set(baseList.map(k => k.toLowerCase()))
-      const next = [...baseList]
-      for (const kw of incoming) {
-        if (seen.has(kw.toLowerCase())) continue
-        seen.add(kw.toLowerCase())
-        next.push(kw)
-        if (next.length >= 20) break
-      }
-      return {
-        ...cur,
-        overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), xSearchKeywords: next },
-      }
-    })
-    setXKeywordInput('')
-  }
-
-  function removeXKeyword(target) {
-    setSavedNotice('')
-    setDraft(cur => {
-      const baseList = Array.isArray(cur.overseas?.xSearchKeywords) ? cur.overseas.xSearchKeywords : []
-      return {
-        ...cur,
-        overseas: {
-          ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas),
-          xSearchKeywords: baseList.filter(k => k !== target),
-        },
-      }
-    })
-  }
-
   function appendKeywords(rawText) {
     const incoming = parseInputKeywords(rawText)
     if (!incoming.length) return
     setSavedNotice('')
-    setDraft(cur => {
+    setRuleDraft(cur => {
       const seen = new Set(cur.keywords.map(k => k.toLowerCase()))
       const next = [...cur.keywords]
       for (const kw of incoming) {
@@ -342,10 +607,161 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
   function removeKeyword(target) {
     setSavedNotice('')
-    setDraft(cur => ({
+    setRuleDraft(cur => ({
       ...cur,
       keywords: cur.keywords.filter(k => k !== target),
     }))
+  }
+
+  function appendXKeywords(rawText) {
+    const incoming = parseInputKeywords(rawText)
+    if (!incoming.length) return
+    setSavedNotice('')
+    setRuleDraft(cur => {
+      const baseList = Array.isArray(cur.overseas?.xSearchKeywords) ? cur.overseas.xSearchKeywords : []
+      const seen = new Set(baseList.map(k => k.toLowerCase()))
+      const next = [...baseList]
+      for (const kw of incoming) {
+        if (seen.has(kw.toLowerCase())) continue
+        seen.add(kw.toLowerCase())
+        next.push(kw)
+        if (next.length >= 20) break
+      }
+      return {
+        ...cur,
+        overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), xSearchKeywords: next },
+      }
+    })
+    setXKeywordInput('')
+  }
+
+  function removeXKeyword(target) {
+    setSavedNotice('')
+    setRuleDraft(cur => {
+      const baseList = Array.isArray(cur.overseas?.xSearchKeywords) ? cur.overseas.xSearchKeywords : []
+      return {
+        ...cur,
+        overseas: {
+          ...(cur.overseas || DEFAULT_OVERSEAS),
+          xSearchKeywords: baseList.filter(k => k !== target),
+        },
+      }
+    })
+  }
+
+  function appendTargets(rawText) {
+    const parts = String(rawText || '').split(/[\n\r,，;]+/).map(s => s.trim()).filter(Boolean)
+    if (!parts.length) return
+    for (const val of parts) {
+      const meta = inferTargetMeta(val, targetPlatformChoice)
+      if (['xiaohongshu', 'douyin', 'bilibili', 'tiktok', 'instagram'].includes(meta.platform)) {
+        setError('特定目标目前支持 X 博主（@账号或主页链接）与公开网站 / RSS 地址；其余平台请配置关键词检索或慢速刷流规则')
+        return
+      }
+    }
+    setError('')
+    setSavedNotice('')
+    setRuleDraft(cur => {
+      const existing = Array.isArray(cur.targets) ? [...cur.targets] : []
+      const seen = new Set(existing.map(t => `${t.platform}::${t.value.toLowerCase()}`))
+      for (const val of parts) {
+        const meta = inferTargetMeta(val, targetPlatformChoice)
+        const key = `${meta.platform}::${val.toLowerCase()}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        existing.push({
+          id: `tgt-${Date.now().toString(36)}-${existing.length + 1}`,
+          type: meta.type,
+          platform: meta.platform,
+          value: val,
+          label: val,
+        })
+        if (existing.length >= 40) break
+      }
+      return {
+        ...cur,
+        targets: existing,
+        platforms: [...new Set(existing.map(t => t.platform).filter(p => p !== 'website'))],
+      }
+    })
+    setTargetInput('')
+  }
+
+  function removeTarget(targetId) {
+    setSavedNotice('')
+    setRuleDraft(cur => {
+      const nextTargets = (cur.targets || []).filter(t => t.id !== targetId)
+      return {
+        ...cur,
+        targets: nextTargets,
+        platforms: [...new Set(nextTargets.map(t => t.platform).filter(p => p !== 'website'))],
+      }
+    })
+  }
+
+  async function persistRulesArray(nextRulesArray, { closeAfterSave = false, updatedRuleId = '' } = {}) {
+    const hbInterval = clampIntValue(savedConfig.heartbeatIntervalMinutes, 5, 360, 60)
+    const hbJitter = clampIntValue(savedConfig.heartbeatJitterMinutes, 0, Math.floor(hbInterval / 2), 10)
+    const res = await fetch('/api/workbench', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'topics.saveWeeklyHotConfig',
+        input: {
+          heartbeatIntervalMinutes: hbInterval,
+          heartbeatJitterMinutes: hbJitter,
+          rules: nextRulesArray,
+        },
+      }),
+    })
+    const json = await res.json().catch(() => ({}))
+    if (res.status === 401) {
+      await refreshAuth?.()
+      throw new Error('登录状态已过期，请重新登录后再试')
+    }
+    if (!res.ok) throw new Error(json.error || '保存任务规则失败')
+    const nextCfg = mergeWithDefaults(json.config)
+    onSaved?.(nextCfg)
+    if (updatedRuleId) {
+      const syncedRule = nextCfg.rules.find(r => r.id === updatedRuleId)
+      if (syncedRule) {
+        setRuleDraft(syncedRule)
+        setBaselineRuleJson(JSON.stringify(syncedRule))
+        setEditingIsNew(false)
+      }
+    }
+    if (closeAfterSave) setOpen(false)
+    return nextCfg
+  }
+
+  async function quickToggleRuleEnabled(rule) {
+    if (togglingRuleId || saving) return
+    setTogglingRuleId(rule.id)
+    setError('')
+    try {
+      const nextRules = rulesList.map(r => (r.id === rule.id ? { ...r, enabled: !r.enabled } : r))
+      await persistRulesArray(nextRules)
+      setSavedNotice(`已${!rule.enabled ? '启用' : '暂停'}「${rule.name}」`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setTogglingRuleId('')
+    }
+  }
+
+  async function handleDeleteCurrentRule() {
+    if (saving || editingIsNew || rulesList.length <= 1) return
+    setSaving(true)
+    setError('')
+    try {
+      const nextRules = rulesList.filter(r => r.id !== ruleDraft.id)
+      await persistRulesArray(nextRules, { closeAfterSave: true })
+      setSavedNotice(`已删除规则「${ruleDraft.name}」`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSaving(false)
+    }
   }
 
   async function quickEnqueue() {
@@ -378,8 +794,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
     event.preventDefault()
     if (saving) return
 
-    let mergedKeywords = draft.keywords
-    if (keywordInput.trim()) {
+    let mergedKeywords = ruleDraft.keywords || []
+    if (ruleDraft.mode === 'search' && keywordInput.trim()) {
       const extra = parseInputKeywords(keywordInput)
       const seen = new Set(mergedKeywords.map(k => k.toLowerCase()))
       mergedKeywords = [...mergedKeywords]
@@ -391,10 +807,10 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
       }
     }
 
-    let mergedXKeywords = Array.isArray(draft.overseas?.xSearchKeywords)
-      ? draft.overseas.xSearchKeywords
-      : DEFAULT_WEEKLY_HOT_CONFIG.overseas.xSearchKeywords
-    if (xKeywordInput.trim()) {
+    let mergedXKeywords = Array.isArray(ruleDraft.overseas?.xSearchKeywords)
+      ? ruleDraft.overseas.xSearchKeywords
+      : []
+    if (ruleDraft.mode === 'search' && xKeywordInput.trim()) {
       const extraX = parseInputKeywords(xKeywordInput)
       const seenX = new Set(mergedXKeywords.map(k => k.toLowerCase()))
       mergedXKeywords = [...mergedXKeywords]
@@ -406,84 +822,114 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
       }
     }
 
-    const hasDomestic = draft.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k))
-    if (draft.enabled && draft.platforms.length === 0) {
-      setError('启用自动抓取时，请至少开启一个抓取平台')
-      return
-    }
-    if (draft.enabled && hasDomestic && mergedKeywords.length === 0) {
-      setError('开启国内搜索平台时，请至少添加一个搜索关键词')
-      return
+    let mergedTargets = Array.isArray(ruleDraft.targets) ? [...ruleDraft.targets] : []
+    if (ruleDraft.mode === 'target' && targetInput.trim()) {
+      const parts = targetInput.split(/[\n\r,，;]+/).map(s => s.trim()).filter(Boolean)
+      const seen = new Set(mergedTargets.map(t => `${t.platform}::${t.value.toLowerCase()}`))
+      for (const val of parts) {
+        const meta = inferTargetMeta(val, targetPlatformChoice)
+        const key = `${meta.platform}::${val.toLowerCase()}`
+        if (!seen.has(key) && mergedTargets.length < 40) {
+          seen.add(key)
+          mergedTargets.push({
+            id: `tgt-${Date.now().toString(36)}-${mergedTargets.length + 1}`,
+            type: meta.type,
+            platform: meta.platform,
+            value: val,
+            label: val,
+          })
+        }
+      }
     }
 
-    const rawSteps = draft.overseas?.feedStepsPerPlatform
+    if (ruleDraft.mode === 'target') {
+      if (ruleDraft.enabled && mergedTargets.length === 0) {
+        setError('启用特定博主/网站规则时，请至少添加一个博主或网站地址')
+        return
+      }
+    } else {
+      if (ruleDraft.enabled && ruleDraft.platforms.length === 0) {
+        setError(`启用规则时，请至少开启一个${ruleDraft.mode === 'feed' ? '刷流' : '检索'}平台`)
+        return
+      }
+      if (ruleDraft.mode === 'search' && ruleDraft.enabled) {
+        const hasDomestic = ruleDraft.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k))
+        if (hasDomestic && mergedKeywords.length === 0) {
+          setError('开启国内检索平台时，请至少添加一个搜索关键词')
+          return
+        }
+        if (!hasDomestic && ruleDraft.platforms.includes('x') && mergedXKeywords.length === 0) {
+          setError('仅开启 X 关键词检索时，请至少添加一个 X 搜索词')
+          return
+        }
+      }
+    }
+
+    const rawSteps = ruleDraft.overseas?.feedStepsPerPlatform
     if (rawSteps !== undefined && rawSteps !== '' && (Number(rawSteps) < 3 || Number(rawSteps) > 60)) {
       setError('海外单平台滚动步数须在 3 ~ 60 步之间')
       return
     }
-    const rawMaxRun = draft.thresholds.maxItemsPerRun
+    const rawMaxRun = ruleDraft.thresholds.maxItemsPerRun
     if (rawMaxRun !== undefined && rawMaxRun !== '' && (Number(rawMaxRun) < 1 || Number(rawMaxRun) > 500)) {
       setError('单次最多入库条数须在 1 ~ 500 条之间')
       return
     }
-    const rawJitter = draft.scheduleJitterMinutes
+    const rawJitter = ruleDraft.scheduleJitterMinutes
     if (rawJitter !== undefined && rawJitter !== '' && (Number(rawJitter) < 0 || Number(rawJitter) > 240)) {
       setError('时间随机浮动范围须在 0 ~ 240 分钟之间')
       return
     }
 
+    const hasDomesticSelected = ruleDraft.mode === 'search' && ruleDraft.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k))
+    const preparedRule = {
+      id: ruleDraft.id,
+      name: (ruleDraft.name || '').trim() || defaultRuleName(ruleDraft.mode),
+      mode: ruleDraft.mode,
+      enabled: Boolean(ruleDraft.enabled),
+      frequency: ruleDraft.frequency,
+      weekdays: ruleDraft.weekdays,
+      runTime: ruleDraft.runTime || '09:00',
+      scheduleJitterMinutes: clampIntValue(ruleDraft.scheduleJitterMinutes, 0, 240, 30),
+      platforms: ruleDraft.mode === 'target'
+        ? [...new Set(mergedTargets.map(t => t.platform).filter(p => p !== 'website'))]
+        : ruleDraft.platforms,
+      keywords: hasDomesticSelected ? mergedKeywords : [],
+      targets: ruleDraft.mode === 'target' ? mergedTargets : [],
+      thresholds: {
+        minLikes: {
+          xiaohongshu: clampIntValue(ruleDraft.thresholds.minLikes.xiaohongshu, 0, 10000000, 0),
+          douyin: clampIntValue(ruleDraft.thresholds.minLikes.douyin, 0, 10000000, 0),
+          bilibili: clampIntValue(ruleDraft.thresholds.minLikes.bilibili, 0, 10000000, 0),
+          x: clampIntValue(ruleDraft.thresholds.minLikes.x, 0, 10000000, 0),
+          tiktok: clampIntValue(ruleDraft.thresholds.minLikes.tiktok, 0, 10000000, 0),
+          instagram: clampIntValue(ruleDraft.thresholds.minLikes.instagram, 0, 10000000, 0),
+        },
+        publishWindowDays: clampIntValue(ruleDraft.thresholds.publishWindowDays, 1, 365, 7),
+        maxItemsPerKeyword: clampIntValue(ruleDraft.thresholds.maxItemsPerKeyword, 1, 100, 10),
+        maxItemsPerRun: clampIntValue(ruleDraft.thresholds.maxItemsPerRun, 1, 500, 50),
+        enforceMinLikes: Boolean(ruleDraft.thresholds.enforceMinLikes),
+      },
+      overseas: {
+        autoBookmark: Boolean(ruleDraft.overseas?.autoBookmark ?? true),
+        feedStepsPerPlatform: clampIntValue(ruleDraft.overseas?.feedStepsPerPlatform, 3, 60, 16),
+        xSearchKeywords: (ruleDraft.mode === 'search' && ruleDraft.platforms.includes('x')) ? mergedXKeywords : [],
+      },
+    }
+
+    const existsIdx = rulesList.findIndex(r => r.id === preparedRule.id)
+    const nextRules = existsIdx >= 0
+      ? rulesList.map((r, i) => (i === existsIdx ? preparedRule : r))
+      : [...rulesList, preparedRule]
+
     setSaving(true)
     setError('')
     setSavedNotice('')
     try {
-      const hbInterval = clampIntValue(draft.heartbeatIntervalMinutes, 5, 360, 60)
-      const hbJitter = clampIntValue(draft.heartbeatJitterMinutes, 0, Math.floor(hbInterval / 2), 10)
-      const payload = {
-        enabled: draft.enabled,
-        frequency: draft.frequency,
-        weekdays: draft.weekdays,
-        runTime: draft.runTime || '09:00',
-        scheduleJitterMinutes: clampIntValue(draft.scheduleJitterMinutes, 0, 240, 30),
-        heartbeatIntervalMinutes: hbInterval,
-        heartbeatJitterMinutes: hbJitter,
-        platforms: draft.platforms,
-        keywords: mergedKeywords,
-        thresholds: {
-          minLikes: {
-            xiaohongshu: clampIntValue(draft.thresholds.minLikes.xiaohongshu, 0, 10000000, 0),
-            douyin: clampIntValue(draft.thresholds.minLikes.douyin, 0, 10000000, 0),
-            bilibili: clampIntValue(draft.thresholds.minLikes.bilibili, 0, 10000000, 0),
-            x: clampIntValue(draft.thresholds.minLikes.x, 0, 10000000, 0),
-            tiktok: clampIntValue(draft.thresholds.minLikes.tiktok, 0, 10000000, 0),
-            instagram: clampIntValue(draft.thresholds.minLikes.instagram, 0, 10000000, 0),
-          },
-          publishWindowDays: clampIntValue(draft.thresholds.publishWindowDays, 1, 365, 7),
-          maxItemsPerKeyword: clampIntValue(draft.thresholds.maxItemsPerKeyword, 1, 100, 10),
-          maxItemsPerRun: clampIntValue(draft.thresholds.maxItemsPerRun, 1, 500, 50),
-          enforceMinLikes: Boolean(draft.thresholds.enforceMinLikes),
-        },
-        overseas: {
-          autoBookmark: Boolean(draft.overseas?.autoBookmark ?? true),
-          feedStepsPerPlatform: clampIntValue(draft.overseas?.feedStepsPerPlatform, 3, 60, 16),
-          xSearchKeywords: mergedXKeywords,
-        },
-      }
-      const res = await fetch('/api/workbench', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'topics.saveWeeklyHotConfig', input: payload }),
-      })
-      const json = await res.json().catch(() => ({}))
-      if (res.status === 401) {
-        await refreshAuth?.()
-        throw new Error('登录状态已过期，请重新登录后再试')
-      }
-      if (!res.ok) throw new Error(json.error || '保存抓取规则失败')
-      const next = mergeWithDefaults(json.config)
-      setDraft(next)
+      await persistRulesArray(nextRules, { updatedRuleId: preparedRule.id })
       setKeywordInput('')
       setXKeywordInput('')
-      onSaved?.(next)
+      setTargetInput('')
       setSavedNotice('抓取规则已保存')
     } catch (err) {
       setError(err.message)
@@ -492,41 +938,104 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
     }
   }
 
-  const showWeekdays = draft.frequency === 'weekly' || draft.frequency === 'twice_weekly'
-  const freqChoices = draft.frequency === 'every_3_days'
+  const showWeekdays = ruleDraft.frequency === 'weekly' || ruleDraft.frequency === 'twice_weekly'
+  const freqChoices = ruleDraft.frequency === 'every_3_days'
     ? [...CORE_FREQUENCY_OPTIONS, { value: 'every_3_days', label: '每3天' }]
     : CORE_FREQUENCY_OPTIONS
+  const enabledRulesCount = rulesList.filter(r => r.enabled).length
+  const hasDomesticInDraft = ruleDraft.platforms.some(k => !['x', 'tiktok', 'instagram'].includes(k))
 
   return (
     <>
       {variant === 'ops-minimal' ? (
-        <div className="ops-minimal-rule-bar">
-          <div className="ops-minimal-rule-left">
-            <i className={'ops-lamp-dot ' + (savedConfig.enabled ? 'is-green' : 'is-yellow')} aria-hidden="true"/>
-            <strong>自动抓取</strong>
-            <span className="ops-minimal-rule-time numeric">{formatWeeklyHotSchedule(savedConfig)}</span>
-            {savedNotice && !open && (
-              <span className="ops-minimal-rule-saved" role="status">已保存</span>
-            )}
+        <div className={'ops-task-rules-wrap' + (rulesExpanded ? ' is-open' : '')}>
+          <div className="ops-minimal-rule-bar">
+            <button
+              type="button"
+              className="ops-minimal-rule-toggle"
+              aria-expanded={rulesExpanded}
+              onClick={() => setRulesExpanded(v => !v)}
+            >
+              <span className="ops-minimal-rule-left">
+                <i className={'ops-lamp-dot ' + (enabledRulesCount > 0 ? 'is-green' : 'is-yellow')} aria-hidden="true"/>
+                <strong>任务配置</strong>
+                <span className="ops-minimal-rule-time numeric">{formatWeeklyHotSchedule(savedConfig)}</span>
+                {savedNotice && !open && (
+                  <span className="ops-minimal-rule-saved" role="status">已保存</span>
+                )}
+              </span>
+              <ChevronRight size={14} className="ops-fold-arrow"/>
+            </button>
+
+            <div className="ops-minimal-rule-actions">
+              <Button type="button" size="xs" variant="outline"
+                onClick={() => openCreateRuleModal('search')}>
+                <Plus size={12}/>新建规则
+              </Button>
+            </div>
           </div>
-          <Button type="button" size="xs" variant="outline"
-            onClick={() => {
-              setDraft(savedConfig)
-              setError('')
-              setOpen(true)
-            }}>
-            配置
-          </Button>
+
+          {!open && error && (
+            <p className="ops-monitor-error" role="alert" style={{ margin: '0 15px 10px' }}>{error}</p>
+          )}
+
+          {rulesExpanded && (
+            <div className="ops-parallel-rules-list">
+              {rulesList.map(rule => {
+                const modeLabel = rule.mode === 'feed'
+                  ? '慢速刷流'
+                  : rule.mode === 'target'
+                    ? '特定博主 / 网站'
+                    : '关键词检索'
+                return (
+                  <div key={rule.id} className={'ops-parallel-rule-row' + (!rule.enabled ? ' is-paused' : '')}>
+                    <div className="ops-parallel-rule-main">
+                      <div className="ops-parallel-rule-title">
+                        <i className={'ops-lamp-dot ' + (rule.enabled ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+                        <strong>{rule.name}</strong>
+                        <span className={'ops-rule-mode-badge is-' + rule.mode}>{modeLabel}</span>
+                      </div>
+                      <div className="ops-parallel-rule-meta numeric">
+                        <span>{formatRuleSchedule(rule)}</span>
+                        <span>·</span>
+                        <span>{formatRuleScopeBrief(rule)}</span>
+                      </div>
+                    </div>
+
+                    <div className="ops-parallel-rule-btns">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={togglingRuleId === rule.id}
+                        onClick={() => void quickToggleRuleEnabled(rule)}
+                      >
+                        {rule.enabled ? '已启用' : '已暂停'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => openEditRuleModal(rule)}
+                      >
+                        配置
+                      </Button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       ) : (
         <div className="weekly-hot-compact-bar weekly-hot-config-bar">
           <div className="weekly-hot-config-summary">
             <span className="weekly-hot-config-badge">
               <Flame size={14}/>
-              <strong>高赞自动抓取</strong>
+              <strong>任务配置</strong>
             </span>
-            <span className={'weekly-hot-status-pill' + (savedConfig.enabled ? ' is-on' : ' is-off')}>
-              {savedConfig.enabled ? '已启用' : '已暂停'}
+            <span className={'weekly-hot-status-pill' + (enabledRulesCount > 0 ? ' is-on' : ' is-off')}>
+              {enabledRulesCount > 0 ? `已启用 ${enabledRulesCount} 条` : '已暂停'}
             </span>
             {queueFeedback && (
               <a href="#monitor" className="weekly-hot-saved-inline">
@@ -542,20 +1051,15 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
           <div className="weekly-hot-config-bar-actions">
             <Button type="button" size="sm" variant="ghost"
-              disabled={enqueueing || savedConfig.platforms.length === 0 || (savedHasDomestic && savedConfig.keywords.length === 0)}
-              title="向 Mac mini 任务队列派发一次高赞抓取任务"
+              disabled={enqueueing || savedConfig.platforms.length === 0}
               onClick={quickEnqueue}>
               <Play size={13}/>
               <span>{enqueueing ? '入队中…' : '派发到队列'}</span>
             </Button>
             <Button type="button" size="sm" variant="outline"
-              onClick={() => {
-                setDraft(savedConfig)
-                setError('')
-                setOpen(true)
-              }}>
+              onClick={() => openEditRuleModal(rulesList[0] || createFreshRuleDraft('search'))}>
               <SlidersHorizontal size={13}/>
-              <span>配置抓取规则</span>
+              <span>配置规则</span>
             </Button>
           </div>
         </div>
@@ -567,30 +1071,60 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
           <Dialog.Content className="dialog-content weekly-hot-dialog">
             <div className="weekly-hot-dialog-top">
               <div className="dialog-head">
-                <Dialog.Title>高赞自动抓取规则</Dialog.Title>
+                <Dialog.Title>{editingIsNew ? '新建抓取任务规则' : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}</Dialog.Title>
                 <Dialog.Description>
-                  {formatWeeklyHotSchedule(savedConfig)}
+                  {formatRuleSchedule(ruleDraft)}
                   {activePlatformSummaries.length > 0 ? ` · ${activePlatformSummaries.join(' · ')}` : ''}
                 </Dialog.Description>
               </div>
-              <label className={'weekly-hot-switch' + (draft.enabled ? ' is-on' : '')}>
-                <input type="checkbox" checked={draft.enabled}
-                  onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, enabled: e.target.checked })) }}/>
-                <span>{draft.enabled ? '自动抓取已开启' : '已暂停'}</span>
+              <label className={'weekly-hot-switch' + (ruleDraft.enabled ? ' is-on' : '')}>
+                <input type="checkbox" checked={ruleDraft.enabled}
+                  onChange={e => { setSavedNotice(''); setRuleDraft(cur => ({ ...cur, enabled: e.target.checked })) }}/>
+                <span>{ruleDraft.enabled ? '该规则已启用' : '已暂停'}</span>
               </label>
             </div>
             <Dialog.Close className="icon-button dialog-close" aria-label="关闭抓取规则弹窗"><X size={18}/></Dialog.Close>
 
-            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="高赞自动抓取规则设置">
-              {/* 1. 抓取时间（极简内联一行） */}
-              <div className={'weekly-hot-clean-group' + (!draft.enabled ? ' is-muted' : '')}>
+            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="抓取任务规则设置">
+              {/* 0. 规则类型 Tab（关键词检索 / 慢速刷流 / 特定博主与网站）+ 规则名称 */}
+              <div className="weekly-hot-clean-group">
+                <div className="weekly-hot-mode-tabs" role="tablist" aria-label="抓取类型切换">
+                  {RULE_MODE_OPTIONS.map(tab => (
+                    <button
+                      key={tab.value}
+                      type="button"
+                      role="tab"
+                      aria-selected={ruleDraft.mode === tab.value}
+                      className={'weekly-hot-mode-tab' + (ruleDraft.mode === tab.value ? ' is-active' : '')}
+                      onClick={() => switchRuleMode(tab.value)}
+                    >
+                      <strong>{tab.label}</strong>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="weekly-hot-rule-name-row">
+                  <span>规则名称</span>
+                  <input
+                    type="text"
+                    maxLength={60}
+                    aria-label="规则名称"
+                    placeholder={defaultRuleName(ruleDraft.mode)}
+                    value={ruleDraft.name}
+                    onChange={e => { setSavedNotice(''); setRuleDraft(cur => ({ ...cur, name: e.target.value })) }}
+                  />
+                </div>
+              </div>
+
+              {/* 1. 抓取时间（每条规则独立设定） */}
+              <div className={'weekly-hot-clean-group' + (!ruleDraft.enabled ? ' is-muted' : '')}>
                 <div className="weekly-hot-group-title">抓取时间</div>
                 <div className="weekly-hot-inline-schedule">
                   <div className="weekly-hot-seg" role="radiogroup" aria-label="抓取频率">
                     {freqChoices.map(opt => (
                       <button key={opt.value} type="button"
-                        className={'weekly-hot-freq-btn' + (draft.frequency === opt.value ? ' is-active' : '')}
-                        aria-pressed={draft.frequency === opt.value}
+                        className={'weekly-hot-freq-btn' + (ruleDraft.frequency === opt.value ? ' is-active' : '')}
+                        aria-pressed={ruleDraft.frequency === opt.value}
                         onClick={() => handleFrequencyChange(opt.value)}>
                         {opt.label}
                       </button>
@@ -599,7 +1133,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                   {showWeekdays && (
                     <div className="weekly-hot-weekdays" role="group" aria-label="执行星期">
                       {WEEKDAY_OPTIONS.map(day => {
-                        const active = draft.weekdays.includes(day.value)
+                        const active = ruleDraft.weekdays.includes(day.value)
                         return (
                           <button key={day.value} type="button"
                             className={'weekly-hot-day-chip' + (active ? ' is-active' : '')}
@@ -612,133 +1146,276 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                       })}
                     </div>
                   )}
-                  <input type="time" className="weekly-hot-time-input" aria-label="执行时间" value={draft.runTime}
-                    onChange={e => { setSavedNotice(''); setDraft(cur => ({ ...cur, runTime: e.target.value || '09:00' })) }}/>
+                  <input type="time" className="weekly-hot-time-input" aria-label="执行时间" value={ruleDraft.runTime}
+                    onChange={e => { setSavedNotice(''); setRuleDraft(cur => ({ ...cur, runTime: e.target.value || '09:00' })) }}/>
                 </div>
               </div>
 
-              {/* 2. 平台与点赞门槛（国内搜索 + 海外低频刷流自动收藏） */}
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-title">国内外平台与点赞门槛</div>
-                <div className="weekly-hot-plat-rows">
-                  {PLATFORM_OPTIONS.map(plat => {
-                    const enabled = draft.platforms.includes(plat.key)
-                    return (
-                      <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
-                        <label className="weekly-hot-plat-check">
-                          <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
-                          <strong>{plat.label}</strong>
-                          <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
-                        </label>
-                        {enabled ? (
-                          <label className="weekly-hot-plat-threshold">
-                            <span>最低</span>
-                            <input type="number" min={0} max={10000000} step={100}
-                              aria-label={`${plat.label}最低点赞门槛`}
-                              placeholder={plat.placeholder}
-                              value={draft.thresholds.minLikes[plat.key]}
-                              onChange={e => updateMinLikes(plat.key, e.target.value)}
-                              onBlur={() => blurMinLikes(plat.key, 0)}/>
-                            <span>赞</span>
-                          </label>
-                        ) : (
-                          <span className="weekly-hot-plat-off-hint">未启用</span>
+              {/* 2A. 关键词检索 Tab 专属表单 */}
+              {ruleDraft.mode === 'search' && (
+                <>
+                  <div className="weekly-hot-clean-group">
+                    <div className="weekly-hot-group-title">检索平台与最低点赞门槛</div>
+                    <div className="weekly-hot-plat-rows">
+                      {SEARCH_PLATFORM_OPTIONS.map(plat => {
+                        const enabled = ruleDraft.platforms.includes(plat.key)
+                        return (
+                          <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
+                            <label className="weekly-hot-plat-check">
+                              <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
+                              <strong>{plat.label}</strong>
+                              <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
+                            </label>
+                            {enabled ? (
+                              <label className="weekly-hot-plat-threshold">
+                                <span>最低</span>
+                                <input type="number" min={0} max={10000000} step={100}
+                                  aria-label={`${plat.label}最低点赞门槛`}
+                                  placeholder={plat.placeholder}
+                                  value={ruleDraft.thresholds.minLikes[plat.key]}
+                                  onChange={e => updateMinLikes(plat.key, e.target.value)}
+                                  onBlur={() => blurMinLikes(plat.key, 0)}/>
+                                <span>赞</span>
+                              </label>
+                            ) : (
+                              <span className="weekly-hot-plat-off-hint">未启用</span>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {(hasDomesticInDraft || !ruleDraft.platforms.includes('x')) && (
+                    <div className="weekly-hot-clean-group">
+                      <div className="weekly-hot-group-head">
+                        <div className="weekly-hot-group-title">搜索关键词（{ruleDraft.keywords.length}）</div>
+                        {ruleDraft.keywords.length === 0 && (
+                          <button type="button" className="weekly-hot-text-btn"
+                            onClick={() => setRuleDraft(cur => ({ ...cur, keywords: [...DEFAULT_WEEKLY_HOT_CONFIG.keywords] }))}>
+                            <Sparkles size={12}/>恢复默认词
+                          </button>
                         )}
                       </div>
-                    )
-                  })}
-                </div>
-              </div>
-
-              {/* 3. 搜索关键词 */}
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-head">
-                  <div className="weekly-hot-group-title">搜索关键词（{draft.keywords.length}）</div>
-                  {draft.keywords.length === 0 && (
-                    <button type="button" className="weekly-hot-text-btn"
-                      onClick={() => setDraft(cur => ({ ...cur, keywords: DEFAULT_WEEKLY_HOT_CONFIG.keywords }))}>
-                      <Sparkles size={12}/>恢复默认词
-                    </button>
+                      <div className="weekly-hot-kw-list">
+                        {ruleDraft.keywords.map(kw => (
+                          <span key={kw} className="weekly-hot-kw-tag">
+                            <span>{kw}</span>
+                            <button type="button" aria-label={`移除关键词 ${kw}`} onClick={() => removeKeyword(kw)}>
+                              <X size={11}/>
+                            </button>
+                          </span>
+                        ))}
+                        <div className="weekly-hot-kw-inline-add">
+                          <input type="text" maxLength={300}
+                            aria-label="新增搜索关键词"
+                            placeholder="输入新词回车添加…"
+                            value={keywordInput}
+                            onChange={e => setKeywordInput(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                e.preventDefault()
+                                appendKeywords(keywordInput)
+                              }
+                            }}/>
+                          {keywordInput.trim() && (
+                            <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendKeywords(keywordInput)}>
+                              <Plus size={12}/>添加
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
                   )}
-                </div>
-                <div className="weekly-hot-kw-list">
-                  {draft.keywords.map(kw => (
-                    <span key={kw} className="weekly-hot-kw-tag">
-                      <span>{kw}</span>
-                      <button type="button" aria-label={`移除关键词 ${kw}`} onClick={() => removeKeyword(kw)}>
-                        <X size={11}/>
-                      </button>
-                    </span>
-                  ))}
-                  <div className="weekly-hot-kw-inline-add">
-                    <input type="text" maxLength={300}
-                      aria-label="新增搜索关键词"
-                      placeholder="输入新词回车添加…"
-                      value={keywordInput}
-                      onChange={e => setKeywordInput(e.target.value)}
+
+                  {ruleDraft.platforms.includes('x') && (
+                    <div className="weekly-hot-clean-group">
+                      <div className="weekly-hot-group-head">
+                        <div className="weekly-hot-group-title">
+                          X 高赞搜索词（{(ruleDraft.overseas?.xSearchKeywords || []).length}，单轮最多轮换 3 词防风控）
+                        </div>
+                        {(ruleDraft.overseas?.xSearchKeywords || []).length === 0 && (
+                          <button type="button" className="weekly-hot-text-btn"
+                            onClick={() => setRuleDraft(cur => ({
+                              ...cur,
+                              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), xSearchKeywords: [...DEFAULT_OVERSEAS.xSearchKeywords] },
+                            }))}>
+                            <Sparkles size={12}/>恢复默认 X 搜索词
+                          </button>
+                        )}
+                      </div>
+                      <div className="weekly-hot-kw-list">
+                        {(ruleDraft.overseas?.xSearchKeywords || []).map(kw => (
+                          <span key={kw} className="weekly-hot-kw-tag">
+                            <span>{kw}</span>
+                            <button type="button" aria-label={`移除 X 关键词 ${kw}`} onClick={() => removeXKeyword(kw)}>
+                              <X size={11}/>
+                            </button>
+                          </span>
+                        ))}
+                        <div className="weekly-hot-kw-inline-add">
+                          <input type="text" maxLength={200}
+                            aria-label="新增 X 搜索关键词"
+                            placeholder="输入 X 英文/中文检索词回车添加…"
+                            value={xKeywordInput}
+                            onChange={e => setXKeywordInput(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                e.preventDefault()
+                                appendXKeywords(xKeywordInput)
+                              }
+                            }}/>
+                          {xKeywordInput.trim() && (
+                            <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendXKeywords(xKeywordInput)}>
+                              <Plus size={12}/>添加
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* 2B. 慢速刷流 Tab 专属表单 */}
+              {ruleDraft.mode === 'feed' && (
+                <>
+                  <div className="weekly-hot-clean-group">
+                    <div className="weekly-hot-group-title">刷流平台与最低点赞门槛</div>
+                    <div className="weekly-hot-plat-rows">
+                      {FEED_PLATFORM_OPTIONS.map(plat => {
+                        const enabled = ruleDraft.platforms.includes(plat.key)
+                        return (
+                          <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
+                            <label className="weekly-hot-plat-check">
+                              <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
+                              <strong>{plat.label}</strong>
+                              <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
+                            </label>
+                            {enabled ? (
+                              <label className="weekly-hot-plat-threshold">
+                                <span>最低</span>
+                                <input type="number" min={0} max={10000000} step={100}
+                                  aria-label={`${plat.label}最低点赞门槛`}
+                                  placeholder={plat.placeholder}
+                                  value={ruleDraft.thresholds.minLikes[plat.key]}
+                                  onChange={e => updateMinLikes(plat.key, e.target.value)}
+                                  onBlur={() => blurMinLikes(plat.key, 0)}/>
+                                <span>赞</span>
+                              </label>
+                            ) : (
+                              <span className="weekly-hot-plat-off-hint">未启用</span>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="weekly-hot-clean-group">
+                    <div className="weekly-hot-group-title">刷流与养号动作</div>
+                    <div className="weekly-hot-feed-controls">
+                      <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                        <input type="checkbox"
+                          checked={Boolean(ruleDraft.overseas?.autoBookmark ?? true)}
+                          onChange={e => {
+                            setSavedNotice('')
+                            setRuleDraft(cur => ({
+                              ...cur,
+                              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), autoBookmark: e.target.checked },
+                            }))
+                          }}/>
+                        <span>刷到高赞达标内容时，顺手在原站点收藏 / 书签（养号训算法并同步入参考库）</span>
+                      </label>
+                      <div className="weekly-hot-adv-row">
+                        <span>单平台巡航滚动步数</span>
+                        <label className="weekly-hot-plat-threshold">
+                          <input type="number" min={3} max={60} aria-label="海外单平台滚动步数"
+                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 16}
+                            onChange={e => {
+                              setSavedNotice('')
+                              const v = sanitizeDigitDraft(e.target.value)
+                              setRuleDraft(cur => ({
+                                ...cur,
+                                overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), feedStepsPerPlatform: v },
+                              }))
+                            }}
+                            onBlur={() => {
+                              setRuleDraft(cur => ({
+                                ...cur,
+                                overseas: {
+                                  ...(cur.overseas || DEFAULT_OVERSEAS),
+                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 16),
+                                },
+                              }))
+                            }}/>
+                          <span>步 / 轮</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 2C. 特定博主 / 网站 Tab 专属表单 */}
+              {ruleDraft.mode === 'target' && (
+                <div className="weekly-hot-clean-group">
+                  <div className="weekly-hot-group-head">
+                    <div className="weekly-hot-group-title">监控博主主页或特定网站（{ruleDraft.targets.length}）</div>
+                  </div>
+                  <div className="weekly-hot-target-add-bar">
+                    <select
+                      className="weekly-hot-target-select"
+                      aria-label="目标类型或平台"
+                      value={targetPlatformChoice}
+                      onChange={e => setTargetPlatformChoice(e.target.value)}
+                    >
+                      {TARGET_PLATFORM_CHOICES.map(ch => (
+                        <option key={ch.key} value={ch.key}>{ch.label}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      className="weekly-hot-target-input"
+                      aria-label="新增博主或网站地址"
+                      placeholder="粘贴博主主页链接、@账号名或特定网站 URL 回车添加…"
+                      value={targetInput}
+                      onChange={e => setTargetInput(e.target.value)}
                       onKeyDown={e => {
                         if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                           e.preventDefault()
-                          appendKeywords(keywordInput)
+                          appendTargets(targetInput)
                         }
-                      }}/>
-                    {keywordInput.trim() && (
-                      <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendKeywords(keywordInput)}>
-                        <Plus size={12}/>添加
-                      </button>
-                    )}
+                      }}
+                    />
+                    <Button type="button" size="xs" variant="outline"
+                      disabled={!targetInput.trim()}
+                      onClick={() => appendTargets(targetInput)}>
+                      <Plus size={12}/>添加
+                    </Button>
                   </div>
-                </div>
-              </div>
 
-              {draft.platforms.includes('x') && (
-                <div className="weekly-hot-clean-group">
-                  <div className="weekly-hot-group-head">
-                    <div className="weekly-hot-group-title">
-                      X 周高赞搜索词（{(draft.overseas?.xSearchKeywords || []).length}，单轮最多轮换 3 词防风控，留空仅刷推荐流）
+                  {ruleDraft.targets.length > 0 ? (
+                    <div className="weekly-hot-kw-list">
+                      {ruleDraft.targets.map(tgt => (
+                        <span key={tgt.id} className="weekly-hot-kw-tag">
+                          <Globe size={11}/>
+                          <span>{ALL_PLATFORM_LABELS[tgt.platform] || tgt.platform} · {tgt.value}</span>
+                          <button type="button" aria-label={`移除目标 ${tgt.value}`} onClick={() => removeTarget(tgt.id)}>
+                            <X size={11}/>
+                          </button>
+                        </span>
+                      ))}
                     </div>
-                    {(draft.overseas?.xSearchKeywords || []).length === 0 && (
-                      <button type="button" className="weekly-hot-text-btn"
-                        onClick={() => setDraft(cur => ({
-                          ...cur,
-                          overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), xSearchKeywords: DEFAULT_WEEKLY_HOT_CONFIG.overseas.xSearchKeywords },
-                        }))}>
-                        <Sparkles size={12}/>恢复默认 X 搜索词
-                      </button>
-                    )}
-                  </div>
-                  <div className="weekly-hot-kw-list">
-                    {(draft.overseas?.xSearchKeywords || []).map(kw => (
-                      <span key={kw} className="weekly-hot-kw-tag">
-                        <span>{kw}</span>
-                        <button type="button" aria-label={`移除 X 关键词 ${kw}`} onClick={() => removeXKeyword(kw)}>
-                          <X size={11}/>
-                        </button>
-                      </span>
-                    ))}
-                    <div className="weekly-hot-kw-inline-add">
-                      <input type="text" maxLength={200}
-                        aria-label="新增 X 搜索关键词"
-                        placeholder="输入 X 英文/中文检索词回车添加（可全部清空）…"
-                        value={xKeywordInput}
-                        onChange={e => setXKeywordInput(e.target.value)}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                            e.preventDefault()
-                            appendXKeywords(xKeywordInput)
-                          }
-                        }}/>
-                      {xKeywordInput.trim() && (
-                        <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendXKeywords(xKeywordInput)}>
-                          <Plus size={12}/>添加
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  ) : (
+                    <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
+                      可添加多位特定创作者主页或垂直网站，系统将按此规则独立排期巡检并收录进参考库。
+                    </small>
+                  )}
                 </div>
               )}
 
-              {/* 4. 渐进式披露：次要低频参数默认折叠隐藏 */}
+              {/* 3. 渐进式披露：高级选项默认折叠 */}
               <div className="weekly-hot-advanced-box">
                 <button type="button" className="weekly-hot-advanced-toggle"
                   aria-expanded={advancedOpen}
@@ -746,8 +1423,8 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                   <ChevronRight size={14} className={'weekly-hot-adv-arrow' + (advancedOpen ? ' is-open' : '')}/>
                   <span>高级选项</span>
                   <small>
-                    近 {draft.thresholds.publishWindowDays} 天新帖 · 单次最多 {draft.thresholds.maxItemsPerRun} 条
-                    {Number(draft.scheduleJitterMinutes) > 0 ? ` · ±${draft.scheduleJitterMinutes}分防风控浮动` : ''}
+                    近 {ruleDraft.thresholds.publishWindowDays} 天新帖 · 单次最多 {ruleDraft.thresholds.maxItemsPerRun} 条
+                    {Number(ruleDraft.scheduleJitterMinutes) > 0 ? ` · ±${ruleDraft.scheduleJitterMinutes}分防风控浮动` : ''}
                   </small>
                 </button>
 
@@ -758,7 +1435,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                       <div className="weekly-hot-seg">
                         {WINDOW_PRESETS.map(days => (
                           <button key={days} type="button"
-                            className={'weekly-hot-freq-btn' + (Number(draft.thresholds.publishWindowDays) === days ? ' is-active' : '')}
+                            className={'weekly-hot-freq-btn' + (Number(ruleDraft.thresholds.publishWindowDays) === days ? ' is-active' : '')}
                             onClick={() => updateThresholdField('publishWindowDays', days)}>
                             近 {days} 天
                           </button>
@@ -769,61 +1446,45 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                       <span>单次最多入库</span>
                       <label className="weekly-hot-plat-threshold">
                         <input type="number" min={1} max={500} aria-label="单次总入库上限"
-                          value={draft.thresholds.maxItemsPerRun}
+                          value={ruleDraft.thresholds.maxItemsPerRun}
                           onChange={e => updateThresholdField('maxItemsPerRun', e.target.value)}
                           onBlur={() => blurThresholdField('maxItemsPerRun', 1, 500, 50)}/>
                         <span>条</span>
                       </label>
                     </div>
-                    <div className="weekly-hot-adv-row">
-                      <span>海外原站自动收藏</span>
-                      <label className="weekly-hot-plat-check" style={{ fontSize: 12 }}>
-                        <input type="checkbox"
-                          checked={Boolean(draft.overseas?.autoBookmark ?? true)}
-                          onChange={e => {
-                            setSavedNotice('')
-                            setDraft(cur => ({
-                              ...cur,
-                              overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), autoBookmark: e.target.checked },
-                            }))
-                          }}/>
-                        <span>刷到高赞达标帖时顺手点原站收藏 / 书签（养号训算法）</span>
-                      </label>
-                    </div>
-                    <div className="weekly-hot-adv-row">
-                      <span>海外单平台滚动步数</span>
-                      <label className="weekly-hot-plat-threshold">
-                        <input type="number" min={3} max={60} aria-label="海外单平台滚动步数"
-                          value={draft.overseas?.feedStepsPerPlatform ?? 16}
-                          onChange={e => {
-                            setSavedNotice('')
-                            const v = sanitizeDigitDraft(e.target.value)
-                            setDraft(cur => ({
-                              ...cur,
-                              overseas: { ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas), feedStepsPerPlatform: v },
-                            }))
-                          }}
-                          onBlur={() => {
-                            setDraft(cur => ({
-                              ...cur,
-                              overseas: {
-                                ...(cur.overseas || DEFAULT_WEEKLY_HOT_CONFIG.overseas),
-                                feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 16),
-                              },
-                            }))
-                          }}/>
-                        <span>步 / 轮</span>
-                      </label>
-                      <small style={{ width: '100%', fontSize: 11.5, color: 'var(--muted-foreground)', lineHeight: 1.45 }}>
-                        TikTok / IG 按该步数逐条下滑；X 单词检索约按 1/4 步（1~12 步）、推荐流约按 1/3 步（1~15 步）缩放；入库条数受上方总上限控制。
-                      </small>
-                    </div>
+                    {ruleDraft.mode !== 'feed' && (
+                      <div className="weekly-hot-adv-row">
+                        <span>海外单平台滚动步数</span>
+                        <label className="weekly-hot-plat-threshold">
+                          <input type="number" min={3} max={60} aria-label="海外单平台滚动步数"
+                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 16}
+                            onChange={e => {
+                              setSavedNotice('')
+                              const v = sanitizeDigitDraft(e.target.value)
+                              setRuleDraft(cur => ({
+                                ...cur,
+                                overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), feedStepsPerPlatform: v },
+                              }))
+                            }}
+                            onBlur={() => {
+                              setRuleDraft(cur => ({
+                                ...cur,
+                                overseas: {
+                                  ...(cur.overseas || DEFAULT_OVERSEAS),
+                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 16),
+                                },
+                              }))
+                            }}/>
+                          <span>步 / 轮</span>
+                        </label>
+                      </div>
+                    )}
                     <div className="weekly-hot-adv-row">
                       <span>时间随机浮动</span>
                       <label className="weekly-hot-plat-threshold">
                         <span>±</span>
                         <input type="number" min={0} max={240} aria-label="定时随机浮动分钟数"
-                          value={draft.scheduleJitterMinutes}
+                          value={ruleDraft.scheduleJitterMinutes}
                           onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value)}
                           onBlur={() => blurTopInt('scheduleJitterMinutes', 0, 240, 30)}/>
                         <span>分钟</span>
@@ -837,6 +1498,14 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
 
               <div className="weekly-hot-config-foot">
                 <div className="weekly-hot-foot-meta">
+                  {!editingIsNew && rulesList.length > 1 && (
+                    <Button type="button" size="xs" variant="ghost"
+                      disabled={saving}
+                      className="weekly-hot-delete-rule-btn"
+                      onClick={() => void handleDeleteCurrentRule()}>
+                      <Trash2 size={13}/>删除规则
+                    </Button>
+                  )}
                   {savedNotice ? (
                     <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
                   ) : variant === 'ops-minimal' ? (

@@ -168,9 +168,27 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       issues.push('unexpected dot hover title: ' + dot.title)
     }
 
-    // 3. 进入选题中台 → 参考视频库，验证来源下拉筛选「每周高赞」与卡片标签/关键词/点赞展示
+    // 3. 进入选题中台 → 参考库，验证「参考库」命名、「AI」成员归属筛选、来源下拉「每周高赞」与卡片标签/关键词/点赞展示
     find('.navitem[href^="#topics"]').click()
     await until(() => find('.topic-row'), 'topic card rendered')
+    const tabsText = find('.topic-library-tabs')?.innerText || ''
+    if (!tabsText.includes('参考库') || tabsText.includes('参考视频库')) {
+      issues.push('expected 参考库 tab title instead of 参考视频库: ' + tabsText)
+    }
+    const memberSelect = find('select[aria-label="按成员筛选"]')
+    if (!memberSelect || !Array.from(memberSelect.options).some(o => o.value === 'AI')) {
+      issues.push('expected AI option in member filter select')
+    } else {
+      memberSelect.value = 'AI'
+      memberSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      await frame()
+      if (document.querySelectorAll('.topic-row').length < 2) {
+        issues.push('filtering by member AI should show AI proposed reference cards')
+      }
+      memberSelect.value = 'all'
+      memberSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      await frame()
+    }
     const sourceSel = find('select[aria-label="入库来源筛选"]')
     if (!sourceSel) issues.push('missing source channel select')
     else {
@@ -178,8 +196,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
       const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\\n')
-      if (!allCardsText.includes('每周高赞') || !allCardsText.includes('关键词：AI动画分镜') || !allCardsText.includes('2.9万')) {
-        issues.push('weekly card content mismatch: ' + allCardsText)
+      if (!allCardsText.includes('AI') || !allCardsText.includes('每周高赞') || !allCardsText.includes('关键词：AI动画分镜') || !allCardsText.includes('2.9万')) {
+        issues.push('weekly card content mismatch (expected AI owner + 每周高赞): ' + allCardsText)
       }
     }
 
@@ -221,14 +239,33 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       await until(() => find('.ops-monitor-workspace') && find('.ops-clean-rule-card'), 'jumped to ops monitor from topics')
     }
     const outerBarText = find('.ops-clean-rule-card')?.innerText || ''
-    if (outerBarText.includes('小红书 ≥') || outerBarText.includes('±30分浮动')) {
-      issues.push('outer minimal rule card should not expose detailed thresholds/jitter: ' + outerBarText)
+    if (!outerBarText.includes('任务配置') || outerBarText.includes('小红书 ≥') || outerBarText.includes('±30分浮动')) {
+      issues.push('outer minimal rule card should be named 任务配置 and hide detailed thresholds/jitter: ' + outerBarText)
     }
-    const cfgToggleBtn = Array.from(document.querySelectorAll('.ops-clean-rule-card button')).find(b => b.textContent.includes('配置'))
-    if (!cfgToggleBtn) issues.push('missing ops minimal weekly hot config button')
+    // 验证设备与服务折叠卡片三行触发栏高度严格一致（消除 Card 默认 gap 导致的火山云服务器高度不一致 Bug）
+    const infraTriggers = Array.from(document.querySelectorAll('.ops-fold-card .ops-fold-trigger'))
+    if (infraTriggers.length >= 3) {
+      const heights = infraTriggers.map(el => Math.round(el.getBoundingClientRect().height))
+      if (heights.some(h => Math.abs(h - heights[0]) > 1)) {
+        issues.push('infra fold trigger height mismatch: ' + heights.join(' vs '))
+      }
+    }
+    // 点击展开「任务配置」，显示多条并行规则，且规则行内不重复放“派发/立即抓取”按钮
+    find('.ops-minimal-rule-toggle')?.click()
+    await until(() => document.querySelectorAll('.ops-parallel-rule-row').length >= 2, 'parallel rules expanded')
+    if (Array.from(document.querySelectorAll('.ops-parallel-rule-row button')).some(b => b.textContent.includes('立即抓取') || b.textContent.includes('派发'))) {
+      issues.push('dispatch button should only exist in one place, not repeated on rule rows')
+    }
+    const cfgToggleBtn = Array.from(document.querySelectorAll('.ops-parallel-rule-row button')).find(b => b.textContent.includes('配置'))
+    if (!cfgToggleBtn) issues.push('missing rule row 配置 button')
     else {
       cfgToggleBtn.click()
       await until(() => find('.weekly-hot-dialog .weekly-hot-config-form'), 'weekly hot config dialog open')
+      // 验证弹窗顶部具备「关键词检索」「慢速刷流」「特定博主 / 网站」三个 Tab
+      const modeTabsText = find('.weekly-hot-mode-tabs')?.innerText || ''
+      if (!modeTabsText.includes('关键词检索') || !modeTabsText.includes('慢速刷流')) {
+        issues.push('missing search/feed tabs in rule dialog: ' + modeTabsText)
+      }
       const twiceBtn = Array.from(document.querySelectorAll('.weekly-hot-freq-btn')).find(b => b.textContent.includes('每周多次'))
       twiceBtn?.click()
       await frame()
@@ -315,6 +352,68 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     const monitorText = find('.ops-monitor-workspace').innerText
     if (!monitorText.includes('小红书筛选校验失败（已重试 10 次）') || !monitorText.includes('抖音触发登录/验证码已停机')) {
       issues.push('ops monitor error text missing')
+    }
+
+    // 4.2 验证同渠道多关键词/刷流合并为单行，且点击「查看详情」弹出包含抓到的参考库同款视频卡片的大弹窗
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'topics.importWeeklyHot',
+        input: {
+          runId: 'ui-run-x-merge',
+          triggerSource: 'manual',
+          ruleName: '海外慢速刷流',
+          platforms: ['x'],
+          items: [
+            {
+              platform: 'x',
+              url: 'https://x.com/minchoi/status/1900000000000000001',
+              sourcePostId: 'x:1900000000000000001',
+              title: 'X渠道合并与大弹窗视频详情验证卡片',
+              author: 'minchoi',
+              likes: 4200,
+              publishedAt: '1天前',
+              keyword: 'AI video',
+            },
+          ],
+          platformResults: [
+            { platform: 'x', keyword: '周高赞:AI video', status: 'ok', found: 1, aboveThreshold: 1 },
+            { platform: 'x', keyword: '刷流推荐', status: 'ok', found: 1, aboveThreshold: 1 },
+          ],
+        },
+      }),
+    })
+    find('.ops-monitor-refresh-btn')?.click()
+    await until(() => find('.ops-clean-lines')?.innerText.includes('海外慢速刷流'), 'merged x run synced in runs list')
+    const xRunSummary = Array.from(document.querySelectorAll('.ops-clean-lines .ops-line-summary'))
+      .find(el => el.innerText.includes('海外慢速刷流'))
+    const xRunRow = xRunSummary?.closest('.ops-line-row')
+    if (xRunRow && !xRunRow.classList.contains('is-open')) {
+      xRunSummary?.click()
+    }
+    await until(() => xRunRow && xRunRow.classList.contains('is-open') && xRunRow.querySelector('.ops-line-detail'), 'merged x run row expanded')
+    const xChannelRows = xRunRow ? xRunRow.querySelectorAll('.ops-plat-breakdown-row') : []
+    if (xChannelRows.length !== 1) {
+      issues.push('expected duplicate X channel rows to merge into 1 row, got ' + xChannelRows.length)
+    }
+    const viewDetailBtn = xRunRow
+      ? Array.from(xRunRow.querySelectorAll('button')).find(b => b.textContent.includes('查看详情'))
+      : null
+    if (!viewDetailBtn) {
+      issues.push('missing 查看详情 button on expanded run row')
+    } else {
+      viewDetailBtn.click()
+      await until(() => find('.ops-run-detail-modal') && find('.ops-run-topic-card'), 'run detail modal with topic cards opened')
+      const modalText = find('.ops-run-detail-modal')?.innerText || ''
+      if (!modalText.includes('X渠道合并与大弹窗视频详情验证卡片') || !modalText.includes('新增入库')) {
+        issues.push('run detail modal missing captured video card details: ' + modalText)
+      }
+      find('.ops-run-detail-modal [aria-label="关闭运行详情"]')?.click()
+      await until(() => !find('.ops-run-detail-modal'), 'run detail modal closed')
     }
 
     // 点击「全部标为已处理」，红点应立即消失
@@ -709,7 +808,11 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     find('.ops-qr-close-btn')?.click()
     await until(() => !find('.ops-qr-dialog'), 'QR modal closed')
 
-    const cfgBtn = Array.from(document.querySelectorAll('.ops-clean-rule-card button')).find(b => b.textContent.includes('配置'))
+    if (!find('.ops-parallel-rules-list')) {
+      find('.ops-minimal-rule-toggle')?.click()
+      await until(() => find('.ops-parallel-rule-row'), 'parallel rules expanded for responsive test')
+    }
+    const cfgBtn = Array.from(document.querySelectorAll('.ops-parallel-rule-row button')).find(b => b.textContent.includes('配置'))
     cfgBtn?.click()
     await until(() => find('.weekly-hot-dialog .weekly-hot-config-form'), 'weekly hot dialog open')
     const hotDlg = find('.weekly-hot-dialog')

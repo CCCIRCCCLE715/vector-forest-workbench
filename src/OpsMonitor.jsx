@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  AlertTriangle, ArrowUp, Check, CheckCheck, ChevronRight, Database, ExternalLink,
-  Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Trash2, X, Zap,
+  AlertTriangle, ArrowUp, ArrowUpRight, Check, CheckCheck, ChevronRight, Database, ExternalLink,
+  Eye, Film, Flame, Heart, Image as ImageIcon, Link2, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Trash2, X, Zap,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -13,7 +13,13 @@ import {
   resolvePlatformRowSlotTargets, resolveXhsRowSlot,
 } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
-import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
+import WeeklyHotConfigPanel, {
+  FEED_PLATFORM_OPTIONS, SEARCH_PLATFORM_OPTIONS, formatRuleSchedule, formatRuleScopeBrief, normalizeFrontendRules,
+} from './WeeklyHotConfigPanel.jsx'
+import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
+import {
+  formatLikes, isAiProposedTopic, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isWeeklyHotTopic, sourceLabel, topicWeeklyKeywords,
+} from './topic-week.js'
 import './ops-monitor.css'
 
 const PLATFORM_NAMES = {
@@ -23,6 +29,21 @@ const PLATFORM_NAMES = {
   x: 'X',
   tiktok: 'TikTok',
   instagram: 'Instagram',
+  website: '特定网站',
+}
+
+function resolveTopicCardOwnerDisplay(item) {
+  if (!item) return '未知成员'
+  const rawName = item.owner?.name || ''
+  if (item.owner?.id === 'weekly-hot' || ['AI', '每周高赞', '海外高赞'].includes(rawName) || (!rawName && isAiProposedTopic(item))) {
+    return 'AI'
+  }
+  return (
+    rawName ||
+    (Array.isArray(item.contributors) && item.contributors[0]) ||
+    (item.recommendations?.[0]?.sourceType === 'weekly-hot' ? 'AI' : item.recommendations?.[0]?.author) ||
+    '未知成员'
+  )
 }
 
 function formatMonitorTime(iso, short = false) {
@@ -89,6 +110,119 @@ function lampToDotClass(lamp) {
   if (lamp === 'blue' || lamp === 'is-blue') return 'is-blue'
   if (lamp === 'green' || lamp === 'is-green') return 'is-green'
   return 'is-idle'
+}
+
+function aggregateRunChannelRows(pResults, accountMatrix, runErrStr) {
+  if (!Array.isArray(pResults) || pResults.length === 0) return []
+  const map = new Map()
+  for (const row of pResults) {
+    if (!row || typeof row !== 'object') continue
+    const slotTargets = resolvePlatformRowSlotTargets(row, accountMatrix, runErrStr)
+    const targetAcc = slotTargets.primary
+    const basePLabel = PLATFORM_NAMES[row.platform] || row.platform
+    const pLabel = row.platform === 'website'
+      ? basePLabel
+      : (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
+    const channelKey = row.platform === 'website'
+      ? 'website:public'
+      : (targetAcc ? targetAcc.id : `${row.platform}:${row.slot || 'legacy'}`)
+    const rowErr = row.status !== 'ok' || Boolean(row.error)
+
+    let group = map.get(channelKey)
+    if (!group) {
+      group = {
+        channelKey,
+        platform: row.platform,
+        slot: targetAcc?.slot || row.slot || '',
+        pLabel,
+        accountName: targetAcc?.accountName || '',
+        targetAcc,
+        slotTargets,
+        found: 0,
+        aboveThreshold: 0,
+        added: 0,
+        hasAddedField: false,
+        duplicates: 0,
+        hasDuplicatesField: false,
+        keywords: [],
+        errors: [],
+        hasError: false,
+        rows: [],
+      }
+      map.set(channelKey, group)
+    }
+    group.found += Number(row.found) || 0
+    group.aboveThreshold += Number(row.aboveThreshold) || 0
+    if (row.added !== undefined) {
+      group.hasAddedField = true
+      group.added += Number(row.added) || 0
+    }
+    if (row.duplicates !== undefined) {
+      group.hasDuplicatesField = true
+      group.duplicates += Number(row.duplicates) || 0
+    }
+    if (row.keyword && !group.keywords.includes(row.keyword)) {
+      group.keywords.push(row.keyword)
+    }
+    if (rowErr) {
+      group.hasError = true
+      const errMsg = row.error || statusLabel(row.status)
+      if (errMsg && !group.errors.includes(errMsg)) group.errors.push(errMsg)
+    }
+    group.rows.push(row)
+  }
+  return [...map.values()]
+}
+
+function RunTopicThumb({ item, onPlay }) {
+  const isImageNote = item?.mediaType === 'image'
+  const sp = String(item?.sourcePlatform || item?.sourcePostId || '').toLowerCase()
+  const u = String(item?.url || '').toLowerCase()
+  const defaultAspect = (sp.startsWith('bilibili') || sp.startsWith('youtube') || u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com'))
+    ? 'landscape'
+    : 'portrait'
+  const [aspect, setAspect] = useState(defaultAspect)
+  const [failed, setFailed] = useState(false)
+  const hasPreview = Boolean(item?.hasThumb || item?.thumbnail || item?.thumbUrl)
+  const src = (typeof item?.thumbnail === 'string' && (item.thumbnail.startsWith('data:') || item.thumbnail.startsWith('http')))
+    ? item.thumbnail
+    : `/api/workbench?topicThumb=1&id=${encodeURIComponent(item.id)}${item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : ''}`
+  const playable = isPlayableTopicMedia(item)
+
+  return (
+    <div
+      className={`topic-row-thumb is-${aspect}` + (playable ? ' is-clickable-thumb' : '')}
+      onClick={e => {
+        if (playable && onPlay) {
+          e.stopPropagation()
+          onPlay(item)
+        }
+      }}
+      title={playable ? '点击预览播放' : undefined}
+    >
+      {hasPreview && !failed ? (
+        <img
+          src={src}
+          alt={item.title || '封面'}
+          loading="lazy"
+          onLoad={e => {
+            const w = e.currentTarget.naturalWidth
+            const h = e.currentTarget.naturalHeight
+            if (w && h) {
+              const r = w / h
+              setAspect(r >= 1.14 ? 'landscape' : r >= 0.88 ? 'square' : 'portrait')
+            }
+          }}
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <div className="topic-thumb-placeholder">
+          {isImageNote ? <ImageIcon size={18}/> : <Film size={18}/>}
+        </div>
+      )}
+      <span className="topic-thumb-kind">{isImageNote ? '图文' : '视频'}</span>
+    </div>
+  )
 }
 
 export {
@@ -159,9 +293,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [qrVerifying, setQrVerifying] = useState(false)
   const [qrFeedback, setQrFeedback] = useState('')
   const [qrAutoCatchup, setQrAutoCatchup] = useState(true)
+  const [dispatchModeTab, setDispatchModeTab] = useState('search')
   const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
+  const [dispatchFeedPlats, setDispatchFeedPlats] = useState(['x', 'tiktok', 'instagram'])
   const [dispatchKeywords, setDispatchKeywords] = useState('')
   const [dispatchPrioritize, setDispatchPrioritize] = useState(false)
+  const [detailModalRunId, setDetailModalRunId] = useState('')
+  const [detailChannelFilter, setDetailChannelFilter] = useState('all')
+  const [detailMatchFilter, setDetailMatchFilter] = useState('all')
+  const [runTopicsState, setRunTopicsState] = useState({ runId: '', loading: false, error: '', items: [] })
+  const [previewPlayingItem, setPreviewPlayingItem] = useState(null)
+  const runMediaCacheRef = useRef(new Map())
   const [error, setError] = useState('')
 
   const readVersion = useRef(0)
@@ -452,11 +594,63 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       clearFastPollTimers()
       setSelectedAccountId('')
       setDispatchDialogOpen(false)
+      setDetailModalRunId('')
+      setPreviewPlayingItem(null)
       if (qrModalRef.current) {
         void closeAndBurnQrModal({ closeRemoteTab: true, restoreFocus: false })
       }
     }
   }, [active])
+
+  useEffect(() => {
+    if (!detailModalRunId) return undefined
+    let cancelled = false
+    setRunTopicsState({ runId: detailModalRunId, loading: true, error: '', items: [] })
+    ;(async () => {
+      try {
+        const res = await fetch('/api/workbench?opsRunTopics=' + encodeURIComponent(detailModalRunId))
+        const json = await res.json().catch(() => ({}))
+        if (cancelled) return
+        if (res.status === 401) {
+          await safeRefreshAuthBounded()
+          return
+        }
+        if (!res.ok) throw new Error(json.error || '读取该次抓取内容详情失败')
+        setRunTopicsState({
+          runId: detailModalRunId,
+          loading: false,
+          error: '',
+          items: Array.isArray(json.items) ? json.items : [],
+        })
+      } catch (err) {
+        if (cancelled) return
+        setRunTopicsState({
+          runId: detailModalRunId,
+          loading: false,
+          error: err?.message || '读取失败',
+          items: [],
+        })
+      }
+    })()
+    return () => { cancelled = true }
+  }, [detailModalRunId])
+
+  function openRunDetailModal(runObj, initialChannelKey = 'all') {
+    if (!runObj?.runId) return
+    setDetailChannelFilter(initialChannelKey || 'all')
+    setDetailMatchFilter('all')
+    setDetailModalRunId(runObj.runId)
+  }
+
+  function jumpToReferenceLibrary() {
+    try {
+      pageStore?.('topics.partition')?.write?.('参考')
+    } catch {}
+    setDetailModalRunId('')
+    if (typeof window !== 'undefined') {
+      window.location.hash = '#topics'
+    }
+  }
 
   // 设备与云服务平时默认全收起；仅当某一项首次出现红灯严重异常时自动展开该项提醒
   const macOfflineOrRed = data.worker?.status === 'offline' || data.worker?.systemMetrics?.lamp === 'red'
@@ -516,15 +710,24 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
-  async function enqueueTask(mode = 'default', customPlatforms = null) {
+  async function enqueueTask(mode = 'default', customPlatforms = null, ruleId = '') {
     if (queueBusyKey) return
-    const key = mode === 'single' ? `single:${(customPlatforms || [])[0] || ''}` : (mode === 'overseas' ? 'enqueue_overseas' : 'enqueue')
+    const key = mode === 'rule'
+      ? `rule:${ruleId}`
+      : mode === 'single'
+        ? `single:${(customPlatforms || [])[0] || ''}`
+        : (mode === 'overseas' ? 'enqueue_overseas' : 'enqueue')
     setQueueBusyKey(key)
     setError('')
     try {
       readVersion.current++
       let input
-      if (mode === 'single' && Array.isArray(customPlatforms) && customPlatforms.length > 0) {
+      if (mode === 'rule' && ruleId) {
+        input = {
+          ruleId,
+          prioritize: dispatchPrioritize,
+        }
+      } else if (mode === 'single' && Array.isArray(customPlatforms) && customPlatforms.length > 0) {
         const p = customPlatforms[0]
         const isOverseasFeed = p === 'tiktok' || p === 'instagram'
         input = {
@@ -532,17 +735,25 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           platforms: [p],
           prioritize: true,
         }
+      } else if (mode === 'custom_feed') {
+        input = {
+          kind: 'overseas_feed',
+          ruleMode: 'feed',
+          platforms: dispatchFeedPlats,
+          prioritize: dispatchPrioritize,
+        }
       } else if (mode === 'custom') {
         input = {
           kind: 'weekly_hot',
+          ruleMode: 'search',
           platforms: dispatchPlats,
           ...(dispatchKeywords.trim() ? { keywords: dispatchKeywords } : {}),
           prioritize: dispatchPrioritize,
         }
       } else if (mode === 'overseas') {
-        input = { kind: 'overseas_feed', platforms: ['x', 'tiktok', 'instagram'] }
+        input = { kind: 'overseas_feed', platforms: ['x', 'tiktok', 'instagram'], prioritize: dispatchPrioritize }
       } else {
-        input = { kind: 'weekly_hot' }
+        input = { kind: 'weekly_hot', prioritize: dispatchPrioritize }
       }
       const res = await fetch('/api/workbench', {
         method: 'POST',
@@ -1251,6 +1462,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
   // 数据汇总
   const runs = Array.isArray(data.runs) ? data.runs : []
+  const configuredRules = useMemo(() => normalizeFrontendRules(data.config), [data.config])
+  const detailModalRun = useMemo(
+    () => (detailModalRunId ? runs.find(r => r.runId === detailModalRunId) || null : null),
+    [runs, detailModalRunId],
+  )
   const errorRunsCount = useMemo(() => runs.filter(r => r.hasError).length, [runs])
   const unresolvedRunCount = useMemo(() => runs.filter(r => r.hasError && !r.acknowledgedAt).length, [runs])
   const visibleRuns = useMemo(() => (onlyErrors ? runs.filter(r => r.hasError) : runs), [runs, onlyErrors])
@@ -1396,6 +1612,44 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const volcSummaryText = typeof serverStatus?.diskFreeGb === 'number'
     ? `系统盘剩 ${serverStatus.diskFreeGb} GB`
     : '运行中'
+
+  const renderNodeServicesGrid = (services, isNodeOnline = true, offlineLabel = '待机') => {
+    if (!Array.isArray(services) || services.length === 0) return null
+    return (
+      <div className="ops-standby-services">
+        {services.map(svc => {
+          const svcDot = !isNodeOnline
+            ? 'is-idle'
+            : svc.status === 'running'
+              ? 'is-green'
+              : svc.status === 'ready'
+                ? 'is-blue'
+                : svc.status === 'warning'
+                  ? 'is-yellow'
+                  : 'is-idle'
+          const svcStatusLabel = !isNodeOnline
+            ? offlineLabel
+            : svc.status === 'running'
+              ? '运行中'
+              : svc.status === 'ready'
+                ? '已预备'
+                : svc.status === 'warning'
+                  ? '需留意'
+                  : '未运行'
+          return (
+            <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
+              <span className="ops-standby-svc-head">
+                <i className={'ops-lamp-dot ' + svcDot} aria-hidden="true"/>
+                <strong>{svc.label}</strong>
+                <span className="ops-standby-svc-state">{svcStatusLabel}</span>
+              </span>
+              {svc.detail && <small>{svc.detail}</small>}
+            </div>
+          )
+        })}
+      </div>
+    )
+  }
 
   const dbDot = lampToDotClass(storageStatus?.lamp || 'green')
   const dbSummaryText = useMemo(() => {
@@ -1660,6 +1914,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </div>
               </div>
 
+              {renderNodeServicesGrid(
+                worker?.services,
+                Boolean(worker?.lastHeartbeatAt && worker?.status !== 'offline' && worker?.status !== 'never_connected'),
+                worker?.status === 'offline' ? '离线' : '待上报',
+              )}
+
               <div className="ops-fold-foot numeric">
                 <span>
                   上次心跳 {formatMonitorTime(worker.lastHeartbeatAt, true)}
@@ -1781,40 +2041,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     </div>
                   </div>
 
-                  {sbServices.length > 0 && (
-                    <div className="ops-standby-services">
-                      {sbServices.map(svc => {
-                        const svcDot = !sb.online
-                          ? 'is-idle'
-                          : svc.status === 'running'
-                            ? 'is-green'
-                            : svc.status === 'ready'
-                              ? 'is-blue'
-                              : svc.status === 'warning'
-                                ? 'is-yellow'
-                                : 'is-idle'
-                        const svcStatusLabel = !sb.online
-                          ? '待机'
-                          : svc.status === 'running'
-                            ? '运行中'
-                            : svc.status === 'ready'
-                              ? '已预备'
-                              : svc.status === 'warning'
-                                ? '需留意'
-                                : '未运行'
-                        return (
-                          <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
-                            <span className="ops-standby-svc-head">
-                              <i className={'ops-lamp-dot ' + svcDot} aria-hidden="true"/>
-                              <strong>{svc.label}</strong>
-                              <span className="ops-standby-svc-state">{svcStatusLabel}</span>
-                            </span>
-                            {svc.detail && <small>{svc.detail}</small>}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
+                  {renderNodeServicesGrid(sbServices, sb.online, '待机')}
 
                   <div className="ops-fold-foot numeric">
                     <span>
@@ -1900,6 +2127,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   <small>{serverStatus?.diskTotalGb ? `总计 ${serverStatus.diskTotalGb} GB` : '服务器磁盘'}</small>
                 </div>
               </div>
+
+              {renderNodeServicesGrid(serverStatus?.services, true, '离线')}
 
               <div className="ops-fold-foot numeric">
                 <span>
@@ -2221,7 +2450,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               const stats = run.stats || {}
               const addedNum = stats.cumulativeAdded > (stats.added ?? 0) ? stats.cumulativeAdded : (stats.added ?? 0)
               const pResults = Array.isArray(run.platformResults) ? run.platformResults : []
-              const errPlatCount = pResults.filter(r => r.status !== 'ok' || Boolean(r.error)).length
+              const runErrStr = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
+              const channelGroups = aggregateRunChannelRows(pResults, accountMatrix, runErrStr)
+              const errPlatCount = channelGroups.filter(g => g.hasError).length
               const reasons = Array.isArray(run.errorReasons) && run.errorReasons.length
                 ? run.errorReasons
                 : (run.errorSummary ? [run.errorSummary] : [])
@@ -2229,7 +2460,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               const rightSummary = isCanceled
                 ? statusLabel(run.status)
                 : isUnresolved
-                  ? `入库 ${addedNum} · ${errPlatCount > 0 ? `${errPlatCount} 项异常` : statusLabel(run.status)}`
+                  ? `入库 ${addedNum} · ${errPlatCount > 0 ? `${errPlatCount} 个渠道异常` : statusLabel(run.status)}`
                   : `入库 ${addedNum}`
 
               return (
@@ -2241,6 +2472,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       <i className={'ops-lamp-dot ' + dot} aria-hidden="true"/>
                       <span className="ops-line-title numeric">
                         {formatMonitorTime(run.finishedAt || run.startedAt, true)} · {triggerLabel(run.triggerSource)}
+                        {run.ruleName ? ` · ${run.ruleName}` : ''}
                       </span>
                     </span>
                     <span className={'ops-line-right numeric' + (isUnresolved ? ' is-err' : '')}>
@@ -2253,70 +2485,95 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <div className="ops-line-detail">
                       <div className="ops-run-detail-bar numeric">
                         <span>发现 <b>{stats.found ?? 0}</b> · 达标 <b>{stats.aboveThreshold ?? 0}</b> · 入库 <b>{addedNum}</b> · 去重 <b>{stats.duplicates ?? 0}</b></span>
-                        {isUnresolved ? (
+                        <div className="ops-run-detail-bar-actions">
                           <Button type="button" size="xs" variant="outline"
-                            disabled={Boolean(ackingId)}
-                            onClick={() => acknowledge({ runId: run.runId }, run.runId)}>
-                            <Check size={12}/>标为已处理
+                            onClick={() => openRunDetailModal(run, 'all')}>
+                            <Eye size={12}/>查看详情
                           </Button>
-                        ) : run.acknowledgedAt ? (
-                          <small>{run.acknowledgedBy?.name || '管理员'} 已处理</small>
-                        ) : null}
+                          {isUnresolved ? (
+                            <Button type="button" size="xs" variant="outline"
+                              disabled={Boolean(ackingId)}
+                              onClick={() => acknowledge({ runId: run.runId }, run.runId)}>
+                              <Check size={12}/>标为已处理
+                            </Button>
+                          ) : run.acknowledgedAt ? (
+                            <small>{run.acknowledgedBy?.name || '管理员'} 已处理</small>
+                          ) : null}
+                        </div>
                       </div>
 
-                      {reasons.length > 0 && pResults.length === 0 && (
+                      {reasons.length > 0 && channelGroups.length === 0 && (
                         <div className="ops-run-reason-list">
                           {reasons.map((r, i) => <p key={i}>{r}</p>)}
                         </div>
                       )}
 
-                      {pResults.length > 0 && (
+                      {channelGroups.length > 0 && (
                         <div className="ops-plat-breakdown">
-                          {pResults.map((row, idx) => {
-                            const rowErr = row.status !== 'ok' || Boolean(row.error)
-                            const runErrStr = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
-                            const slotTargets = resolvePlatformRowSlotTargets(row, accountMatrix, runErrStr)
-                            const targetAcc = slotTargets.primary
-                            const basePLabel = PLATFORM_NAMES[row.platform] || row.platform
-                            const pLabel = row.platform === 'xiaohongshu'
-                              ? (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
-                              : (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
+                          {channelGroups.map(group => {
+                            const rowErr = group.hasError
+                            const targetAcc = group.targetAcc
+                            const slotTargets = group.slotTargets
+                            const kwBrief = group.keywords.length === 1
+                              ? `关键词「${group.keywords[0]}」 · `
+                              : group.keywords.length > 1
+                                ? `${group.keywords.length} 项检索/刷流 · `
+                                : ''
+                            const countBrief = `抓取 ${group.found} · 达标 ${group.aboveThreshold}` +
+                              (group.hasAddedField ? ` · 入库 ${group.added}` : '') +
+                              (group.hasDuplicatesField && group.duplicates > 0 ? ` · 去重 ${group.duplicates}` : '')
                             return (
-                              <div key={idx} className={'ops-plat-breakdown-row' + (rowErr ? ' is-err' : '')}>
+                              <div key={group.channelKey} className={'ops-plat-breakdown-row' + (rowErr ? ' is-err' : '')}>
                                 <div className="ops-plat-breakdown-left">
                                   <i className={'ops-lamp-dot ' + (rowErr ? 'is-red' : 'is-green')} aria-hidden="true"/>
-                                  <strong>{pLabel}{targetAcc?.accountName ? `（${targetAcc.accountName}）` : ''}</strong>
+                                  <strong>{group.pLabel}{group.accountName ? `（${group.accountName}）` : ''}</strong>
                                   <span>
-                                    {row.keyword ? `关键词「${row.keyword}」 · ` : ''}
-                                    {rowErr ? (row.error || statusLabel(row.status)) : `抓取 ${row.found ?? 0} · 达标 ${row.aboveThreshold ?? 0}`}
+                                    {kwBrief}
+                                    {rowErr ? group.errors.join('；') : countBrief}
                                   </span>
                                 </div>
-                                {rowErr && (
-                                  <div className="ops-plat-breakdown-btns">
-                                    {targetAcc ? (
-                                      <Button type="button" size="xs"
-                                        disabled={Boolean(cmdBusyKey)}
-                                        onClick={e => requestQrCapture(targetAcc, e.currentTarget)}>
-                                        扫码恢复
-                                      </Button>
-                                    ) : slotTargets.ambiguous && slotTargets.candidates.length > 0 ? (
-                                      slotTargets.candidates.map(cand => (
-                                        <Button key={cand.id} type="button" size="xs" variant="outline"
+                                <div className="ops-plat-breakdown-btns">
+                                  {rowErr && (
+                                    <>
+                                      {targetAcc ? (
+                                        <Button type="button" size="xs"
                                           disabled={Boolean(cmdBusyKey)}
-                                          onClick={e => requestQrCapture(cand, e.currentTarget)}>
-                                          {row.platform === 'xiaohongshu'
-                                            ? `扫码 ${cand.slot === 'xhs-backup' ? '2号' : '1号'}`
-                                            : `扫码 ${cand.slot === 'xhs-backup' ? '备用槽' : '默认槽'}`}
+                                          onClick={e => requestQrCapture(targetAcc, e.currentTarget)}>
+                                          扫码恢复
                                         </Button>
-                                      ))
-                                    ) : null}
-                                    <Button type="button" size="xs" variant="outline"
-                                      disabled={Boolean(queueBusyKey)}
-                                      onClick={() => enqueueTask('single', [row.platform])}>
-                                      重抓
-                                    </Button>
-                                  </div>
-                                )}
+                                      ) : slotTargets.ambiguous && slotTargets.candidates.length > 0 ? (
+                                        slotTargets.candidates.map(cand => (
+                                          <Button key={cand.id} type="button" size="xs" variant="outline"
+                                            disabled={Boolean(cmdBusyKey)}
+                                            onClick={e => requestQrCapture(cand, e.currentTarget)}>
+                                            {group.platform === 'xiaohongshu'
+                                              ? `扫码 ${cand.slot === 'xhs-backup' ? '2号' : '1号'}`
+                                              : `扫码 ${cand.slot === 'xhs-backup' ? '备用槽' : '默认槽'}`}
+                                          </Button>
+                                        ))
+                                      ) : null}
+                                      {group.platform === 'website' ? (
+                                        run.ruleId ? (
+                                          <Button type="button" size="xs" variant="outline"
+                                            disabled={Boolean(queueBusyKey)}
+                                            onClick={() => enqueueTask('rule', null, run.ruleId)}>
+                                            重抓
+                                          </Button>
+                                        ) : null
+                                      ) : (
+                                        <Button type="button" size="xs" variant="outline"
+                                          disabled={Boolean(queueBusyKey)}
+                                          onClick={() => enqueueTask('single', [group.platform])}>
+                                          重抓
+                                        </Button>
+                                      )}
+                                    </>
+                                  )}
+                                  <Button type="button" size="xs" variant="ghost"
+                                    onClick={() => openRunDetailModal(run, group.channelKey)}>
+                                    查看详情
+                                  </Button>
+                                </div>
                               </div>
                             )
                           })}
@@ -2425,7 +2682,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         </Dialog.Portal>
       </Dialog.Root>
 
-      {/* 弹窗 B：派发抓取任务（外层只留 1 个按钮，点开按需选择） */}
+      {/* 弹窗 B：派发抓取任务（唯一保留的派发入口，可直接选已配置规则，也可发起临时检索/刷流） */}
       <Dialog.Root open={dispatchDialogOpen} onOpenChange={setDispatchDialogOpen}>
         <Dialog.Portal>
           <Dialog.Overlay className="dialog-overlay"/>
@@ -2434,7 +2691,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               <div>
                 <Dialog.Title className="ops-acc-dialog-title">派发抓取任务</Dialog.Title>
                 <Dialog.Description className="ops-acc-dialog-nick">
-                  单机串行排队执行，避免多任务同时抢浏览器触发验证
+                  选择已配置的任务规则立即运行，或发起一次性临时抓取（单机串行排队防验证）
                 </Dialog.Description>
               </div>
               <Dialog.Close asChild>
@@ -2442,40 +2699,81 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               </Dialog.Close>
             </div>
 
-            <div className="ops-dispatch-presets">
-              <button type="button" className="ops-dispatch-preset-btn"
-                disabled={Boolean(queueBusyKey)}
-                onClick={() => enqueueTask('default')}>
-                <strong>国内三平台默认抓取</strong>
-                <span>小红书 / 抖音 / B站（按当前规则关键词）</span>
-              </button>
-
-              <button type="button" className="ops-dispatch-preset-btn"
-                disabled={Boolean(queueBusyKey)}
-                onClick={() => enqueueTask('overseas')}>
-                <strong>海外三平台慢速刷流</strong>
-                <span>X 周高赞 + TikTok / Instagram 刷流收藏</span>
-              </button>
-            </div>
-
-            <div className="ops-dispatch-custom-box">
-              <span className="ops-acc-history-label">自选平台或临时关键词补抓</span>
-              <div className="ops-custom-plat-checks">
-                {['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram'].map(key => {
-                  const checked = dispatchPlats.includes(key)
+            {configuredRules.length > 0 && (
+              <div className="ops-dispatch-presets">
+                <span className="ops-acc-history-label">按任务配置中的规则派发</span>
+                {configuredRules.map(rule => {
+                  const modeBadge = rule.mode === 'feed' ? '慢速刷流' : rule.mode === 'target' ? '特定博主/网站' : '关键词检索'
+                  const disabledRule = Boolean(queueBusyKey) ||
+                    (rule.mode === 'target' ? (rule.targets || []).length === 0 : (rule.platforms || []).length === 0)
                   return (
-                    <label key={key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
-                      <input type="checkbox" checked={checked}
-                        onChange={() => setDispatchPlats(cur => checked ? cur.filter(k => k !== key) : [...cur, key])}/>
-                      <span>{PLATFORM_NAMES[key]}</span>
-                    </label>
+                    <button key={rule.id} type="button" className="ops-dispatch-preset-btn"
+                      disabled={disabledRule}
+                      onClick={() => enqueueTask('rule', null, rule.id)}>
+                      <div className="ops-dispatch-preset-top">
+                        <strong>{rule.name}</strong>
+                        <span className={'ops-rule-mode-badge is-' + rule.mode}>{modeBadge}</span>
+                      </div>
+                      <span>{formatRuleScopeBrief(rule)} · 定时：{formatRuleSchedule(rule)}</span>
+                    </button>
                   )
                 })}
               </div>
-              <input type="text" className="ops-custom-kw-input"
-                placeholder="可选：临时指定关键词（逗号分隔，留空则用当前规则）"
-                value={dispatchKeywords}
-                onChange={e => setDispatchKeywords(e.target.value)}/>
+            )}
+
+            <div className="ops-dispatch-custom-box">
+              <div className="ops-dispatch-custom-head">
+                <span className="ops-acc-history-label">临时一次性抓取（不改动长期配置）</span>
+                <div className="ops-dispatch-mini-tabs" role="tablist">
+                  <button type="button" role="tab"
+                    aria-selected={dispatchModeTab === 'search'}
+                    className={'ops-dispatch-mini-tab' + (dispatchModeTab === 'search' ? ' is-active' : '')}
+                    onClick={() => setDispatchModeTab('search')}>
+                    关键词检索
+                  </button>
+                  <button type="button" role="tab"
+                    aria-selected={dispatchModeTab === 'feed'}
+                    className={'ops-dispatch-mini-tab' + (dispatchModeTab === 'feed' ? ' is-active' : '')}
+                    onClick={() => setDispatchModeTab('feed')}>
+                    慢速刷流
+                  </button>
+                </div>
+              </div>
+
+              {dispatchModeTab === 'search' ? (
+                <>
+                  <div className="ops-custom-plat-checks">
+                    {SEARCH_PLATFORM_OPTIONS.map(p => {
+                      const checked = dispatchPlats.includes(p.key)
+                      return (
+                        <label key={p.key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
+                          <input type="checkbox" checked={checked}
+                            onChange={() => setDispatchPlats(cur => checked ? cur.filter(k => k !== p.key) : [...cur, p.key])}/>
+                          <span>{PLATFORM_NAMES[p.key] || p.label}</span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                  <input type="text" className="ops-custom-kw-input"
+                    placeholder="可选：临时指定搜索关键词（逗号分隔，留空则沿用规则词）"
+                    value={dispatchKeywords}
+                    onChange={e => setDispatchKeywords(e.target.value)}/>
+                </>
+              ) : (
+                <div className="ops-custom-plat-checks">
+                  {FEED_PLATFORM_OPTIONS.map(p => {
+                    const checked = dispatchFeedPlats.includes(p.key)
+                    return (
+                      <label key={p.key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
+                        <input type="checkbox" checked={checked}
+                          onChange={() => setDispatchFeedPlats(cur => checked ? cur.filter(k => k !== p.key) : [...cur, p.key])}/>
+                        <span>{PLATFORM_NAMES[p.key] || p.label} 推荐流</span>
+                      </label>
+                    )
+                  })}
+                </div>
+              )}
+
               <div className="ops-dispatch-custom-foot">
                 <label className="ops-plat-check">
                   <input type="checkbox" checked={dispatchPrioritize}
@@ -2483,12 +2781,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   <span>优先插队到第 1 位</span>
                 </label>
                 <Button type="button" size="sm"
-                  disabled={Boolean(queueBusyKey) || dispatchPlats.length === 0}
-                  onClick={() => enqueueTask('custom')}>
+                  disabled={Boolean(queueBusyKey) || (dispatchModeTab === 'search' ? dispatchPlats.length === 0 : dispatchFeedPlats.length === 0)}
+                  onClick={() => enqueueTask(dispatchModeTab === 'feed' ? 'custom_feed' : 'custom')}>
                   确认入队
                 </Button>
               </div>
             </div>
+
+            {error && <p className="ops-monitor-error" role="alert">{error}</p>}
 
             <div className="ops-dispatch-maint-foot">
               <Button type="button" size="xs" variant="ghost"
@@ -2504,6 +2804,271 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </Button>
               )}
             </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 弹窗 D：运行记录 · 查看详情大弹窗（按渠道筛选 + 选题中台同款视频卡片样式） */}
+      <Dialog.Root open={Boolean(detailModalRun)} onOpenChange={open => { if (!open) { setDetailModalRunId(''); setPreviewPlayingItem(null) } }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Content className="dialog-content ops-run-detail-modal">
+            {detailModalRun && (() => {
+              const mStats = detailModalRun.stats || {}
+              const mAddedNum = mStats.cumulativeAdded > (mStats.added ?? 0) ? mStats.cumulativeAdded : (mStats.added ?? 0)
+              const mPResults = Array.isArray(detailModalRun.platformResults) ? detailModalRun.platformResults : []
+              const mErrStr = String(detailModalRun.errorSummary || (Array.isArray(detailModalRun.errorReasons) ? detailModalRun.errorReasons.join('；') : '') || '')
+              const mChannels = aggregateRunChannelRows(mPResults, accountMatrix, mErrStr)
+              const selectedChannelGroup = detailChannelFilter === 'all'
+                ? null
+                : (mChannels.find(ch => ch.channelKey === detailChannelFilter) || null)
+              const filterPlat = selectedChannelGroup ? selectedChannelGroup.platform : ''
+              const allFetchedItems = runTopicsState.runId === detailModalRun.runId ? runTopicsState.items : []
+              const platScopedItems = !selectedChannelGroup
+                ? allFetchedItems
+                : allFetchedItems.filter(it => {
+                  if (selectedChannelGroup.slot && it.slot && it.slot !== selectedChannelGroup.slot) {
+                    return false
+                  }
+                  const sp = String(it.sourcePlatform || (it.sourcePostId || '').split(':')[0] || '').toLowerCase()
+                  if (sp && ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'website'].includes(sp)) {
+                    return sp === filterPlat
+                  }
+                  const lbl = sourceLabel(it.url, it)
+                  if (filterPlat === 'xiaohongshu') return lbl.includes('小红书')
+                  if (filterPlat === 'douyin') return lbl.includes('抖音')
+                  if (filterPlat === 'bilibili') return lbl.includes('哔哩')
+                  if (filterPlat === 'x') return lbl === 'X'
+                  if (filterPlat === 'tiktok') return lbl === 'TikTok'
+                  if (filterPlat === 'instagram') return lbl === 'Instagram'
+                  if (filterPlat === 'website') return !['小红书', '小红书图文', '抖音', '哔哩哔哩', 'X', 'TikTok', 'Instagram'].includes(lbl)
+                  return true
+                })
+              const addedItemsCount = platScopedItems.filter(it => it.runMatchType !== 'duplicate').length
+              const dupItemsCount = platScopedItems.length - addedItemsCount
+              const visibleTopicCards = detailMatchFilter === 'added'
+                ? platScopedItems.filter(it => it.runMatchType !== 'duplicate')
+                : detailMatchFilter === 'duplicate'
+                  ? platScopedItems.filter(it => it.runMatchType === 'duplicate')
+                  : platScopedItems
+              const visibleSubRows = selectedChannelGroup ? selectedChannelGroup.rows : mPResults
+
+              return (
+                <>
+                  <div className="ops-acc-dialog-head">
+                    <div>
+                      <Dialog.Title className="ops-acc-dialog-title">
+                        <span>
+                          抓取运行详情 · {formatMonitorTime(detailModalRun.finishedAt || detailModalRun.startedAt, true)} · {triggerLabel(detailModalRun.triggerSource)}
+                          {detailModalRun.ruleName ? ` · ${detailModalRun.ruleName}` : ''}
+                        </span>
+                      </Dialog.Title>
+                      <Dialog.Description className="ops-acc-dialog-nick numeric">
+                        发现 {mStats.found ?? 0} · 达标 {mStats.aboveThreshold ?? 0} · 新增入库 {mAddedNum} · 库内去重 {mStats.duplicates ?? 0}
+                      </Dialog.Description>
+                    </div>
+                    <Dialog.Close asChild>
+                      <button type="button" className="ops-dialog-close" aria-label="关闭运行详情"><X size={17}/></button>
+                    </Dialog.Close>
+                  </div>
+
+                  {/* 渠道与入库状态筛选栏 */}
+                  <div className="ops-run-modal-filters">
+                    <div className="ops-run-modal-pills" role="group" aria-label="按渠道筛选">
+                      <button
+                        type="button"
+                        className={'ops-run-filter-pill' + (detailChannelFilter === 'all' ? ' is-active' : '')}
+                        onClick={() => setDetailChannelFilter('all')}
+                      >
+                        全部渠道 ({allFetchedItems.length})
+                      </button>
+                      {mChannels.map(ch => (
+                        <button
+                          key={ch.channelKey}
+                          type="button"
+                          className={'ops-run-filter-pill' + (detailChannelFilter === ch.channelKey ? ' is-active' : '')}
+                          onClick={() => setDetailChannelFilter(ch.channelKey)}
+                        >
+                          <i className={'ops-lamp-dot ' + (ch.hasError ? 'is-red' : 'is-green')} aria-hidden="true"/>
+                          <span>{ch.pLabel}{ch.accountName ? `（${ch.accountName}）` : ''}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {dupItemsCount > 0 && addedItemsCount > 0 && (
+                      <div className="ops-run-modal-pills">
+                        <button type="button"
+                          className={'ops-run-filter-pill' + (detailMatchFilter === 'all' ? ' is-active' : '')}
+                          onClick={() => setDetailMatchFilter('all')}>
+                          全部 ({platScopedItems.length})
+                        </button>
+                        <button type="button"
+                          className={'ops-run-filter-pill' + (detailMatchFilter === 'added' ? ' is-active' : '')}
+                          onClick={() => setDetailMatchFilter('added')}>
+                          新增入库 ({addedItemsCount})
+                        </button>
+                        <button type="button"
+                          className={'ops-run-filter-pill' + (detailMatchFilter === 'duplicate' ? ' is-active' : '')}
+                          onClick={() => setDetailMatchFilter('duplicate')}>
+                          库内已有 ({dupItemsCount})
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 细分关键词/刷流步骤明细（可按需展开） */}
+                  {visibleSubRows.length > 0 && (
+                    <details className="ops-run-subrows-details" open={allFetchedItems.length === 0}>
+                      <summary>
+                        渠道执行细分明细（共 {visibleSubRows.length} 项步骤）
+                      </summary>
+                      <div className="ops-run-subrows-list numeric">
+                        {visibleSubRows.map((sr, i) => {
+                          const srErr = sr.status !== 'ok' || Boolean(sr.error)
+                          return (
+                            <div key={i} className={'ops-run-subrow-item' + (srErr ? ' is-err' : '')}>
+                              <span>
+                                <strong>{PLATFORM_NAMES[sr.platform] || sr.platform}</strong>
+                                {sr.keyword ? ` · 「${sr.keyword}」` : ''}
+                              </span>
+                              <span>
+                                {srErr ? (sr.error || statusLabel(sr.status)) : `扫描 ${sr.found ?? 0} · 达标 ${sr.aboveThreshold ?? 0}`}
+                              </span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </details>
+                  )}
+
+                  {/* 抓取到的视频/图文卡片列表（参考库同款样式） */}
+                  <div className="ops-run-topics-scroll">
+                    {runTopicsState.loading ? (
+                      <div className="ops-clean-empty">正在读取本次抓取的视频与图文列表…</div>
+                    ) : runTopicsState.error ? (
+                      <div className="ops-clean-empty">{runTopicsState.error}</div>
+                    ) : visibleTopicCards.length === 0 ? (
+                      <div className="ops-clean-empty">
+                        {detailModalRun.hasError
+                          ? (detailModalRun.errorSummary || '本次运行遇到异常，未产生新的入库记录')
+                          : '本次抓取暂无符合筛选条件的入库视频记录'}
+                      </div>
+                    ) : (
+                      <div className="topic-feed ops-run-topic-feed">
+                        {visibleTopicCards.map(item => {
+                          const likesText = item.likesLabel || formatLikes(item.likes)
+                          const weeklyKeywords = topicWeeklyKeywords(item)
+                          const recText = item.recommendations?.[0]?.text || item.sourceDescription || ''
+                          const isDup = item.runMatchType === 'duplicate'
+                          const playable = isPlayableTopicMedia(item)
+                          const cardOwner = resolveTopicCardOwnerDisplay(item)
+                          const cardIsWeeklyHot = isWeeklyHotTopic(item)
+
+                          return (
+                            <Card key={item.id} className="topic-row panel ops-run-topic-card">
+                              <RunTopicThumb item={item} onPlay={target => setPreviewPlayingItem(target)}/>
+
+                              <div className="topic-row-main">
+                                <div className="topic-row-meta">
+                                  <span className={'ops-run-match-chip ' + (isDup ? 'is-dup' : 'is-added')}>
+                                    {isDup ? '库内已有' : '新增入库'}
+                                  </span>
+                                  <span className="topic-owner-chip">
+                                    <span className="topic-avatar">{cardOwner === 'AI' ? 'AI' : cardOwner.slice(-2)}</span>
+                                    {cardOwner === 'AI' ? 'AI' : (cardOwner.length > 2 && cardOwner)}
+                                  </span>
+                                  {cardIsWeeklyHot && (
+                                    <span className="topic-weekly-hot-chip">
+                                      <Flame size={11}/>
+                                      {isOverseasTopic(item)
+                                        ? `${isOverseasFeedTopic(item) ? '海外刷流' : '海外高赞'}${item.sourceBookmarked ? '·已藏' : ''}`
+                                        : '每周高赞'}
+                                    </span>
+                                  )}
+                                  <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
+                                  {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
+                                  {likesText && <span className="topic-stat-chip is-hot-likes"><Heart size={11}/>{likesText}</span>}
+                                  {weeklyKeywords.slice(0, 2).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
+                                </div>
+
+                                <h3 className="topic-row-title">
+                                  {item.title || item.sourceDescription?.slice(0, 60) || '无标题参考内容'}
+                                </h3>
+
+                                {recText && <p className="topic-row-summary">{recText}</p>}
+
+                                <div className="topic-row-foot">
+                                  {item.url ? (
+                                    <OriginalTopicLink className="topic-row-link" item={item}>
+                                      <Link2 size={12}/><span>打开原帖</span><ArrowUpRight size={12}/>
+                                    </OriginalTopicLink>
+                                  ) : <span className="topic-row-link">无原帖外链</span>}
+                                </div>
+                              </div>
+
+                              <div className="topic-row-side">
+                                {playable && (
+                                  <button type="button" className="topic-side-btn" onClick={() => setPreviewPlayingItem(item)}>
+                                    <Play size={13}/>预览视频
+                                  </button>
+                                )}
+                                <button type="button" className="topic-side-btn is-convert" onClick={jumpToReferenceLibrary}>
+                                  <ArrowUpRight size={13}/>去参考库
+                                </button>
+                              </div>
+                            </Card>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )
+            })()}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 弹窗 E：在运行记录详情内直接预览播放抓取到的视频 */}
+      <Dialog.Root open={Boolean(previewPlayingItem)} onOpenChange={open => { if (!open) setPreviewPlayingItem(null) }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay topic-player-overlay"/>
+          <Dialog.Content className="topic-player-dialog" aria-describedby={undefined}>
+            {previewPlayingItem && (
+              <div className="topic-player-layout">
+                <div className="topic-player-stage">
+                  <TopicPlayer
+                    key={previewPlayingItem.id}
+                    item={previewPlayingItem}
+                    cache={runMediaCacheRef}
+                  />
+                </div>
+                <aside className="topic-player-sidebar">
+                  <div className="topic-player-side-head">
+                    <div>
+                      <Dialog.Title>{previewPlayingItem.title || '抓取视频预览'}</Dialog.Title>
+                      <div className="topic-player-stats">
+                        <span>{resolveTopicCardOwnerDisplay(previewPlayingItem)}</span>
+                        <span>{sourceLabel(previewPlayingItem.url, previewPlayingItem)}</span>
+                        {previewPlayingItem.sourceAuthor && <span>@{String(previewPlayingItem.sourceAuthor).replace(/^@+/, '')}</span>}
+                        {(previewPlayingItem.likesLabel || formatLikes(previewPlayingItem.likes)) && (
+                          <span><Heart size={12}/>{previewPlayingItem.likesLabel || formatLikes(previewPlayingItem.likes)}</span>
+                        )}
+                      </div>
+                    </div>
+                    <Dialog.Close className="topic-player-side-close" aria-label="关闭播放窗"><X size={17}/></Dialog.Close>
+                  </div>
+                  <div className="topic-player-side-toolbar">
+                    <OriginalTopicLink item={previewPlayingItem} className="topic-player-tool-btn">
+                      原帖<ArrowUpRight size={13}/>
+                    </OriginalTopicLink>
+                    <button type="button" className="topic-player-tool-btn is-accent" onClick={() => { setPreviewPlayingItem(null); jumpToReferenceLibrary() }}>
+                      在参考库操作<ArrowUpRight size={13}/>
+                    </button>
+                  </div>
+                </aside>
+              </div>
+            )}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
