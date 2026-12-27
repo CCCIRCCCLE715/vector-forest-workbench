@@ -18,6 +18,7 @@ import Timeline from './Timeline.jsx'
 import VideoReview, { VideoDropButton } from './VideoReview.jsx'
 import { CoverWorkspace } from './Creation.jsx'
 import TopicLibrary from './TopicLibrary.jsx'
+import TrafficTagsDialog from './TrafficTagsDialog.jsx'
 import ReviewWorkspace from './ReviewWorkspace.jsx'
 import { AccountControl, AccountProvider, ThemeQuickToggle, consumeInitialWorkbenchPrefetch, useAccount } from './Account.jsx'
 import Analytics from './Analytics.jsx'
@@ -947,6 +948,7 @@ function App() {
               <RefreshCw size={12}/><span>同步异常 · 重试</span>
             </button>
           )}
+          {user && page === 'topics' && <TrafficTagsDialog/>}
           <ThemeQuickToggle/>
           {user && (
             <MobileNotificationButton

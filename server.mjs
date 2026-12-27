@@ -31,6 +31,7 @@ import { importWriting, syncWriting, writePrompt } from './studio-writing.mjs'
 import { checkedFiles, cleanupExpiredStudioFiles, downloadStudioFile, markProjectFilesDetached, uploadStudioFile } from './studio-files.mjs'
 import { linkWork, readSnapshot, saveSnapshot, studioProgress, studioMetrics, studioTopics } from './studio-progress.mjs'
 import { parseAnalyticsBuffer } from './src/analytics-import.js'
+import { listTrafficTags, trafficTags } from './traffic-tags.mjs'
 import { topicSearch } from './studio-topics.mjs'
 import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, analyzeStageImpact, categories, defaultStageKinds, projectOwnerIds, projectStates, shiftStageSlots, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
@@ -475,6 +476,10 @@ export async function api(request, response) {
         notes: process.env.WORKBENCH_APP_NOTES?.trim() || '优化审片、选题与封面生成体验',
       })
     }
+    if (request.method === 'GET' && url.pathname === '/api/topics/traffic-tags') {
+      await authenticateTopicsAgentRequest(request)
+      return json(response, 200, await listTrafficTags(Object.fromEntries(url.searchParams)))
+    }
     if (request.method === 'GET' && url.pathname === '/api/topics/agent-index') {
       await authenticateTopicsAgentRequest(request)
       return json(response, 200, getTopicsAgentIndex(url.searchParams))
@@ -567,6 +572,7 @@ export async function api(request, response) {
       if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id }))
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
+      if (query.has('trafficTags')) return json(response, 200, await trafficTags.read())
       if (query.has('topics')) {
         const sinceRevRaw = query.get('sinceRevision')
         const topicsMeta = !cloud ? kvReadRevision(storagePrefix + 'topics.json') : null
@@ -926,6 +932,7 @@ export async function api(request, response) {
       actor = scoped?.actor || await currentAccount(request)
       activityAction = 'agent.tool'
       activityTarget = typeof body.input.name === 'string' ? body.input.name : ''
+      if (activityTarget === 'list_traffic_tags') activityTarget = '查询流量标签'
       return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, {
         actor, loadData, mutateData, saveReviewComments: agentSaveReviewComments,
         proposeOnly: Boolean(body.input.proposeOnly),
@@ -1869,6 +1876,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     console.log('项目工作台已启动')
     void runMediaCleanup()
     void scheduleBackup()
+    void trafficTags.schedule()
     void loadData().then(({ data }) => recoverPendingPlaybacks(data, persistPlaybackResult)).catch(() => {})
     setInterval(() => void runMediaCleanup(), 30 * 60 * 1000).unref()
 
