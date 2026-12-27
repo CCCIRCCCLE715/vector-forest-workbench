@@ -894,12 +894,14 @@ function hasValidXmlEntities(str = '') {
     const m = rest.match(/^&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-fA-F]+));/)
     if (!m) return false
     if (m[2] !== undefined) {
-      if (m[2].length > 8) return false
-      const cp = Number.parseInt(m[2], 10)
+      const sigDec = m[2].replace(/^0+/, '') || '0'
+      if (sigDec.length > 7) return false
+      const cp = Number.parseInt(sigDec, 10)
       if (!isLegalXml10CodePoint(cp)) return false
     } else if (m[3] !== undefined) {
-      if (m[3].length > 6) return false
-      const cp = Number.parseInt(m[3], 16)
+      const sigHex = m[3].replace(/^0+/, '') || '0'
+      if (sigHex.length > 6) return false
+      const cp = Number.parseInt(sigHex, 16)
       if (!isLegalXml10CodePoint(cp)) return false
     }
     idx = amp + m[0].length

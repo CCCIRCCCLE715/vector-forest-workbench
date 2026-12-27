@@ -2696,6 +2696,32 @@ function autoResolveCoveredAccountBlockedRuns(
   return changed
 }
 
+function parseValidatedSlotNicknameMap(rawMap) {
+  if (rawMap === undefined || rawMap === null) {
+    return { present: false, conflict: false, map: new Map() }
+  }
+  if (typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+    return { present: true, conflict: true, map: new Map() }
+  }
+  const map = new Map()
+  const rawBySlot = new Map()
+  for (const [k, v] of Object.entries(rawMap)) {
+    const cs = cleanIdentifier(k, 40, '')
+    if (!cs) return { present: true, conflict: true, map: new Map() }
+    const nv = sanitizeAccountNickname(v)
+    const rawTrimmed = typeof v === 'string' ? v.trim() : String(v ?? '')
+    if (map.has(cs)) {
+      if (map.get(cs) !== nv || rawBySlot.get(cs) !== rawTrimmed) {
+        return { present: true, conflict: true, map: new Map() }
+      }
+      continue
+    }
+    map.set(cs, nv)
+    rawBySlot.set(cs, rawTrimmed)
+  }
+  return { present: true, conflict: false, map }
+}
+
 function hasNicknamePayloadConflict({ targetPlatform, targetSlot, obj = null, envelope = null }) {
   if (!targetPlatform || !targetSlot || !VALID_EGO_SLOTS.has(targetSlot)) return true
   const slotFields = ['slot', 'accountNameSlot', 'verifiedSlot', 'verifiedAccountSlot']
@@ -2722,47 +2748,26 @@ function hasNicknamePayloadConflict({ targetPlatform, targetSlot, obj = null, en
   if (new Set(candidates).size > 1) {
     return true
   }
-  for (const carrier of [obj, envelope]) {
-    if (!carrier || typeof carrier !== 'object' || Array.isArray(carrier)) continue
-    if (carrier.accountNamesBySlot !== undefined && (!carrier.accountNamesBySlot || typeof carrier.accountNamesBySlot !== 'object' || Array.isArray(carrier.accountNamesBySlot))) {
-      return true
-    }
+  const parsedObjMap = parseValidatedSlotNicknameMap(obj && typeof obj === 'object' && !Array.isArray(obj) ? obj.accountNamesBySlot : undefined)
+  const parsedEnvMap = parseValidatedSlotNicknameMap(envelope && typeof envelope === 'object' && !Array.isArray(envelope) ? envelope.accountNamesBySlot : undefined)
+  if (parsedObjMap.conflict || parsedEnvMap.conflict) {
+    return true
   }
-  const objMap = obj && typeof obj === 'object' && obj.accountNamesBySlot && typeof obj.accountNamesBySlot === 'object' && !Array.isArray(obj.accountNamesBySlot)
-    ? obj.accountNamesBySlot
-    : null
-  const envMap = envelope && typeof envelope === 'object' && envelope.accountNamesBySlot && typeof envelope.accountNamesBySlot === 'object' && !Array.isArray(envelope.accountNamesBySlot)
-    ? envelope.accountNamesBySlot
-    : null
-  if (objMap && envMap) {
-    const normObjMap = new Map()
-    for (const [k, v] of Object.entries(objMap)) {
-      const cs = cleanIdentifier(k, 40, '')
-      if (!cs) continue
-      const nv = sanitizeAccountNickname(v)
-      if (normObjMap.has(cs) && normObjMap.get(cs) !== nv) return true
-      normObjMap.set(cs, nv)
-    }
-    const normEnvMap = new Map()
-    for (const [k, v] of Object.entries(envMap)) {
-      const cs = cleanIdentifier(k, 40, '')
-      if (!cs) continue
-      const nv = sanitizeAccountNickname(v)
-      if (normEnvMap.has(cs) && normEnvMap.get(cs) !== nv) return true
-      normEnvMap.set(cs, nv)
-      if (normObjMap.has(cs) && normObjMap.get(cs) !== nv) {
+  if (parsedObjMap.present && parsedEnvMap.present) {
+    for (const [cs, nv] of parsedEnvMap.map.entries()) {
+      if (parsedObjMap.map.has(cs) && parsedObjMap.map.get(cs) !== nv) {
         return true
       }
     }
   }
-  for (const map of [objMap, envMap]) {
-    if (!map) continue
+  for (const parsed of [parsedObjMap, parsedEnvMap]) {
+    if (!parsed.present) continue
     for (const cand of candidates) {
-      if (Object.prototype.hasOwnProperty.call(map, targetSlot)) {
-        if (sanitizeAccountNickname(map[targetSlot]) !== cand) return true
+      if (parsed.map.has(targetSlot)) {
+        if (parsed.map.get(targetSlot) !== cand) return true
       } else {
-        const mappedToOtherSlot = Object.entries(map).some(
-          ([k, v]) => cleanIdentifier(k, 40, '') !== targetSlot && sanitizeAccountNickname(v) === cand
+        const mappedToOtherSlot = [...parsed.map.entries()].some(
+          ([cs, nv]) => cs !== targetSlot && nv === cand
         )
         if (mappedToOtherSlot) return true
       }
@@ -2786,54 +2791,103 @@ function isConsistentRawXhsSlotEntry(expectedSlot, rawObj) {
   if (rawObj.verifiedPlatform !== undefined && rawObj.verifiedPlatform !== '' && normalizePlatformKey(rawObj.verifiedPlatform) !== 'xiaohongshu') {
     return false
   }
-  if (rawObj.slot !== undefined && rawObj.slot !== '' && cleanIdentifier(rawObj.slot, 40, '') !== expectedSlot) {
+  if (rawObj.slot !== undefined && rawObj.slot !== '' && cleanIdentifier(rawObj.slot, 40, '__invalid_slot__') !== expectedSlot) {
     return false
   }
-  if (rawObj.verifiedSlot !== undefined && rawObj.verifiedSlot !== '' && cleanIdentifier(rawObj.verifiedSlot, 40, '') !== expectedSlot) {
+  if (rawObj.verifiedSlot !== undefined && rawObj.verifiedSlot !== '' && cleanIdentifier(rawObj.verifiedSlot, 40, '__invalid_slot__') !== expectedSlot) {
     return false
   }
   return true
 }
 
-function extractRawXhsReportedSlotsMap(rawInput) {
-  const out = {}
-  const claimedSlotCounts = {}
-  if (!rawInput || typeof rawInput !== 'object') return out
-  if (Array.isArray(rawInput)) {
-    rawInput.slice(0, 6).forEach((entry, idx) => {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
-      const sl = cleanIdentifier(entry.slot || (idx === 0 ? 'default' : `slot-${idx + 1}`), 40, '')
-      if (!sl) return
-      claimedSlotCounts[sl] = (claimedSlotCounts[sl] || 0) + 1
-      if (isConsistentRawXhsSlotEntry(sl, entry)) {
-        out[sl] = entry
-      }
-    })
-  } else {
-    for (const [k, v] of Object.entries(rawInput)) {
-      const sl = cleanIdentifier(k, 40, '')
-      if (!sl) continue
-      const entryObj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
-      if (!entryObj) continue
-      const claimedInnerSlot = entryObj.slot !== undefined && entryObj.slot !== ''
-        ? cleanIdentifier(entryObj.slot, 40, '')
-        : sl
-      if (claimedInnerSlot) {
-        claimedSlotCounts[claimedInnerSlot] = (claimedSlotCounts[claimedInnerSlot] || 0) + 1
-      }
-      if (isConsistentRawXhsSlotEntry(sl, entryObj)) {
-        out[sl] = entryObj
+function parseRawXhsEntriesBatch(rawInput) {
+  const validEntriesBySlot = {}
+  const conflictedSlots = new Set()
+  const slotOccurrences = {}
+  let oversizedBatch = false
+  let hasMalformedEntry = false
+
+  if (!rawInput || typeof rawInput !== 'object') {
+    return { validEntriesBySlot, conflictedSlots, oversizedBatch: false, hasBatchAnomaly: false }
+  }
+
+  const registerItem = (cleanSlot, entryObj) => {
+    if (!cleanSlot || !entryObj) {
+      hasMalformedEntry = true
+      return
+    }
+    slotOccurrences[cleanSlot] = (slotOccurrences[cleanSlot] || 0) + 1
+    const innerSlot = entryObj.slot !== undefined && entryObj.slot !== ''
+      ? cleanIdentifier(entryObj.slot, 40, '__invalid_slot__')
+      : ''
+    const innerVerSlot = entryObj.verifiedSlot !== undefined && entryObj.verifiedSlot !== ''
+      ? cleanIdentifier(entryObj.verifiedSlot, 40, '__invalid_slot__')
+      : ''
+    if (innerSlot && innerSlot !== cleanSlot) {
+      conflictedSlots.add(cleanSlot)
+      if (innerSlot !== '__invalid_slot__') {
+        slotOccurrences[innerSlot] = (slotOccurrences[innerSlot] || 0) + 1
+        conflictedSlots.add(innerSlot)
       }
     }
+    if (innerVerSlot && innerVerSlot !== cleanSlot) {
+      conflictedSlots.add(cleanSlot)
+      if (innerVerSlot !== '__invalid_slot__') {
+        slotOccurrences[innerVerSlot] = (slotOccurrences[innerVerSlot] || 0) + 1
+        conflictedSlots.add(innerVerSlot)
+      }
+    }
+    if (!isConsistentRawXhsSlotEntry(cleanSlot, entryObj)) {
+      conflictedSlots.add(cleanSlot)
+      return
+    }
+    validEntriesBySlot[cleanSlot] = entryObj
   }
-  for (const [sl, cnt] of Object.entries(claimedSlotCounts)) {
-    if (cnt > 1) delete out[sl]
+
+  if (Array.isArray(rawInput)) {
+    if (rawInput.length > 6) oversizedBatch = true
+    rawInput.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        hasMalformedEntry = true
+        return
+      }
+      const rawTarget = entry.slot || entry.id || entry.name || DEFAULT_XHS_SLOTS[idx] || `slot-${idx + 1}`
+      const sl = cleanIdentifier(rawTarget, 40, '')
+      registerItem(sl, entry)
+    })
+  } else {
+    const entries = Object.entries(rawInput)
+    if (entries.length > 6) oversizedBatch = true
+    for (const [k, v] of entries) {
+      const sl = cleanIdentifier(k, 40, '')
+      const entryObj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
+      registerItem(sl, entryObj)
+    }
   }
-  return out
+
+  for (const [sl, cnt] of Object.entries(slotOccurrences)) {
+    if (cnt > 1) conflictedSlots.add(sl)
+  }
+  for (const sl of conflictedSlots) {
+    delete validEntriesBySlot[sl]
+  }
+
+  return {
+    validEntriesBySlot,
+    conflictedSlots,
+    oversizedBatch,
+    hasBatchAnomaly: oversizedBatch || conflictedSlots.size > 0 || hasMalformedEntry,
+  }
+}
+
+function extractRawXhsReportedSlotsMap(rawInput) {
+  return parseRawXhsEntriesBatch(rawInput).validEntriesBySlot
 }
 
 function rawReportHasBothXhsExplicitOk(rawXhsInput, normalizedXhsMap) {
-  const rawSlots = extractRawXhsReportedSlotsMap(rawXhsInput)
+  const parsed = parseRawXhsEntriesBatch(rawXhsInput)
+  if (parsed.oversizedBatch || parsed.conflictedSlots.size > 0) return false
+  const rawSlots = parsed.validEntriesBySlot
   return ['default', 'xhs-backup'].every(sl => {
     const rawObj = rawSlots[sl]
     if (!rawObj || typeof rawObj !== 'object') return false
@@ -3197,39 +3251,10 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
   if (prevMap && typeof prevMap === 'object' && !Array.isArray(prevMap)) {
     for (const [k, v] of Object.entries(prevMap)) copySlot(k, v, true)
   }
-  if (Array.isArray(rawInput)) {
-    const arraySlotCounts = {}
-    const resolvedEntries = rawInput.slice(0, 6).map((entry, idx) => {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
-      const sl = cleanIdentifier(entry.slot || entry.id || entry.name || DEFAULT_XHS_SLOTS[idx] || `slot-${idx + 1}`, 40, '')
-      if (!sl) return null
-      arraySlotCounts[sl] = (arraySlotCounts[sl] || 0) + 1
-      return [sl, entry]
-    })
-    for (const item of resolvedEntries) {
-      if (!item) continue
-      const [sl, entry] = item
-      if (arraySlotCounts[sl] > 1) continue
-      copySlot(sl, entry, false)
-    }
-  } else if (rawInput && typeof rawInput === 'object') {
-    const claimedInnerCounts = {}
-    for (const [k, v] of Object.entries(rawInput).slice(0, 6)) {
-      const cleanKey = cleanIdentifier(k, 40, '')
-      if (!cleanKey) continue
-      const obj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
-      if (!obj) continue
-      const claimedSl = obj.slot !== undefined && obj.slot !== '' ? cleanIdentifier(obj.slot, 40, '') : cleanKey
-      if (claimedSl) claimedInnerCounts[claimedSl] = (claimedInnerCounts[claimedSl] || 0) + 1
-    }
-    for (const [k, v] of Object.entries(rawInput).slice(0, 6)) {
-      const cleanKey = cleanIdentifier(k, 40, '')
-      if (!cleanKey) continue
-      const obj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
-      if (!obj) continue
-      const claimedSl = obj.slot !== undefined && obj.slot !== '' ? cleanIdentifier(obj.slot, 40, '') : cleanKey
-      if (claimedSl && claimedInnerCounts[claimedSl] > 1) continue
-      copySlot(cleanKey, obj, false)
+  if (rawInput && typeof rawInput === 'object') {
+    const parsedBatch = parseRawXhsEntriesBatch(rawInput)
+    for (const [sl, obj] of Object.entries(parsedBatch.validEntriesBySlot).slice(0, 6)) {
+      copySlot(sl, obj, false)
     }
   }
   return merged
@@ -3431,11 +3456,19 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       : 'idle'
   const incomingSlot = src.slot ? cleanIdentifier(src.slot, 40, 'default') : ''
   const expectedSlot = cleanIdentifier(prevObj?.slot || 'default', 40, 'default')
+  const effectiveClaimedSlot = incomingSlot || expectedSlot
   const slotMismatchForVerify = Boolean(incomingSlot && prevObj?.slot && incomingSlot !== expectedSlot)
+  const verifiedSlotMismatch = Boolean(
+    (src.verifiedSlot !== undefined && src.verifiedSlot !== '' && cleanIdentifier(src.verifiedSlot, 40, '__invalid_slot__') !== effectiveClaimedSlot) ||
+    (envelope && envelope.verifiedSlot !== undefined && envelope.verifiedSlot !== '' && cleanIdentifier(envelope.verifiedSlot, 40, '__invalid_slot__') !== effectiveClaimedSlot) ||
+    (envelope && envelope.slot !== undefined && envelope.slot !== '' && cleanIdentifier(envelope.slot, 40, '__invalid_slot__') !== effectiveClaimedSlot)
+  )
   const platformMismatch = Boolean(
     expectedPlatform && (
       (src.platform !== undefined && src.platform !== '' && normalizePlatformKey(src.platform) !== expectedPlatform) ||
-      (src.verifiedPlatform !== undefined && src.verifiedPlatform !== '' && normalizePlatformKey(src.verifiedPlatform) !== expectedPlatform)
+      (src.verifiedPlatform !== undefined && src.verifiedPlatform !== '' && normalizePlatformKey(src.verifiedPlatform) !== expectedPlatform) ||
+      (envelope && envelope.platform !== undefined && envelope.platform !== '' && normalizePlatformKey(envelope.platform) !== expectedPlatform) ||
+      (envelope && envelope.verifiedPlatform !== undefined && envelope.verifiedPlatform !== '' && normalizePlatformKey(envelope.verifiedPlatform) !== expectedPlatform)
     )
   )
   const incomingReqId = src.resetRequestId !== undefined && src.resetRequestId !== ''
@@ -3445,13 +3478,8 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
     ? cleanIdentifier(envelope.resetRequestId, 80, '__invalid_outer__')
     : ''
   const innerOuterReqConflict = Boolean(incomingReqId && envelopeReqId && incomingReqId !== envelopeReqId)
-  if (platformMismatch || innerOuterReqConflict) {
-    const trustedChecked = (!platformMismatch && safeIsoTime(src.checkedAt, '')) || ''
-    if (!prevObj) return null
-    return {
-      ...prevObj,
-      ...(trustedChecked ? { lastCheckedAt: maxIsoTime(prevObj.lastCheckedAt, trustedChecked) } : {}),
-    }
+  if (platformMismatch || verifiedSlotMismatch || innerOuterReqConflict) {
+    return prevObj ? { ...prevObj } : null
   }
   const effIncomingReqId = incomingReqId || envelopeReqId
   const reqIdConflict = Boolean(effIncomingReqId && prevObj?.resetRequestId && effIncomingReqId !== prevObj.resetRequestId)
@@ -5841,21 +5869,35 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       summaryFreshAgainstPrev &&
       verifyResetCycleMatched
 
+    const hasCommandTargetIdentityConflict = (() => {
+      if (!qrPlat || !qrSlot) return false
+      for (const pVal of [input.platform, input.verifiedPlatform, targetSummaryObj?.platform, targetSummaryObj?.verifiedPlatform]) {
+        if (pVal !== undefined && pVal !== null && String(pVal).trim() !== '' && normalizePlatformKey(pVal) !== qrPlat) {
+          return true
+        }
+      }
+      for (const sVal of [input.slot, input.verifiedSlot, targetSummaryObj?.slot, targetSummaryObj?.verifiedSlot]) {
+        if (sVal !== undefined && sVal !== null && String(sVal).trim() !== '' && cleanIdentifier(sVal, 40, '__invalid_slot__') !== qrSlot) {
+          return true
+        }
+      }
+      if (qrPlat === 'xiaohongshu' && input.xhsAccounts) {
+        const parsedXhs = parseRawXhsEntriesBatch(input.xhsAccounts)
+        if (parsedXhs.conflictedSlots.has(qrSlot)) return true
+      }
+      return false
+    })()
+
     const targetSummaryExplicitOk = (() => {
-      if (!qrPlat || !qrSlot || !targetSummaryObj) return false
+      if (!qrPlat || !qrSlot || !targetSummaryObj || hasCommandTargetIdentityConflict) return false
       if (String(targetSummaryObj.status || '').trim().toLowerCase() !== 'ok') return false
       if (targetSummaryObj.passiveProbe === true || targetSummaryObj.pendingVerification === true || targetSummaryObj.autoRecovered === true) return false
       if (targetSummaryObj.blockedAt || targetSummaryObj.verifyFailedAt) return false
-      if (targetSummaryObj.platform !== undefined && normalizePlatformKey(targetSummaryObj.platform) !== qrPlat) return false
       if (qrPlat === 'xiaohongshu') {
-        if (targetSummaryObj.slot !== undefined && cleanIdentifier(targetSummaryObj.slot, 40, '') !== qrSlot) return false
-        for (const [otherKey, otherVal] of Object.entries(input.xhsAccounts || {})) {
-          if (otherKey === qrSlot || !otherVal || typeof otherVal !== 'object') continue
-          if (otherVal.slot !== undefined && cleanIdentifier(otherVal.slot, 40, '') === qrSlot) return false
-        }
-        return true
+        const parsedXhs = parseRawXhsEntriesBatch(input.xhsAccounts)
+        return Boolean(parsedXhs.validEntriesBySlot[qrSlot] && !parsedXhs.conflictedSlots.has(qrSlot))
       }
-      const reportedAccSlot = targetSummaryObj.slot !== undefined
+      const reportedAccSlot = targetSummaryObj.slot !== undefined && targetSummaryObj.slot !== ''
         ? cleanIdentifier(targetSummaryObj.slot, 40, '')
         : (qrSlot === 'default' ? 'default' : '')
       return reportedAccSlot === qrSlot
@@ -5864,17 +5906,18 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     const finalUrlIsGateOrCaptcha = GATE_OR_CAPTCHA_URL_RE.test(reportedFinalUrl)
     const trustedNonGateFinalUrl = isTrustedPlatformHttpsFinalUrl(reportedFinalUrl, qrPlat)
 
-    // P0-3：open_platform 实时自报已登录必须同时满足受信任平台 HTTPS 非验证页 finalUrl、有效且新于服务端当前红灯/待核验的 verifiedAt、以及无矛盾权威 ok 摘要
+    // P0-3 & Round-7 P1-1：open_platform 实时自报已登录必须同时满足无任何内外层平台/核验槽位/重置请求号冲突、受信任 HTTPS 非验证页 finalUrl、新鲜 verifiedAt 与权威 ok 摘要
     const openPlatformAutoLoginOk = Boolean(
       cmd.command === 'open_platform' &&
       effectiveStatus === 'succeeded' &&
       input.alreadyLoggedIn === true &&
+      !hasCommandTargetIdentityConflict &&
+      !hasExplicitResetReqConflict &&
       trustedNonGateFinalUrl &&
       !finalUrlIsGateOrCaptcha &&
       targetSummaryExplicitOk &&
       Boolean(targetSummaryVerifiedIso) &&
       summaryFreshAgainstPrev &&
-      !hasExplicitResetReqConflict &&
       (!prevTargetStateObj?.pendingVerification || !prevTargetStateObj?.resetRequestId)
     )
     if (openPlatformAutoLoginOk) {
@@ -5889,15 +5932,16 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         errorText = '扫码窗口已关闭或已刷新，迟到截图已直接丢弃'
       } else if (effectiveStatus === 'succeeded') {
         if (!rawQr) {
-          // P0-05 & P0-02 & P0-3：截图阶段自报 alreadyLoggedIn=true 必须显式携带受信任同平台 HTTPS 非验证页 finalUrl、有效 verifiedAt、无矛盾权威 ok 账号摘要且严格新于服务端现有红灯/待核验/恢复记录
+          // P0-05 & P0-02 & P0-3 & Round-7 P1-1：截图阶段自报 alreadyLoggedIn=true 统一校验内外层全部显式平台与核验槽位无冲突
           if (
             input.alreadyLoggedIn === true &&
+            !hasCommandTargetIdentityConflict &&
+            !hasExplicitResetReqConflict &&
             trustedNonGateFinalUrl &&
             !finalUrlIsGateOrCaptcha &&
             targetSummaryExplicitOk &&
             Boolean(targetSummaryVerifiedIso) &&
             summaryFreshAgainstPrev &&
-            !hasExplicitResetReqConflict &&
             (!prevTargetStateObj?.pendingVerification || !prevTargetStateObj?.resetRequestId)
           ) {
             cmd.alreadyLoggedIn = true
@@ -5960,6 +6004,8 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       ? Boolean(
         !isSupersededVerify &&
         liveVerifySnapOk &&
+        !hasCommandTargetIdentityConflict &&
+        !hasExplicitResetReqConflict &&
         !finalUrlIsGateOrCaptcha &&
         (!reportedFinalUrl || trustedNonGateFinalUrl) &&
         effectiveStatus === 'succeeded' &&
@@ -6022,15 +6068,17 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       const isConfirmedCaptureAutoLogin = (cmd.command === 'capture_login_qr' || cmd.command === 'open_platform') &&
         effectiveStatus === 'succeeded' &&
         cmd.alreadyLoggedIn === true &&
+        !hasCommandTargetIdentityConflict &&
+        !hasExplicitResetReqConflict &&
         trustedNonGateFinalUrl &&
         !finalUrlIsGateOrCaptcha &&
         targetSummaryExplicitOk &&
         Boolean(targetSummaryVerifiedIso) &&
         summaryFreshAgainstPrev &&
-        !hasExplicitResetReqConflict &&
         (!prevTargetStateObj?.pendingVerification || !prevTargetStateObj?.resetRequestId)
       const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') ||
         hasExplicitResetReqConflict ||
+        hasCommandTargetIdentityConflict ||
         (cmd.command === 'verify_login' && isVerifiedLogin !== true) ||
         (cmd.command === 'capture_login_qr' && !isConfirmedCaptureAutoLogin) ||
         (cmd.command === 'open_platform' && !isConfirmedCaptureAutoLogin) ||
@@ -6059,12 +6107,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           }
           : input.xhsAccounts
         const nextXhs = normalizeXhsAccountsMap(patchedXhsInput, data.worker.xhsAccounts, input, qrPlat === 'xiaohongshu' ? qrSlot : '')
-        // P0-02 & P0-05 & P1-7 & Round-6 P1-1：当目标指令未通过严格核验/登录确认或存在显式请求号冲突时，禁止对目标槽位写入状态变更（含保护黄灯 autoRecovered、红灯 blocked、待核验与原状态），仅保留非冲突的可信检测时间
+        // P0-02 & P0-05 & P1-7 & Round-6/7 P1-1：当目标指令未通过严格核验/登录确认或存在请求号/平台/核验槽位冲突时，禁止对目标槽位写入状态变更；若存在任何身份或请求号冲突，连检测时间也一并禁止推进
         if (disallowImplicitRecovery && qrPlat === 'xiaohongshu') {
           const rawTargetSlot = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' && !Array.isArray(input.xhsAccounts[qrSlot])
             ? input.xhsAccounts[qrSlot]
             : null
-          const trustedTargetChecked = (!hasExplicitResetReqConflict && rawTargetSlot && isConsistentRawXhsSlotEntry(qrSlot, rawTargetSlot))
+          const trustedTargetChecked = (!hasExplicitResetReqConflict && !hasCommandTargetIdentityConflict && rawTargetSlot && isConsistentRawXhsSlotEntry(qrSlot, rawTargetSlot))
             ? safeIsoTime(rawTargetSlot.checkedAt, '')
             : ''
           if (prevSlotObj) {
@@ -6077,7 +6125,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             delete nextXhs[qrSlot]
           }
         } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === 'xiaohongshu') {
-          if (nextXhs[qrSlot]?.status === 'ok') {
+          const xhsAcceptedFreshVerify = Boolean(
+            nextXhs[qrSlot]?.status === 'ok' &&
+            nextXhs[qrSlot]?.autoRecovered !== true &&
+            !nextXhs[qrSlot]?.pendingVerification &&
+            targetSummaryVerifiedIso &&
+            nextXhs[qrSlot]?.lastVerifiedOkAt &&
+            Date.parse(nextXhs[qrSlot].lastVerifiedOkAt) >= Date.parse(targetSummaryVerifiedIso)
+          )
+          if (xhsAcceptedFreshVerify) {
             const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevSlotObj?.recoveredAt, prevSlotObj?.lastAutoRecoveredAt, prevSlotObj?.recoveredAckedAt)
             const rawSlotIn = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' ? input.xhsAccounts[qrSlot] : {}
             const xhsNickConflict = hasNicknamePayloadConflict({
@@ -6122,10 +6178,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
                 : {}),
             }
           } else {
+            if (prevSlotObj) nextXhs[qrSlot] = { ...prevSlotObj }
+            else delete nextXhs[qrSlot]
             if (cmd.command === 'verify_login') {
               isVerifiedLogin = false
               cmd.verified = false
-              cmd.resultSummary = '状态机归一化驳回了过期或冲突的核验回执，已维持当前槽位拦截状态'
+              cmd.resultSummary = '状态机归一化驳回了过期或冲突的核验回执，已维持当前槽位原状态'
             } else if (cmd.command === 'open_platform' || cmd.command === 'capture_login_qr') {
               cmd.alreadyLoggedIn = false
             }
@@ -6179,9 +6237,10 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               rawFieldObj &&
               (!rawFieldObj.platform || normalizePlatformKey(rawFieldObj.platform) === pKey) &&
               (!rawFieldObj.verifiedPlatform || normalizePlatformKey(rawFieldObj.verifiedPlatform) === pKey) &&
-              (!rawFieldObj.slot || cleanIdentifier(rawFieldObj.slot, 40, '') === cleanIdentifier(prevAcc?.slot || qrSlot || 'default', 40, 'default'))
+              (!rawFieldObj.slot || cleanIdentifier(rawFieldObj.slot, 40, '__invalid_slot__') === cleanIdentifier(prevAcc?.slot || qrSlot || 'default', 40, 'default')) &&
+              (!rawFieldObj.verifiedSlot || cleanIdentifier(rawFieldObj.verifiedSlot, 40, '__invalid_slot__') === cleanIdentifier(prevAcc?.slot || qrSlot || 'default', 40, 'default'))
             )
-            const trustedChecked = (!hasExplicitResetReqConflict && rawPlatSlotConsistent)
+            const trustedChecked = (!hasExplicitResetReqConflict && !hasCommandTargetIdentityConflict && rawPlatSlotConsistent)
               ? safeIsoTime(rawFieldObj.checkedAt, '')
               : ''
             if (prevAcc) {
@@ -6192,7 +6251,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               }
             }
           } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
-            if (nextAcc?.status === 'ok') {
+            const singleAcceptedFreshVerify = Boolean(
+              nextAcc?.status === 'ok' &&
+              nextAcc?.autoRecovered !== true &&
+              !nextAcc?.pendingVerification &&
+              targetSummaryVerifiedIso &&
+              nextAcc?.lastVerifiedOkAt &&
+              Date.parse(nextAcc.lastVerifiedOkAt) >= Date.parse(targetSummaryVerifiedIso)
+            )
+            if (singleAcceptedFreshVerify) {
               const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevAcc?.recoveredAt, prevAcc?.lastAutoRecoveredAt, prevAcc?.recoveredAckedAt)
               const rawFieldObj = rawFieldInput && typeof rawFieldInput === 'object' ? rawFieldInput : {}
               // P1-3 & Round-4 P1-4 & Round-5 P1-4：先完整校验全部显式槽位、平台及映射归属；任何冲突均拒绝整批映射与昵称写入，回退至写入前可信旧值
@@ -6257,11 +6324,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
                   : {}),
               }
             } else {
-              data.worker[meta.workerField] = nextAcc
+              if (prevAcc) data.worker[meta.workerField] = { ...prevAcc }
+              else delete data.worker[meta.workerField]
               if (cmd.command === 'verify_login') {
                 isVerifiedLogin = false
                 cmd.verified = false
-                cmd.resultSummary = '状态机归一化驳回了过期或冲突的核验回执，已维持当前槽位拦截状态'
+                cmd.resultSummary = '状态机归一化驳回了过期或冲突的核验回执，已维持当前槽位原状态'
               } else if (cmd.command === 'open_platform' || cmd.command === 'capture_login_qr') {
                 cmd.alreadyLoggedIn = false
               }
