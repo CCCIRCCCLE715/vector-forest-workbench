@@ -62,7 +62,7 @@ FINAL_CA_CERT="${CA_CERT_ARG:-${VF_CA_CERT_FILE:-}}"
 FINAL_INGEST="${INGEST_ARG:-${VF_INGEST_ACTION:-topics.importWeeklyHot}}"
 FINAL_NAME="${WORKER_NAME_ARG:-${VF_WORKER_NAME:-Mac mini 抓取机}}"
 FINAL_GEMINI_KEY="${VF_GEMINI_API_KEY:-${GEMINI_API_KEY:-}}"
-FINAL_GEMINI_MODEL="${VF_TOPIC_GEMINI_MODEL:-gemini-3.5-flash-lite}"
+FINAL_GEMINI_MODEL="${VF_TOPIC_GEMINI_MODEL:-gemini-3.1-flash-lite-preview}"
 
 if [[ -z "$FINAL_KEY" ]]; then
   echo "错误：首次安装请预先导出环境变量 VF_AUTOMATION_API_KEY 后执行" >&2
