@@ -2427,16 +2427,35 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   const xhsBackupSlotView = monAfterAutoGate.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
   assert.equal(xhsBackupSlotView.status, 'blocked', 'slot must stay blocked when alreadyLoggedIn lands on captcha')
 
-  for (const [caseTag, badFinalUrl] of [
-    ['missing', undefined],
-    ['empty', ''],
-    ['invalid', 'not-a-valid-url'],
-    ['http', 'http://www.xiaohongshu.com/explore'],
-    ['wrongHost', 'https://evil.com/explore'],
+  for (const [caseTag, platKey, badFinalUrl] of [
+    ['missing', 'xiaohongshu', undefined],
+    ['empty', 'xiaohongshu', ''],
+    ['invalid', 'xiaohongshu', 'not-a-valid-url'],
+    ['http', 'xiaohongshu', 'http://www.xiaohongshu.com/explore'],
+    ['wrongHost', 'xiaohongshu', 'https://evil.com/explore'],
+    ['igChallenge', 'instagram', 'https://www.instagram.com/challenge/'],
+    ['igLogin', 'instagram', 'https://www.instagram.com/accounts/login/'],
   ]) {
+    if (platKey === 'instagram') {
+      await call('/api/workbench', {
+        method: 'POST',
+        useCookie: false,
+        headers: authHeaders,
+        body: {
+          action: 'ops.workerHeartbeat',
+          input: {
+            workerId: 'macmini',
+            state: 'idle',
+            claimNext: false,
+            instagramAccount: { status: 'blocked', slot: 'default', blockedAt: new Date(Date.now() + 135_000).toISOString(), reason: 'IG 身份验证' },
+          },
+        },
+      })
+    }
+    const targetSlot = platKey === 'instagram' ? 'default' : 'xhs-backup'
     const capBadUrl = await call('/api/workbench', {
       method: 'POST',
-      body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: `qrs-bad-url-${caseTag}` } },
+      body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: platKey, slot: targetSlot, qrSessionId: `qrs-bad-url-${caseTag}` } },
     })
     const pollBadUrl = await call('/api/workbench', {
       method: 'POST',
@@ -2456,14 +2475,20 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
           status: 'succeeded',
           alreadyLoggedIn: true,
           ...(badFinalUrl !== undefined ? { finalUrl: badFinalUrl } : {}),
-          xhsAccounts: { 'xhs-backup': { status: 'ok', slot: 'xhs-backup', verifiedAt: new Date(Date.now() + 140_000).toISOString() } },
+          ...(platKey === 'instagram'
+            ? { instagramAccount: { status: 'ok', slot: 'default', verifiedAt: new Date(Date.now() + 140_000).toISOString() } }
+            : { xhsAccounts: { 'xhs-backup': { status: 'ok', slot: 'xhs-backup', verifiedAt: new Date(Date.now() + 140_000).toISOString() } } }),
         },
       },
     })
     assert.equal(repBadUrl.json.command.status, 'failed', `alreadyLoggedIn with ${caseTag} finalUrl must fail closed`)
     const monBad = await call('/api/workbench?opsMonitor=1')
-    const slotBad = monBad.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
-    assert.equal(slotBad.status, 'blocked', `slot must stay blocked on ${caseTag} finalUrl`)
+    if (platKey === 'instagram') {
+      assert.equal(monBad.json.worker.instagramAccount.status, 'blocked', `instagram must stay blocked on ${caseTag} finalUrl`)
+    } else {
+      const slotBad = monBad.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
+      assert.equal(slotBad.status, 'blocked', `slot must stay blocked on ${caseTag} finalUrl`)
+    }
   }
 
   // P1-13 残余 1 & 2：
@@ -2759,14 +2784,14 @@ with tempfile.TemporaryDirectory() as td:
     nas_unmounted = mod._probe_nas_disk_with_timeout(2.5)
     assert nas_unmounted["nasMounted"] is False and nas_unmounted["nasStatus"] == "unmounted", nas_unmounted
 
-    # Round-6 补强校验：嵌入 JS 脚本必须同时在截图预检与实时核验前后拦截同页内滑块/短信挑战，且识别 id=vf-login-* 为忙碌
+    # Round-6 补强校验：嵌入 JS 脚本必须同时在截图预检与实时核验前后拦截同页内国内外滑块/短信/身份挑战，且识别 id=vf-login-* 为忙碌
     import inspect as _insp
     cap_src = _insp.getsource(mod.capture_platform_login_qr)
     ver_src = _insp.getsource(mod.verify_platform_login)
     ins_src = _insp.getsource(mod._inspect_slot_active_user_work)
     cls_src = _insp.getsource(mod.close_platform_login_tab)
-    assert "拖动滑块" in cap_src and "输入短信验证码" in cap_src and "detectPageGateInDom" in cap_src
-    assert "拖动滑块" in ver_src and "输入短信验证码" in ver_src and "detectVerifyGateInDom" in ver_src
+    assert "拖动滑块" in cap_src and "输入短信验证码" in cap_src and "drag the slider" in cap_src and "confirm it" in cap_src and "captcha_verify_container" in cap_src
+    assert "拖动滑块" in ver_src and "输入短信验证码" in ver_src and "drag the slider" in ver_src and "confirm it" in ver_src and "captcha_verify_container" in ver_src
     assert 'sid.startsWith("vf-login-")' in ins_src
     assert "isValidSpaceObj" in cls_src
 

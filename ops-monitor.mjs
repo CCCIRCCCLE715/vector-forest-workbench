@@ -130,7 +130,7 @@ const PLATFORM_EXPECTED_HOSTS = {
   instagram: ['instagram.com'],
 }
 
-const GATE_OR_CAPTCHA_URL_RE = /\/website-login\/|\/captcha|\/login\b|\/i\/flow\/login|\/account\/access|\/i\/challenges/i
+const GATE_OR_CAPTCHA_URL_RE = /\/website-login\/|\/captcha|\/login\b|\/accounts\/login|\/challenge(?:\/|$|\?)|\/suspended(?:\/|$|\?)|\/i\/flow\/login|\/account\/access|\/i\/challenges/i
 
 function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
@@ -142,7 +142,7 @@ function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
     const h = u.hostname.toLowerCase().replace(/^\.+/, '')
     if (!h) return false
     if (!allowed.some(dom => h === dom || h.endsWith('.' + dom))) return false
-    if (GATE_OR_CAPTCHA_URL_RE.test(u.pathname + u.search)) return false
+    if (GATE_OR_CAPTCHA_URL_RE.test(u.pathname)) return false
     return true
   } catch {
     return false

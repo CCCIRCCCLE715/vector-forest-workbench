@@ -1374,15 +1374,18 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
   await task.finish({{ keep: [] }});
   console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initialUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
 }} else {{
-  // P0-05：从首次页面探测起即写入一次性文档标识，并在首次读取会话前后复核同源受信任地址、同一文档标识与非验证/非滑块短信挑战状态
+  // P0-05：从首次页面探测起即写入一次性文档标识，并在首次读取会话前后复核同源受信任地址、同一文档标识与国内外六平台统一验证/滑块/挑战拦截规则
   const detectPageGateInDom = () => {{
     const bodyText = ((document.body && document.body.innerText) || "").slice(0, 2400);
+    const dialogText = [...document.querySelectorAll("[role='dialog'], [data-testid='sheetDialog']")].map((d) => (d.innerText || d.getAttribute("aria-label") || "")).join(" ").slice(0, 1200);
+    const combinedText = bodyText + " " + dialogText;
     const titleStr = String(document.title || "");
     const pathStr = String(location.pathname || "");
-    if (/\\/website-login\\/captcha|\\/website-login\\/|\\/login\\b|\\/captcha|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(pathStr)) return true;
-    if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha/i.test(titleStr)) return true;
-    if (document.querySelector(".login-container, .captcha-container, #captcha-div, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]")) return true;
-    if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|Verify you are human|arkose/i.test(bodyText)) return true;
+    if (/\\/website-login\\/|\\/captcha|\\/login\\b|\\/accounts\\/login|\\/challenge(?:\\/|$)|\\/suspended(?:\\/|$)|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(pathStr)) return true;
+    if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha|Challenge|Suspicious/i.test(titleStr)) return true;
+    if (document.querySelector(".login-container, .captcha-container, .captcha_verify_container, #captcha-div, #captcha-verify-image, .secsdk-captcha-wrapper, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='captcha_verify' i], [class*='puzzle' i], [id*='captcha' i], [id*='arkose' i], #arkoseFrame, iframe[src*='arkose' i], iframe[src*='challenge' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i], [data-e2e='login-modal'], #loginContainer, [role='dialog'] input[type='password'], input[autocomplete='username'], a[href='/login'][data-testid='loginButton']")) return true;
+    if (document.querySelector("input[name='username']") && /log\\s*in|sign\\s*in|登录/i.test(combinedText)) return true;
+    if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|解锁你的账号|检测到异常活动|登录\\s*x\\b|登录\\s*instagram|verify you are human|arkose|authenticate your account|suspicious activity|suspicious login|confirm your identity|confirm it['’]s you|enter the code|help us confirm|verify to continue|drag the slider|select 2 objects|fit the puzzle|log in to x\\b|sign in to x\\b|log in to instagram/i.test(combinedText)) return true;
     return false;
   }};
   const initToken = "vf_init_" + Math.random().toString(36).slice(2) + "_" + Date.now();
@@ -1549,11 +1552,13 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           }};
           const challengeEls = [
             ...document.querySelectorAll(
-              "[class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]"
+              ".captcha_verify_container, #captcha-verify-image, .secsdk-captcha-wrapper, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='captcha_verify' i], [class*='puzzle' i], [id*='arkose' i], #arkoseFrame, iframe[src*='arkose' i], iframe[src*='challenge' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]"
             ),
           ];
+          const dialogText = [...document.querySelectorAll("[role='dialog'], [data-testid='sheetDialog']")].map((d) => (d.innerText || d.getAttribute("aria-label") || "")).join(" ").slice(0, 1200);
+          const challengeScanText = bodyText + " " + dialogText;
           const hasVisibleChallengeWidget = challengeEls.some(isVis);
-          const hasManualChallengeText = /滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码登录|Verify you are human|arkose/i.test(bodyText);
+          const hasManualChallengeText = /滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码登录|Verify you are human|arkose|authenticate your account|suspicious activity|suspicious login|confirm your identity|confirm it['’]s you|enter the code|help us confirm|verify to continue|drag the slider|select 2 objects|fit the puzzle/i.test(challengeScanText);
           if (hasVisibleChallengeWidget || hasManualChallengeText) {{
             return {{
               docHref,
@@ -1841,7 +1846,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
         if (
             receipt.get("cdpCookieDenied") is True
             and receipt.get("domVerifiedContent") is True
-            and not re.search(r"/website-login/|/captcha|/login\b|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE)
+            and not re.search(r"/website-login/|/captcha|/login\b|/accounts/login|/challenge(?:/|$|\?)|/suspended(?:/|$|\?)|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE)
         ):
             if _check_slot_cookie_presence(clean_slot).get(platform) is True:
                 receipt["alreadyLoggedIn"] = True
@@ -1865,7 +1870,7 @@ if (entry) {{
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
     if receipt.get("alreadyLoggedIn") is True:
-        if re.search(r"/website-login/|/captcha|/login\b|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE):
+        if re.search(r"/website-login/|/captcha|/login\b|/accounts/login|/challenge(?:/|$|\?)|/suspended(?:/|$|\?)|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE):
             raise RuntimeError(f"检测到 {platform} 页面跳转到安全验证或登录页（{sanitize_log_text(final_url, 80)}），拒绝自动解除挂起，请刷新二维码重试")
         _ACTIVE_LOGIN_SESSION_BY_SLOT.pop(slot_key, None)
         clear_local_blocked_account_state(platform, clean_slot)
@@ -2058,10 +2063,10 @@ if (!entry && !ALLOW_OPEN) {{
   }} else {{
     const keepLabel = page.label || (ownedTab && ownedTab.label) || "p1";
     const keepListForUser = ownedTab && ownedTab.openedBy === "unknown" ? [] : [keepLabel];
-    // 若用户刚在手机端点击确认，给页面最多约 2 秒完成从 /website-login/captcha 的自动跳回
+    // 若用户刚在手机端点击确认，给页面最多约 2 秒完成从验证/登录页的自动跳回
     for (let waitIdx = 0; waitIdx < 5; waitIdx++) {{
       const curU = await page.url();
-      if (!/\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(curU)) break;
+      if (!/\\/website-login\\/|\\/captcha|\\/login\\b|\\/accounts\\/login|\\/challenge(?:\\/|$|\\?)|\\/suspended(?:\\/|$|\\?)|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(curU)) break;
       await new Promise((r) => setTimeout(r, 450));
     }}
     const initialUrl = await page.url();
@@ -2083,12 +2088,15 @@ if (!entry && !ALLOW_OPEN) {{
     }} else {{
       const detectVerifyGateInDom = () => {{
         const bodyText = ((document.body && document.body.innerText) || "").slice(0, 2400);
+        const dialogText = [...document.querySelectorAll("[role='dialog'], [data-testid='sheetDialog']")].map((d) => (d.innerText || d.getAttribute("aria-label") || "")).join(" ").slice(0, 1200);
+        const combinedText = bodyText + " " + dialogText;
         const titleStr = String(document.title || "");
         const pathStr = String(location.pathname || "");
-        if (/\\/website-login\\/captcha|\\/website-login\\/|\\/login\\b|\\/captcha|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(pathStr)) return true;
-        if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha/i.test(titleStr)) return true;
-        if (document.querySelector(".login-container, .captcha-container, #captcha-div, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]")) return true;
-        if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|Verify you are human|arkose/i.test(bodyText)) return true;
+        if (/\\/website-login\\/|\\/captcha|\\/login\\b|\\/accounts\\/login|\\/challenge(?:\\/|$)|\\/suspended(?:\\/|$)|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(pathStr)) return true;
+        if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha|Challenge|Suspicious/i.test(titleStr)) return true;
+        if (document.querySelector(".login-container, .captcha-container, .captcha_verify_container, #captcha-div, #captcha-verify-image, .secsdk-captcha-wrapper, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='captcha_verify' i], [class*='puzzle' i], [id*='captcha' i], [id*='arkose' i], #arkoseFrame, iframe[src*='arkose' i], iframe[src*='challenge' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i], [data-e2e='login-modal'], #loginContainer, [role='dialog'] input[type='password'], input[autocomplete='username'], a[href='/login'][data-testid='loginButton']")) return true;
+        if (document.querySelector("input[name='username']") && /log\\s*in|sign\\s*in|登录/i.test(combinedText)) return true;
+        if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|解锁你的账号|检测到异常活动|登录\\s*x\\b|登录\\s*instagram|verify you are human|arkose|authenticate your account|suspicious activity|suspicious login|confirm your identity|confirm it['’]s you|enter the code|help us confirm|verify to continue|drag the slider|select 2 objects|fit the puzzle|log in to x\\b|sign in to x\\b|log in to instagram/i.test(combinedText)) return true;
         return false;
       }};
       const navToken = "vf_ver_" + Math.random().toString(36).slice(2) + "_" + Date.now();
@@ -2274,7 +2282,7 @@ if (entry) {{
     final_url = str(v_res.get("finalUrl") or "")
     if v_res.get("midNavigationAborted") or v_res.get("untrustedUrl") or not _is_allowed_https_url(final_url, platform):
         return f"当前扫码页面发生跳转或未停留在受信任的 {platform} HTTPS 域名，已拒绝通过核验", False
-    if v_res.get("onGate"):
+    if v_res.get("onGate") or re.search(r"/website-login/|/captcha|/login\b|/accounts/login|/challenge(?:/|$|\?)|/suspended(?:/|$|\?)|/i/flow/login|/account/access|/i/challenges", final_url, re.IGNORECASE):
         return f"当前 {platform}（{clean_slot}）页面仍处于扫码或安全验证状态，请先在手机端完成验证确认后再点击核验", False
     if not v_res.get("cookieOk"):
         return f"暂未检测到 {platform}（{clean_slot}）有效登录会话，请确认手机端已点确认登录，或点刷新二维码重试", False
