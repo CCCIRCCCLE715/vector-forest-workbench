@@ -83,47 +83,163 @@ async function invokeNativeOrLoopback(payload) {
 }
 
 let activeRefresh = null
+let stateMutationSeq = 0
 
-export async function refreshLocalSkills() {
+const SYNCED_HASH_STORAGE_KEY = 'vf.skillSyncedHashes.v2'
+const memorySyncedRecords = new Map()
+let storageHydrated = false
+
+function hydrateRememberedSyncedRecords() {
+  if (storageHydrated) return
+  storageHydrated = true
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    const raw = window.localStorage.getItem(SYNCED_HASH_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      for (const [slug, rec] of Object.entries(parsed)) {
+        if (!slug) continue
+        if (typeof rec === 'string' && rec.trim()) {
+          memorySyncedRecords.set(slug, { hash: rec.trim(), at: '', diskSyncedSeen: null })
+        } else if (rec && typeof rec === 'object' && typeof rec.hash === 'string' && rec.hash.trim()) {
+          memorySyncedRecords.set(slug, {
+            hash: rec.hash.trim(),
+            at: typeof rec.at === 'string' ? rec.at : '',
+            diskSyncedSeen: typeof rec.diskSyncedSeen === 'string' ? rec.diskSyncedSeen : null,
+          })
+        }
+      }
+    }
+  } catch {}
+}
+
+function persistRememberedSyncedRecords() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(SYNCED_HASH_STORAGE_KEY, JSON.stringify(Object.fromEntries(memorySyncedRecords)))
+  } catch {}
+}
+
+function getRememberedSyncedRecord(slug) {
+  if (!slug) return null
+  hydrateRememberedSyncedRecords()
+  return memorySyncedRecords.get(slug) || null
+}
+
+function rememberSyncedRecord(slug, hash, { at = '', diskSyncedSeen = null } = {}) {
+  const cleanHash = typeof hash === 'string' ? hash.trim() : ''
+  if (!slug || !cleanHash) return
+  hydrateRememberedSyncedRecords()
+  const cleanAt = typeof at === 'string' && at ? at : new Date().toISOString()
+  const cleanDiskSeen = typeof diskSyncedSeen === 'string' ? diskSyncedSeen.trim() : null
+  const prev = memorySyncedRecords.get(slug)
+  if (prev && prev.hash === cleanHash && prev.diskSyncedSeen === cleanDiskSeen && (!at || prev.at === cleanAt)) {
+    return
+  }
+  memorySyncedRecords.set(slug, { hash: cleanHash, at: cleanAt, diskSyncedSeen: cleanDiskSeen })
+  persistRememberedSyncedRecords()
+}
+
+export function resetRememberedSyncedHashes() {
+  storageHydrated = true
+  memorySyncedRecords.clear()
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(SYNCED_HASH_STORAGE_KEY)
+    }
+  } catch {}
+}
+
+function resolveAuthoritativeSyncedHash(slug, local) {
+  const diskHash = typeof local?.syncedHash === 'string' ? local.syncedHash.trim() : ''
+  const diskAtMs = Date.parse(local?.syncedAt || '') || 0
+  const mem = getRememberedSyncedRecord(slug)
+  if (!mem) return diskHash
+  if (!diskHash) return mem.hash
+  if (diskHash === mem.hash) return diskHash
+
+  const memAtMs = Date.parse(mem.at || '') || 0
+  const diskChangedFromKnownSeen = mem.diskSyncedSeen !== null && diskHash !== mem.diskSyncedSeen
+  const diskChangedWhenUnseen = mem.diskSyncedSeen === null && !(memAtMs > 0 && diskAtMs > 0 && memAtMs > diskAtMs)
+  if (diskChangedFromKnownSeen || (diskAtMs > 0 && memAtMs > 0 && diskAtMs >= memAtMs) || diskChangedWhenUnseen) {
+    rememberSyncedRecord(slug, diskHash, { at: local?.syncedAt || new Date().toISOString(), diskSyncedSeen: diskHash })
+    return diskHash
+  }
+  return mem.hash
+}
+
+export async function refreshLocalSkills(options = {}, depth = 0) {
+  const force = Boolean(options?.force)
   const kind = detectLocalSkillsBridge()
   if (!kind) {
     localState = { ...localState, ready: true, loading: false, supported: false, bridgeKind: '' }
     emit()
     return localState
   }
-  if (activeRefresh) return activeRefresh
+  if (activeRefresh) {
+    if (!force) return activeRefresh
+    await activeRefresh.catch(() => {})
+    if (activeRefresh) return activeRefresh
+  }
 
+  const seqAtStart = stateMutationSeq
   localState = { ...localState, loading: true, supported: true, bridgeKind: kind, error: '' }
   emit()
 
+  let retryNeeded = false
   activeRefresh = (async () => {
     try {
       const res = await invokeNativeOrLoopback({ op: 'list' })
+      if (stateMutationSeq !== seqAtStart) {
+        if (depth < 2) {
+          retryNeeded = true
+        } else {
+          localState = { ...localState, loading: false }
+        }
+        return localState
+      }
+      const nextSkills = res.skills || {}
+      for (const [slug, info] of Object.entries(nextSkills)) {
+        if (info?.syncedHash) resolveAuthoritativeSyncedHash(slug, info)
+      }
       localState = {
         ready: true,
         loading: false,
         supported: true,
         bridgeKind: kind,
         baseDir: res.baseDir || '~/.codex/skills',
-        skills: res.skills || {},
+        skills: nextSkills,
         error: '',
       }
     } catch (err) {
-      localState = {
-        ...localState,
-        ready: true,
-        loading: false,
-        supported: kind !== 'loopback',
-        error: err.message || '暂时无法检查本机 Skill 目录',
+      if (stateMutationSeq !== seqAtStart) {
+        if (depth < 2) {
+          retryNeeded = true
+        } else {
+          localState = { ...localState, loading: false }
+        }
+      } else {
+        localState = {
+          ...localState,
+          ready: true,
+          loading: false,
+          supported: kind !== 'loopback',
+          error: err.message || '暂时无法检查本机 Skill 目录',
+        }
       }
     } finally {
       activeRefresh = null
-      emit()
+      if (!retryNeeded) emit()
     }
     return localState
   })()
 
-  return activeRefresh
+  const settled = await activeRefresh
+  if (retryNeeded) {
+    return refreshLocalSkills({ force: true }, depth + 1)
+  }
+  return settled
 }
 
 export function compareSkillWithLocal(skill, snapshot = localState) {
@@ -134,18 +250,24 @@ export function compareSkillWithLocal(skill, snapshot = localState) {
   if (!local) {
     return { status: 'missing', needsSync: true, isUpdate: false, label: '本机未安装' }
   }
-  const cloudContentHash = skill.contentHash || ''
-  const cloudVersion = cloudContentHash || skill.versionHash || ''
+  const cloudContentHash = (skill.contentHash || '').trim()
+  const cloudVersion = cloudContentHash || (skill.versionHash || '').trim()
+  const authoritativeSynced = resolveAuthoritativeSyncedHash(skill.slug, local)
 
   if (cloudContentHash) {
     if (local.contentHash === cloudContentHash) {
+      const diskHash = typeof local.syncedHash === 'string' ? local.syncedHash.trim() : ''
+      const syncAt = diskHash === cloudContentHash && typeof local.syncedAt === 'string' && local.syncedAt
+        ? local.syncedAt
+        : ''
+      rememberSyncedRecord(skill.slug, cloudContentHash, { at: syncAt, diskSyncedSeen: diskHash })
       return { status: 'synced', needsSync: false, isUpdate: false, label: '已与本机一致' }
     }
-    if (local.syncedHash) {
-      if (local.syncedHash === cloudContentHash && local.contentHash !== local.syncedHash) {
+    if (authoritativeSynced) {
+      if (authoritativeSynced === cloudContentHash) {
         return { status: 'local_modified', needsSync: false, isUpdate: false, label: '本机有未上传改动' }
       }
-      if (local.syncedHash !== cloudContentHash && local.contentHash !== local.syncedHash) {
+      if (local.contentHash !== authoritativeSynced) {
         return { status: 'conflict', needsSync: true, isUpdate: true, label: '云端已更新（本机也有改动）' }
       }
     }
@@ -153,10 +275,61 @@ export function compareSkillWithLocal(skill, snapshot = localState) {
   }
 
   // Fallback before cloud package contentHash is hydrated
-  if (local.syncedHash && local.syncedHash === cloudVersion) {
+  if (authoritativeSynced && authoritativeSynced === cloudVersion) {
     return { status: 'synced', needsSync: false, isUpdate: false, label: '已与本机一致' }
   }
   return { status: 'present', needsSync: false, isUpdate: false, label: '本机已存在' }
+}
+
+export async function markLocalSkillSynced(slug, syncedHash = '', options = {}) {
+  if (!slug) return false
+  const cleanTargetHash = typeof syncedHash === 'string' ? syncedHash.trim() : ''
+  const onlyIfContentMatches = Boolean(options?.onlyIfContentMatches)
+
+  let existingLocal = localState.skills?.[slug]
+  if (onlyIfContentMatches && cleanTargetHash && existingLocal?.contentHash !== cleanTargetHash) {
+    const freshSnap = await refreshLocalSkills({ force: true })
+    existingLocal = freshSnap.skills?.[slug]
+    if (!existingLocal || existingLocal.contentHash !== cleanTargetHash) {
+      return false
+    }
+  }
+
+  const effectiveHash = cleanTargetHash || (typeof existingLocal?.contentHash === 'string' ? existingLocal.contentHash.trim() : '')
+  if (!effectiveHash) return false
+
+  const nowIso = new Date().toISOString()
+  const prevDiskSynced = typeof existingLocal?.syncedHash === 'string' ? existingLocal.syncedHash.trim() : ''
+  stateMutationSeq++
+  rememberSyncedRecord(slug, effectiveHash, { at: nowIso, diskSyncedSeen: prevDiskSynced })
+
+  if (existingLocal) {
+    localState = {
+      ...localState,
+      skills: {
+        ...localState.skills,
+        [slug]: {
+          ...existingLocal,
+          contentHash: cleanTargetHash && !onlyIfContentMatches ? cleanTargetHash : existingLocal.contentHash,
+          syncedHash: effectiveHash,
+          syncedAt: nowIso,
+        },
+      },
+    }
+    emit()
+  }
+
+  const kind = detectLocalSkillsBridge()
+  if (!kind) return true
+  try {
+    const res = await invokeNativeOrLoopback({ op: 'markSynced', slug, versionHash: effectiveHash })
+    if (res?.ok && res.syncedHash) {
+      rememberSyncedRecord(slug, res.syncedHash, { at: res.syncedAt || nowIso, diskSyncedSeen: res.syncedHash })
+    }
+  } catch {
+    // Older native shells may not implement markSynced; authoritative memory record covers them seamlessly.
+  }
+  return true
 }
 
 export async function syncSkillToLocal(skill) {
@@ -188,14 +361,18 @@ export async function syncSkillToLocal(skill) {
   }
 
   if (res?.ok) {
+    const syncedHash = String(res.syncedHash || res.contentHash || '').trim()
+    const syncedAt = res.syncedAt || new Date().toISOString()
+    stateMutationSeq++
+    if (syncedHash) rememberSyncedRecord(skill.slug, syncedHash, { at: syncedAt, diskSyncedSeen: syncedHash })
     const nextSkills = {
       ...(localState.skills || {}),
       [skill.slug]: {
         slug: skill.slug,
         contentHash: res.contentHash,
         fileCount: res.fileCount || skill.fileCount || 1,
-        syncedHash: res.syncedHash || res.contentHash,
-        syncedAt: res.syncedAt || new Date().toISOString(),
+        syncedHash,
+        syncedAt,
       },
     }
     localState = { ...localState, ready: true, skills: nextSkills, error: '' }
