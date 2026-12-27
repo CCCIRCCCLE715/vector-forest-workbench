@@ -5333,15 +5333,16 @@ def run_scheduled_scrape_job(
         else "weekly_hot"
     )
     busy_cfg = busy_resp.get("config") if isinstance(busy_resp.get("config"), dict) else {}
+    cached_cfg_obj = cached_config if isinstance(cached_config, dict) else {}
     sched_ai_curation = (
         busy_cfg.get("aiCuration")
         if isinstance(busy_cfg.get("aiCuration"), dict)
-        else (cfg.get("aiCuration") if isinstance(cfg.get("aiCuration"), dict) else {})
+        else (cached_cfg_obj.get("aiCuration") if isinstance(cached_cfg_obj.get("aiCuration"), dict) else {})
     )
     sched_active_deals = (
         busy_resp.get("activeDeals")
         if isinstance(busy_resp.get("activeDeals"), list)
-        else (cfg.get("activeDeals") if isinstance(cfg.get("activeDeals"), list) else [])
+        else (cached_cfg_obj.get("activeDeals") if isinstance(cached_cfg_obj.get("activeDeals"), list) else [])
     )
     synthetic_task = {
         "id": run_id,
