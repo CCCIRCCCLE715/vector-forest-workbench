@@ -1374,18 +1374,24 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
   await task.finish({{ keep: [] }});
   console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initialUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
 }} else {{
-  // P0-05：从首次页面探测起即写入一次性文档标识，并在首次读取会话前后复核同源受信任地址、同一文档标识与非验证页状态
+  // P0-05：从首次页面探测起即写入一次性文档标识，并在首次读取会话前后复核同源受信任地址、同一文档标识与非验证/非滑块短信挑战状态
+  const detectPageGateInDom = () => {{
+    const bodyText = ((document.body && document.body.innerText) || "").slice(0, 2400);
+    const titleStr = String(document.title || "");
+    const pathStr = String(location.pathname || "");
+    if (/\\/website-login\\/captcha|\\/website-login\\/|\\/login\\b|\\/captcha|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(pathStr)) return true;
+    if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha/i.test(titleStr)) return true;
+    if (document.querySelector(".login-container, .captcha-container, #captcha-div, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]")) return true;
+    if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|Verify you are human|arkose/i.test(bodyText)) return true;
+    return false;
+  }};
   const initToken = "vf_init_" + Math.random().toString(36).slice(2) + "_" + Date.now();
   let gateCheck = {{ href: initialUrl, onGate: true, evalError: false, domVerifiedContent: false }};
   try {{
-    gateCheck = await page.evaluate((tok, plat) => {{
+    gateCheck = await page.evaluate((tok, plat, detectSrc) => {{
       window.__vfInitGuardToken = tok;
-      const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
-      const onGate =
-        /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
-        /安全验证/.test(document.title || "") ||
-        !!document.querySelector(".login-container, .captcha-container, #captcha-div") ||
-        /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看/i.test(bodyHead);
+      const isGateFn = (0, eval)("(" + detectSrc + ")");
+      const onGate = Boolean(isGateFn());
       let domVerifiedContent = false;
       if (!onGate) {{
         if (plat === "xiaohongshu") {{
@@ -1403,7 +1409,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
         }}
       }}
       return {{ href: String(location.href || ""), onGate, evalError: false, domVerifiedContent }};
-    }}, initToken, PLAT);
+    }}, initToken, PLAT, String(detectPageGateInDom));
   }} catch (e) {{
     gateCheck = {{ href: await page.url(), onGate: true, evalError: true, domVerifiedContent: false }};
   }}
@@ -1430,19 +1436,15 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
       let postGate = {{ href: postCkUrl, same: false, onGate: true }};
       if (isAllowedHttpsUrl(postCkUrl)) {{
         try {{
-          postGate = await page.evaluate((tok) => {{
-            const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
-            const onGate =
-              /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
-              /安全验证/.test(document.title || "") ||
-              !!document.querySelector(".login-container, .captcha-container, #captcha-div") ||
-              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看/i.test(bodyHead);
+          postGate = await page.evaluate((tok, detectSrc) => {{
+            const isGateFn = (0, eval)("(" + detectSrc + ")");
+            const onGate = Boolean(isGateFn());
             return {{
               href: String(location.href || ""),
               same: window.__vfInitGuardToken === tok,
               onGate,
             }};
-          }}, initToken);
+          }}, initToken, String(detectPageGateInDom));
         }} catch {{
           postGate = {{ href: await page.url(), same: false, onGate: true }};
         }}
@@ -1921,15 +1923,25 @@ def close_platform_login_tab(platform: str, slot: str, qr_session_id: str = "", 
     cmd = [ego_bin, "--ego-server-name=xhs-backup", "nodejs"] if clean_slot == "xhs-backup" else [ego_bin, "nodejs"]
     close_js = f"""
 const NAME = {json.dumps(space_name)};
+const isValidSpaceObj = (s) => {{
+  if (!s || typeof s !== "object" || Array.isArray(s)) return false;
+  const hasStrName = typeof s.name === "string";
+  const hasStrId = typeof s.id === "string" && s.id.trim().length > 0;
+  const hasNumId = typeof s.id === "number" && Number.isInteger(s.id) && s.id >= 0;
+  if (!hasStrName && !hasStrId && !hasNumId) return false;
+  if (hasStrName && !s.name.trim() && !hasStrId && !hasNumId) return false;
+  return true;
+}};
+const matchesTargetSpace = (s) => Boolean(s && (s.name === NAME || s.id === NAME || s.taskId === NAME));
 const beforeList = await listTaskSpaces();
-if (!Array.isArray(beforeList)) {{
+if (!Array.isArray(beforeList) || beforeList.some((s) => !isValidSpaceObj(s))) {{
   console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: false, existed: true, invalidSpaces: true }}));
 }} else {{
-  const entry = beforeList.find((s) => s && s.name === NAME);
+  const entry = beforeList.find(matchesTargetSpace);
   if (!entry) {{
     console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: true, existed: false }}));
   }} else {{
-    const spaceRef = typeof entry.id === "number" ? entry.id : NAME;
+    const spaceRef = typeof entry.id === "number" ? entry.id : (entry.name || entry.id || NAME);
     const task = entry.ownership === "user"
       ? await claimTaskSpace(spaceRef)
       : entry.ownership === "agentDelegatedToUser"
@@ -1941,7 +1953,8 @@ if (!Array.isArray(beforeList)) {{
       fin &&
       fin.closedSpace === true &&
       Array.isArray(afterList) &&
-      !afterList.some((s) => s && s.name === NAME)
+      !afterList.some((s) => !isValidSpaceObj(s)) &&
+      !afterList.some(matchesTargetSpace)
     );
     console.log("VF_CLOSE_RESULT:" + JSON.stringify({{ closed: strictlyClosed, existed: true }}));
   }}
@@ -2068,24 +2081,29 @@ if (!entry && !ALLOW_OPEN) {{
         closedTab: Boolean(ALLOW_OPEN),
       }}));
     }} else {{
+      const detectVerifyGateInDom = () => {{
+        const bodyText = ((document.body && document.body.innerText) || "").slice(0, 2400);
+        const titleStr = String(document.title || "");
+        const pathStr = String(location.pathname || "");
+        if (/\\/website-login\\/captcha|\\/website-login\\/|\\/login\\b|\\/captcha|\\/i\\/flow\\/login|\\/account\\/access|\\/i\\/challenges/i.test(pathStr)) return true;
+        if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha/i.test(titleStr)) return true;
+        if (document.querySelector(".login-container, .captcha-container, #captcha-div, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='puzzle' i], [id*='arkose' i], iframe[src*='arkose' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i]")) return true;
+        if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|Verify you are human|arkose/i.test(bodyText)) return true;
+        return false;
+      }};
       const navToken = "vf_ver_" + Math.random().toString(36).slice(2) + "_" + Date.now();
       let evalError = false;
       let pageGate = true;
       let evalHref = initialUrl;
       try {{
-        const gateRes = await page.evaluate((tok) => {{
+        const gateRes = await page.evaluate((tok, detectSrc) => {{
           window.__vfVerifyGuardToken = tok;
-          const bodyHead = ((document.body && document.body.innerText) || "").slice(0, 900);
+          const isGateFn = (0, eval)("(" + detectSrc + ")");
           return {{
             href: String(location.href || ""),
-            onGate: (
-              /\\/website-login\\/captcha|\\/website-login\\/|\\/login/i.test(location.pathname || "") ||
-              /安全验证/.test(document.title || "") ||
-              !!document.querySelector(".login-container, .captcha-container, #captcha-div") ||
-              /扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看/i.test(bodyHead)
-            ),
+            onGate: Boolean(isGateFn()),
           }};
-        }}, navToken);
+        }}, navToken, String(detectVerifyGateInDom));
         evalHref = String((gateRes && gateRes.href) || initialUrl);
         pageGate = Boolean(!gateRes || gateRes.onGate);
       }} catch (err) {{
@@ -2097,11 +2115,16 @@ if (!entry && !ALLOW_OPEN) {{
       let preCkDocOk = !evalError && !pageGate && isAllowedHttpsUrl(preCkUrl) && isAllowedHttpsUrl(evalHref) && preCkUrl === initialUrl;
       if (preCkDocOk) {{
         try {{
-          const preDoc = await page.evaluate((tok) => ({{
-            href: String(location.href || ""),
-            same: window.__vfVerifyGuardToken === tok,
-          }}), navToken);
-          preCkDocOk = Boolean(preDoc && preDoc.same && isAllowedHttpsUrl(preDoc.href) && preDoc.href === evalHref);
+          const preDoc = await page.evaluate((tok, detectSrc) => {{
+            const isGateFn = (0, eval)("(" + detectSrc + ")");
+            return {{
+              href: String(location.href || ""),
+              same: window.__vfVerifyGuardToken === tok,
+              onGate: Boolean(isGateFn()),
+            }};
+          }}, navToken, String(detectVerifyGateInDom));
+          if (preDoc && preDoc.onGate) pageGate = true;
+          preCkDocOk = Boolean(preDoc && preDoc.same && !preDoc.onGate && isAllowedHttpsUrl(preDoc.href) && preDoc.href === evalHref);
         }} catch {{
           preCkDocOk = false;
         }}
@@ -2136,10 +2159,17 @@ if (!entry && !ALLOW_OPEN) {{
         let postCkDocOk = isAllowedHttpsUrl(postCkUrl) && postCkUrl === initialUrl;
         if (postCkDocOk && !evalError) {{
           try {{
-            const postDoc = await page.evaluate((tok) => ({{
-              href: String(location.href || ""),
-              same: window.__vfVerifyGuardToken === tok,
-            }}), navToken);
+            const postDoc = await page.evaluate((tok, detectSrc) => {{
+              const isGateFn = (0, eval)("(" + detectSrc + ")");
+              return {{
+                href: String(location.href || ""),
+                same: window.__vfVerifyGuardToken === tok,
+                onGate: Boolean(isGateFn()),
+              }};
+            }}, navToken, String(detectVerifyGateInDom));
+            if (!postDoc || postDoc.onGate) {{
+              pageGate = true;
+            }}
             postCkDocOk = Boolean(postDoc && postDoc.same && isAllowedHttpsUrl(postDoc.href) && postDoc.href === evalHref);
           }} catch {{
             postCkDocOk = false;
@@ -2314,8 +2344,10 @@ if (!Array.isArray(spaces)) {
     }
     const name = typeof sp.name === "string" ? sp.name.trim() : "";
     const sid = typeof sp.id === "string" ? sp.id.trim() : (typeof sp.id === "number" && Number.isInteger(sp.id) && sp.id >= 0 ? String(sp.id) : "");
+    const taskIdStr = typeof sp.taskId === "string" ? sp.taskId.trim() : "";
     const ownership = typeof sp.ownership === "string" ? sp.ownership.trim() : "";
     const state = typeof sp.state === "string" ? sp.state.trim() : "";
+    const isLoginSpaceId = name.startsWith("vf-login-") || sid.startsWith("vf-login-") || taskIdStr.startsWith("vf-login-");
 
     // 真实 Ego Lite listTaskSpaces() 返回结构：{ id: number, name: string, ownership: "user"|"agent"|"agentDelegatedToUser", recentTabTitles: string[] }（已关闭空间不在列表中）
     const isRealEgoNativeEntry = (
@@ -2334,8 +2366,8 @@ if (!Array.isArray(spaces)) {
         invalidEntries.push("incomplete_or_conflicting_space:" + (name || sid || idx));
         continue;
       }
-      if (name.startsWith("vf-login-")) {
-        busyReasons.push("login_space:" + name);
+      if (isLoginSpaceId) {
+        busyReasons.push("login_space:" + (name || sid || taskIdStr));
       } else if (ownership === "user" || ownership === "agentDelegatedToUser") {
         busyReasons.push("user_space:" + (name || sid));
       } else {
@@ -2361,8 +2393,8 @@ if (!Array.isArray(spaces)) {
     const effTabCnt = Math.max(hasExplicitTabCount ? sp.tabCount : 0, Array.isArray(sp.tabs) ? sp.tabs.length : 0);
     const effUnmanaged = Math.max(hasUnmanagedA ? sp.unmanagedTabCount : 0, hasUnmanagedB ? sp.preservedUnmanagedCount : 0);
 
-    if (name.startsWith("vf-login-")) {
-      busyReasons.push("login_space:" + name);
+    if (isLoginSpaceId) {
+      busyReasons.push("login_space:" + (name || sid || taskIdStr));
     } else if (ownership === "user" || ownership === "agentDelegatedToUser" || state === "user_control") {
       busyReasons.push("user_space:" + (name || sid));
     } else if (!IDLE_STATES.has(state) || effUnmanaged > 0 || effTabCnt > 0) {

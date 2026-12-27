@@ -121,6 +121,34 @@ export const PLATFORM_LOGIN_URLS = {
   instagram: 'https://www.instagram.com/',
 }
 
+const PLATFORM_EXPECTED_HOSTS = {
+  xiaohongshu: ['xiaohongshu.com'],
+  douyin: ['douyin.com'],
+  bilibili: ['bilibili.com'],
+  x: ['x.com', 'twitter.com'],
+  tiktok: ['tiktok.com'],
+  instagram: ['instagram.com'],
+}
+
+const GATE_OR_CAPTCHA_URL_RE = /\/website-login\/|\/captcha|\/login\b|\/i\/flow\/login|\/account\/access|\/i\/challenges/i
+
+function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
+  const allowed = PLATFORM_EXPECTED_HOSTS[platform]
+  if (!Array.isArray(allowed) || allowed.length === 0) return false
+  try {
+    const u = new URL(rawUrl.trim())
+    if (u.protocol !== 'https:') return false
+    const h = u.hostname.toLowerCase().replace(/^\.+/, '')
+    if (!h) return false
+    if (!allowed.some(dom => h === dom || h.endsWith('.' + dom))) return false
+    if (GATE_OR_CAPTCHA_URL_RE.test(u.pathname + u.search)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 const VALID_EGO_SLOTS = new Set(['default', 'xhs-backup'])
 const QR_SNAPSHOT_TTL_MS = 3 * 60 * 1000
 const MAX_QR_IMAGE_CHARS = 750_000
@@ -512,11 +540,29 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
   const targetCmdId = cleanIdentifier(input?.commandId, 80, '')
   const targetSessionId = cleanIdentifier(input?.qrSessionId, 80, '')
   const closeRemoteTab = Boolean(input?.closeRemoteTab)
+  const burnOwnedSlot = Boolean(input?.burnOwnedSlot) || (!targetCmdId && !targetSessionId)
 
-  // P0-05：严格先核对所有权，禁止非发起人通过写入全局 burnedQrIds 销毁他人的扫码会话或截图
+  // P0-05 & P1-13：严格先核对所有权，禁止非发起人销毁他人扫码会话；关闭弹窗（burnOwnedSlot=true）时一并销毁同发起人在该槽位下残存的旧截图（如 429 刷新失败后遗留的前序截图 A）
   let foreignOwned = false
   let existed = false
-  if (targetCmdId || targetSessionId) {
+  if (burnOwnedSlot && platform) {
+    for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
+      const sameSlot = entry.platform === platform && entry.slot === slot
+      const idMatch = (targetCmdId && cmdId === targetCmdId) || (targetSessionId && entry.qrSessionId === targetSessionId)
+      if (!sameSlot && !idMatch) continue
+      if (entry.ownerAccountId && entry.ownerAccountId !== actor.id) {
+        foreignOwned = true
+        continue
+      }
+      recordBurnedQrId(cmdId, nowMs)
+      if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
+      ephemeralQrSnapshots.delete(cmdId)
+      if (latestQrCommandBySlot.get(`${entry.platform}:${entry.slot}`) === cmdId) {
+        latestQrCommandBySlot.delete(`${entry.platform}:${entry.slot}`)
+      }
+      existed = true
+    }
+  } else if (targetCmdId || targetSessionId) {
     for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
       const cmdMatch = targetCmdId && cmdId === targetCmdId
       const sessMatch = targetSessionId && entry.qrSessionId === targetSessionId
@@ -533,27 +579,12 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
       }
       existed = true
     }
-  } else if (platform) {
-    for (const [cmdId, entry] of ephemeralQrSnapshots.entries()) {
-      if (entry.platform !== platform || entry.slot !== slot) continue
-      if (entry.ownerAccountId && entry.ownerAccountId !== actor.id) {
-        foreignOwned = true
-        continue
-      }
-      recordBurnedQrId(cmdId, nowMs)
-      if (entry.qrSessionId) recordBurnedQrId(entry.qrSessionId, nowMs)
-      ephemeralQrSnapshots.delete(cmdId)
-      if (latestQrCommandBySlot.get(`${platform}:${slot}`) === cmdId) {
-        latestQrCommandBySlot.delete(`${platform}:${slot}`)
-      }
-      existed = true
-    }
   }
 
   // 同步取消尚在等待/执行中的同所有者同会话截图请求，并在确无新会话接管且未超队列上限时下发关页指令
   let shouldWake = false
   let burnedByCommandOwner = false
-  if (!foreignOwned && (targetCmdId || targetSessionId || (closeRemoteTab && platform))) {
+  if (!foreignOwned && (targetCmdId || targetSessionId || ((closeRemoteTab || burnOwnedSlot) && platform))) {
     const nowIso = new Date(nowMs).toISOString()
     await queueMonitorWrite(async () => {
       const { data, etag } = await readJson(monitorPath, emptyMonitor, true)
@@ -564,16 +595,17 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
       let targetWasClaimed = existed
       for (const cmd of list) {
         if (!cmd || (cmd.command !== 'capture_login_qr' && cmd.command !== 'verify_login')) continue
+        const sameSlotActive = burnOwnedSlot && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status)
         const matched = cmd.command === 'capture_login_qr'
           ? (
             (targetCmdId && cmd.id === targetCmdId) ||
             (targetSessionId && cmd.qrSessionId === targetSessionId) ||
-            (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status))
+            sameSlotActive
           )
           : (
             (targetCmdId && cmd.captureCommandId === targetCmdId) ||
             (targetSessionId && cmd.qrSessionId === targetSessionId) ||
-            (!targetCmdId && !targetSessionId && platform && cmd.platform === platform && cmd.slot === slot && ['pending', 'executing'].includes(cmd.status))
+            sameSlotActive
           )
         if (!matched) continue
         if (cmd.createdBy?.id && cmd.createdBy.id !== actor.id) {
@@ -601,23 +633,27 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
       }
 
       // 若本次是发起人自己尚未入表的新增取消（无他人所有权冲突），记录其会话作废以拦截在途截图回执
-      if (!sawForeignCommand && !existed && !burnedByCommandOwner) {
+      if (!sawForeignCommand) {
         const anySlotForeignSnap = [...ephemeralQrSnapshots.values()].some(
           e => e.platform === platform && e.slot === slot && e.ownerAccountId && e.ownerAccountId !== actor.id
         )
         if (!anySlotForeignSnap) {
           if (targetCmdId) recordBurnedQrId(targetCmdId, nowMs)
           if (targetSessionId) recordBurnedQrId(targetSessionId, nowMs)
-          burnedByCommandOwner = Boolean(targetCmdId || targetSessionId)
+          if (!existed && !burnedByCommandOwner) {
+            burnedByCommandOwner = Boolean(targetCmdId || targetSessionId)
+          }
         }
       }
 
       if (!sawForeignCommand && closeRemoteTab && ALL_ALLOWED_PLATFORMS.includes(platform) && VALID_EGO_SLOTS.has(slot)) {
         const newerLiveSnapId = latestQrCommandBySlot.get(`${platform}:${slot}`)
+        const newerSnapEntry = newerLiveSnapId ? ephemeralQrSnapshots.get(newerLiveSnapId) : null
         const hasNewerSessionSnap = Boolean(
-          newerLiveSnapId &&
-          ephemeralQrSnapshots.has(newerLiveSnapId) &&
-          (!targetCmdId || newerLiveSnapId !== targetCmdId)
+          newerSnapEntry &&
+          (!burnOwnedSlot || (newerSnapEntry.ownerAccountId && newerSnapEntry.ownerAccountId !== actor.id)) &&
+          (!targetCmdId || newerLiveSnapId !== targetCmdId) &&
+          (!targetSessionId || newerSnapEntry.qrSessionId !== targetSessionId)
         )
         const anyExecutingOnSlot = list.some(c =>
           c &&
@@ -4060,7 +4096,8 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       return reportedAccSlot === qrSlot
     })()
     const reportedFinalUrl = typeof input.finalUrl === 'string' ? input.finalUrl.trim() : ''
-    const finalUrlIsGateOrCaptcha = /\/website-login\/|\/captcha|\/login\b|\/i\/flow\/login|\/account\/access|\/i\/challenges/i.test(reportedFinalUrl)
+    const finalUrlIsGateOrCaptcha = GATE_OR_CAPTCHA_URL_RE.test(reportedFinalUrl)
+    const trustedNonGateFinalUrl = isTrustedPlatformHttpsFinalUrl(reportedFinalUrl, qrPlat)
 
     if (cmd.command === 'capture_login_qr') {
       const wasBurned = Boolean(cmd.cancelRequestedAt) || isQrIdBurned(cmd.id) || (cmd.qrSessionId && isQrIdBurned(cmd.qrSessionId))
@@ -4070,14 +4107,16 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         errorText = '扫码窗口已关闭或已刷新，迟到截图已直接丢弃'
       } else if (effectiveStatus === 'succeeded') {
         if (!rawQr) {
-          // P0-05 & P0-02：截图阶段自报 alreadyLoggedIn=true 同样必须满足非验证页落地地址与无矛盾权威 ok 账号摘要，否则一律拒绝解除挂起
-          if (input.alreadyLoggedIn === true && !finalUrlIsGateOrCaptcha && targetSummaryExplicitOk) {
+          // P0-05 & P0-02：截图阶段自报 alreadyLoggedIn=true 必须显式携带受信任同平台 HTTPS 非验证页 finalUrl 与无矛盾权威 ok 账号摘要，缺地址、空串、错域名或验证页一律拒绝解除挂起
+          if (input.alreadyLoggedIn === true && trustedNonGateFinalUrl && !finalUrlIsGateOrCaptcha && targetSummaryExplicitOk) {
             cmd.alreadyLoggedIn = true
           } else {
             effectiveStatus = 'failed'
             errorText = finalUrlIsGateOrCaptcha
               ? '检测到页面跳入安全验证或登录页，未确认有效登录态，请点击刷新获取二维码'
-              : (resultSummary || '未获取到有效的二维码截图画面或登录态复核未通过')
+              : (!trustedNonGateFinalUrl && input.alreadyLoggedIn === true
+                ? '登录态复核缺少受信任的平台 HTTPS 落地地址，已拒绝自动解除挂起'
+                : (resultSummary || '未获取到有效的二维码截图画面或登录态复核未通过'))
           }
         } else if (rawQr.length > MAX_QR_IMAGE_CHARS) {
           effectiveStatus = 'failed'
@@ -4129,6 +4168,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         !isSupersededVerify &&
         liveVerifySnapOk &&
         !finalUrlIsGateOrCaptcha &&
+        (!reportedFinalUrl || trustedNonGateFinalUrl) &&
         effectiveStatus === 'succeeded' &&
         input.verified === true &&
         Boolean(qrPlat) &&

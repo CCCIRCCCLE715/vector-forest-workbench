@@ -525,7 +525,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         await safeRefreshAuthBounded()
         return { __dispatchError: authMsg, __unauthorized: true }
       }
-      if (!res.ok) throw new Error(json.error || '发送远程控制指令失败')
+      if (!res.ok) {
+        const httpErr = new Error(json.error || '发送远程控制指令失败')
+        httpErr.status = res.status
+        httpErr.httpRejected = true
+        throw httpErr
+      }
       if (json.monitor && isVisibleRef.current) applySnapshot(json.monitor)
       const cmdTitle = json.command?.title || '远程指令'
       if (!silentNotice && isVisibleRef.current) {
@@ -537,7 +542,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       if (signal?.aborted) return null
       const msg = err?.message === 'DEADLINE_EXCEEDED' ? '发送远程控制指令超时，请检查网络连接后重试' : (err?.message || '发送指令失败')
       if (isVisibleRef.current && !silentNotice) setError(msg)
-      return { __dispatchError: msg, __status: err?.status || 0 }
+      return { __dispatchError: msg, __status: err?.status || 0, __httpRejected: Boolean(err?.httpRejected) }
     } finally {
       setCmdBusyKey(cur => (cur === busyKey ? '' : cur))
     }
@@ -598,7 +603,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }
 
-  async function burnServerQrWithRetry(modalTarget, closeRemoteTab = true) {
+  async function burnServerQrWithRetry(modalTarget, closeRemoteTab = true, { burnOwnedSlot = false } = {}) {
     if (!modalTarget) return
     const payload = {
       action: 'ops.clearQrSnapshot',
@@ -607,6 +612,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         slot: modalTarget.slot,
         ...(modalTarget.commandId ? { commandId: modalTarget.commandId } : {}),
         ...(modalTarget.qrSessionId ? { qrSessionId: modalTarget.qrSessionId } : {}),
+        ...(burnOwnedSlot ? { burnOwnedSlot: true } : {}),
         closeRemoteTab: Boolean(closeRemoteTab),
       },
     }
@@ -665,9 +671,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     setQrCaptureError('')
     setQrVerifying(false)
 
-    // 若是从另一个槽位切换过来，先销毁旧槽位会话
+    // 若是从另一个槽位切换过来，先销毁旧槽位全部己方会话
     if (prevModal && (prevModal.platform !== target.platform || prevModal.slot !== target.slot)) {
-      void burnServerQrWithRetry(prevModal, true)
+      void burnServerQrWithRetry(prevModal, true, { burnOwnedSlot: true })
     }
 
     const workerNowStatus = data.worker?.status || 'never_connected'
@@ -710,8 +716,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const errMsg = sent?.__dispatchError || '发送远程截图指令失败，请检查连接后点击「刷新二维码截图」重试'
       qrCaptureErrorRef.current = errMsg
       setQrCaptureError(errMsg)
-      // P2-22：派发响应超时或丢失时，服务端可能已入队该 qrSessionId，立即按 qrSessionId 请求撤销并安排关页，杜绝节点后续仍领取执行
-      if (!sent?.__unauthorized) {
+      // P2-22 & P1-13：仅在网络超时/响应丢失（非明确 4xx/429 服务端拒绝）时按 qrSessionId 请求撤销，既防止在途请求滞后入队，又不在 429 时误发多余撤销
+      if (!sent?.__unauthorized && !sent?.__httpRejected) {
         void burnServerQrWithRetry({
           platform: target.platform,
           slot: target.slot,
@@ -754,7 +760,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
 
     if (current) {
-      await burnServerQrWithRetry(current, closeRemoteTab)
+      await burnServerQrWithRetry(current, closeRemoteTab, { burnOwnedSlot: true })
     }
   }
 

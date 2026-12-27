@@ -2340,16 +2340,24 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   assert.equal(fill12.status, 200)
   const fill13 = await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'bilibili', slot: 'default', qrSessionId: 'qrs-13' } },
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'x', slot: 'default', qrSessionId: 'qrs-refresh-429' } },
   })
   assert.equal(fill13.status, 429)
+  // 429 不提前误删旧图 A，但随后关窗（携带未入队的 qrs-refresh-429 + burnOwnedSlot: true）必须一并销毁同槽旧图 A 并拒绝核验
+  const stillThereAfter429 = await call(`/api/workbench?opsQrSnapshot=1&checkOnly=1&platform=x&slot=default&commandId=${capFull.json.command.id}`)
+  assert.equal(stillThereAfter429.json.available, true)
 
   await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.clearQrSnapshot', input: { platform: 'x', slot: 'default', commandId: capFull.json.command.id, qrSessionId: 'qrs-full-cap', closeRemoteTab: true } },
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'x', slot: 'default', qrSessionId: 'qrs-refresh-429', burnOwnedSlot: true, closeRemoteTab: true } },
   })
   const burnedFull = await call(`/api/workbench?opsQrSnapshot=1&platform=x&slot=default&commandId=${capFull.json.command.id}`)
   assert.equal(burnedFull.json.available, false)
+  const verifyAfter429Close = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.sendWorkerCommand', input: { command: 'verify_login', platform: 'x', slot: 'default', captureCommandId: capFull.json.command.id, qrSessionId: 'qrs-full-cap' } },
+  })
+  assert.equal(verifyAfter429Close.status, 409)
 
   let sawDeferredCloseForX = false
   for (let i = 0; i < 16; i++) {
@@ -2418,6 +2426,45 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   const monAfterAutoGate = await call('/api/workbench?opsMonitor=1')
   const xhsBackupSlotView = monAfterAutoGate.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
   assert.equal(xhsBackupSlotView.status, 'blocked', 'slot must stay blocked when alreadyLoggedIn lands on captcha')
+
+  for (const [caseTag, badFinalUrl] of [
+    ['missing', undefined],
+    ['empty', ''],
+    ['invalid', 'not-a-valid-url'],
+    ['http', 'http://www.xiaohongshu.com/explore'],
+    ['wrongHost', 'https://evil.com/explore'],
+  ]) {
+    const capBadUrl = await call('/api/workbench', {
+      method: 'POST',
+      body: { action: 'ops.sendWorkerCommand', input: { command: 'capture_login_qr', platform: 'xiaohongshu', slot: 'xhs-backup', qrSessionId: `qrs-bad-url-${caseTag}` } },
+    })
+    const pollBadUrl = await call('/api/workbench', {
+      method: 'POST',
+      useCookie: false,
+      headers: authHeaders,
+      body: { action: 'ops.pollWorkerCommands', input: { workerId: 'macmini', waitMs: 0 } },
+    })
+    const repBadUrl = await call('/api/workbench', {
+      method: 'POST',
+      useCookie: false,
+      headers: authHeaders,
+      body: {
+        action: 'ops.reportWorkerCommand',
+        input: {
+          commandId: capBadUrl.json.command.id,
+          claimId: pollBadUrl.json.commands[0].claimId,
+          status: 'succeeded',
+          alreadyLoggedIn: true,
+          ...(badFinalUrl !== undefined ? { finalUrl: badFinalUrl } : {}),
+          xhsAccounts: { 'xhs-backup': { status: 'ok', slot: 'xhs-backup', verifiedAt: new Date(Date.now() + 140_000).toISOString() } },
+        },
+      },
+    })
+    assert.equal(repBadUrl.json.command.status, 'failed', `alreadyLoggedIn with ${caseTag} finalUrl must fail closed`)
+    const monBad = await call('/api/workbench?opsMonitor=1')
+    const slotBad = monBad.json.worker.xhsAccounts.slots.find(s => s.slot === 'xhs-backup')
+    assert.equal(slotBad.status, 'blocked', `slot must stay blocked on ${caseTag} finalUrl`)
+  }
 
   // P1-13 残余 1 & 2：
   // 1) A 已出图后刷新 B，在 B 尚未被认领时立即关窗 -> 关页指令必须指向最后被认领的 A（使节点能够关闭 A）
@@ -2688,6 +2735,7 @@ with tempfile.TemporaryDirectory() as td:
     assert mod._is_allowed_https_url("https://evil.com/?next=xiaohongshu.com", "xiaohongshu") is False
 
     # P0-04：探测结果 unknown 时 recycle_idle_browsers 必须安全拒绝退出浏览器
+    orig_inspect_fn = mod._inspect_slot_active_user_work
     mod.collect_system_metrics = lambda: {"egoProcessCount": 4, "egoMemMb": 512}
     mod._inspect_slot_active_user_work = lambda sl: {"state": "unknown", "reason": "模拟探测超时"}
     os.environ["VF_BROWSER_LOCK_FILE"] = str(root / ".browser.lock")
@@ -2696,6 +2744,7 @@ with tempfile.TemporaryDirectory() as td:
         mod.recycle_idle_browsers()
     except RuntimeError as err:
         rejected_unknown = "无法确认" in str(err)
+    mod._inspect_slot_active_user_work = orig_inspect_fn
     assert rejected_unknown, "unknown slot state must refuse browser quit"
 
     # 防复发：搜索脚本结构化非搜索路由/验证码 0 重试保护注入
@@ -2709,6 +2758,17 @@ with tempfile.TemporaryDirectory() as td:
     os.environ["VF_NAS_MOUNT_PATH"] = str(unmounted_leftover)
     nas_unmounted = mod._probe_nas_disk_with_timeout(2.5)
     assert nas_unmounted["nasMounted"] is False and nas_unmounted["nasStatus"] == "unmounted", nas_unmounted
+
+    # Round-6 补强校验：嵌入 JS 脚本必须同时在截图预检与实时核验前后拦截同页内滑块/短信挑战，且识别 id=vf-login-* 为忙碌
+    import inspect as _insp
+    cap_src = _insp.getsource(mod.capture_platform_login_qr)
+    ver_src = _insp.getsource(mod.verify_platform_login)
+    ins_src = _insp.getsource(mod._inspect_slot_active_user_work)
+    cls_src = _insp.getsource(mod.close_platform_login_tab)
+    assert "拖动滑块" in cap_src and "输入短信验证码" in cap_src and "detectPageGateInDom" in cap_src
+    assert "拖动滑块" in ver_src and "输入短信验证码" in ver_src and "detectVerifyGateInDom" in ver_src
+    assert 'sid.startsWith("vf-login-")' in ins_src
+    assert "isValidSpaceObj" in cls_src
 
     print(json.dumps({"ok": True}))
 `], { cwd: process.cwd(), encoding: 'utf8' })
