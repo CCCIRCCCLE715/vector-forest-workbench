@@ -20,8 +20,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from import_links import configure_output
-from keyword_search import KEYWORDS
+try:
+    from import_links import configure_output
+except ImportError:  # 独立供 vf_macmini_scraper 导入 EGO_STEP_JS 时无需兄弟脚本
+    def configure_output() -> None:  # type: ignore[misc]
+        return None
+
+try:
+    from keyword_search import KEYWORDS
+except ImportError:
+    KEYWORDS: list[str] = []
 
 SPACE_NAME = "video-collect-weekly-search"
 
