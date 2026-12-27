@@ -58,11 +58,16 @@ export function isReservedOpsRunId(rawId) {
 const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
+export const VALID_RULE_MODES = new Set(['search', 'feed', 'target'])
 export const ALL_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram']
+export const SEARCH_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x']
+export const FEED_ALLOWED_PLATFORMS = ['x', 'tiktok', 'instagram']
+export const TARGET_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'website']
 export const OVERSEAS_PLATFORMS = new Set(['x', 'tiktok', 'instagram'])
+const MAX_CAPTURE_RULES = 24
 
 export function defaultWeeklyHotConfig() {
-  return {
+  const base = {
     revision: 0,
     enabled: true,
     frequency: 'weekly',
@@ -95,6 +100,10 @@ export function defaultWeeklyHotConfig() {
     updatedAt: null,
     updatedBy: null,
   }
+  return {
+    ...base,
+    rules: deriveRulesFromLegacyConfig(base),
+  }
 }
 
 export const MONITORED_PLATFORMS = [
@@ -113,6 +122,7 @@ const PLATFORM_LABELS = {
   x: 'X',
   tiktok: 'TikTok',
   instagram: 'Instagram',
+  website: '特定网站',
 }
 
 export const PLATFORM_LOGIN_URLS = {
@@ -1426,8 +1436,392 @@ export function parseStrictBoolean(raw, fallback, strict, label) {
   return Boolean(fallback)
 }
 
+function inferTargetPlatformAndType(rawValue, rawPlat = '', rawType = '') {
+  const val = String(rawValue || '').trim()
+  const explicitPlat = normalizePlatformKey(rawPlat) || (String(rawPlat || '').trim().toLowerCase() === 'website' ? 'website' : '')
+  if (/^https?:\/\//i.test(val)) {
+    try {
+      const host = new URL(val).hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+      if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return { platform: 'xiaohongshu', type: 'creator' }
+      if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return { platform: 'douyin', type: 'creator' }
+      if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return { platform: 'bilibili', type: 'creator' }
+      if (host === 'x.com' || host === 'twitter.com') return { platform: 'x', type: 'creator' }
+      if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return { platform: 'tiktok', type: 'creator' }
+      if (host === 'instagram.com' || host.endsWith('.instagram.com')) return { platform: 'instagram', type: 'creator' }
+    } catch {}
+    return {
+      platform: explicitPlat && explicitPlat !== 'website' ? explicitPlat : 'website',
+      type: rawType === 'creator' ? 'creator' : 'website',
+    }
+  }
+  const plat = explicitPlat && TARGET_ALLOWED_PLATFORMS.includes(explicitPlat) ? explicitPlat : 'x'
+  return {
+    platform: plat,
+    type: plat === 'website' ? 'website' : 'creator',
+  }
+}
+
+export function parseRuleTargetsList(raw, strict = false) {
+  const entries = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\n\r,，;]+/).map(s => s.trim()).filter(Boolean)
+      : []
+  const out = []
+  const seen = new Set()
+  for (const item of entries) {
+    const isObj = item && typeof item === 'object'
+    const rawVal = isObj ? String(item.value || item.url || item.handle || '').trim() : String(item || '').trim()
+    if (!rawVal) continue
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawVal) && !/^https?:\/\//i.test(rawVal)) {
+      if (strict) fail('特定博主或网站链接仅支持 http:// 或 https:// 协议，或直接填写博主账号名')
+      continue
+    }
+    if (/^https?:\/\//i.test(rawVal)) {
+      try {
+        const u = new URL(rawVal)
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') continue
+      } catch {
+        if (strict) fail(`无效的目标网址：${sanitizeOpsText(rawVal, 60)}`)
+        continue
+      }
+    }
+    const cleanValue = rawVal.slice(0, 360)
+    const { platform, type } = inferTargetPlatformAndType(
+      cleanValue,
+      isObj ? item.platform : '',
+      isObj ? item.type : '',
+    )
+    if (strict && ['xiaohongshu', 'douyin', 'bilibili', 'tiktok', 'instagram'].includes(platform)) {
+      fail('特定博主与网站规则目前支持 X 博主（@账号或主页链接）及公开网站 / RSS 地址；其他平台请使用关键词检索或慢速刷流规则')
+    }
+    const dedupeKey = `${platform}::${cleanValue.toLowerCase()}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    const label = sanitizeOpsText((isObj ? item.label : '') || cleanValue, 80)
+    const id = (isObj && typeof item.id === 'string' && cleanIdentifier(item.id, 48, '')) || `tgt-${out.length + 1}`
+    out.push({ id, type, platform, value: cleanValue, label })
+    if (out.length >= 40) break
+  }
+  return out
+}
+
+function defaultRuleNameByMode(mode) {
+  if (mode === 'feed') return '海外慢速刷流'
+  if (mode === 'target') return '特定博主与网站追更'
+  return '关键词高赞检索'
+}
+
+export function deriveRulesFromLegacyConfig(flatCfg = {}) {
+  const baseThresh = flatCfg.thresholds || {
+    minLikes: { xiaohongshu: 1000, douyin: 5000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 },
+    publishWindowDays: 7,
+    maxItemsPerKeyword: 10,
+    maxItemsPerRun: 50,
+    enforceMinLikes: true,
+  }
+  const baseOverseas = flatCfg.overseas || {
+    autoBookmark: true,
+    feedStepsPerPlatform: 16,
+    xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
+  }
+  const plats = Array.isArray(flatCfg.platforms) ? flatCfg.platforms : ['xiaohongshu', 'douyin', 'bilibili']
+  const kws = Array.isArray(flatCfg.keywords) ? flatCfg.keywords : []
+  const xKws = Array.isArray(baseOverseas.xSearchKeywords) ? baseOverseas.xSearchKeywords : []
+  const hasDomestic = plats.some(p => !OVERSEAS_PLATFORMS.has(p))
+  const hasXSearch = plats.includes('x') && xKws.length > 0
+  const searchPlats = plats.filter(p => SEARCH_ALLOWED_PLATFORMS.includes(p) && (p !== 'x' || hasXSearch))
+  const feedPlats = plats.filter(p => FEED_ALLOWED_PLATFORMS.includes(p))
+  const hasFeedIntent = plats.some(p => p === 'tiktok' || p === 'instagram') || (plats.includes('x') && (!hasXSearch || plats.some(p => p === 'tiktok' || p === 'instagram') || !hasDomestic))
+
+  const scheduleFields = {
+    frequency: VALID_FREQUENCIES.has(flatCfg.frequency) ? flatCfg.frequency : 'weekly',
+    weekdays: Array.isArray(flatCfg.weekdays) && flatCfg.weekdays.length > 0 ? [...flatCfg.weekdays] : [3],
+    runTime: typeof flatCfg.runTime === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(flatCfg.runTime) ? flatCfg.runTime : '09:00',
+    scheduleJitterMinutes: Number.isFinite(Number(flatCfg.scheduleJitterMinutes)) ? Number(flatCfg.scheduleJitterMinutes) : 30,
+  }
+
+  const searchRule = {
+    id: 'rule-search-default',
+    name: '关键词高赞检索',
+    mode: 'search',
+    enabled: Boolean(flatCfg.enabled !== false && searchPlats.length > 0),
+    ...scheduleFields,
+    platforms: searchPlats.length > 0 ? searchPlats : ['xiaohongshu', 'douyin', 'bilibili'],
+    keywords: [...kws],
+    targets: [],
+    thresholds: JSON.parse(JSON.stringify(baseThresh)),
+    overseas: {
+      autoBookmark: Boolean(baseOverseas.autoBookmark ?? true),
+      feedStepsPerPlatform: Number(baseOverseas.feedStepsPerPlatform) || 16,
+      xSearchKeywords: [...xKws],
+    },
+  }
+
+  const feedRule = {
+    id: 'rule-feed-default',
+    name: '海外慢速刷流',
+    mode: 'feed',
+    enabled: Boolean(flatCfg.enabled !== false && hasFeedIntent && feedPlats.length > 0),
+    ...scheduleFields,
+    platforms: feedPlats.length > 0 ? feedPlats : ['x', 'tiktok', 'instagram'],
+    keywords: [],
+    targets: [],
+    thresholds: JSON.parse(JSON.stringify(baseThresh)),
+    overseas: {
+      autoBookmark: Boolean(baseOverseas.autoBookmark ?? true),
+      feedStepsPerPlatform: Number(baseOverseas.feedStepsPerPlatform) || 16,
+      xSearchKeywords: [],
+    },
+  }
+
+  return [searchRule, feedRule]
+}
+
+export function normalizeCaptureRule(input = {}, base = null, strict = false) {
+  const fallbackBase = base || deriveRulesFromLegacyConfig({})[0]
+  const rawMode = typeof input.mode === 'string' ? input.mode.trim() : (fallbackBase.mode || 'search')
+  if (strict && !VALID_RULE_MODES.has(rawMode)) {
+    fail('请选择有效的规则类型（关键词检索、慢速刷流或特定博主/网站）')
+  }
+  const mode = VALID_RULE_MODES.has(rawMode) ? rawMode : 'search'
+  const id = cleanIdentifier(input.id || fallbackBase.id || '', 64, '') || ('rule-' + randomUUID().slice(0, 8))
+  const name = sanitizeOpsText(input.name ?? fallbackBase.name ?? '', 60) || defaultRuleNameByMode(mode)
+  const enabled = parseStrictBoolean(input.enabled, fallbackBase.enabled ?? true, strict, `规则「${name}」开关`)
+
+  const rawFreq = typeof input.frequency === 'string' ? input.frequency.trim() : (fallbackBase.frequency || 'weekly')
+  if (strict && !VALID_FREQUENCIES.has(rawFreq)) fail(`规则「${name}」：请选择有效的抓取频率`)
+  const frequency = VALID_FREQUENCIES.has(rawFreq) ? rawFreq : 'weekly'
+
+  const rawWeekdays = Array.isArray(input.weekdays) ? input.weekdays : (fallbackBase.weekdays || [3])
+  const weekdays = [...new Set(
+    (Array.isArray(rawWeekdays) ? rawWeekdays : [])
+      .map(d => Number(d))
+      .filter(d => Number.isInteger(d) && d >= 1 && d <= 7)
+  )].sort((a, b) => a - b)
+  if (strict && (frequency === 'weekly' || frequency === 'twice_weekly') && weekdays.length === 0) {
+    fail(`规则「${name}」：请至少选择一个每周执行的星期`)
+  }
+  const finalWeekdays = weekdays.length > 0 ? weekdays : [3]
+
+  const rawTime = typeof input.runTime === 'string' ? input.runTime.trim() : (fallbackBase.runTime || '09:00')
+  if (strict && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime)) {
+    fail(`规则「${name}」：请填写有效的执行时间（格式 HH:mm，如 09:00）`)
+  }
+  const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : '09:00'
+
+  const rawJitter = input.scheduleJitterMinutes !== undefined ? input.scheduleJitterMinutes : (fallbackBase.scheduleJitterMinutes ?? 30)
+  const scheduleJitterMinutes = (strict && input.scheduleJitterMinutes !== undefined)
+    ? parseBoundedInt(rawJitter, 0, 240, `规则「${name}」定时随机浮动分钟数`)
+    : (Number.isFinite(Number(rawJitter)) && Number(rawJitter) >= 0 && Number(rawJitter) <= 240 ? Math.floor(Number(rawJitter)) : 30)
+
+  const targets = mode === 'target'
+    ? parseRuleTargetsList(input.targets !== undefined ? input.targets : (fallbackBase.targets || []), strict)
+    : []
+
+  const allowedForMode = mode === 'feed'
+    ? FEED_ALLOWED_PLATFORMS
+    : mode === 'search'
+      ? SEARCH_ALLOWED_PLATFORMS
+      : ALL_ALLOWED_PLATFORMS
+
+  let platforms = []
+  if (mode === 'target') {
+    const derivedTargetPlats = [...new Set(targets.map(t => t.platform).filter(p => ALL_ALLOWED_PLATFORMS.includes(p)))]
+    platforms = derivedTargetPlats
+    if (strict && enabled && targets.length === 0) {
+      fail(`规则「${name}」：启用特定博主/网站规则时，请至少添加一个博主或网站地址`)
+    }
+  } else {
+    const defaultModePlats = mode === 'feed' ? ['x', 'tiktok', 'instagram'] : ['xiaohongshu', 'douyin', 'bilibili']
+    const rawPlats = Array.isArray(input.platforms)
+      ? input.platforms
+      : (Array.isArray(fallbackBase.platforms) ? fallbackBase.platforms : defaultModePlats)
+    const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedForMode.includes(p)))
+    platforms = allowedForMode.filter(p => platSet.has(p))
+    if (strict && enabled && platforms.length === 0) {
+      fail(`规则「${name}」：启用时请至少勾选一个${mode === 'feed' ? '刷流' : '检索'}平台`)
+    }
+  }
+
+  const hasDomesticInRule = mode === 'search' && platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
+  const keywords = mode === 'search' && hasDomesticInRule
+    ? (input.keywords !== undefined ? parseKeywordsList(input.keywords) : parseKeywordsList(fallbackBase.keywords || []))
+    : []
+
+  const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
+  const baseOverseas = (fallbackBase.overseas && typeof fallbackBase.overseas === 'object') ? fallbackBase.overseas : {
+    autoBookmark: true,
+    feedStepsPerPlatform: 16,
+    xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
+  }
+  const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark ?? true, strict, '海外原站自动收藏开关')
+  const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : (baseOverseas.feedStepsPerPlatform ?? 16)
+  const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
+    ? parseBoundedInt(rawSteps, 3, 60, '海外单平台滚动步数')
+    : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : 16)
+  const xSearchKeywords = mode === 'search' && platforms.includes('x')
+    ? (inOverseas.xSearchKeywords !== undefined ? parseKeywordsList(inOverseas.xSearchKeywords) : parseKeywordsList(baseOverseas.xSearchKeywords || []))
+    : []
+
+  if (mode === 'search' && strict && enabled) {
+    if (hasDomesticInRule && keywords.length === 0) {
+      fail(`规则「${name}」：开启国内检索平台时，请至少添加一个搜索关键词`)
+    }
+    if (!hasDomesticInRule && platforms.includes('x') && xSearchKeywords.length === 0) {
+      fail(`规则「${name}」：仅开启 X 关键词检索时，请至少添加一个 X 搜索词`)
+    }
+  }
+
+  const defaultMinLikes = { xiaohongshu: 1000, douyin: 5000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 }
+  const baseThresh = fallbackBase.thresholds || { minLikes: defaultMinLikes, publishWindowDays: 7, maxItemsPerKeyword: 10, maxItemsPerRun: 50, enforceMinLikes: true }
+  const inThresh = (input.thresholds && typeof input.thresholds === 'object') ? input.thresholds : {}
+  const inMinLikes = (inThresh.minLikes && typeof inThresh.minLikes === 'object') ? inThresh.minLikes : {}
+  const baseMinLikes = { ...defaultMinLikes, ...(baseThresh.minLikes || {}) }
+
+  const resolveLike = (plat, label) => {
+    const rawVal = inMinLikes[plat] !== undefined ? inMinLikes[plat] : baseMinLikes[plat]
+    if (strict && inMinLikes[plat] !== undefined) return parseBoundedInt(rawVal, 0, 10000000, `${label}最低点赞门槛`)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= 0 && n <= 10000000 ? Math.floor(n) : baseMinLikes[plat]
+  }
+  const minLikes = {
+    xiaohongshu: resolveLike('xiaohongshu', '小红书'),
+    douyin: resolveLike('douyin', '抖音'),
+    bilibili: resolveLike('bilibili', 'B站'),
+    x: resolveLike('x', 'X'),
+    tiktok: resolveLike('tiktok', 'TikTok'),
+    instagram: resolveLike('instagram', 'Instagram'),
+  }
+  const resolveNum = (field, min, max, fallback, label) => {
+    const rawVal = inThresh[field] !== undefined ? inThresh[field] : (baseThresh[field] ?? fallback)
+    if (strict && inThresh[field] !== undefined) return parseBoundedInt(rawVal, min, max, label)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : (baseThresh[field] ?? fallback)
+  }
+
+  return {
+    id,
+    name,
+    mode,
+    enabled,
+    frequency,
+    weekdays: finalWeekdays,
+    runTime,
+    scheduleJitterMinutes,
+    platforms,
+    keywords,
+    targets,
+    thresholds: {
+      minLikes,
+      publishWindowDays: resolveNum('publishWindowDays', 1, 365, 7, '发布时间范围（天）'),
+      maxItemsPerKeyword: resolveNum('maxItemsPerKeyword', 1, 100, 10, '单关键词抓取上限'),
+      maxItemsPerRun: resolveNum('maxItemsPerRun', 1, 500, 50, '单次总入库上限'),
+      enforceMinLikes: parseStrictBoolean(inThresh.enforceMinLikes, baseThresh.enforceMinLikes ?? true, strict, '最低赞门槛开关'),
+    },
+    overseas: {
+      autoBookmark,
+      feedStepsPerPlatform,
+      xSearchKeywords,
+    },
+  }
+}
+
 export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConfig(), strict = false) {
-  const merged = { ...defaultWeeklyHotConfig(), ...base }
+  const rawDefaults = defaultWeeklyHotConfig()
+  const merged = { ...rawDefaults, ...base }
+
+  const resolveTopInt = (field, min, max, fallback, label) => {
+    const rawVal = input[field] !== undefined ? input[field] : (merged[field] ?? fallback)
+    if (strict && input[field] !== undefined) return parseBoundedInt(rawVal, min, max, label)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fallback
+  }
+
+  const heartbeatIntervalMinutes = resolveTopInt('heartbeatIntervalMinutes', 5, 360, 60, '心跳间隔分钟数')
+  const heartbeatJitterMinutes = resolveTopInt(
+    'heartbeatJitterMinutes',
+    0,
+    Math.min(120, Math.floor(heartbeatIntervalMinutes / 2)),
+    Math.min(10, Math.floor(heartbeatIntervalMinutes / 2)),
+    '心跳浮动分钟数',
+  )
+
+  const hasExplicitRulesInput = input.rules !== undefined
+  if (hasExplicitRulesInput && !Array.isArray(input.rules)) {
+    if (strict) fail('rules 必须为规则数组')
+  }
+
+  if (Array.isArray(input.rules)) {
+    if (strict && input.rules.length === 0) {
+      fail('请至少保留一条任务规则（如需停用可将规则设为暂停）')
+    }
+    if (strict && input.rules.length > MAX_CAPTURE_RULES) {
+      fail(`最多只能配置 ${MAX_CAPTURE_RULES} 条并行抓取规则`)
+    }
+    const baseRulesById = new Map(
+      (Array.isArray(merged.rules) ? merged.rules : []).filter(r => r && r.id).map(r => [r.id, r])
+    )
+    const usedIds = new Set()
+    const normalizedRules = []
+    for (const rawRule of input.rules.slice(0, MAX_CAPTURE_RULES)) {
+      if (!rawRule || typeof rawRule !== 'object') {
+        if (strict) fail('规则项格式无效')
+        continue
+      }
+      const prevRule = (rawRule.id && baseRulesById.get(rawRule.id)) || null
+      const rule = normalizeCaptureRule(rawRule, prevRule, strict)
+      if (usedIds.has(rule.id)) {
+        rule.id = `${rule.id}-${randomUUID().slice(0, 4)}`
+      }
+      usedIds.add(rule.id)
+      normalizedRules.push(rule)
+    }
+
+    const activeRules = normalizedRules.filter(r => r.enabled)
+    const refRules = activeRules.length > 0 ? activeRules : normalizedRules
+    const primaryRule = refRules[0] || rawDefaults.rules[0]
+    const searchRef = refRules.find(r => r.mode === 'search') || normalizedRules.find(r => r.mode === 'search') || primaryRule
+    const feedRef = refRules.find(r => r.mode === 'feed') || normalizedRules.find(r => r.mode === 'feed') || primaryRule
+
+    const unionPlatSet = new Set(activeRules.flatMap(r => r.platforms || []))
+    const fallbackPlatSet = new Set(normalizedRules.flatMap(r => r.platforms || []))
+    const derivedPlats = ALL_ALLOWED_PLATFORMS.filter(p => (activeRules.length > 0 ? unionPlatSet : fallbackPlatSet).has(p))
+
+    const unionKeywords = parseKeywordsList(
+      (activeRules.some(r => r.mode === 'search') ? activeRules : normalizedRules)
+        .filter(r => r.mode === 'search')
+        .flatMap(r => r.keywords || [])
+    )
+    const unionXKeywords = parseKeywordsList(
+      (activeRules.some(r => r.mode === 'search') ? activeRules : normalizedRules)
+        .filter(r => r.mode === 'search')
+        .flatMap(r => r.overseas?.xSearchKeywords || [])
+    )
+
+    return {
+      revision: Number(merged.revision) || 0,
+      enabled: activeRules.length > 0,
+      frequency: primaryRule.frequency,
+      weekdays: primaryRule.weekdays,
+      runTime: primaryRule.runTime,
+      scheduleJitterMinutes: primaryRule.scheduleJitterMinutes,
+      heartbeatIntervalMinutes,
+      heartbeatJitterMinutes,
+      platforms: derivedPlats,
+      keywords: unionKeywords,
+      thresholds: searchRef.thresholds || primaryRule.thresholds,
+      overseas: {
+        autoBookmark: Boolean(feedRef.overseas?.autoBookmark ?? true),
+        feedStepsPerPlatform: Number(feedRef.overseas?.feedStepsPerPlatform) || 16,
+        xSearchKeywords: unionXKeywords,
+      },
+      rules: normalizedRules,
+      updatedAt: merged.updatedAt || null,
+      updatedBy: merged.updatedBy || null,
+    }
+  }
+
   const enabled = parseStrictBoolean(input.enabled, merged.enabled, strict, '自动抓取开关')
 
   const rawFreq = typeof input.frequency === 'string' ? input.frequency.trim() : merged.frequency
@@ -1451,22 +1845,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   }
   const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : '09:00'
 
-  const resolveTopInt = (field, min, max, fallback, label) => {
-    const rawVal = input[field] !== undefined ? input[field] : (merged[field] ?? fallback)
-    if (strict && input[field] !== undefined) return parseBoundedInt(rawVal, min, max, label)
-    const n = Number(rawVal)
-    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fallback
-  }
-
   const scheduleJitterMinutes = resolveTopInt('scheduleJitterMinutes', 0, 240, 30, '定时随机浮动分钟数')
-  const heartbeatIntervalMinutes = resolveTopInt('heartbeatIntervalMinutes', 5, 360, 60, '心跳间隔分钟数')
-  const heartbeatJitterMinutes = resolveTopInt(
-    'heartbeatJitterMinutes',
-    0,
-    Math.min(120, Math.floor(heartbeatIntervalMinutes / 2)),
-    Math.min(10, Math.floor(heartbeatIntervalMinutes / 2)),
-    '心跳浮动分钟数',
-  )
 
   const rawPlats = Array.isArray(input.platforms) ? input.platforms : merged.platforms
   const allowedOrder = ALL_ALLOWED_PLATFORMS
@@ -1485,10 +1864,10 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   }
 
   const inThresh = (input.thresholds && typeof input.thresholds === 'object') ? input.thresholds : {}
-  const baseThresh = merged.thresholds || defaultWeeklyHotConfig().thresholds
+  const baseThresh = merged.thresholds || rawDefaults.thresholds
   const inMinLikes = (inThresh.minLikes && typeof inThresh.minLikes === 'object') ? inThresh.minLikes : {}
   const baseMinLikes = {
-    ...defaultWeeklyHotConfig().thresholds.minLikes,
+    ...rawDefaults.thresholds.minLikes,
     ...(baseThresh.minLikes || {}),
   }
 
@@ -1521,7 +1900,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   const enforceMinLikes = parseStrictBoolean(inThresh.enforceMinLikes, baseThresh.enforceMinLikes ?? true, strict, '最低赞门槛开关')
 
   const baseOverseas = {
-    ...defaultWeeklyHotConfig().overseas,
+    ...rawDefaults.overseas,
     ...(merged.overseas && typeof merged.overseas === 'object' ? merged.overseas : {}),
   }
   const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
@@ -1534,7 +1913,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     ? parseKeywordsList(inOverseas.xSearchKeywords)
     : parseKeywordsList(baseOverseas.xSearchKeywords)
 
-  return {
+  const flatNormalized = {
     revision: Number(merged.revision) || 0,
     enabled,
     frequency,
@@ -1559,6 +1938,18 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     },
     updatedAt: merged.updatedAt || null,
     updatedBy: merged.updatedBy || null,
+  }
+
+  const hasLegacyFlatEdits = Object.keys(input || {}).some(k =>
+    k !== 'revision' && k !== 'updatedAt' && k !== 'updatedBy' && k !== 'heartbeatIntervalMinutes' && k !== 'heartbeatJitterMinutes'
+  )
+  const storedRules = !hasLegacyFlatEdits && Array.isArray(base?.rules) && base.rules.length > 0
+    ? base.rules.map(r => normalizeCaptureRule(r, r, false))
+    : deriveRulesFromLegacyConfig(flatNormalized)
+
+  return {
+    ...flatNormalized,
+    rules: storedRules,
   }
 }
 
@@ -1608,6 +1999,7 @@ export function normalizePlatformKey(raw) {
   if (clean === 'x' || clean === 'twitter' || clean === '推特') return 'x'
   if (clean === 'tiktok' || clean === 'tt') return 'tiktok'
   if (clean === 'instagram' || clean === 'ins' || clean === 'ig') return 'instagram'
+  if (clean === 'website' || clean === 'web' || clean === '网站' || clean === '特定网站') return 'website'
   const safe = clean.replace(/[^a-z0-9_-]/g, '').slice(0, 32)
   return safe
 }
@@ -1790,6 +2182,8 @@ function normalizePlatformResults(rawList, topLevel = {}) {
       status,
       found,
       aboveThreshold,
+      ...(row.added !== undefined ? { added: safeNonNegInt(row.added, 0) } : {}),
+      ...(row.duplicates !== undefined ? { duplicates: safeNonNegInt(row.duplicates, 0) } : {}),
       filterVerifyAttempts,
       ...(error ? { error } : {}),
     })
@@ -1905,10 +2299,24 @@ function buildRunRecord(input = {}, extraStats = {}) {
     0,
   )
 
+  const ruleId = cleanIdentifier(input.ruleId, 64, '')
+  const ruleName = sanitizeOpsText(input.ruleName || '', 80)
+  const ruleMode = VALID_RULE_MODES.has(input.ruleMode) ? input.ruleMode : ''
+  const cleanTopicIdList = list => Array.isArray(list)
+    ? [...new Set(list.map(v => cleanIdentifier(String(v || ''), 80, '')).filter(Boolean))].slice(0, 500)
+    : []
+  const addedTopicIds = cleanTopicIdList(extraStats.addedTopicIds ?? input.addedTopicIds)
+  const addedIdSet = new Set(addedTopicIds)
+  const duplicateTopicIds = cleanTopicIdList(extraStats.duplicateTopicIds ?? input.duplicateTopicIds)
+    .filter(id => !addedIdSet.has(id))
+
   return {
     runId,
     jobName,
     triggerSource,
+    ...(ruleId ? { ruleId } : {}),
+    ...(ruleName ? { ruleName } : {}),
+    ...(ruleMode ? { ruleMode } : {}),
     status,
     hasError,
     startedAt,
@@ -1923,6 +2331,8 @@ function buildRunRecord(input = {}, extraStats = {}) {
       skipped: safeNonNegInt(extraStats.skipped ?? input.skipped ?? input.stats?.skipped, 0),
       maxFilterVerifyAttempts: maxAttempts,
     },
+    ...(addedTopicIds.length > 0 ? { addedTopicIds } : {}),
+    ...(duplicateTopicIds.length > 0 ? { duplicateTopicIds } : {}),
     platformResults,
     errorReasons: reasons,
     errorSummary: reasons.join('；'),
@@ -2045,7 +2455,7 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
           cumulativeSkipped: prevCumSkipped + record.stats.skipped,
           attemptCount: prevAttemptCount + 1,
         }
-        data.runs[existingIdx] = {
+        const nextRunObj = {
           ...prev,
           ...record,
           attemptId,
@@ -2056,6 +2466,17 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
           acknowledgedAt: record.hasError ? null : prev.acknowledgedAt,
           acknowledgedBy: record.hasError ? null : prev.acknowledgedBy,
         }
+        if (Array.isArray(record.addedTopicIds) && record.addedTopicIds.length > 0) {
+          nextRunObj.addedTopicIds = record.addedTopicIds
+        } else {
+          delete nextRunObj.addedTopicIds
+        }
+        if (Array.isArray(record.duplicateTopicIds) && record.duplicateTopicIds.length > 0) {
+          nextRunObj.duplicateTopicIds = record.duplicateTopicIds
+        } else {
+          delete nextRunObj.duplicateTopicIds
+        }
+        data.runs[existingIdx] = nextRunObj
       } else {
         const isAccumulate = Boolean(input?.accumulateBatch)
         const prevHadExplicitLogs = Boolean(prev.hasExplicitPlatformLogs)
@@ -2098,8 +2519,39 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
         }
         const keepPrevLogs = (isAccumulate || !hasExplicitCounts) && prevHadExplicitLogs && !hasExplicitPlatformLogs
         const accumulateAutoPlatformResults = isAccumulate && !prevHadExplicitLogs && !hasExplicitPlatformLogs
+        const applyChannelIngestDeltas = (baseRows, deltaByPlat) => {
+          if (!deltaByPlat || typeof deltaByPlat !== 'object' || Object.keys(deltaByPlat).length === 0) return baseRows
+          const cloned = (Array.isArray(baseRows) ? baseRows : []).map(r => (r && typeof r === 'object' ? { ...r } : r))
+          for (const [rawKey, deltaObj] of Object.entries(deltaByPlat)) {
+            const dAdd = safeNonNegInt(deltaObj?.added, 0)
+            const dDup = safeNonNegInt(deltaObj?.duplicates, 0)
+            if (dAdd === 0 && dDup === 0) continue
+            const [pKey, slotKey = ''] = String(rawKey).split('::')
+            let targetIdx = -1
+            if (slotKey) {
+              targetIdx = cloned.findIndex(r => r && r.platform === pKey && r.slot === slotKey && r.status === 'ok' && !r.error)
+              if (targetIdx < 0) targetIdx = cloned.findIndex(r => r && r.platform === pKey && r.slot === slotKey)
+            }
+            if (targetIdx < 0) {
+              targetIdx = cloned.findIndex(r => r && r.platform === pKey && r.status === 'ok' && !r.error && ((r.aboveThreshold || 0) > 0 || (r.found || 0) > 0))
+            }
+            if (targetIdx < 0) {
+              targetIdx = cloned.findIndex(r => r && r.platform === pKey && r.status === 'ok' && !r.error)
+            }
+            if (targetIdx < 0) {
+              targetIdx = cloned.findIndex(r => r && r.platform === pKey)
+            }
+            if (targetIdx >= 0) {
+              cloned[targetIdx].added = safeNonNegInt(cloned[targetIdx].added, 0) + dAdd
+              cloned[targetIdx].duplicates = safeNonNegInt(cloned[targetIdx].duplicates, 0) + dDup
+            }
+          }
+          return cloned
+        }
         const mergedPlatformResults = keepPrevLogs
-          ? prev.platformResults
+          ? (isAccumulate
+            ? applyChannelIngestDeltas(prev.platformResults, extraStats?.channelIngestByPlat)
+            : prev.platformResults)
           : accumulateAutoPlatformResults
             ? (() => {
               const map = new Map()
@@ -2112,6 +2564,12 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
                 } else {
                   cur.found = safeNonNegInt(cur.found, 0) + safeNonNegInt(row.found, 0)
                   cur.aboveThreshold = safeNonNegInt(cur.aboveThreshold, 0) + safeNonNegInt(row.aboveThreshold, 0)
+                  if (cur.added !== undefined || row.added !== undefined) {
+                    cur.added = safeNonNegInt(cur.added, 0) + safeNonNegInt(row.added, 0)
+                  }
+                  if (cur.duplicates !== undefined || row.duplicates !== undefined) {
+                    cur.duplicates = safeNonNegInt(cur.duplicates, 0) + safeNonNegInt(row.duplicates, 0)
+                  }
                   cur.filterVerifyAttempts = Math.max(safeNonNegInt(cur.filterVerifyAttempts, 0), safeNonNegInt(row.filterVerifyAttempts, 0))
                   if (row.status && row.status !== 'ok') cur.status = row.status
                   if (row.error && !cur.error) cur.error = row.error
@@ -2120,10 +2578,28 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
               return [...map.values()]
             })()
             : record.platformResults
+        const mergedPlatforms = isAccumulate
+          ? [...new Set([...(Array.isArray(prev.platforms) ? prev.platforms : []), ...(Array.isArray(record.platforms) ? record.platforms : [])])]
+          : (record.platforms?.length ? record.platforms : (prev.platforms || []))
+        const mergedAddedIds = [...new Set([
+          ...(Array.isArray(prev.addedTopicIds) ? prev.addedTopicIds : []),
+          ...(Array.isArray(record.addedTopicIds) ? record.addedTopicIds : []),
+        ])].slice(0, 500)
+        const mergedAddedSet = new Set(mergedAddedIds)
+        const mergedDuplicateIds = [...new Set([
+          ...(Array.isArray(prev.duplicateTopicIds) ? prev.duplicateTopicIds : []),
+          ...(Array.isArray(record.duplicateTopicIds) ? record.duplicateTopicIds : []),
+        ])].filter(id => !mergedAddedSet.has(id)).slice(0, 500)
         const mergedHasError = (keepPrevLogs || accumulateAutoPlatformResults) ? Boolean(prev.hasError || record.hasError) : record.hasError
         data.runs[existingIdx] = {
           ...prev,
           ...record,
+          platforms: mergedPlatforms,
+          ...(record.ruleId || prev.ruleId ? { ruleId: record.ruleId || prev.ruleId } : {}),
+          ...(record.ruleName || prev.ruleName ? { ruleName: record.ruleName || prev.ruleName } : {}),
+          ...(record.ruleMode || prev.ruleMode ? { ruleMode: record.ruleMode || prev.ruleMode } : {}),
+          ...(mergedAddedIds.length > 0 ? { addedTopicIds: mergedAddedIds } : {}),
+          ...(mergedDuplicateIds.length > 0 ? { duplicateTopicIds: mergedDuplicateIds } : {}),
           attemptId: attemptId || prev.attemptId || undefined,
           hasExplicitPlatformLogs: prevHadExplicitLogs || hasExplicitPlatformLogs,
           appliedBatchIds: nextBatchIds,
@@ -4716,6 +5192,14 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     if (Number.isFinite(Number(input.progressPercent))) {
       task.progressPercent = Math.max(0, Math.min(100, Math.floor(Number(input.progressPercent))))
     }
+    if (linkedRunId || task.id) {
+      const targetRun = data.runs.find(r => r && (r.runId === task.id || (linkedRunId && r.runId === linkedRunId)))
+      if (targetRun) {
+        if (task.ruleId && !targetRun.ruleId) targetRun.ruleId = task.ruleId
+        if (task.ruleName && !targetRun.ruleName) targetRun.ruleName = task.ruleName
+        if (task.ruleMode && !targetRun.ruleMode) targetRun.ruleMode = task.ruleMode
+      }
+    }
     if (linkedRunId) task.linkedRunId = linkedRunId
     if (resultSummary) task.resultSummary = resultSummary
 
@@ -4795,48 +5279,99 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
   const config = await readWeeklyHotConfig()
   const nowIso = new Date(nowMs).toISOString()
 
-  const kind = cleanIdentifier(input.kind, 40, 'weekly_hot')
+  const requestedRuleId = cleanIdentifier(input.ruleId, 64, '')
+  const matchedRule = requestedRuleId
+    ? (Array.isArray(config.rules) ? config.rules.find(r => r && r.id === requestedRuleId) : null)
+    : null
+  if (requestedRuleId && !matchedRule) {
+    fail('找不到指定的抓取规则，请刷新后重试')
+  }
+
+  const ruleMode = matchedRule
+    ? matchedRule.mode
+    : (VALID_RULE_MODES.has(input.ruleMode) ? input.ruleMode : '')
+  const ruleId = matchedRule ? matchedRule.id : ''
+  const ruleName = matchedRule ? matchedRule.name : sanitizeOpsText(input.ruleName || '', 80)
+
+  const defaultKind = ruleMode === 'feed'
+    ? 'overseas_feed'
+    : ruleMode === 'target'
+      ? 'target_watch'
+      : 'weekly_hot'
+  const kind = cleanIdentifier(input.kind, 40, defaultKind)
   const allowedOrder = ALL_ALLOWED_PLATFORMS
-  const defaultPlats = kind === 'overseas_feed' ? ['x', 'tiktok', 'instagram'] : config.platforms
+
+  const targets = ruleMode === 'target' || kind === 'target_watch'
+    ? (matchedRule ? matchedRule.targets : parseRuleTargetsList(input.targets, true))
+    : []
+  if ((ruleMode === 'target' || kind === 'target_watch') && targets.length === 0) {
+    fail('请至少添加一个要抓取的特定博主或网站地址')
+  }
+
+  const defaultPlats = matchedRule
+    ? matchedRule.platforms
+    : (kind === 'overseas_feed' || ruleMode === 'feed')
+      ? ['x', 'tiktok', 'instagram']
+      : (ruleMode === 'target' || kind === 'target_watch')
+        ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
+        : config.platforms
   const rawPlats = Array.isArray(input.platforms) && input.platforms.length > 0 ? input.platforms : defaultPlats
-  const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
+  const modeAllowedPlats = ruleMode === 'feed'
+    ? FEED_ALLOWED_PLATFORMS
+    : ruleMode === 'search'
+      ? SEARCH_ALLOWED_PLATFORMS
+      : allowedOrder
+  const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => modeAllowedPlats.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
-  if ((kind === 'weekly_hot' || kind === 'overseas_feed') && platforms.length === 0) {
+  if ((kind === 'weekly_hot' || kind === 'overseas_feed') && ruleMode !== 'target' && platforms.length === 0) {
     fail('请至少选择一个要执行的平台')
   }
 
   const hasDomesticPlat = platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
   const hasExplicitKeywords = input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim())
-  const keywords = hasExplicitKeywords
-    ? parseKeywordsList(input.keywords)
-    : config.keywords
-  if (kind === 'weekly_hot' && hasDomesticPlat && keywords.length === 0) {
+  const baseKeywords = matchedRule ? matchedRule.keywords : config.keywords
+  const keywords = ruleMode === 'feed' || ruleMode === 'target'
+    ? []
+    : (hasExplicitKeywords ? parseKeywordsList(input.keywords) : baseKeywords)
+  if (kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'target' && hasDomesticPlat && keywords.length === 0) {
     fail('包含国内搜索平台时，请至少配置一个搜索关键词')
   }
 
-  // 对入队的 thresholds / overseas 覆盖项执行与保存规则一致的归一化校验，杜绝字符串 "false" 变 true 或越界步数
-  const taskOverseasBase = { ...config.overseas }
-  if (hasExplicitKeywords && platforms.includes('x') && (!input.overseas || input.overseas.xSearchKeywords === undefined)) {
+  // 对入队的 thresholds / overseas 覆盖项执行与保存规则一致的归一化校验
+  const sourceThresh = matchedRule ? matchedRule.thresholds : config.thresholds
+  const sourceOverseas = matchedRule ? matchedRule.overseas : config.overseas
+  const taskOverseasBase = { ...sourceOverseas }
+  if (ruleMode === 'feed') {
+    taskOverseasBase.xSearchKeywords = []
+  } else if (hasExplicitKeywords && platforms.includes('x') && (!input.overseas || input.overseas.xSearchKeywords === undefined)) {
     taskOverseasBase.xSearchKeywords = keywords
   }
   const normalizedTaskCfg = normalizeWeeklyHotConfig({
     enabled: false,
     platforms,
     keywords,
-    ...(input.thresholds && typeof input.thresholds === 'object' ? { thresholds: input.thresholds } : {}),
+    thresholds: {
+      ...sourceThresh,
+      ...(input.thresholds && typeof input.thresholds === 'object' ? input.thresholds : {}),
+    },
     overseas: {
       ...taskOverseasBase,
       ...(input.overseas && typeof input.overseas === 'object' ? input.overseas : {}),
     },
-  }, { ...config, overseas: taskOverseasBase }, false)
+  }, { ...config, thresholds: sourceThresh, overseas: taskOverseasBase }, false)
 
   const allOverseasOnly = platforms.length > 0 && platforms.every(p => OVERSEAS_PLATFORMS.has(p))
   const platText = platforms.map(platformDisplayName).join(' / ')
-  const defaultTitle = (kind === 'overseas_feed' || allOverseasOnly)
-    ? `海外低频刷流与收藏（${platText}）`
-    : kind === 'weekly_hot'
-      ? `高赞抓取（${platText}${hasDomesticPlat ? ` · ${keywords.length} 个词` : ''}）`
-      : 'Mac mini 调度任务'
+  let defaultTitle = 'Mac mini 调度任务'
+  if (matchedRule) {
+    defaultTitle = `${matchedRule.name}${platText ? `（${platText}）` : (targets.length ? `（${targets.length} 个目标）` : '')}`
+  } else if (ruleMode === 'target' || kind === 'target_watch') {
+    defaultTitle = `定点抓取（${targets.length} 个博主/网站目标）`
+  } else if (kind === 'overseas_feed' || ruleMode === 'feed' || (allOverseasOnly && !ruleMode)) {
+    defaultTitle = `海外低频刷流与收藏（${platText}）`
+  } else if (kind === 'weekly_hot') {
+    defaultTitle = `高赞抓取（${platText}${hasDomesticPlat ? ` · ${keywords.length} 个词` : ''}）`
+  }
   const title = sanitizeOpsText(input.title || '', 120) || defaultTitle
 
   return queueMonitorWrite(async () => {
@@ -4851,10 +5386,14 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     const task = {
       id: 'qtask-' + randomUUID().slice(0, 8),
       kind,
+      ...(ruleId ? { ruleId } : {}),
+      ...(ruleName ? { ruleName } : {}),
+      ...(ruleMode ? { ruleMode } : {}),
       title,
       triggerSource: input.triggerSource === 'schedule' ? 'schedule' : 'manual',
       platforms,
       keywords,
+      ...(targets.length > 0 ? { targets } : {}),
       thresholds: normalizedTaskCfg.thresholds,
       overseas: normalizedTaskCfg.overseas,
       priority,
@@ -6602,6 +7141,14 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
   }
+}
+
+export async function findOpsRunById(rawRunId) {
+  const cleanId = cleanIdentifier(rawRunId, 120, '')
+  if (!cleanId) return null
+  const { data } = await readJson(monitorPath, emptyMonitor)
+  const runs = Array.isArray(data?.runs) ? data.runs : []
+  return runs.find(r => r && r.runId === cleanId) || null
 }
 
 export async function readOpsMonitor(options = {}) {

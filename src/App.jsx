@@ -72,7 +72,7 @@ const pages = [
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
-  ['monitor', '运维监控', MonitorIcon, '设备与云服务、平台账号、自动抓取规则与队列运行记录。'],
+  ['monitor', '运维监控', MonitorIcon, '设备与云服务、平台账号、任务配置与队列运行记录。'],
 ]
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
 const projectScopedPages = new Set(['studio', 'review', 'cover', 'analytics'])
@@ -842,7 +842,7 @@ function App() {
     } : {}),
     summary: [
       activePage[1],
-      page === 'topics' && topicPanel?.partition ? (topicPanel.partition === '选题' ? '选题库' : '参考视频库') : '',
+      page === 'topics' && topicPanel?.partition ? (topicPanel.partition === '选题' ? '选题库' : '参考库') : '',
       activeContextProject?.name ? `项目「${activeContextProject.name}」` : '',
       page === 'review' && activeReviewCtx?.videoName ? `视频「${activeReviewCtx.videoName}」` : '',
       month && ['overview', 'timeline', 'tasks'].includes(page) ? `月份 ${month}` : '',

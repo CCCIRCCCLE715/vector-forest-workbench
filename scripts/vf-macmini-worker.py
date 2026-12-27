@@ -4403,6 +4403,60 @@ def compute_next_scheduled_run(config: dict, now_dt: datetime, last_slot_key: st
     return None, ""
 
 
+def compute_next_scheduled_rule_plan(
+    config: dict,
+    now_dt: datetime,
+    executed_rule_slots: dict | None = None,
+    legacy_last_slot: str = "",
+) -> tuple[datetime | None, str, dict | None]:
+    if not config or not isinstance(config, dict):
+        return None, "", None
+    rules = config.get("rules")
+    if not isinstance(rules, list) or len(rules) == 0:
+        dt, sk = compute_next_scheduled_run(config, now_dt, legacy_last_slot)
+        return dt, sk, None
+
+    exec_map = executed_rule_slots if isinstance(executed_rule_slots, dict) else {}
+    best_dt: datetime | None = None
+    best_slot_key = ""
+    best_rule: dict | None = None
+
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, dict) or not rule.get("enabled", True):
+            continue
+        rule_id = str(rule.get("id") or f"rule-{idx}").strip() or f"rule-{idx}"
+        freq = rule.get("frequency") or "weekly"
+        run_time = rule.get("runTime") or "09:00"
+        try:
+            hh, mm = [int(x) for x in str(run_time).split(":")[:2]]
+        except Exception:
+            hh, mm = 9, 0
+        jitter_min = int(rule.get("scheduleJitterMinutes") or 0)
+        weekdays = set(int(d) for d in (rule.get("weekdays") or [3]) if 1 <= int(d) <= 7) or {3}
+        last_for_rule = str(exec_map.get(rule_id) or "")
+
+        for day_offset in range(-1, 16):
+            day = (now_dt + timedelta(days=day_offset)).date()
+            iso_weekday = day.isoweekday()
+            if freq in ("weekly", "twice_weekly") and iso_weekday not in weekdays:
+                continue
+            if freq == "every_3_days" and (day.toordinal() % 3 != 0):
+                continue
+            rule_slot_key = f"{rule_id}:{freq}:{day.isoformat()}:{hh:02d}:{mm:02d}"
+            if rule_slot_key == last_for_rule:
+                continue
+            base_dt = datetime(day.year, day.month, day.day, hh, mm, 0, tzinfo=SH_TZ)
+            scheduled_dt = base_dt + timedelta(seconds=slot_jitter_seconds(rule_slot_key, jitter_min))
+            if scheduled_dt >= now_dt - timedelta(minutes=90):
+                if best_dt is None or scheduled_dt < best_dt:
+                    best_dt = scheduled_dt
+                    best_slot_key = rule_slot_key
+                    best_rule = rule
+                break
+
+    return best_dt, best_slot_key, best_rule
+
+
 def compute_heartbeat_delay_seconds(config: dict) -> int:
     interval_min = max(5, min(360, int((config or {}).get("heartbeatIntervalMinutes") or 60)))
     jitter_min = max(0, min(interval_min // 2, int((config or {}).get("heartbeatJitterMinutes") if config and "heartbeatJitterMinutes" in config else 10)))
@@ -4661,26 +4715,38 @@ def run_scheduled_scrape_job(
     cached_config: dict,
     scraper_cmd: str,
     server_worker: dict | None = None,
+    target_rule: dict | None = None,
 ) -> bool:
     """执行到点的浮动定时抓取任务，返回是否成功（预检与忙碌两次回执均须明确 ok=True 且含目标平台完整非空确认状态，否则安全停止）。"""
-    run_id = f"sched-{int(time.time())}"
+    effective_cfg = target_rule if isinstance(target_rule, dict) else cached_config
+    rule_id = str(target_rule.get("id") or "").strip() if isinstance(target_rule, dict) else ""
+    rule_name = str(target_rule.get("name") or "").strip() if isinstance(target_rule, dict) else ""
+    rule_mode = str(target_rule.get("mode") or "").strip() if isinstance(target_rule, dict) else ""
+    rule_targets = target_rule.get("targets") if (isinstance(target_rule, dict) and isinstance(target_rule.get("targets"), list)) else []
+    rule_meta = {
+        **({"ruleId": rule_id} if rule_id else {}),
+        **({"ruleName": rule_name} if rule_name else {}),
+        **({"ruleMode": rule_mode} if rule_mode else {}),
+    }
+    run_id = f"sched-{int(time.time())}" + (f"-{rule_id[:16]}" if rule_id else "")
     if not scraper_cmd:
         log(f"定时点 {slot_key} 已触发（当前未配置 --scraper-cmd，跳过实际执行）")
         return True
 
-    cfg_platforms = cached_config.get("platforms") or []
+    cfg_platforms = effective_cfg.get("platforms") or []
     xhs_slots_now = load_xhs_accounts_slots()
     plat_state_now = load_platform_accounts_state()
 
     # 1) 本机已明确处于风控挂起状态时，无需启动子进程，直接熔断并上报拦截提醒
     locally_blocked = [p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, None)]
     if cfg_platforms and len(locally_blocked) >= len(cfg_platforms):
-        hold_msg = f"定时抓取 ({slot_key}) 已暂停保护：目标平台 ({', '.join(locally_blocked)}) 本机当前处于风控需验证状态"
+        hold_msg = f"定时抓取 ({rule_name or slot_key}) 已暂停保护：目标平台 ({', '.join(locally_blocked)}) 本机当前处于风控需验证状态"
         log("⚠️ " + hold_msg)
         try:
             post_workbench(base_url, api_key, "ops.reportJobRun", {
                 "runId": run_id,
                 "triggerSource": "schedule",
+                **rule_meta,
                 "platforms": cfg_platforms,
                 "status": "blocked",
                 "error": hold_msg,
@@ -4723,6 +4789,7 @@ def run_scheduled_scrape_job(
                 post_workbench(base_url, api_key, "ops.reportJobRun", {
                     "runId": run_id,
                     "triggerSource": "schedule",
+                    **rule_meta,
                     "platforms": cfg_platforms,
                     "status": "blocked",
                     "error": hold_msg,
@@ -4760,15 +4827,22 @@ def run_scheduled_scrape_job(
         log(f"⚠️ 定时抓取 ({slot_key}) 启动前复核检测到目标平台已进入风控、待核验或状态缺失，已拦截启动")
         return False
 
+    synthetic_kind = (
+        "overseas_feed" if rule_mode == "feed"
+        else "target_watch" if rule_mode == "target"
+        else "weekly_hot"
+    )
     synthetic_task = {
         "id": run_id,
-        "kind": "weekly_hot",
+        "kind": synthetic_kind,
+        **rule_meta,
         "triggerSource": "schedule",
-        "title": f"定时高赞抓取 ({slot_key})",
+        "title": f"定时抓取 · {rule_name}" if rule_name else f"定时高赞抓取 ({slot_key})",
         "platforms": runnable_platforms,
-        "keywords": cached_config.get("keywords") or [],
-        "thresholds": cached_config.get("thresholds") or {},
-        "overseas": cached_config.get("overseas") or {},
+        "keywords": [] if rule_mode in ("feed", "target") else (effective_cfg.get("keywords") or []),
+        **({"targets": rule_targets} if rule_targets else {}),
+        "thresholds": effective_cfg.get("thresholds") or {},
+        "overseas": effective_cfg.get("overseas") or {},
     }
 
     with browser_operation_lock(blocking=True):
@@ -4814,6 +4888,7 @@ def run_scheduled_scrape_job(
                     post_workbench(base_url, api_key, "ops.reportJobRun", {
                         "runId": run_id,
                         "triggerSource": "schedule",
+                        **rule_meta,
                         "platforms": runnable_platforms,
                         "status": "blocked" if proc.returncode == 42 else "failed",
                         "error": f"定时高赞抓取异常退出：{safe_err}",
@@ -4828,6 +4903,7 @@ def run_scheduled_scrape_job(
                 post_workbench(base_url, api_key, "ops.reportJobRun", {
                     "runId": run_id,
                     "triggerSource": "schedule",
+                    **rule_meta,
                     "platforms": runnable_platforms,
                     "status": "failed",
                     "error": f"定时抓取守护异常：{safe_exc}",
@@ -4862,7 +4938,10 @@ def main() -> int:
 
     while True:
         now_dt = datetime.now(SH_TZ)
-        next_sched_dt, slot_key = compute_next_scheduled_run(cached_config, now_dt, state.get("lastExecutedSlot", ""))
+        exec_rule_slots = state.get("executedRuleSlots") if isinstance(state.get("executedRuleSlots"), dict) else {}
+        next_sched_dt, slot_key, due_rule = compute_next_scheduled_rule_plan(
+            cached_config, now_dt, exec_rule_slots, state.get("lastExecutedSlot", "")
+        )
         planned_hb_delay = compute_heartbeat_delay_seconds(cached_config)
         actual_sleep_sec = planned_hb_delay
         if next_sched_dt:
@@ -4898,7 +4977,10 @@ def main() -> int:
                 save_state(state_path, state)
                 planned_hb_delay = compute_heartbeat_delay_seconds(cached_config)
                 now_cfg_dt = datetime.now(SH_TZ)
-                next_sched_dt, slot_key = compute_next_scheduled_run(cached_config, now_cfg_dt, state.get("lastExecutedSlot", ""))
+                exec_rule_slots = state.get("executedRuleSlots") if isinstance(state.get("executedRuleSlots"), dict) else {}
+                next_sched_dt, slot_key, due_rule = compute_next_scheduled_rule_plan(
+                    cached_config, now_cfg_dt, exec_rule_slots, state.get("lastExecutedSlot", "")
+                )
                 actual_sleep_sec = planned_hb_delay
                 if next_sched_dt:
                     sec_to_sched = (next_sched_dt - now_cfg_dt).total_seconds()
@@ -4943,11 +5025,22 @@ def main() -> int:
             return 0
 
         now_after = datetime.now(SH_TZ)
-        if next_sched_dt and slot_key and state.get("lastExecutedSlot") != slot_key:
+        due_rule_id = str(due_rule.get("id") or "").strip() if isinstance(due_rule, dict) else ""
+        exec_rule_slots = state.get("executedRuleSlots") if isinstance(state.get("executedRuleSlots"), dict) else {}
+        already_ran_slot = (
+            exec_rule_slots.get(due_rule_id) == slot_key
+            if due_rule_id
+            else state.get("lastExecutedSlot") == slot_key
+        )
+        if next_sched_dt and slot_key and not already_ran_slot:
             sec_until_sched = (next_sched_dt - now_after).total_seconds()
             if sec_until_sched <= 0:
-                log(f"到达浮动定时抓取时间点 ({slot_key})，自动触发定时任务")
-                state["lastExecutedSlot"] = slot_key
+                log(f"到达浮动定时抓取时间点 ({slot_key})，自动触发定时规则")
+                if due_rule_id:
+                    exec_rule_slots[due_rule_id] = slot_key
+                    state["executedRuleSlots"] = exec_rule_slots
+                else:
+                    state["lastExecutedSlot"] = slot_key
                 save_state(state_path, state)
                 run_scheduled_scrape_job(
                     args.url,
@@ -4957,6 +5050,7 @@ def main() -> int:
                     cached_config,
                     args.scraper_cmd,
                     server_worker=latest_server_worker,
+                    target_rule=due_rule,
                 )
                 drain_control_commands_nonblocking(args.url, args.api_key, host, max_items=4, only_read_only=False)
                 continue

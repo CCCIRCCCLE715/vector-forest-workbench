@@ -141,7 +141,7 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'list_topics',
-    description: '查看选题中台已收集的选题库或参考视频库列表，支持按6大类型标签或关键词过滤（含AI深度看片拆解、借鉴点与提及工具）。',
+    description: '查看选题中台已收集的选题库或参考库列表，支持按6大类型标签或关键词过滤（含AI深度看片拆解、借鉴点与提及工具）。',
     parameters: {
       type: 'object',
       properties: {
@@ -918,7 +918,7 @@ async function buildWorkbenchSnapshot(loadData, context = null) {
       author: t.owner?.name || t.recommendations?.[0]?.author, likes: t.likes, url: t.url,
       reasons: (t.recommendations || []).slice(0, 2).map(r => `${r.author}:${r.text}`),
     }))
-    const topicLabel = partition === '选题' ? '当前选题库（仅限选题库）' : partition === '参考' ? '当前参考视频库（仅限参考视频库）' : '选题中台'
+    const topicLabel = partition === '选题' ? '当前选题库（仅限选题库）' : partition === '参考' ? '当前参考库（仅限参考库）' : '选题中台'
     return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n${topicLabel}（共 ${activeTopics.length} 条，展示最近 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
   } catch {
     return ''
