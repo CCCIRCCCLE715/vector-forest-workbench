@@ -40,6 +40,8 @@ npm start
 
 按钮、卡片与标签使用 [shadcn/ui](https://ui.shadcn.com/)，弹窗使用 Radix Dialog。布局参考 [Linear 的导航和界面层级](https://linear.app/now/behind-the-latest-design-refresh) 和 [Atlassian 的间距体系](https://atlassian.design/foundations/spacing/)。标题保留一处，常用操作就近显示，次要操作放进菜单和折叠区。
 
+新增列表和详情弹窗统一使用 `dialog-content dialog-page`，手机端全屏显示，桌面端保留居中弹窗。分类筛选使用 `src/components/ui/controls.jsx` 中的 `Select`，由组件统一控制箭头和间距。
+
 ## 个人账号与操作记录
 
 点击页面左下角的「登录账号」。首次使用可创建账号，填写姓名、邮箱和至少 8 位的密码，创建后直接登录。登录后左下角显示姓名与账号，点击可查看操作记录或退出。账号会自动加入团队成员列表。

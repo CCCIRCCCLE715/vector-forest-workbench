@@ -1,12 +1,12 @@
 .dialog-content.traffic-dialog {
-  width:min(860px, calc(100vw - 24px));
   display:flex;
   flex-direction:column;
   overflow:hidden;
+  --inset:22px;
+  padding:0;
+  width:min(860px, calc(100vw - 24px));
   max-height:min(86vh, 850px);
   max-height:min(86dvh, 850px);
-  padding:0;
-  --inset:22px;
 }
 .traffic-dialog .dialog-head { padding:20px var(--inset) 0; }
 .traffic-dialog .dialog-head p { margin-bottom:12px; font-size:12px; }
@@ -17,7 +17,8 @@
 .traffic-filters, .traffic-filters > div, .traffic-meta, .traffic-tags { display:flex; align-items:center; gap:6px; }
 .traffic-filters { justify-content:space-between; padding:0 var(--inset) 14px; border-bottom:1px solid var(--border); }
 .traffic-filters > div { min-width:0; overflow-x:auto; scrollbar-width:thin; gap:3px; }
-.traffic-filters select { height:32px; padding:0 8px; font-size:13px; border:1px solid var(--border); border-radius:8px; background:var(--card); }
+.traffic-filters .vf-select { flex:none; max-width:100%; }
+.traffic-filters .vf-input { height:var(--vf-control-sm); }
 .traffic-list { overflow-y:auto; overscroll-behavior:contain; padding:16px var(--inset); background:var(--canvas); }
 .traffic-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
 .traffic-card {
@@ -50,10 +51,10 @@
 .traffic-expired[open] summary { margin-bottom:8px; }
 
 @media (max-width: 680px) {
-  .dialog-content.traffic-dialog { --inset:14px; max-height:calc(100dvh - 36px); }
+  .dialog-content.traffic-dialog { --inset:14px; }
   .traffic-filters { flex-wrap:wrap; }
   .traffic-filters > div { gap:0; }
-  .traffic-filters button { padding-inline:8px; }
+  .traffic-filters button[data-size="sm"] { padding-inline:7px; }
   .traffic-grid { grid-template-columns:minmax(0,1fr); }
   .traffic-card { padding:14px; }
 }

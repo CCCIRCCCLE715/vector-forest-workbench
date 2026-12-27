@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, Check, Copy, Hash, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import { Select } from './components/ui/controls.jsx'
 import { copyPlainText } from './clipboard.js'
 import './traffic-tags.css'
 
@@ -81,7 +82,7 @@ function TrafficTagsContent() {
   const active = filtered.filter(item => item.status !== '已失效')
   const expired = filtered.filter(item => item.status === '已失效')
 
-  return <Dialog.Content className="dialog-content traffic-dialog">
+  return <Dialog.Content className="dialog-content dialog-page traffic-dialog">
     <div className="dialog-head">
       <Dialog.Title>推荐流量标签</Dialog.Title>
       <Dialog.Description>
@@ -98,10 +99,10 @@ function TrafficTagsContent() {
             variant={platform === name ? 'default' : 'ghost'} aria-pressed={platform === name}
             onClick={() => { setPlatform(name); setCategory('') }}>{name || '全部'}</Button>)}
         </div>
-        <select aria-label="分类" value={category} onChange={event => setCategory(event.target.value)}>
+        <Select aria-label="分类" value={category} onChange={event => setCategory(event.target.value)}>
           <option value="">全部分类</option>
           {categories.map(name => <option key={name}>{name}</option>)}
-        </select>
+        </Select>
       </div>
       <div className="traffic-list" key={platform + ':' + category}>
         {!active.length && <p>当前筛选下暂无有效标签。</p>}
