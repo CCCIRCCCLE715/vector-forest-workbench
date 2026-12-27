@@ -55,8 +55,8 @@ HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 
 DEFAULT_GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash",
     "gemini-3-flash-preview",
 )
 
@@ -983,13 +983,17 @@ def load_kb_chinese_titles(kb_results_dir: str) -> dict[str, str]:
     return out
 
 
+def _flush_print(msg: str) -> None:
+    print(msg, flush=True)
+
+
 def run_backfill_once(
     base_url: str,
     workbench_api_key: str,
     limit: int = 50,
     kb_results_dir: str = "",
     gemini_api_key: str = "",
-    log_fn=print,
+    log_fn=_flush_print,
 ) -> dict[str, Any]:
     gkey = (gemini_api_key or resolve_gemini_api_key()).strip()
     proxy_url = detect_local_proxy()
