@@ -299,8 +299,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }
       // 核验渐进式展开后逐键输入 1 -> 2 不会因即时下限钳制变成 32 (QA #4)
       find('.weekly-hot-advanced-toggle')?.click()
-      await until(() => find('input[aria-label="海外单平台滚动步数"]'), 'advanced options expanded')
-      const stepsInput = find('input[aria-label="海外单平台滚动步数"]')
+      await until(() => find('input[aria-label="海外单平台刷流条数"]'), 'advanced options expanded')
+      const stepsInput = find('input[aria-label="海外单平台刷流条数"]')
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(stepsInput, '1')
       stepsInput.dispatchEvent(new Event('input', { bubbles: true }))
       await frame()
@@ -313,6 +313,34 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       const closeBtn = find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')
       closeBtn?.click()
       await until(() => !find('.weekly-hot-dialog'), 'weekly hot config dialog closed')
+
+      // 3.7 核验运维监控卡片中直接呈现 AI 选品与排序策略摘要条，并可点开弹窗修改保存
+      const stripEl = find('.ops-curation-strip')
+      if (!stripEl) {
+        issues.push('ops-curation-strip missing in ops monitor')
+      } else {
+        const stripTxt = stripEl.innerText || ''
+        if (!stripTxt.includes('AI 精筛排序已开启') || !stripTxt.includes('仅按赞初筛') || !stripTxt.includes('7 高热 + 3 黑马') || !stripTxt.includes('选品手册')) {
+          issues.push('ops-curation-strip missing expected config summary: ' + stripTxt)
+        }
+      }
+      const openCurationBtn = Array.from(document.querySelectorAll('.ops-minimal-rule-actions button')).find(b => b.textContent.includes('AI 选品标准'))
+      openCurationBtn?.click()
+      await until(() => find('.ops-curation-dialog'), 'curation dialog open')
+      const promptTa = find('textarea[aria-label="黄白账号选品手册提示词"]')
+      if (!promptTa || !promptTa.value.includes('我是黄白')) {
+        issues.push('default huangbai profile prompt missing in curation dialog')
+      }
+      const keepInput = find('input[aria-label="单轮最终保留条数"]')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(keepInput, '15')
+      keepInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await frame()
+      if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+        issues.push('curation dialog horizontal overflow: ' + document.documentElement.scrollWidth)
+      }
+      const saveCurBtn = Array.from(document.querySelectorAll('.ops-curation-dialog button')).find(b => b.textContent.includes('保存选品策略'))
+      saveCurBtn?.click()
+      await until(() => !find('.ops-curation-dialog') && (find('.ops-curation-strip')?.innerText || '').includes('每轮留 15 条'), 'curation config saved and reflected in ops monitor')
     }
 
     // 3.8 模拟 Mac mini 上报 1 小时浮动心跳，并在运维页点击「派发抓取」加入队列

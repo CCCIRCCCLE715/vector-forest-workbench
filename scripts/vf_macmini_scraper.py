@@ -102,6 +102,7 @@ except Exception:
 try:
     from vf_topic_ai_analyzer import (  # type: ignore
         clean_title_noise as _clean_scraped_title_noise,
+        curate_and_rank_items as curate_scraped_items_with_ai,
         enrich_scraped_items_in_place as enrich_scraped_items_with_ai,
     )
 except Exception:
@@ -129,6 +130,7 @@ except Exception:
         return s
 
     enrich_scraped_items_with_ai = None  # type: ignore
+    curate_scraped_items_with_ai = None  # type: ignore
 
 from vf_overseas_collector import (  # noqa: E402
     build_x_weekly_queries,
@@ -933,8 +935,8 @@ def main() -> int:
     keywords = args.keyword if args.keyword is not None else (task.get("keywords") if "keywords" in task else ([] if is_target_task else ["Seedance"]))
     thresholds = task.get("thresholds") or {}
     min_likes_map = {
-        "xiaohongshu": 1000,
-        "douyin": 5000,
+        "xiaohongshu": 2000,
+        "douyin": 2000,
         "bilibili": 2000,
         "x": 500,
         "tiktok": 5000,
@@ -946,9 +948,14 @@ def main() -> int:
     max_per_run = max(1, min(500, int(thresholds.get("maxItemsPerRun") or 50)))
     enforce_min = _sbool(thresholds.get("enforceMinLikes"), True)
     overseas_cfg = task.get("overseas") if isinstance(task.get("overseas"), dict) else {}
+    ai_curation_cfg = task.get("aiCuration") if isinstance(task.get("aiCuration"), dict) else {}
+    active_deals_for_ai = task.get("activeDeals") if isinstance(task.get("activeDeals"), list) else []
+    ai_curation_enabled = _sbool(ai_curation_cfg.get("enabled"), bool(ai_curation_cfg))
+    skip_feed_kw_filter = _sbool(ai_curation_cfg.get("skipFeedKeywordFilter"), True) if ai_curation_cfg else False
     auto_bookmark = False if (args.no_bookmark or args.dry_run) else _sbool(overseas_cfg.get("autoBookmark"), True)
     raw_cfg_steps = overseas_cfg.get("feedStepsPerPlatform")
-    feed_steps = args.feed_steps if args.feed_steps > 0 else max(3, min(60, int(raw_cfg_steps) if raw_cfg_steps is not None else 16))
+    feed_steps = args.feed_steps if args.feed_steps > 0 else max(3, min(60, int(raw_cfg_steps) if raw_cfg_steps is not None else 25))
+    feed_candidate_cap = max(max_per_kw, feed_steps) if ai_curation_enabled else max_per_kw
 
     if args.keyword is not None:
         x_search_keywords: list[str] | None = args.keyword
@@ -1290,8 +1297,8 @@ def main() -> int:
                 log(f"平台切换防风控冷却 {cool:.1f}s...")
                 time.sleep(cool)
 
-            raw_plat_min = min_likes_map.get(plat, 1000)
-            plat_min = max(0, int(raw_plat_min if raw_plat_min is not None else 1000)) if enforce_min else 0
+            raw_plat_min = min_likes_map.get(plat, 2000)
+            plat_min = max(0, int(raw_plat_min if raw_plat_min is not None else 2000)) if enforce_min else 0
 
             # 海外三平台
             if plat in overseas_set:
@@ -1450,7 +1457,7 @@ def main() -> int:
                             if report_progress_and_check_cancel("正在执行 [x] For You 推荐流巡航", pct):
                                 task_stopped = True
                                 break
-                        call_max = min(max_per_kw, rem_for_feed)
+                        call_max = min(feed_candidate_cap, rem_for_feed)
                         try:
                             xf_res = run_overseas_ego(
                                 ov_srv,
@@ -1460,6 +1467,8 @@ def main() -> int:
                                     "minLikes": plat_min,
                                     "publishWindowDays": days,
                                     "maxItems": call_max,
+                                    "targetItems": feed_steps,
+                                    "skipKeywordFilter": skip_feed_kw_filter,
                                     "bookmarkBudget": plat_bookmark_remaining,
                                     "scrollSteps": max(1, min(15, round(feed_steps / 3))),
                                     "autoBookmark": auto_bookmark and plat_bookmark_remaining > 0,
@@ -1531,15 +1540,17 @@ def main() -> int:
                 rem_run = max_per_run - len(collected_by_id)
                 if rem_run <= 0:
                     break
-                call_max = min(max_per_kw, rem_run)
+                call_max = min(feed_candidate_cap, rem_run)
                 feed_label = "ForYou刷流" if plat == "tiktok" else "Reels刷流"
-                log(f"[{plat}:{ov_slot}] 开始 {feed_label}（最多刷 {feed_steps} 步，上限={call_max}，最低赞={plat_min}，自动收藏={auto_bookmark}）")
+                log(f"[{plat}:{ov_slot}] 开始 {feed_label}（目标刷 {feed_steps} 条，候选上限={call_max}，最低赞={plat_min}，去死板词={skip_feed_kw_filter}，自动收藏={auto_bookmark}）")
                 try:
                     ov_res = run_overseas_ego(
                         ov_srv,
                         {
                             "platform": plat,
                             "feedSteps": feed_steps,
+                            "targetItems": feed_steps,
+                            "skipKeywordFilter": skip_feed_kw_filter,
                             "minLikes": plat_min,
                             "maxItems": call_max,
                             "bookmarkBudget": plat_bookmark_remaining,
@@ -1888,7 +1899,9 @@ def main() -> int:
         collected_by_id.clear()
 
     items_list = [] if (graceful_stopped or canceled_by_user or comm_aborted) else list(collected_by_id.values())
+    filtered_out_items: list[dict[str, Any]] = []
     _ai_enrich_fn = globals().get("enrich_scraped_items_with_ai")
+    _ai_curate_fn = globals().get("curate_scraped_items_with_ai")
     if (
         items_list
         and not args.dry_run
@@ -1899,18 +1912,34 @@ def main() -> int:
             nonlocal task_stopped
             if graceful_stopped or canceled_by_user or comm_aborted or task_stopped:
                 return True
-            if idx > 0 and report_progress_and_check_cancel(f"正在生成 AI 看片总结与中文标题 ({idx + 1}/{total_cnt})", min(93, 90 + int(3 * idx / max(1, total_cnt)))):
+            if idx > 0 and report_progress_and_check_cancel(f"正在 AI 看片打分与选品筛选 ({idx + 1}/{total_cnt})", min(93, 90 + int(3 * idx / max(1, total_cnt)))):
                 task_stopped = True
                 return True
             return False
 
         try:
-            _ai_enrich_fn(items_list, log_fn=log, cancel_check_fn=_ai_cancel_probe)
+            _ai_enrich_fn(
+                items_list,
+                log_fn=log,
+                cancel_check_fn=_ai_cancel_probe,
+                curation_config=ai_curation_cfg if ai_curation_cfg else None,
+                active_deals=active_deals_for_ai if active_deals_for_ai else None,
+            )
+        except TypeError:
+            try:
+                _ai_enrich_fn(items_list, log_fn=log, cancel_check_fn=_ai_cancel_probe)
+            except Exception as ai_exc:
+                log(f"⚠️ 入库前 AI 看片分析跳过异常: {str(ai_exc)[:140]}")
         except Exception as ai_exc:
             log(f"⚠️ 入库前 AI 看片分析跳过异常: {str(ai_exc)[:140]}")
         if graceful_stopped or canceled_by_user or comm_aborted or task_stopped:
             collected_by_id.clear()
             items_list = []
+        elif ai_curation_enabled and callable(_ai_curate_fn) and items_list:
+            try:
+                items_list, filtered_out_items = _ai_curate_fn(items_list, curation_config=ai_curation_cfg, log_fn=log)
+            except Exception as cur_exc:
+                log(f"⚠️ AI 精筛排序跳过异常（保留全部候选）: {str(cur_exc)[:140]}")
     has_exec_failure = bool(exec_errors)
     effective_platform_logs = list(platform_logs)
     if has_exec_failure and not any(r.get("status") not in ("ok", None) for r in effective_platform_logs):
@@ -1946,6 +1975,7 @@ def main() -> int:
             "platforms": platforms,
             "keywords": keywords,
             "collectedCount": raw_collected_count,
+            "filteredOutCount": len(filtered_out_items),
             "acknowledgedCount": len(acknowledged_items),
             "ingestedCount": safe_ingested,
             "duplicateCount": total_ingested_duplicates,

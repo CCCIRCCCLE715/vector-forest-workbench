@@ -1243,9 +1243,35 @@ export async function importWeeklyHot(input = {}) {
       const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
 
       const isFeedMode = captureMode === 'feed_scroll' || captureMode === 'overseas_feed'
-      const recBadge = isOverseasPlatform
+      const rawMatchedDeals = Array.isArray(row.matchedDeals) ? row.matchedDeals : []
+      const matchedDeals = rawMatchedDeals
+        .filter(d => d && typeof d === 'object' && (d.client || d.dealId))
+        .slice(0, 5)
+        .map(d => ({
+          dealId: cleanText(d.dealId || '', 80),
+          client: cleanText(d.client || '', 80),
+          angle: cleanText(d.angle || '', 180),
+        }))
+      const parseOptionalScore = v => {
+        const n = Number(v)
+        return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null
+      }
+      const aiMatchScore = parseOptionalScore(row.aiMatchScore)
+      const aiTutorialScore = parseOptionalScore(row.aiTutorialScore)
+      const aiViralScore = parseOptionalScore(row.aiViralScore)
+      const aiCurationSlot = ['deal_match', 'hot', 'dark_horse'].includes(row.aiCurationSlot) ? row.aiCurationSlot : ''
+      const aiCurationReason = cleanText(row.aiCurationReason || '', 240)
+      const dealSuffix = matchedDeals.length > 0
+        ? ` · 适配商单：${matchedDeals.map(d => d.client || d.dealId).filter(Boolean).join(' / ')}`
+        : ''
+      const slotSuffix = aiCurationSlot === 'dark_horse'
+        ? ' · 黑马推荐'
+        : aiCurationSlot === 'hot'
+          ? ' · 高热精选'
+          : ''
+      const recBadge = (isOverseasPlatform
         ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
-        : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')
+        : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')) + slotSuffix + dealSuffix
 
       const item = {
         id,
@@ -1276,6 +1302,12 @@ export async function importWeeklyHot(input = {}) {
         ...(duration !== null ? { duration } : {}),
         ...(analysisStatus ? { analysisStatus } : {}),
         ...(analysisBasis ? { analysisBasis } : {}),
+        ...(aiMatchScore !== null ? { aiMatchScore } : {}),
+        ...(aiTutorialScore !== null ? { aiTutorialScore } : {}),
+        ...(aiViralScore !== null ? { aiViralScore } : {}),
+        ...(aiCurationSlot ? { aiCurationSlot } : {}),
+        ...(aiCurationReason ? { aiCurationReason } : {}),
+        ...(matchedDeals.length > 0 ? { matchedDeals } : {}),
         ...(likes !== null ? { likes } : {}),
         ...(likesLabel ? { likesLabel } : {}),
         ...(publishedAt ? { publishedAt } : {}),
@@ -1623,7 +1655,7 @@ async function collectFavorites(rows, actor, options = {}) {
         continue
       }
       const screened = screenFavorite(row, collectedOn, options)
-      const { theme, mediaType } = screened
+      const { theme, mediaType, likes: screenedLikes } = screened
       if (!theme || excluded.has(row.sourcePostId)) continue
       const { sourcePostId } = row
       if (known.has(sourcePostId)) { duplicates++; continue }
@@ -1636,9 +1668,12 @@ async function collectFavorites(rows, actor, options = {}) {
         sourceAuthor: cleanText(row.author, 100),
         ...(desc ? { sourceDescription: desc } : {}),
         ...(mediaType === 'image' ? { mediaType: 'image' } : {}),
+        ...(Number.isFinite(screenedLikes) && screenedLikes >= 0 ? { likes: screenedLikes } : {}),
+        typeTags: [theme],
         publishedAt: row.publishedAt, favoriteTheme: theme,
         owner: { id: actor.id, name: actor.name }, collectedOn, weekStart, weekEnd: topicWeekEnd(weekStart),
-        month: collectedOn.slice(0, 7), createdAt: now, parseStatus: 'partial',
+        month: collectedOn.slice(0, 7), createdAt: now,
+        parseStatus: Number.isFinite(screenedLikes) ? 'done' : 'partial',
         mediaStatus: mediaType === 'image' ? 'none' : 'pending',
         recommendations: [{
           id: randomUUID(), accountId: actor.id, username: actor.username, author: actor.name,

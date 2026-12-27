@@ -267,6 +267,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     controlCommands: [],
     activeQrSnapshots: [],
     config: null,
+    activeDealsSummary: null,
     platforms: [],
     jobs: [],
     runs: [],
@@ -2508,6 +2509,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         <WeeklyHotConfigPanel
           variant="ops-minimal"
           config={data.config}
+          activeDealsSummary={data.activeDealsSummary}
           refreshAuth={refreshAuth}
           onSaved={nextConfig => {
             readVersion.current++

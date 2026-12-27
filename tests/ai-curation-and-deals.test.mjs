@@ -1,0 +1,247 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动下发与双轨精筛排序闭环', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'vf-ai-curation-'))
+  process.env.WORKBENCH_DATA = dataDir
+  process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+  process.env.VF_AUTOMATION_API_KEY = 'qa-curation-secret-key'
+
+  const { api } = await import('../server.mjs')
+  const server = createServer(api)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const baseUrl = `http://127.0.0.1:${port}`
+  t.after(async () => {
+    delete process.env.WORKBENCH_DATA
+    delete process.env.VF_DISABLE_ASYNC_ENRICH
+    delete process.env.VF_AUTOMATION_API_KEY
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  let cookie = ''
+  async function req(actionOrQuery, input, asWorker = false) {
+    const isQuery = actionOrQuery.startsWith('?')
+    const headers = {}
+    if (asWorker) headers['X-VF-Automation-Key'] = 'qa-curation-secret-key'
+    else if (cookie) headers.Cookie = cookie
+    let res
+    if (isQuery) {
+      res = await fetch(baseUrl + '/api/workbench' + actionOrQuery, { headers })
+    } else {
+      headers['Content-Type'] = 'application/json'
+      res = await fetch(baseUrl + '/api/workbench', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: actionOrQuery, input }),
+      })
+    }
+    const setCookie = res.headers.get('set-cookie')
+    if (setCookie) cookie = setCookie.split(';')[0]
+    const data = await res.json().catch(() => ({}))
+    return { status: res.status, data }
+  }
+
+  // 1. 注册并检查默认配置已预填黄白选品画像与 aiCuration 默认值
+  const reg = await req('account.register', { name: '黄白', email: 'hb-curation@example.org', password: 'testpassword123' })
+  assert.equal(reg.status, 200)
+
+  const initMon = await req('?opsMonitor=1')
+  assert.equal(initMon.status, 200)
+  assert.equal(initMon.data.config.aiCuration.enabled, true)
+  assert.equal(initMon.data.config.aiCuration.keepPerRun, 10)
+  assert.equal(initMon.data.config.aiCuration.hotSlots, 7)
+  assert.equal(initMon.data.config.aiCuration.darkHorseSlots, 3)
+  assert.equal(initMon.data.config.aiCuration.maxOtherInspiration, 2)
+  assert.equal(initMon.data.config.aiCuration.minMatchScore, 3)
+  assert.equal(initMon.data.config.aiCuration.skipFeedKeywordFilter, true)
+  assert.equal(initMon.data.config.aiCuration.linkActiveDeals, true)
+  assert.match(initMon.data.config.aiCuration.profilePrompt, /我是黄白/)
+  assert.match(initMon.data.config.aiCuration.profilePrompt, /高权重.*AIGC教程.*VibeCoding教程/)
+  assert.match(initMon.data.config.aiCuration.profilePrompt, /中权重.*设计教程.*AI办公教程.*AI内容/)
+  assert.match(initMon.data.config.aiCuration.profilePrompt, /20% 以下/)
+  assert.match(initMon.data.config.aiCuration.profilePrompt, /不一定非得是教程/)
+  assert.doesNotMatch(initMon.data.config.aiCuration.profilePrompt, /明确排除/)
+  assert.equal(initMon.data.activeDealsSummary.count, 0)
+
+  // 2. 新建一条未来 10 天待拍商单 + 一条已交付商单 + 一条 60 天后远期商单
+  const today = new Date()
+  const fmtOffset = days => {
+    const d = new Date(today.getTime() + days * 86400 * 1000)
+    return d.toISOString().slice(0, 10)
+  }
+  const nearDealRes = await req('deals.save', {
+    client: '即梦 Seedance',
+    title: 'Seedance 实拍转电影感合作',
+    status: '已定题',
+    deliveryDate: fmtOffset(10),
+    brief: '主打实拍转超现实与电影画面，展示人物一致与镜头张力。',
+  })
+  assert.equal(nearDealRes.status, 200)
+  await req('deals.save', {
+    client: '已完结旧品牌',
+    title: '旧合作',
+    status: '已交付',
+    deliveryDate: fmtOffset(5),
+    brief: '已完成不应参与匹配',
+  })
+  await req('deals.save', {
+    client: '远期品牌',
+    title: '两个月后合作',
+    status: '待提案',
+    deliveryDate: fmtOffset(60),
+    brief: '超出 30 天窗口',
+  })
+
+  // 3. 保存自定义 AI 选品配置并验证运维监控摘要立刻可见活跃商单与配置项
+  const saveCfg = await req('topics.saveWeeklyHotConfig', {
+    rules: [
+      {
+        id: 'rule-feed-noon',
+        name: '海外刷流·午间档',
+        mode: 'feed',
+        enabled: true,
+        frequency: 'daily',
+        runTime: '12:30',
+        platforms: ['x', 'tiktok', 'instagram'],
+        thresholds: { minLikes: { x: 500, instagram: 1000, tiktok: 3000 } },
+        overseas: { autoBookmark: false, feedStepsPerPlatform: 25 },
+      },
+    ],
+    aiCuration: {
+      enabled: true,
+      model: 'neon',
+      profilePrompt: '【测试画像】重点找能拆成 3 步教程的 AIGC 与 Vibe Coding 案例。',
+      keepPerRun: 12,
+      hotSlots: 8,
+      darkHorseSlots: 4,
+      maxOtherInspiration: 2,
+      minMatchScore: 3,
+      skipFeedKeywordFilter: true,
+      linkActiveDeals: true,
+      dealWindowDays: 30,
+    },
+  })
+  assert.equal(saveCfg.status, 200)
+  assert.equal(saveCfg.data.config.aiCuration.model, 'neon')
+  assert.equal(saveCfg.data.config.aiCuration.keepPerRun, 12)
+  assert.equal(saveCfg.data.config.rules[0].overseas.feedStepsPerPlatform, 25)
+
+  const monAfter = await req('?opsMonitor=1')
+  assert.equal(monAfter.status, 200)
+  assert.equal(monAfter.data.activeDealsSummary.count, 1)
+  assert.equal(monAfter.data.activeDealsSummary.items[0].client, '即梦 Seedance')
+
+  // 4. 派发刷流任务并由 Mac mini 领单，验证 claimedTask 自动携带 aiCuration 与未来 30 天活跃商单清单
+  const enq = await req('ops.enqueueTask', { ruleId: 'rule-feed-noon' })
+  assert.equal(enq.status, 200)
+  const hb = await req('ops.workerHeartbeat', {
+    workerId: 'macmini',
+    state: 'idle',
+    xAccount: 'ok',
+    tiktokAccount: 'ok',
+    instagramAccount: 'ok',
+    claimNext: true,
+  }, true)
+  assert.equal(hb.status, 200)
+  assert.ok(hb.data.claimedTask, '应领到刷流任务')
+  assert.equal(hb.data.claimedTask.aiCuration.model, 'neon')
+  assert.equal(hb.data.claimedTask.aiCuration.keepPerRun, 12)
+  assert.equal(hb.data.claimedTask.activeDeals.length, 1)
+  assert.equal(hb.data.claimedTask.activeDeals[0].client, '即梦 Seedance')
+
+  // 5. 入库接口持久化 AI 评分、双轨标记与命中商单标签
+  const ing = await req('topics.importWeeklyHot', {
+    runId: hb.data.claimedTask.id,
+    taskId: hb.data.claimedTask.id,
+    attemptId: hb.data.claimedTask.attemptId,
+    platforms: ['x'],
+    items: [
+      {
+        platform: 'x',
+        url: 'https://x.com/demo/status/999000111222',
+        title: '三步把手机实拍转成赛博电影镜头',
+        author: 'demo',
+        likes: 1800,
+        captureMode: 'feed_scroll',
+        typeTags: ['AIGC教程'],
+        aiMatchScore: 5,
+        aiTutorialScore: 5,
+        aiViralScore: 4,
+        aiCurationSlot: 'deal_match',
+        aiCurationReason: '可直接改编为即梦实拍转电影感商单开头案例',
+        matchedDeals: [{ dealId: nearDealRes.data.savedId, client: '即梦 Seedance', angle: '实拍转电影镜头对比' }],
+      },
+    ],
+  }, true)
+  assert.equal(ing.status, 200)
+  assert.equal(ing.data.added, 1)
+
+  const topicsRes = await req('?topics=1')
+  const savedTopic = topicsRes.data.items.find(it => it.url.includes('999000111222'))
+  assert.ok(savedTopic)
+  assert.equal(savedTopic.aiMatchScore, 5)
+  assert.equal(savedTopic.aiTutorialScore, 5)
+  assert.equal(savedTopic.aiCurationSlot, 'deal_match')
+  assert.equal(savedTopic.matchedDeals[0].client, '即梦 Seedance')
+  assert.match(savedTopic.recommendations[0].text, /适配商单：即梦 Seedance/)
+
+  // 6. 校验 Python 端双轨精筛算法（商单绿色通道 + 匹配分剔除 + 7 高热 + 3 黑马 + 其他灵感上限 <= 2）
+  const pyCheck = `
+import json, sys
+sys.path.insert(0, 'scripts')
+from vf_topic_ai_analyzer import curate_and_rank_items, resolve_curation_model_chain
+
+assert resolve_curation_model_chain('neon')[0] == 'gemini-3.1-pro-preview'
+
+items = [
+    # 1 条高赞但匹配度仅 2 分 -> 必须淘汰
+    {"sourcePostId": "bad-viral", "likes": 999999, "aiMatchScore": 2, "aiTutorialScore": 1, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    # 1 条赞数一般但命中商单 -> 必须走绿色通道保留且排第一
+    {"sourcePostId": "deal-1", "likes": 1200, "aiMatchScore": 4, "aiTutorialScore": 4, "aiViralScore": 3, "typeTags": ["AIGC教程"], "matchedDeals": [{"dealId": "d1", "client": "即梦"}]},
+    # 1 条普通 3 分「其他灵感」 -> 仅选最优秀的，应直接被过滤
+    {"sourcePostId": "other-mediocre", "likes": 90000, "aiMatchScore": 3, "aiTutorialScore": 3, "aiViralScore": 4, "typeTags": ["其他灵感"]},
+    # 4 条高赞高分「其他灵感」 -> 20% 上限（10条最多2条），其余必须被教程类替补
+    {"sourcePostId": "other-1", "likes": 80000, "aiMatchScore": 4, "aiTutorialScore": 4, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    {"sourcePostId": "other-2", "likes": 70000, "aiMatchScore": 5, "aiTutorialScore": 4, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    {"sourcePostId": "other-3", "likes": 60000, "aiMatchScore": 4, "aiTutorialScore": 4, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    {"sourcePostId": "other-4", "likes": 50000, "aiMatchScore": 4, "aiTutorialScore": 4, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    # 7 条高热教程候选
+    *[{"sourcePostId": f"hot-{i}", "likes": 30000 - i * 1000, "aiMatchScore": 3, "aiTutorialScore": 3, "aiViralScore": 4, "typeTags": ["AIGC教程"]} for i in range(7)],
+    # 3 条低赞但教程/案例转化度与匹配度双满分的黑马候选（高权重 AIGC/VibeCoding 应优先于同分中权重）
+    {"sourcePostId": "med-same-score", "likes": 1500, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["设计教程"]},
+    *[{"sourcePostId": f"dh-{i}", "likes": 1100 + i * 50, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["VibeCoding教程"]} for i in range(3)],
+]
+
+kept, dropped = curate_and_rank_items(items, {
+    "enabled": True,
+    "keepPerRun": 10,
+    "hotSlots": 7,
+    "darkHorseSlots": 3,
+    "maxOtherInspiration": 5,
+    "minMatchScore": 3,
+})
+
+kept_ids = [x["sourcePostId"] for x in kept]
+dropped_ids = [x["sourcePostId"] for x in dropped]
+
+assert "bad-viral" in dropped_ids, "低匹配高赞必须被剔除"
+assert "other-mediocre" in dropped_ids, "普通3分其他灵感不得入选"
+assert kept_ids[0] == "deal-1" and kept[0]["aiCurationSlot"] == "deal_match", "商单绿色通道必须排第一且不占常规10条名额"
+assert len(kept) == 11, f"商单1条 + 常规10条应共11条，实际 {len(kept)}"
+other_kept = [x for x in kept if x.get("typeTags") == ["其他灵感"]]
+assert len(other_kept) == 2, f"其他灵感即使配置5条也必须被20%硬上限控制在2条，实际 {len(other_kept)}"
+dh_kept = [x["sourcePostId"] for x in kept if x.get("aiCurationSlot") == "dark_horse"]
+assert set(dh_kept) == {"dh-0", "dh-1", "dh-2"}, f"同分时高权重VibeCoding黑马应优先于中权重设计，实际 {dh_kept}"
+print("PY_CURATION_OK")
+`
+  const pyOut = execFileSync('python3', ['-c', pyCheck], { encoding: 'utf8' })
+  assert.match(pyOut, /PY_CURATION_OK/)
+})

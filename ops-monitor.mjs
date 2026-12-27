@@ -4,6 +4,7 @@ import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdi
 import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from 'node:os'
 import { join } from 'node:path'
 import { getFastOpsStorageLedger, invalidateStorageSummaryCache, removeMediaObjects, resolveDataDirectory, upsertMediaObject } from './db.mjs'
+import { readDeals } from './deals.mjs'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { isTosEnabled, listAllObjects } from './volc-tos.mjs'
 import { readDeviceNodesSnapshot, readDutyDesiredToggles } from './device-nodes.mjs'
@@ -67,6 +68,138 @@ export const FEED_ALLOWED_PLATFORMS = ['x', 'tiktok', 'instagram']
 export const TARGET_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'website']
 export const OVERSEAS_PLATFORMS = new Set(['x', 'tiktok', 'instagram'])
 const MAX_CAPTURE_RULES = 24
+const ACTIVE_DEAL_STATUSES = new Set(['待提案', '已发提案', '客户反馈中', '已定题'])
+
+export const DEFAULT_HUANGBAI_PROFILE_PROMPT = [
+  '【账号定位】',
+  '我是黄白，一个很会玩 AI 的设计师。面向对 AI 工具、设计与视觉创作、效率玩法感兴趣的普通创作者、设计师和 AI 玩家，做“前 3 秒一眼看懂惊艳成果、看完就能照做”的实操教程与高完成度案例。',
+  '注意：我们最终产出以教程为主，但参考视频本身不一定非得是教程——只要它是一个非常出色的作品案例（case），适合拿来做我们视频的开头钩子、惊艳效果演示或创意改编参考，同样高度适合入选。',
+  '',
+  '【6 大类内容与权重】',
+  '- 高权重（核心主菜）：AIGC教程、VibeCoding教程。包括 AI 视频/生图/3D/配音音效/角色一致/实拍转电影感与超现实/短剧与定格动画等新模型实战与惊艳案例，以及用 AI 写互动网页、小游戏、3D 视差网站、实用桌面或手机自动化小工具等直观可见的成品与交互。',
+  '- 中权重：设计教程、AI办公教程、AI内容。包括普通照片变高级海报、配色与印刷质感、高点击封面、动效包装、Blender 与 AI 3D 结合；把真实工作或生活痛点变成自动化工作流或可复用技能；以及有强视觉反差、强情绪张力的 AI 创意短片和重磅新品实测。',
+  '- 其他灵感（严格控制在 20% 以下，仅选最优秀的）：只挑最顶尖、视觉冲击力极强或创意巧思拉满的作品，用来作为我们教程的开头钩子或改编案例。',
+  '',
+  '【优先入选标准】',
+  '- 教程与案例转化度高：既欢迎可直接拆成 3 步左右实操的教程，也欢迎本身不是教程、但效果极其炸裂、可直接拿来当黄白视频开头或示范 case 的好作品。',
+  '- 结果可视化强：前 3 秒一眼看懂亮点，画面干净有审美、前后对比明显、有巧思或“邪修”捷径。',
+  '- 有新意与时效：优先新工具、新玩法、反直觉创意与高完成度作品。',
+].join('\n')
+
+export const DEFAULT_AI_CURATION = {
+  enabled: true,
+  model: 'gemini-3.1-pro-preview',
+  profilePrompt: DEFAULT_HUANGBAI_PROFILE_PROMPT,
+  keepPerRun: 10,
+  hotSlots: 7,
+  darkHorseSlots: 3,
+  maxOtherInspiration: 2,
+  minMatchScore: 3,
+  skipFeedKeywordFilter: true,
+  linkActiveDeals: true,
+  dealWindowDays: 30,
+}
+
+export function normalizeAiCurationConfig(input = {}, base = DEFAULT_AI_CURATION, strict = false) {
+  const fallback = { ...DEFAULT_AI_CURATION, ...(base && typeof base === 'object' ? base : {}) }
+  const src = input && typeof input === 'object' ? input : {}
+
+  const enabled = parseStrictBoolean(src.enabled, fallback.enabled, strict, 'AI 精筛与排序开关')
+  const skipFeedKeywordFilter = parseStrictBoolean(
+    src.skipFeedKeywordFilter,
+    fallback.skipFeedKeywordFilter,
+    strict,
+    '刷流去掉死板词过滤开关',
+  )
+  const linkActiveDeals = parseStrictBoolean(
+    src.linkActiveDeals,
+    fallback.linkActiveDeals,
+    strict,
+    '联动待拍商单简报开关',
+  )
+
+  const rawModel = src.model !== undefined ? src.model : fallback.model
+  const model = typeof rawModel === 'string'
+    ? rawModel.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80)
+    : fallback.model
+
+  const rawPrompt = src.profilePrompt !== undefined ? src.profilePrompt : fallback.profilePrompt
+  const profilePrompt = typeof rawPrompt === 'string'
+    ? rawPrompt.replace(/\r\n/g, '\n').trim().slice(0, 6000)
+    : fallback.profilePrompt
+
+  const resolveInt = (field, min, max, label) => {
+    const rawVal = src[field] !== undefined ? src[field] : fallback[field]
+    if (strict && src[field] !== undefined) return parseBoundedInt(rawVal, min, max, label)
+    const n = Number(rawVal)
+    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fallback[field]
+  }
+
+  const keepPerRun = resolveInt('keepPerRun', 1, 50, '单轮精筛保留条数')
+  const hotSlots = resolveInt('hotSlots', 0, 50, '高热稳妥位名额')
+  const darkHorseSlots = resolveInt('darkHorseSlots', 0, 50, '高匹配黑马位名额')
+  const maxOtherInspiration = resolveInt('maxOtherInspiration', 0, 50, '其他灵感最多保留条数')
+  const minMatchScore = resolveInt('minMatchScore', 1, 5, '最低匹配分门槛')
+  const dealWindowDays = resolveInt('dealWindowDays', 7, 90, '待拍商单提前匹配天数')
+
+  return {
+    enabled,
+    model: model || DEFAULT_AI_CURATION.model,
+    profilePrompt: profilePrompt || DEFAULT_HUANGBAI_PROFILE_PROMPT,
+    keepPerRun,
+    hotSlots,
+    darkHorseSlots,
+    maxOtherInspiration,
+    minMatchScore,
+    skipFeedKeywordFilter,
+    linkActiveDeals,
+    dealWindowDays,
+  }
+}
+
+export function collectActiveDealsForCuration(dealsList = [], windowDays = 30, nowMs = Date.now()) {
+  const safeDays = Math.max(7, Math.min(90, Number(windowDays) || 30))
+  const todayUtcMs = Date.UTC(
+    new Date(nowMs).getUTCFullYear(),
+    new Date(nowMs).getUTCMonth(),
+    new Date(nowMs).getUTCDate(),
+  )
+  const cutoffMs = todayUtcMs + safeDays * 86400 * 1000
+  const pastGraceMs = todayUtcMs - 7 * 86400 * 1000
+
+  const picked = []
+  for (const deal of Array.isArray(dealsList) ? dealsList : []) {
+    if (!deal || deal.deletedAt) continue
+    if (!ACTIVE_DEAL_STATUSES.has(deal.status)) continue
+    const client = sanitizeOpsText(deal.client || '', 80)
+    const title = sanitizeOpsText(deal.title || '', 120)
+    const brief = typeof deal.brief === 'string' ? deal.brief.replace(/\s+/g, ' ').trim().slice(0, 420) : ''
+    if (!client && !title) continue
+
+    const deliveryDate = typeof deal.deliveryDate === 'string' ? deal.deliveryDate.trim() : ''
+    let sortKey = Number.MAX_SAFE_INTEGER
+    if (/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)) {
+      const dMs = Date.parse(deliveryDate + 'T00:00:00Z')
+      if (Number.isFinite(dMs)) {
+        if (dMs > cutoffMs || dMs < pastGraceMs) continue
+        sortKey = dMs
+      }
+    }
+    picked.push({
+      id: cleanIdentifier(deal.id || '', 80, ''),
+      client,
+      title: title || `${client}合作项目`,
+      status: deal.status,
+      deliveryDate,
+      brief,
+      hasBrief: Boolean(brief || deal.briefLink),
+      _sortKey: sortKey,
+    })
+  }
+
+  picked.sort((a, b) => a._sortKey - b._sortKey)
+  return picked.slice(0, 15).map(({ _sortKey, ...rest }) => rest)
+}
 
 export function defaultWeeklyHotConfig() {
   const base = {
@@ -82,8 +215,8 @@ export function defaultWeeklyHotConfig() {
     keywords: ['AI', 'AI教程', 'AI工具', 'Coding', '编程', 'Vibe Coding', 'AI 视频', 'AI 视频教程', 'AIGC', 'AI 设计'],
     thresholds: {
       minLikes: {
-        xiaohongshu: 1000,
-        douyin: 5000,
+        xiaohongshu: 2000,
+        douyin: 2000,
         bilibili: 2000,
         x: 500,
         tiktok: 5000,
@@ -96,9 +229,10 @@ export function defaultWeeklyHotConfig() {
     },
     overseas: {
       autoBookmark: true,
-      feedStepsPerPlatform: 16,
+      feedStepsPerPlatform: 25,
       xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
     },
+    aiCuration: { ...DEFAULT_AI_CURATION },
     updatedAt: null,
     updatedBy: null,
   }
@@ -1735,7 +1869,7 @@ function defaultRuleNameByMode(mode) {
 
 export function deriveRulesFromLegacyConfig(flatCfg = {}) {
   const baseThresh = flatCfg.thresholds || {
-    minLikes: { xiaohongshu: 1000, douyin: 5000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 },
+    minLikes: { xiaohongshu: 2000, douyin: 2000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 },
     publishWindowDays: 7,
     maxItemsPerKeyword: 10,
     maxItemsPerRun: 50,
@@ -1743,7 +1877,7 @@ export function deriveRulesFromLegacyConfig(flatCfg = {}) {
   }
   const baseOverseas = flatCfg.overseas || {
     autoBookmark: true,
-    feedStepsPerPlatform: 16,
+    feedStepsPerPlatform: 25,
     xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
   }
   const plats = Array.isArray(flatCfg.platforms) ? flatCfg.platforms : ['xiaohongshu', 'douyin', 'bilibili']
@@ -1774,7 +1908,7 @@ export function deriveRulesFromLegacyConfig(flatCfg = {}) {
     thresholds: JSON.parse(JSON.stringify(baseThresh)),
     overseas: {
       autoBookmark: Boolean(baseOverseas.autoBookmark ?? true),
-      feedStepsPerPlatform: Number(baseOverseas.feedStepsPerPlatform) || 16,
+      feedStepsPerPlatform: Number(baseOverseas.feedStepsPerPlatform) || 25,
       xSearchKeywords: [...xKws],
     },
   }
@@ -1791,7 +1925,7 @@ export function deriveRulesFromLegacyConfig(flatCfg = {}) {
     thresholds: JSON.parse(JSON.stringify(baseThresh)),
     overseas: {
       autoBookmark: Boolean(baseOverseas.autoBookmark ?? true),
-      feedStepsPerPlatform: Number(baseOverseas.feedStepsPerPlatform) || 16,
+      feedStepsPerPlatform: Number(baseOverseas.feedStepsPerPlatform) || 25,
       xSearchKeywords: [],
     },
   }
@@ -1873,14 +2007,14 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
   const baseOverseas = (fallbackBase.overseas && typeof fallbackBase.overseas === 'object') ? fallbackBase.overseas : {
     autoBookmark: true,
-    feedStepsPerPlatform: 16,
+    feedStepsPerPlatform: 25,
     xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
   }
   const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark ?? true, strict, '海外原站自动收藏开关')
-  const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : (baseOverseas.feedStepsPerPlatform ?? 16)
+  const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : (baseOverseas.feedStepsPerPlatform ?? 25)
   const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
-    ? parseBoundedInt(rawSteps, 3, 60, '海外单平台滚动步数')
-    : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : 16)
+    ? parseBoundedInt(rawSteps, 3, 60, '海外单平台每次刷流条数')
+    : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : 25)
   const xSearchKeywords = mode === 'search' && platforms.includes('x')
     ? (inOverseas.xSearchKeywords !== undefined ? parseKeywordsList(inOverseas.xSearchKeywords) : parseKeywordsList(baseOverseas.xSearchKeywords || []))
     : []
@@ -1894,7 +2028,7 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
     }
   }
 
-  const defaultMinLikes = { xiaohongshu: 1000, douyin: 5000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 }
+  const defaultMinLikes = { xiaohongshu: 2000, douyin: 2000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 }
   const baseThresh = fallbackBase.thresholds || { minLikes: defaultMinLikes, publishWindowDays: 7, maxItemsPerKeyword: 10, maxItemsPerRun: 50, enforceMinLikes: true }
   const inThresh = (input.thresholds && typeof input.thresholds === 'object') ? input.thresholds : {}
   const inMinLikes = (inThresh.minLikes && typeof inThresh.minLikes === 'object') ? inThresh.minLikes : {}
@@ -1967,6 +2101,11 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     Math.min(10, Math.floor(heartbeatIntervalMinutes / 2)),
     '心跳浮动分钟数',
   )
+  const aiCuration = normalizeAiCurationConfig(
+    input.aiCuration,
+    merged.aiCuration || rawDefaults.aiCuration,
+    strict,
+  )
 
   const hasExplicitRulesInput = input.rules !== undefined
   if (hasExplicitRulesInput && !Array.isArray(input.rules)) {
@@ -2034,9 +2173,10 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
       thresholds: searchRef.thresholds || primaryRule.thresholds,
       overseas: {
         autoBookmark: Boolean(feedRef.overseas?.autoBookmark ?? true),
-        feedStepsPerPlatform: Number(feedRef.overseas?.feedStepsPerPlatform) || 16,
+        feedStepsPerPlatform: Number(feedRef.overseas?.feedStepsPerPlatform) || 25,
         xSearchKeywords: unionXKeywords,
       },
+      aiCuration,
       rules: normalizedRules,
       updatedAt: merged.updatedAt || null,
       updatedBy: merged.updatedBy || null,
@@ -2128,8 +2268,8 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark, strict, '海外原站自动收藏开关')
   const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : baseOverseas.feedStepsPerPlatform
   const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
-    ? parseBoundedInt(rawSteps, 3, 60, '海外单平台滚动步数')
-    : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : (baseOverseas.feedStepsPerPlatform || 16))
+    ? parseBoundedInt(rawSteps, 3, 60, '海外单平台每次刷流条数')
+    : (Number.isFinite(Number(rawSteps)) ? Math.max(3, Math.min(60, Math.floor(Number(rawSteps)))) : (baseOverseas.feedStepsPerPlatform || 25))
   const xSearchKeywords = inOverseas.xSearchKeywords !== undefined
     ? parseKeywordsList(inOverseas.xSearchKeywords)
     : parseKeywordsList(baseOverseas.xSearchKeywords)
@@ -2157,12 +2297,13 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
       feedStepsPerPlatform,
       xSearchKeywords,
     },
+    aiCuration,
     updatedAt: merged.updatedAt || null,
     updatedBy: merged.updatedBy || null,
   }
 
   const hasLegacyFlatEdits = Object.keys(input || {}).some(k =>
-    k !== 'revision' && k !== 'updatedAt' && k !== 'updatedBy' && k !== 'heartbeatIntervalMinutes' && k !== 'heartbeatJitterMinutes'
+    k !== 'revision' && k !== 'updatedAt' && k !== 'updatedBy' && k !== 'heartbeatIntervalMinutes' && k !== 'heartbeatJitterMinutes' && k !== 'aiCuration'
   )
   const storedRules = !hasLegacyFlatEdits && Array.isArray(base?.rules) && base.rules.length > 0
     ? base.rules.map(r => normalizeCaptureRule(r, r, false))
@@ -5330,13 +5471,34 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
+    let deliveredClaimedTask = claimedTask
+    if (claimedTask) {
+      const effectiveAiCuration = normalizeAiCurationConfig(
+        claimedTask.aiCuration,
+        config?.aiCuration || DEFAULT_AI_CURATION,
+        false,
+      )
+      let activeDeals = []
+      if (effectiveAiCuration.linkActiveDeals !== false) {
+        try {
+          const dealsData = await readDeals()
+          activeDeals = collectActiveDealsForCuration(dealsData?.items || [], effectiveAiCuration.dealWindowDays, nowMs)
+        } catch {}
+      }
+      deliveredClaimedTask = {
+        ...claimedTask,
+        aiCuration: effectiveAiCuration,
+        ...(activeDeals.length > 0 ? { activeDeals } : {}),
+      }
+    }
+
     const view = evaluateWorkerStatus(data, nowMs, config)
     return {
       ok: true,
       serverTime: nowIso,
       queuePaused: queue.paused,
       config,
-      claimedTask,
+      claimedTask: deliveredClaimedTask,
       ...(accountResets.length > 0 ? { accountResets } : {}),
       ...(desiredToggles ? { desiredToggles } : {}),
       worker: view.worker,
@@ -5689,6 +5851,7 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       ...(targets.length > 0 ? { targets } : {}),
       thresholds: normalizedTaskCfg.thresholds,
       overseas: normalizedTaskCfg.overseas,
+      aiCuration: normalizeAiCurationConfig(input.aiCuration, config?.aiCuration || DEFAULT_AI_CURATION, false),
       priority,
       status: 'queued',
       progress: queue.paused ? '已入队（当前队列已暂停接单）' : '排队等待 Mac mini 领单',
@@ -7442,7 +7605,7 @@ function evaluateMacminiHostView(data, workerView, nowMs = Date.now(), config = 
   }
 }
 
-async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '', actor = null } = {}) {
+async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '', actor = null, activeDealsSummary = null } = {}) {
   const deviceNodes = await readDeviceNodesSnapshot(nowMs)
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
@@ -7519,6 +7682,7 @@ async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = 
     activeQrSnapshots: listActiveQrSnapshotMeta(nowMs, actorId || actor?.id || ''),
     deploymentMode: 'single-instance',
     ...(config ? { config } : {}),
+    ...(activeDealsSummary ? { activeDealsSummary } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
@@ -7741,11 +7905,27 @@ export async function readOpsMonitor(options = {}) {
       ]).catch(() => {})
     }
   }
-  const [{ data }, config] = await Promise.all([
+  const [{ data }, config, dealsRes] = await Promise.all([
     readJson(monitorPath, emptyMonitor),
     readWeeklyHotConfig(),
+    readDeals().catch(() => ({ items: [] })),
   ])
-  return await formatMonitorView(data, { ...options, config })
+  const curWindowDays = config?.aiCuration?.dealWindowDays || DEFAULT_AI_CURATION.dealWindowDays
+  const activeDeals = collectActiveDealsForCuration(dealsRes?.items || [], curWindowDays, Date.now())
+  const activeDealsSummary = {
+    enabled: config?.aiCuration?.linkActiveDeals !== false,
+    windowDays: curWindowDays,
+    count: activeDeals.length,
+    items: activeDeals.map(d => ({
+      id: d.id,
+      client: d.client,
+      title: d.title,
+      status: d.status,
+      deliveryDate: d.deliveryDate,
+      hasBrief: d.hasBrief,
+    })),
+  }
+  return await formatMonitorView(data, { ...options, config, activeDealsSummary })
 }
 
 export async function readOpsAlertSummary(nowMs = Date.now()) {

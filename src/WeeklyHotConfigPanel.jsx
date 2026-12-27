@@ -13,8 +13,8 @@ export const RULE_MODE_OPTIONS = [
 ]
 
 export const SEARCH_PLATFORM_OPTIONS = [
-  { key: 'xiaohongshu', label: '小红书', placeholder: '1000', modeHint: '关键词周高赞' },
-  { key: 'douyin', label: '抖音', placeholder: '5000', modeHint: '关键词周高赞' },
+  { key: 'xiaohongshu', label: '小红书', placeholder: '2000', modeHint: '关键词周高赞' },
+  { key: 'douyin', label: '抖音', placeholder: '2000', modeHint: '关键词周高赞' },
   { key: 'bilibili', label: 'B站', placeholder: '2000', modeHint: '关键词周高赞' },
   { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: '关键词高赞检索', overseas: true },
 ]
@@ -43,8 +43,8 @@ const ALL_PLATFORM_LABELS = {
 
 const DEFAULT_THRESHOLDS = {
   minLikes: {
-    xiaohongshu: 1000,
-    douyin: 5000,
+    xiaohongshu: 2000,
+    douyin: 2000,
     bilibili: 2000,
     x: 500,
     tiktok: 5000,
@@ -58,8 +58,77 @@ const DEFAULT_THRESHOLDS = {
 
 const DEFAULT_OVERSEAS = {
   autoBookmark: true,
-  feedStepsPerPlatform: 16,
+  feedStepsPerPlatform: 25,
   xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
+}
+
+export const DEFAULT_HUANGBAI_PROFILE_PROMPT = [
+  '【账号定位】',
+  '我是黄白，一个很会玩 AI 的设计师。面向对 AI 工具、设计与视觉创作、效率玩法感兴趣的普通创作者、设计师和 AI 玩家，做“前 3 秒一眼看懂惊艳成果、看完就能照做”的实操教程与高完成度案例。',
+  '注意：我们最终产出以教程为主，但参考视频本身不一定非得是教程——只要它是一个非常出色的作品案例（case），适合拿来做我们视频的开头钩子、惊艳效果演示或创意改编参考，同样高度适合入选。',
+  '',
+  '【6 大类内容与权重】',
+  '- 高权重（核心主菜）：AIGC教程、VibeCoding教程。包括 AI 视频/生图/3D/配音音效/角色一致/实拍转电影感与超现实/短剧与定格动画等新模型实战与惊艳案例，以及用 AI 写互动网页、小游戏、3D 视差网站、实用桌面或手机自动化小工具等直观可见的成品与交互。',
+  '- 中权重：设计教程、AI办公教程、AI内容。包括普通照片变高级海报、配色与印刷质感、高点击封面、动效包装、Blender 与 AI 3D 结合；把真实工作或生活痛点变成自动化工作流或可复用技能；以及有强视觉反差、强情绪张力的 AI 创意短片和重磅新品实测。',
+  '- 其他灵感（严格控制在 20% 以下，仅选最优秀的）：只挑最顶尖、视觉冲击力极强或创意巧思拉满的作品，用来作为我们教程的开头钩子或改编案例。',
+  '',
+  '【优先入选标准】',
+  '- 教程与案例转化度高：既欢迎可直接拆成 3 步左右实操的教程，也欢迎本身不是教程、但效果极其炸裂、可直接拿来当黄白视频开头或示范 case 的好作品。',
+  '- 结果可视化强：前 3 秒一眼看懂亮点，画面干净有审美、前后对比明显、有巧思或“邪修”捷径。',
+  '- 有新意与时效：优先新工具、新玩法、反直觉创意与高完成度作品。',
+].join('\n')
+
+export const DEFAULT_AI_CURATION = {
+  enabled: true,
+  model: 'gemini-3.1-pro-preview',
+  profilePrompt: DEFAULT_HUANGBAI_PROFILE_PROMPT,
+  keepPerRun: 10,
+  hotSlots: 7,
+  darkHorseSlots: 3,
+  maxOtherInspiration: 2,
+  minMatchScore: 3,
+  skipFeedKeywordFilter: true,
+  linkActiveDeals: true,
+  dealWindowDays: 30,
+}
+
+const AI_MODEL_PRESETS = [
+  { value: 'gemini-3.1-pro-preview', label: 'Antigravity Neon / Gemini 3.1 Pro（推荐深度精筛）' },
+  { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（高速均衡）' },
+  { value: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite（极速轻量）' },
+]
+
+function formatAiModelLabel(model) {
+  const m = String(model || '').trim()
+  if (!m) return 'Neon / Gemini 3.1 Pro'
+  const lower = m.toLowerCase()
+  if (lower === 'gemini-3.1-pro-preview' || lower.includes('neon')) return 'Neon / Gemini 3.1 Pro'
+  if (lower === 'gemini-2.5-flash') return 'Gemini 2.5 Flash'
+  if (lower === 'gemini-3.1-flash-lite-preview') return 'Gemini 3.1 Flash Lite'
+  return m
+}
+
+function normalizeAiCurationObj(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const num = (v, min, max, fb) => {
+    const n = Number(v)
+    return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fb
+  }
+  return {
+    enabled: src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_AI_CURATION.enabled,
+    model: typeof src.model === 'string' && src.model.trim() ? src.model.trim().slice(0, 80) : DEFAULT_AI_CURATION.model,
+    profilePrompt: typeof src.profilePrompt === 'string' && src.profilePrompt.trim()
+      ? src.profilePrompt.replace(/\r\n/g, '\n').trim().slice(0, 6000)
+      : DEFAULT_HUANGBAI_PROFILE_PROMPT,
+    keepPerRun: num(src.keepPerRun, 1, 50, DEFAULT_AI_CURATION.keepPerRun),
+    hotSlots: num(src.hotSlots, 0, 50, DEFAULT_AI_CURATION.hotSlots),
+    darkHorseSlots: num(src.darkHorseSlots, 0, 50, DEFAULT_AI_CURATION.darkHorseSlots),
+    maxOtherInspiration: num(src.maxOtherInspiration, 0, 50, DEFAULT_AI_CURATION.maxOtherInspiration),
+    minMatchScore: num(src.minMatchScore, 1, 5, DEFAULT_AI_CURATION.minMatchScore),
+    skipFeedKeywordFilter: src.skipFeedKeywordFilter !== undefined ? Boolean(src.skipFeedKeywordFilter) : DEFAULT_AI_CURATION.skipFeedKeywordFilter,
+    linkActiveDeals: src.linkActiveDeals !== undefined ? Boolean(src.linkActiveDeals) : DEFAULT_AI_CURATION.linkActiveDeals,
+    dealWindowDays: num(src.dealWindowDays, 7, 90, DEFAULT_AI_CURATION.dealWindowDays),
+  }
 }
 
 export const DEFAULT_WEEKLY_HOT_CONFIG = {
@@ -75,6 +144,7 @@ export const DEFAULT_WEEKLY_HOT_CONFIG = {
   keywords: ['AI', 'AI教程', 'AI工具', 'Coding', '编程', 'Vibe Coding', 'AI 视频', 'AI 视频教程', 'AIGC', 'AI 设计'],
   thresholds: DEFAULT_THRESHOLDS,
   overseas: DEFAULT_OVERSEAS,
+  aiCuration: DEFAULT_AI_CURATION,
   rules: [],
   updatedAt: null,
   updatedBy: null,
@@ -200,7 +270,7 @@ function normalizeSingleRule(raw, idx = 0) {
     thresholds: normalizeThresholdsObj(raw?.thresholds),
     overseas: {
       autoBookmark: raw?.overseas?.autoBookmark !== undefined ? Boolean(raw.overseas.autoBookmark) : true,
-      feedStepsPerPlatform: Number.isFinite(Number(raw?.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : 16,
+      feedStepsPerPlatform: Number.isFinite(Number(raw?.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : 25,
       xSearchKeywords: mode === 'search'
         ? (Array.isArray(raw?.overseas?.xSearchKeywords) ? raw.overseas.xSearchKeywords : DEFAULT_OVERSEAS.xSearchKeywords)
         : [],
@@ -275,6 +345,7 @@ export function mergeWithDefaults(raw) {
       feedStepsPerPlatform: Number.isFinite(Number(raw.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : base.overseas.feedStepsPerPlatform,
       xSearchKeywords: Array.isArray(raw.overseas?.xSearchKeywords) ? raw.overseas.xSearchKeywords : base.overseas.xSearchKeywords,
     },
+    aiCuration: normalizeAiCurationObj(raw.aiCuration),
     updatedAt: raw.updatedAt || null,
     updatedBy: raw.updatedBy || null,
   }
@@ -320,7 +391,9 @@ export function formatRuleScopeBrief(rule) {
   }
   const platLabels = (rule.platforms || []).map(k => ALL_PLATFORM_LABELS[k] || k).join(' / ')
   if (rule.mode === 'feed') {
-    return `${platLabels || '未选平台'}${rule.overseas?.autoBookmark ? ' · 自动收藏' : ''}`
+    const itemsPerPlat = Number(rule.overseas?.feedStepsPerPlatform) || 25
+    const bmText = rule.overseas?.autoBookmark ? '原站收藏开' : '仅收不藏'
+    return `${platLabels || '未选平台'} · 每次 ${itemsPerPlat} 条 · ${bmText}`
   }
   const domesticCount = (rule.platforms || []).some(p => !['x', 'tiktok', 'instagram'].includes(p))
     ? (rule.keywords || []).length
@@ -360,19 +433,25 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
     targets: [],
     thresholds: base.thresholds || DEFAULT_THRESHOLDS,
     overseas: {
-      autoBookmark: true,
-      feedStepsPerPlatform: base.overseas?.feedStepsPerPlatform ?? 16,
+      autoBookmark: mode === 'feed' ? false : true,
+      feedStepsPerPlatform: base.overseas?.feedStepsPerPlatform ?? 25,
       xSearchKeywords: mode === 'search' ? [...(base.overseas?.xSearchKeywords || DEFAULT_OVERSEAS.xSearchKeywords)] : [],
     },
   })
 }
 
-export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onEnqueued, variant = 'default' }) {
+export default function WeeklyHotConfigPanel({ config, activeDealsSummary = null, refreshAuth, onSaved, onEnqueued, variant = 'default' }) {
   const savedConfig = useMemo(() => mergeWithDefaults(config), [config])
   const rulesList = savedConfig.rules
+  const savedAiCuration = savedConfig.aiCuration || DEFAULT_AI_CURATION
 
   const [rulesExpanded, setRulesExpanded] = useState(false)
   const [open, setOpen] = useState(false)
+  const [curationOpen, setCurationOpen] = useState(false)
+  const [curationDraft, setCurationDraft] = useState(() => normalizeAiCurationObj(savedAiCuration))
+  const [curationBaselineJson, setCurationBaselineJson] = useState('')
+  const [curationSaving, setCurationSaving] = useState(false)
+  const [curationError, setCurationError] = useState('')
   const [editingIsNew, setEditingIsNew] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [ruleDraft, setRuleDraft] = useState(() => rulesList[0] || createFreshRuleDraft('search'))
@@ -425,6 +504,20 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
     setSavedNotice('')
     setOpen(true)
   }
+
+  function openCurationModal() {
+    const clean = normalizeAiCurationObj(savedAiCuration)
+    setCurationDraft(clean)
+    setCurationBaselineJson(JSON.stringify(clean))
+    setCurationError('')
+    setSavedNotice('')
+    setCurationOpen(true)
+  }
+
+  const isCurationDirty = useMemo(
+    () => JSON.stringify(curationDraft) !== curationBaselineJson,
+    [curationDraft, curationBaselineJson],
+  )
 
   const currentModePlatformOptions = ruleDraft.mode === 'feed' ? FEED_PLATFORM_OPTIONS : SEARCH_PLATFORM_OPTIONS
 
@@ -699,7 +792,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
     })
   }
 
-  async function persistRulesArray(nextRulesArray, { closeAfterSave = false, updatedRuleId = '' } = {}) {
+  async function persistRulesArray(nextRulesArray, { closeAfterSave = false, updatedRuleId = '', nextAiCuration = null } = {}) {
     const hbInterval = clampIntValue(savedConfig.heartbeatIntervalMinutes, 5, 360, 60)
     const hbJitter = clampIntValue(savedConfig.heartbeatJitterMinutes, 0, Math.floor(hbInterval / 2), 10)
     const res = await fetch('/api/workbench', {
@@ -711,6 +804,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
           heartbeatIntervalMinutes: hbInterval,
           heartbeatJitterMinutes: hbJitter,
           rules: nextRulesArray,
+          aiCuration: nextAiCuration || savedAiCuration,
         },
       }),
     })
@@ -730,8 +824,43 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
         setEditingIsNew(false)
       }
     }
+    if (nextAiCuration) {
+      const syncedCuration = normalizeAiCurationObj(nextCfg.aiCuration)
+      setCurationDraft(syncedCuration)
+      setCurationBaselineJson(JSON.stringify(syncedCuration))
+    }
     if (closeAfterSave) setOpen(false)
     return nextCfg
+  }
+
+  async function saveCurationConfig(event) {
+    event.preventDefault()
+    if (curationSaving) return
+    const prepared = {
+      enabled: Boolean(curationDraft.enabled),
+      model: String(curationDraft.model || '').trim().slice(0, 80) || DEFAULT_AI_CURATION.model,
+      profilePrompt: String(curationDraft.profilePrompt || '').replace(/\r\n/g, '\n').trim().slice(0, 6000) || DEFAULT_HUANGBAI_PROFILE_PROMPT,
+      keepPerRun: clampIntValue(curationDraft.keepPerRun, 1, 50, 10),
+      hotSlots: clampIntValue(curationDraft.hotSlots, 0, 50, 7),
+      darkHorseSlots: clampIntValue(curationDraft.darkHorseSlots, 0, 50, 3),
+      maxOtherInspiration: clampIntValue(curationDraft.maxOtherInspiration, 0, 50, 2),
+      minMatchScore: clampIntValue(curationDraft.minMatchScore, 1, 5, 3),
+      skipFeedKeywordFilter: Boolean(curationDraft.skipFeedKeywordFilter),
+      linkActiveDeals: Boolean(curationDraft.linkActiveDeals),
+      dealWindowDays: clampIntValue(curationDraft.dealWindowDays, 7, 90, 30),
+    }
+    setCurationSaving(true)
+    setCurationError('')
+    setSavedNotice('')
+    try {
+      await persistRulesArray(rulesList, { nextAiCuration: prepared })
+      setSavedNotice('AI 选品策略已保存')
+      setCurationOpen(false)
+    } catch (err) {
+      setCurationError(err.message)
+    } finally {
+      setCurationSaving(false)
+    }
   }
 
   async function quickToggleRuleEnabled(rule) {
@@ -912,7 +1041,7 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
       },
       overseas: {
         autoBookmark: Boolean(ruleDraft.overseas?.autoBookmark ?? true),
-        feedStepsPerPlatform: clampIntValue(ruleDraft.overseas?.feedStepsPerPlatform, 3, 60, 16),
+        feedStepsPerPlatform: clampIntValue(ruleDraft.overseas?.feedStepsPerPlatform, 3, 60, 25),
         xSearchKeywords: (ruleDraft.mode === 'search' && ruleDraft.platforms.includes('x')) ? mergedXKeywords : [],
       },
     }
@@ -968,6 +1097,10 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
             </button>
 
             <div className="ops-minimal-rule-actions">
+              <Button type="button" size="xs" variant="ghost"
+                onClick={openCurationModal}>
+                <Sparkles size={12}/>AI 选品标准
+              </Button>
               <Button type="button" size="xs" variant="outline"
                 onClick={() => openCreateRuleModal('search')}>
                 <Plus size={12}/>新建规则
@@ -975,7 +1108,42 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
             </div>
           </div>
 
-          {!open && error && (
+          <div className="ops-curation-strip" aria-label="AI 选品与排序策略总览">
+            <div className="ops-curation-strip-main">
+              <span className="ops-curation-badge">
+                <i className={'ops-lamp-dot ' + (savedAiCuration.enabled ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+                <strong>AI 精筛排序{savedAiCuration.enabled ? '已开启' : '已关闭'}</strong>
+              </span>
+              <span className="ops-curation-pill">模型：{formatAiModelLabel(savedAiCuration.model)}</span>
+              <span className="ops-curation-pill">
+                刷流初筛：{savedAiCuration.skipFeedKeywordFilter ? '仅按赞初筛（去死板词）' : '按关键词初筛'}
+              </span>
+              <span className="ops-curation-pill numeric">
+                每轮留 {savedAiCuration.keepPerRun} 条（{savedAiCuration.hotSlots} 高热 + {savedAiCuration.darkHorseSlots} 黑马）
+              </span>
+              <span className="ops-curation-pill numeric">
+                匹配 ≥{savedAiCuration.minMatchScore} 分 · 其他灵感 ≤{savedAiCuration.maxOtherInspiration} 条（≤20% 仅选最优）
+              </span>
+              <span className={'ops-curation-pill' + (savedAiCuration.linkActiveDeals ? ' is-accent' : '')}>
+                {savedAiCuration.linkActiveDeals
+                  ? (activeDealsSummary && activeDealsSummary.count > 0
+                    ? `商单联动：近 ${savedAiCuration.dealWindowDays} 天 ${activeDealsSummary.count} 单（${activeDealsSummary.items.slice(0, 3).map(d => d.client || d.title).join('、')}${activeDealsSummary.count > 3 ? '…' : ''}）`
+                    : `商单联动：已开（近 ${savedAiCuration.dealWindowDays} 天暂无待拍单）`)
+                  : '商单联动：已关闭'}
+              </span>
+            </div>
+            <div className="ops-curation-strip-prompt">
+              <span className="ops-curation-prompt-preview">
+                选品手册（{savedAiCuration.profilePrompt.length} 字）：
+                {savedAiCuration.profilePrompt.replace(/\s+/g, ' ').slice(0, 88)}…
+              </span>
+              <button type="button" className="ops-curation-edit-link" onClick={openCurationModal}>
+                查看 / 修改配置
+              </button>
+            </div>
+          </div>
+
+          {!open && !curationOpen && error && (
             <p className="ops-monitor-error" role="alert" style={{ margin: '0 15px 10px' }}>{error}</p>
           )}
 
@@ -987,6 +1155,11 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                   : rule.mode === 'target'
                     ? '特定博主 / 网站'
                     : '关键词检索'
+                const likeBrief = rule.mode === 'target'
+                  ? ''
+                  : (rule.platforms || [])
+                    .map(k => `${ALL_PLATFORM_LABELS[k] || k}≥${formatCompactCount(rule.thresholds?.minLikes?.[k] ?? 0)}赞`)
+                    .join(' · ')
                 return (
                   <div key={rule.id} className={'ops-parallel-rule-row' + (!rule.enabled ? ' is-paused' : '')}>
                     <div className="ops-parallel-rule-main">
@@ -999,6 +1172,12 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                         <span>{formatRuleSchedule(rule)}</span>
                         <span>·</span>
                         <span>{formatRuleScopeBrief(rule)}</span>
+                        {likeBrief && (
+                          <>
+                            <span>·</span>
+                            <span>{likeBrief}</span>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -1328,10 +1507,10 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                         <span>刷到高赞达标内容时，顺手在原站点收藏 / 书签（养号训算法并同步入参考库）</span>
                       </label>
                       <div className="weekly-hot-adv-row">
-                        <span>单平台巡航滚动步数</span>
+                        <span>单平台每次刷流条数（按不重复作品数计数）</span>
                         <label className="weekly-hot-plat-threshold">
-                          <input type="number" min={3} max={60} aria-label="海外单平台滚动步数"
-                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 16}
+                          <input type="number" min={3} max={60} aria-label="单平台每次刷流条数"
+                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 25}
                             onChange={e => {
                               setSavedNotice('')
                               const v = sanitizeDigitDraft(e.target.value)
@@ -1345,13 +1524,16 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                                 ...cur,
                                 overseas: {
                                   ...(cur.overseas || DEFAULT_OVERSEAS),
-                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 16),
+                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 25),
                                 },
                               }))
                             }}/>
-                          <span>步 / 轮</span>
+                          <span>条 / 轮</span>
                         </label>
                       </div>
+                      <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
+                        建议每天建 2 条错峰刷流规则各刷 25 条（凑齐每天 50 条更防风控）；若已开启 AI 精筛，可先关掉原站收藏避免喂歪推荐流。
+                      </small>
                     </div>
                   </div>
                 </>
@@ -1454,10 +1636,10 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                     </div>
                     {ruleDraft.mode !== 'feed' && (
                       <div className="weekly-hot-adv-row">
-                        <span>海外单平台滚动步数</span>
+                        <span>海外单平台刷流条数</span>
                         <label className="weekly-hot-plat-threshold">
-                          <input type="number" min={3} max={60} aria-label="海外单平台滚动步数"
-                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 16}
+                          <input type="number" min={3} max={60} aria-label="海外单平台刷流条数"
+                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 25}
                             onChange={e => {
                               setSavedNotice('')
                               const v = sanitizeDigitDraft(e.target.value)
@@ -1471,11 +1653,11 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                                 ...cur,
                                 overseas: {
                                   ...(cur.overseas || DEFAULT_OVERSEAS),
-                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 16),
+                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 25),
                                 },
                               }))
                             }}/>
-                          <span>步 / 轮</span>
+                          <span>条 / 轮</span>
                         </label>
                       </div>
                     )}
@@ -1523,6 +1705,189 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                   </Button>
                   <Button type="submit" size="sm" disabled={saving || !isDirty}>
                     <Check size={14}/>{saving ? '保存中…' : '保存抓取规则'}
+                  </Button>
+                </div>
+              </div>
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* AI 选品与排序策略弹窗（所有精筛、双轨配额、去死板词、商单联动与选品手册提示词集中可视化配置） */}
+      <Dialog.Root open={curationOpen} onOpenChange={nextOpen => { if (!curationSaving) setCurationOpen(nextOpen) }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Content className="dialog-content weekly-hot-dialog ops-curation-dialog">
+            <div className="weekly-hot-dialog-top">
+              <div className="dialog-head">
+                <Dialog.Title>AI 选品标准与精筛排序配置</Dialog.Title>
+                <Dialog.Description>
+                  刷流与抓取完成后，Mac mini 会按此手册打分淘汰，并结合高热与匹配度选出最适合开选题会的参考视频。
+                </Dialog.Description>
+              </div>
+              <label className={'weekly-hot-switch' + (curationDraft.enabled ? ' is-on' : '')}>
+                <input type="checkbox" checked={Boolean(curationDraft.enabled)}
+                  onChange={e => setCurationDraft(cur => ({ ...cur, enabled: e.target.checked }))}/>
+                <span>{curationDraft.enabled ? 'AI 精筛已启用' : '已关闭'}</span>
+              </label>
+            </div>
+            <Dialog.Close className="icon-button dialog-close" aria-label="关闭 AI 选品配置弹窗"><X size={18}/></Dialog.Close>
+
+            <form className="weekly-hot-config-form" onSubmit={saveCurationConfig} aria-label="AI 选品标准设置">
+              <div className="weekly-hot-clean-group">
+                <div className="weekly-hot-group-title">初筛与联动开关</div>
+                <div className="weekly-hot-feed-controls">
+                  <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                    <input type="checkbox"
+                      checked={Boolean(curationDraft.skipFeedKeywordFilter)}
+                      onChange={e => setCurationDraft(cur => ({ ...cur, skipFeedKeywordFilter: e.target.checked }))}/>
+                    <span>刷流阶段去掉死板关键词过滤，仅按各平台最低赞初筛后交给 AI 看片判断</span>
+                  </label>
+                  <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                    <input type="checkbox"
+                      checked={Boolean(curationDraft.linkActiveDeals)}
+                      onChange={e => setCurationDraft(cur => ({ ...cur, linkActiveDeals: e.target.checked }))}/>
+                    <span>联动未来待拍商单简报（刷到适配客户需求的案例走绿色通道保留并打商单标签）</span>
+                  </label>
+                  {curationDraft.linkActiveDeals && (
+                    <div className="weekly-hot-adv-row">
+                      <span>提前匹配未来商单范围</span>
+                      <label className="weekly-hot-plat-threshold">
+                        <span>近</span>
+                        <input type="number" min={7} max={90} aria-label="提前匹配未来商单天数"
+                          value={curationDraft.dealWindowDays}
+                          onChange={e => setCurationDraft(cur => ({ ...cur, dealWindowDays: sanitizeDigitDraft(e.target.value) }))}
+                          onBlur={() => setCurationDraft(cur => ({ ...cur, dealWindowDays: clampIntValue(cur.dealWindowDays, 7, 90, 30) }))}/>
+                        <span>天内待拍商单</span>
+                      </label>
+                    </div>
+                  )}
+                  {curationDraft.linkActiveDeals && activeDealsSummary && (
+                    <small className="ops-curation-deals-note">
+                      {activeDealsSummary.count > 0
+                        ? `当前自动带入 ${activeDealsSummary.count} 个待拍商单：${activeDealsSummary.items.map(d => `${d.client || d.title}${d.deliveryDate ? `(${d.deliveryDate})` : ''}`).join('、')}`
+                        : '当前未来窗口内暂无进行中的商单；在商单看板排期并填写简报后会自动参与匹配。'}
+                    </small>
+                  )}
+                </div>
+              </div>
+
+              <div className="weekly-hot-clean-group">
+                <div className="weekly-hot-group-title">精筛模型与双轨保留名额</div>
+                <div className="weekly-hot-adv-row">
+                  <span>Mac mini 精筛模型</span>
+                  <div className="ops-curation-model-pick">
+                    <select
+                      aria-label="选择精筛模型"
+                      value={AI_MODEL_PRESETS.some(p => p.value === curationDraft.model) ? curationDraft.model : '__custom__'}
+                      onChange={e => {
+                        const val = e.target.value
+                        if (val !== '__custom__') setCurationDraft(cur => ({ ...cur, model: val }))
+                      }}
+                    >
+                      {AI_MODEL_PRESETS.map(p => (
+                        <option key={p.value} value={p.value}>{p.label}</option>
+                      ))}
+                      <option value="__custom__">自定义模型名</option>
+                    </select>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      aria-label="精筛模型名称"
+                      placeholder="输入模型名（如 neon 或 gemini-3.1-pro-preview）"
+                      value={curationDraft.model}
+                      onChange={e => setCurationDraft(cur => ({ ...cur, model: e.target.value }))}
+                    />
+                  </div>
+                </div>
+
+                <div className="ops-curation-quotas-grid">
+                  <div className="weekly-hot-adv-row">
+                    <span>单轮最终保留</span>
+                    <label className="weekly-hot-plat-threshold">
+                      <input type="number" min={1} max={50} aria-label="单轮最终保留条数"
+                        value={curationDraft.keepPerRun}
+                        onChange={e => setCurationDraft(cur => ({ ...cur, keepPerRun: sanitizeDigitDraft(e.target.value) }))}
+                        onBlur={() => setCurationDraft(cur => ({ ...cur, keepPerRun: clampIntValue(cur.keepPerRun, 1, 50, 10) }))}/>
+                      <span>条</span>
+                    </label>
+                  </div>
+                  <div className="weekly-hot-adv-row">
+                    <span>高热稳妥位</span>
+                    <label className="weekly-hot-plat-threshold">
+                      <input type="number" min={0} max={50} aria-label="高热稳妥位名额"
+                        value={curationDraft.hotSlots}
+                        onChange={e => setCurationDraft(cur => ({ ...cur, hotSlots: sanitizeDigitDraft(e.target.value) }))}
+                        onBlur={() => setCurationDraft(cur => ({ ...cur, hotSlots: clampIntValue(cur.hotSlots, 0, 50, 7) }))}/>
+                      <span>条</span>
+                    </label>
+                  </div>
+                  <div className="weekly-hot-adv-row">
+                    <span>高匹配黑马位</span>
+                    <label className="weekly-hot-plat-threshold">
+                      <input type="number" min={0} max={50} aria-label="高匹配黑马位名额"
+                        value={curationDraft.darkHorseSlots}
+                        onChange={e => setCurationDraft(cur => ({ ...cur, darkHorseSlots: sanitizeDigitDraft(e.target.value) }))}
+                        onBlur={() => setCurationDraft(cur => ({ ...cur, darkHorseSlots: clampIntValue(cur.darkHorseSlots, 0, 50, 3) }))}/>
+                      <span>条</span>
+                    </label>
+                  </div>
+                  <div className="weekly-hot-adv-row">
+                    <span>「其他灵感」上限（≤20% 仅选最优）</span>
+                    <label className="weekly-hot-plat-threshold">
+                      <span>最多</span>
+                      <input type="number" min={0} max={50} aria-label="其他灵感最多保留条数"
+                        value={curationDraft.maxOtherInspiration}
+                        onChange={e => setCurationDraft(cur => ({ ...cur, maxOtherInspiration: sanitizeDigitDraft(e.target.value) }))}
+                        onBlur={() => setCurationDraft(cur => ({ ...cur, maxOtherInspiration: clampIntValue(cur.maxOtherInspiration, 0, 50, 2) }))}/>
+                      <span>条</span>
+                    </label>
+                  </div>
+                  <div className="weekly-hot-adv-row">
+                    <span>最低匹配分门槛</span>
+                    <label className="weekly-hot-plat-threshold">
+                      <span>≥</span>
+                      <input type="number" min={1} max={5} aria-label="最低账号匹配分"
+                        value={curationDraft.minMatchScore}
+                        onChange={e => setCurationDraft(cur => ({ ...cur, minMatchScore: sanitizeDigitDraft(e.target.value) }))}
+                        onBlur={() => setCurationDraft(cur => ({ ...cur, minMatchScore: clampIntValue(cur.minMatchScore, 1, 5, 3) }))}/>
+                      <span>分（满分 5）</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="weekly-hot-clean-group">
+                <div className="weekly-hot-group-head">
+                  <div className="weekly-hot-group-title">黄白账号选品手册（系统提示词 · {String(curationDraft.profilePrompt || '').length} 字）</div>
+                  <button type="button" className="weekly-hot-text-btn"
+                    onClick={() => setCurationDraft(cur => ({ ...cur, profilePrompt: DEFAULT_HUANGBAI_PROFILE_PROMPT }))}>
+                    <Sparkles size={12}/>恢复黄白默认画像
+                  </button>
+                </div>
+                <textarea
+                  className="ops-curation-prompt-textarea"
+                  rows={11}
+                  maxLength={6000}
+                  aria-label="黄白账号选品手册提示词"
+                  value={curationDraft.profilePrompt}
+                  onChange={e => setCurationDraft(cur => ({ ...cur, profilePrompt: e.target.value }))}
+                  placeholder="描述黄白账号定位、6 大类偏好权重、最近加权方向与排除项…"
+                />
+              </div>
+
+              {curationError && <p className="form-error" role="alert">{curationError}</p>}
+
+              <div className="weekly-hot-config-foot">
+                <div className="weekly-hot-foot-meta">
+                  <span className="muted" style={{ fontSize: 12 }}>保存后下次刷流或检索时自动下发给 Mac mini 生效</span>
+                </div>
+                <div className="weekly-hot-foot-actions">
+                  <Button type="button" size="sm" variant="ghost" disabled={curationSaving} onClick={() => setCurationOpen(false)}>
+                    关闭
+                  </Button>
+                  <Button type="submit" size="sm" disabled={curationSaving || !isCurationDirty}>
+                    <Check size={14}/>{curationSaving ? '保存中…' : '保存选品策略'}
                   </Button>
                 </div>
               </div>
