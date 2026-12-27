@@ -21,14 +21,15 @@ import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, platforms as allPlatforms, todayDate, topicDecisions } from './model.js'
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
-  TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, extractVideoShare, formatLikes, isAiProposedTopic, isAutoSyncedTopic,
-  isGenericSystemRecommendationText, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia,
-  isSystemTopicSourceType, isTopicFavorited, isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks,
-  itemCollectedDate, itemMonth, itemWeekStart, matchesAccount, matchesTopicMember, matchesTopicScope,
-  matchesTopicSourceChannel, normalizeTopicTags, normalizeTopicTypeTags, orderedMemberNames,
-  ownManualRecommendation, resolveDisplayTopicTitle, resolveTopicAiSummary, sanitizeTopicWording,
-  sourceLabel, topicCategoryLabel, topicDescriptionIssue, topicEditChanges, topicEditDraft,
-  topicReasonIssue, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
+  TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, displayCardTypeTags, extractVideoShare, formatLikes,
+  humanTopicRecommenders, isAiProposedTopic, isAutoSyncedTopic, isGenericSystemRecommendationText,
+  isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType, isTopicFavorited,
+  isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
+  matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
+  meaningfulWeeklyKeywords, normalizeTopicTags, normalizeTopicTypeTag, normalizeTopicTypeTags,
+  orderedMemberNames, ownManualRecommendation, resolveDisplayTopicTitle, resolveTopicAiSummary,
+  sanitizeTopicWording, sourceLabel, topicCategoryLabel, topicDescriptionIssue, topicEditChanges,
+  topicEditDraft, topicReasonIssue, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
 } from './topic-week.js'
 
 const endpoint = '/api/workbench?topics=1'
@@ -98,9 +99,10 @@ function TopicPermanentLinks({ item, compact = false }) {
 
 function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
   if (!item) return null
+  const normalizedBreakdownTypeTags = normalizeTopicTypeTags(item.typeTags)
   const hasBreakdown = Boolean(
     item.longDescription || item.whatItDoes || item.whatItTeaches || item.whyItsGood ||
-    item.spokenAndVisualNotes || item.toolsMentioned?.length || item.typeTags?.length ||
+    item.spokenAndVisualNotes || item.toolsMentioned?.length || normalizedBreakdownTypeTags.length ||
     item.sourceDescription || item.teamTopicSuggestion
   )
   if (!hasBreakdown) return null
@@ -115,9 +117,9 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
       <TopicPermanentLinks item={item}/>
     </div>
 
-    {(item.typeTags?.length > 0 || item.toolsMentioned?.length > 0 || likesText || commentsText || viewsText || item.contributors?.length > 0) && (
+    {(normalizedBreakdownTypeTags.length > 0 || item.toolsMentioned?.length > 0 || likesText || commentsText || viewsText || item.contributors?.length > 0) && (
       <div className="topic-breakdown-badges">
-        {(item.typeTags || []).map(t => (
+        {normalizedBreakdownTypeTags.map(t => (
           <button key={t} type="button" className="topic-type-chip is-clickable"
             onClick={() => onSelectTag?.(t, 'typeTag')}>{t}</button>
         ))}
@@ -241,7 +243,7 @@ function getTopicSearchHaystack(item) {
     item.publishedLabel || '',
     isWeeklyHotTopic(item) ? '每周高赞' : '',
     ...topicWeeklyKeywords(item),
-    ...(item.typeTags || []),
+    ...normalizeTopicTypeTags(item.typeTags),
     ...(item.toolsMentioned || []),
     ...(item.tags || []),
     ...(item.hashtags || []),
@@ -399,13 +401,13 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
       {recs.length === 0 ? <p className="topic-comments-empty">暂无推荐理由，点击右上角补充你的看法。</p>
         : recs.map(entry => {
           const isMine = !isSystemTopicSourceType(entry.sourceType) && matchesAccount(entry.accountId, entry.author, user)
-          const authorDisplay = (entry.sourceType === 'weekly-hot' || ['每周高赞', '海外高赞'].includes(entry.author)) ? 'AI' : (entry.author || '未知')
+          const isAiRec = entry.sourceType === 'weekly-hot' || ['AI', '每周高赞', '海外高赞'].includes(entry.author)
+          const authorDisplay = isAiRec ? 'AI 自动收录' : (entry.author || '未知')
           return <article className="topic-recommendation" key={entry.id}>
             <div>
-              <span className="topic-avatar" title={authorDisplay}>{authorDisplay.slice(-2)}</span>
+              <span className="topic-avatar" title={authorDisplay}>{isAiRec ? <Sparkles size={12}/> : authorDisplay.slice(-2)}</span>
               <strong>{authorDisplay}</strong>
-              {entry.sourceType === 'browser-favorite' && <em className="topic-sync-tag">自动同步</em>}
-              {entry.sourceType === 'weekly-hot' && <em className="topic-sync-tag is-weekly">每周高赞</em>}
+              {entry.sourceType === 'browser-favorite' && <em className="topic-sync-tag">收藏夹同步</em>}
               <time>{itemCollectedDate({ createdAt: entry.createdAt })}</time>
               {isMine && !item.deletedAt && !editing && (
                 <span className="topic-entry-inline-btns">
@@ -888,12 +890,19 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     [...new Set(partitionScoped.map(item => sourceLabel(item.url, item)))],
   [partitionScoped])
 
+  const effectiveTypeTagFilter = normalizeTopicTypeTag(typeTagFilter)
+  useEffect(() => {
+    if (typeTagFilter && effectiveTypeTagFilter !== typeTagFilter) {
+      setTypeTagFilter(effectiveTypeTagFilter)
+    }
+  }, [typeTagFilter, effectiveTypeTagFilter])
+
   const typeTagCounts = useMemo(() => {
     const counts = new Map()
     for (const tag of TOPIC_TYPE_TAGS) counts.set(tag, 0)
     for (const item of partitionScoped) {
       if (!matchesTopicSourceChannel(item, activeSourceChannel)) continue
-      for (const tag of item.typeTags || []) {
+      for (const tag of normalizeTopicTypeTags(item.typeTags)) {
         if (counts.has(tag)) counts.set(tag, (counts.get(tag) || 0) + 1)
       }
     }
@@ -932,7 +941,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     const filtered = partitionScoped.filter(item => {
       if (!matchesTopicSourceChannel(item, activeSourceChannel)) return false
       if (platformFilter && sourceLabel(item.url, item) !== platformFilter) return false
-      if (typeTagFilter && !(Array.isArray(item.typeTags) && item.typeTags.includes(typeTagFilter))) return false
+      if (effectiveTypeTagFilter && !normalizeTopicTypeTags(item.typeTags).includes(effectiveTypeTagFilter)) return false
       if (decisionFilter && activePartition !== '参考') {
         if (decisionFilter === 'pending') {
           if (item.meetingDecision) return false
@@ -965,11 +974,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       })
     }
     return filtered
-  }, [agentResult, partitionActiveItems, partitionScoped, activeSourceChannel, platformFilter, typeTagFilter, decisionFilter, activePartition, query, sortBy])
+  }, [agentResult, partitionActiveItems, partitionScoped, activeSourceChannel, platformFilter, effectiveTypeTagFilter, decisionFilter, activePartition, query, sortBy])
 
   useEffect(() => {
     setVisibleLimit(PAGE_BATCH_SIZE)
-  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, typeTagFilter, activeSourceChannel, decisionFilter, sortBy, query, agentResult])
+  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, effectiveTypeTagFilter, activeSourceChannel, decisionFilter, sortBy, query, agentResult])
 
   const visibleItems = shown.slice(0, visibleLimit)
   const playingItem = allItems.find(item => item.id === playingId) || null
@@ -1276,7 +1285,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   function handleTagClick(tag, mode = 'query') {
     if (agentResult) setAgentResult(null)
     if (mode === 'typeTag') {
-      setTypeTagFilter(cur => cur === tag ? '' : tag)
+      const normalized = normalizeTopicTypeTag(tag)
+      setTypeTagFilter(cur => normalizeTopicTypeTag(cur) === normalized ? '' : normalized)
     } else {
       setQuery(tag)
     }
@@ -1567,15 +1577,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           </div>
         </div>}
 
-        {!agentResult && (hasAnyTypeTags || Boolean(typeTagFilter)) && (
+        {!agentResult && (hasAnyTypeTags || Boolean(effectiveTypeTagFilter)) && (
           <div className="topic-type-filter-bar" role="group" aria-label="按内容类型标签筛选">
-            <button type="button" className={'topic-type-pill' + (!typeTagFilter ? ' is-active' : '')}
+            <button type="button" className={'topic-type-pill' + (!effectiveTypeTagFilter ? ' is-active' : '')}
               onClick={() => setTypeTagFilter('')}>
               全部类型
             </button>
             {TOPIC_TYPE_TAGS.map(tag => {
               const cnt = typeTagCounts.get(tag) || 0
-              const active = typeTagFilter === tag
+              const active = effectiveTypeTagFilter === tag
               return <button key={tag} type="button"
                 className={'topic-type-pill' + (active ? ' is-active' : '')}
                 onClick={() => setTypeTagFilter(active ? '' : tag)}>
@@ -1591,9 +1601,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             const isTopic = item.category === '选题'
             const isImageNote = item.mediaType === 'image'
             const isWeeklyHot = isWeeklyHotTopic(item)
-            const weeklyKeywords = topicWeeklyKeywords(item)
             const isFav = isTopicFavorited(item, user)
-            const owner = primaryOwner(item)
+            const humanRecommenders = humanTopicRecommenders(item)
+            const cardTypeTags = displayCardTypeTags(item.typeTags, effectiveTypeTagFilter)
             const manualRecEntry = (
               selectedMember !== 'all' &&
               selectedMember !== 'team' &&
@@ -1604,9 +1614,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               || item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType))
             const matchedRec = manualRecEntry || item.recommendations?.[0]
             const likesText = item.likesLabel || formatLikes(item.likes)
-            const contributorsList = Array.isArray(item.contributors) && item.contributors.length > 0
-              ? item.contributors
-              : []
             const hasPreview = Boolean(item.hasThumb || item.thumbnail || item.thumbUrl)
             const promotedList = linkedPromotedProjects(item, projects)
             const displayTitle = resolveDisplayTopicTitle(item)
@@ -1632,27 +1639,24 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
-                  <span className="topic-owner-chip" title={owner === 'AI' ? 'AI 自动抓取提报' : (contributorsList.length > 1 ? `推荐人：${contributorsList.join('、')}` : owner)}>
-                    <span className="topic-avatar">{owner === 'AI' ? 'AI' : owner.slice(-2)}</span>
-                    {owner === 'AI' ? 'AI' : (contributorsList.length > 1 ? contributorsList.slice(0, 2).join('、') : (owner.length > 2 && owner))}
-                  </span>
-                  {isWeeklyHot && (
-                    <span className="topic-weekly-hot-chip">
-                      <Flame size={11}/>
-                      {isOverseasTopic(item) ? `${isOverseasFeedTopic(item) ? '海外刷流' : '海外高赞'}${item.sourceBookmarked ? '·已藏' : ''}` : '每周高赞'}
+                  {humanRecommenders.length > 0 && (
+                    <span className="topic-owner-chip" title={`提报/推荐人：${humanRecommenders.join('、')}`}>
+                      <Users size={11} aria-hidden="true"/>
+                      {humanRecommenders.length > 2
+                        ? `${humanRecommenders.slice(0, 2).join('、')} 等${humanRecommenders.length}人`
+                        : humanRecommenders.join('、')}
                     </span>
                   )}
                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                   {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}><Heart size={11}/>{likesText}</span>}
-                  {(item.typeTags || []).slice(0, 2).map(t => (
+                  {cardTypeTags.map(t => (
                     <button key={t} type="button"
-                      className={'topic-type-chip is-clickable' + (typeTagFilter === t ? ' is-selected' : '')}
+                      className={'topic-type-chip is-clickable' + (effectiveTypeTagFilter === t ? ' is-selected' : '')}
                       onClick={e => { e.stopPropagation(); handleTagClick(t, 'typeTag') }}>
                       {t}
                     </button>
                   ))}
-                  {weeklyKeywords.slice(0, 1).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                   {item.meetingDecision && <span className={'topic-decision-chip' + (item.meetingDecision === '已定题' ? ' is-approved' : '')}>会议：{item.meetingDecision}</span>}
                   {(item.parseStatus === 'parsing' || enrichingId === item.id) && (
                     <span className="topic-parsing-chip"><RefreshCw size={11} className="spin"/>读取中…</span>
@@ -1707,7 +1711,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                     <OriginalTopicLink className="topic-row-link" item={item}>
                       <Link2 size={12}/><span>打开原帖</span><ArrowUpRight size={12}/>
                     </OriginalTopicLink>
-                  ) : <span className="topic-row-link">原创选题</span>}
+                  ) : <span/>}
                   <div className="topic-row-actions">
                     {!item.deletedAt && <>
                       <button type="button" className="topic-icon-btn" aria-label="查看完整拆解详情与评论" onClick={() => setSelectedId(item.id)}>
@@ -1723,10 +1727,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               </div>
 
               <div className="topic-row-side" onClick={e => e.stopPropagation()}>
-                <span className={'topic-kind-badge ' + (isTopic ? 'is-topic' : 'is-reference')}>
-                  {isTopic ? <Lightbulb size={13}/> : isImageNote ? <ImageIcon size={13}/> : <Film size={13}/>}
-                  {isTopic ? '选题' : isImageNote ? '参考图文' : '参考视频'}
-                </span>
                 {!item.deletedAt && (
                   isTopic ? (
                     <button type="button" className="topic-side-btn is-promote" onClick={e => openPromoteModal(item, e)}>
@@ -1818,10 +1818,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   <div>
                     <Dialog.Title>{resolveDisplayTopicTitle(playingItem) || playingItem.description?.slice(0, 36) || playingItem.recommendations?.[0]?.text?.slice(0, 36) || '视频预览'}</Dialog.Title>
                     <div className="topic-player-stats">
-                      {isWeeklyHotTopic(playingItem) && <span>每周高赞</span>}
                       <span>{sourceLabel(playingItem.url, playingItem)}</span>
-                      {topicWeeklyKeywords(playingItem).map(kw => <span key={kw}>关键词：{kw}</span>)}
-                      {playingItem.sourceAuthor && <span>@{playingItem.sourceAuthor}</span>}
+                      {meaningfulWeeklyKeywords(playingItem).map(kw => <span key={kw}>关键词：{kw}</span>)}
+                      {playingItem.sourceAuthor && <span>@{String(playingItem.sourceAuthor).replace(/^@+/, '')}</span>}
                       {(playingItem.likesLabel || formatLikes(playingItem.likes)) && <span><Heart size={12}/>{playingItem.likesLabel || formatLikes(playingItem.likes)}</span>}
                       {(playingItem.publishedAt || playingItem.publishedLabel) && <span>发布 {playingItem.publishedAt || playingItem.publishedLabel}</span>}
                     </div>
@@ -1945,11 +1944,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             </div>
             {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}
 
-            {isWeeklyHotTopic(selected) && (
+            {isWeeklyHotTopic(selected) && (meaningfulWeeklyKeywords(selected).length > 0 || selected.publishedAt || selected.publishedLabel || selected.capturedAt) && (
               <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
-                <span className="topic-weekly-hot-chip"><Flame size={11}/>每周高赞</span>
-                {topicWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
-                {(selected.likesLabel || formatLikes(selected.likes)) && <span className="topic-stat-chip is-hot-likes"><Heart size={12}/>{selected.likesLabel || formatLikes(selected.likes)}</span>}
+                {meaningfulWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                 {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
                 {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
               </div>

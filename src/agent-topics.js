@@ -1,5 +1,5 @@
 import { canonicalPostKey, favoriteKey, instagramCode } from './favorite-rules.js'
-import { resolveDisplayTopicTitle, sanitizeTopicWording, sourceLabel, topicCategoryLabel } from './topic-week.js'
+import { normalizeTopicTypeTags, resolveDisplayTopicTitle, sanitizeTopicWording, sourceLabel, topicCategoryLabel } from './topic-week.js'
 
 // 比对平台原帖编号，不能依赖会变化的分享参数。
 function postKey(href) {
@@ -48,7 +48,7 @@ export function topicIndex(items, history = []) {
       item.whyItsGood,
       item.spokenAndVisualNotes,
       item.angle,
-      ...(item.typeTags || []),
+      ...normalizeTopicTypeTags(item.typeTags),
       ...(item.toolsMentioned || []),
       ...(item.tags || []),
       ...(item.hashtags || []),
@@ -125,25 +125,28 @@ export function topicPrompt(index, message, { partition = '' } = {}) {
   const matches = direct || isTopicSearch(message) ? searchTopics(index, message) : []
   const recent = [...index.byId.values()].sort((a, b) => latestItemActivity(b).localeCompare(latestItemActivity(a))).slice(0, 20)
   const items = matches.length ? matches : recent
-  const records = items.map(item => ({
-    id: item.id,
-    title: sanitizeTopicWording(resolveDisplayTopicTitle(item) || item.title || ''),
-    author: item.sourceAuthor || item.owner?.name,
-    platform: sourceLabel(item.url, item),
-    kind: topicCategoryLabel(item.category),
-    ...(item.typeTags?.length ? { typeTags: item.typeTags } : {}),
-    ...(item.toolsMentioned?.length ? { tools: item.toolsMentioned } : {}),
-    ...(item.description ? { description: sanitizeTopicWording(item.description).slice(0, 180) } : {}),
-    ...(item.longDescription ? { breakdown: sanitizeTopicWording(item.longDescription).slice(0, 260) } : {}),
-    ...(item.whyItsGood ? { highlight: sanitizeTopicWording(item.whyItsGood).slice(0, 180) } : {}),
-    ...(item.angle ? { angle: sanitizeTopicWording(item.angle).slice(0, 120) } : {}),
-    ...(item.tags?.length ? { tags: item.tags } : {}),
-    ...(item.meetingDecision ? { decision: item.meetingDecision } : {}),
-    likes: item.likes,
-    publishedAt: item.publishedAt,
-    summary: item.sourceDescription ? sanitizeTopicWording(item.sourceDescription).slice(0, 160) : undefined,
-    reason: item.recommendations?.[0]?.text ? sanitizeTopicWording(item.recommendations[0].text).slice(0, 160) : undefined,
-  }))
+  const records = items.map(item => {
+    const normalizedTypeTags = normalizeTopicTypeTags(item.typeTags)
+    return {
+      id: item.id,
+      title: sanitizeTopicWording(resolveDisplayTopicTitle(item) || item.title || ''),
+      author: item.sourceAuthor || item.owner?.name,
+      platform: sourceLabel(item.url, item),
+      kind: topicCategoryLabel(item.category),
+      ...(normalizedTypeTags.length ? { typeTags: normalizedTypeTags } : {}),
+      ...(item.toolsMentioned?.length ? { tools: item.toolsMentioned } : {}),
+      ...(item.description ? { description: sanitizeTopicWording(item.description).slice(0, 180) } : {}),
+      ...(item.longDescription ? { breakdown: sanitizeTopicWording(item.longDescription).slice(0, 260) } : {}),
+      ...(item.whyItsGood ? { highlight: sanitizeTopicWording(item.whyItsGood).slice(0, 180) } : {}),
+      ...(item.angle ? { angle: sanitizeTopicWording(item.angle).slice(0, 120) } : {}),
+      ...(item.tags?.length ? { tags: item.tags } : {}),
+      ...(item.meetingDecision ? { decision: item.meetingDecision } : {}),
+      likes: item.likes,
+      publishedAt: item.publishedAt,
+      summary: item.sourceDescription ? sanitizeTopicWording(item.sourceDescription).slice(0, 160) : undefined,
+      reason: item.recommendations?.[0]?.text ? sanitizeTopicWording(item.recommendations[0].text).slice(0, 160) : undefined,
+    }
+  })
   const scopeDesc = partition === '选题'
     ? '当前【选题库】共 ' + index.byId.size + ' 条（仅限选题库，不含参考库）'
     : partition === '参考'

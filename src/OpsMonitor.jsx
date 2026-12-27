@@ -18,9 +18,10 @@ import WeeklyHotConfigPanel, {
 } from './WeeklyHotConfigPanel.jsx'
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import {
-  cleanScrapedTitleNoise, formatLikes, isAiProposedTopic, isGenericSystemRecommendationText,
-  isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isWeeklyHotTopic,
-  resolveDisplayTopicTitle, resolveTopicAiSummary, sanitizeTopicWording, sourceLabel, topicWeeklyKeywords,
+  cleanScrapedTitleNoise, displayCardTypeTags, formatLikes, humanTopicRecommenders,
+  isAiProposedTopic, isGenericSystemRecommendationText, isPlayableTopicMedia,
+  meaningfulWeeklyKeywords, resolveDisplayTopicTitle, resolveTopicAiSummary,
+  sanitizeTopicWording, sourceLabel,
 } from './topic-week.js'
 import './ops-monitor.css'
 
@@ -3022,7 +3023,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       <div className="topic-feed ops-run-topic-feed">
                         {visibleTopicCards.map(item => {
                           const likesText = item.likesLabel || formatLikes(item.likes)
-                          const weeklyKeywords = topicWeeklyKeywords(item)
+                          const weeklyKeywords = meaningfulWeeklyKeywords(item)
+                          const humanRecommenders = humanTopicRecommenders(item)
+                          const cardTypeTags = displayCardTypeTags(item.typeTags)
                           const displayTitle = resolveDisplayTopicTitle(item) || cleanScrapedTitleNoise(item.sourceDescription || '').slice(0, 60) || '无标题参考内容'
                           const aiSummary = resolveTopicAiSummary(item)
                           const rawRecText = sanitizeTopicWording(item.recommendations?.[0]?.text || '')
@@ -3031,8 +3034,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                             || (!isGenericSystemRecommendationText(rawRecText, item) ? rawRecText : '')
                           const isDup = item.runMatchType === 'duplicate'
                           const playable = isPlayableTopicMedia(item)
-                          const cardOwner = resolveTopicCardOwnerDisplay(item)
-                          const cardIsWeeklyHot = isWeeklyHotTopic(item)
 
                           return (
                             <Card key={item.id} className="topic-row panel ops-run-topic-card">
@@ -3043,22 +3044,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                   <span className={'ops-run-match-chip ' + (isDup ? 'is-dup' : 'is-added')}>
                                     {isDup ? '库内已有' : '新增入库'}
                                   </span>
-                                  <span className="topic-owner-chip">
-                                    <span className="topic-avatar">{cardOwner === 'AI' ? 'AI' : cardOwner.slice(-2)}</span>
-                                    {cardOwner === 'AI' ? 'AI' : (cardOwner.length > 2 && cardOwner)}
-                                  </span>
-                                  {cardIsWeeklyHot && (
-                                    <span className="topic-weekly-hot-chip">
-                                      <Flame size={11}/>
-                                      {isOverseasTopic(item)
-                                        ? `${isOverseasFeedTopic(item) ? '海外刷流' : '海外高赞'}${item.sourceBookmarked ? '·已藏' : ''}`
-                                        : '每周高赞'}
+                                  {humanRecommenders.length > 0 && (
+                                    <span className="topic-owner-chip">
+                                      {humanRecommenders.slice(0, 2).join('、')}
                                     </span>
                                   )}
                                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                                   {likesText && <span className="topic-stat-chip is-hot-likes"><Heart size={11}/>{likesText}</span>}
-                                  {(item.typeTags || []).slice(0, 2).map(t => <span key={t} className="topic-type-chip">{t}</span>)}
+                                  {cardTypeTags.map(t => <span key={t} className="topic-type-chip">{t}</span>)}
                                   {weeklyKeywords.slice(0, 2).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                                 </div>
 
