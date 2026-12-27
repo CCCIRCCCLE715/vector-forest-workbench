@@ -168,13 +168,14 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       issues.push('unexpected dot hover title: ' + dot.title)
     }
 
-    // 3. 进入选题中台 → 参考视频库，验证「每周高赞」筛选与卡片标签/关键词/点赞展示
+    // 3. 进入选题中台 → 参考视频库，验证来源下拉筛选「每周高赞」与卡片标签/关键词/点赞展示
     find('.navitem[href^="#topics"]').click()
     await until(() => find('.topic-row'), 'topic card rendered')
-    const weeklyBtn = find('.topic-weekly-filter-btn')
-    if (!weeklyBtn) issues.push('missing weekly hot filter button')
+    const sourceSel = find('select[aria-label="入库来源筛选"]')
+    if (!sourceSel) issues.push('missing source channel select')
     else {
-      weeklyBtn.click()
+      sourceSel.value = 'weekly_hot'
+      sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
       const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\\n')
       if (!allCardsText.includes('每周高赞') || !allCardsText.includes('关键词：AI动画分镜') || !allCardsText.includes('2.9万')) {

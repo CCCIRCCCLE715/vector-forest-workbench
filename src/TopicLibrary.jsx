@@ -1,12 +1,13 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  ArrowRight, ArrowUpRight, Bookmark, CalendarDays, Check, ChevronDown, Copy, Eye, EyeOff, Film, Flame,
+  ArrowRight, ArrowUpRight, Bookmark, CalendarDays, Check, ChevronDown, Copy, Eye, Film, Flame,
   FolderPlus, Heart, Image as ImageIcon, Layers, Lightbulb, Link2, MessageCircle, MessageSquare,
-  Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, Smartphone, Sparkles, Star, Trash2, Upload, Users, Wrench, X,
+  Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, SlidersHorizontal, Smartphone, Sparkles, Star, Trash2, Upload, Users, Wrench, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
+import { Input, Select, Textarea, Tooltip } from './components/ui/controls.jsx'
 import './topics.css'
 import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
@@ -362,7 +363,7 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
     </div>
     {editing && !item.deletedAt && (
       <form className="topic-own-reason-form" onSubmit={saveOwnReason}>
-        <textarea rows={2} maxLength={2000} value={text} disabled={busy}
+        <Textarea rows={2} maxLength={2000} value={text} disabled={busy}
           placeholder="用自己的话说说为什么值得参考或适合我们的账号…"
           onChange={e => setText(e.target.value)}/>
         {text.trim() && issue && <p className="form-error" role="status">{issue}</p>}
@@ -465,7 +466,7 @@ function TopicCommentsPanel({ item, user, postAction, dark = false }) {
     </div>
     {commentErr && <p className="form-error" role="alert">{commentErr}</p>}
     {!item.deletedAt && <form className="topic-comment-form" onSubmit={submitComment}>
-      <textarea rows={2} value={commentText} maxLength={2000}
+      <Textarea rows={2} value={commentText} maxLength={2000}
         placeholder="写下评论… 回车发送，Shift + 回车换行"
         onChange={e => setCommentText(e.target.value)}
         onKeyDown={e => { if (isPlainEnter(e)) { e.preventDefault(); void submitComment() } }}/>
@@ -489,11 +490,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [selectedMonth, setSelectedMonth] = usePageState('topics.month', 'all')
   const [platformFilter, setPlatformFilter] = usePageState('topics.platform', '')
   const [typeTagFilter, setTypeTagFilter] = usePageState('topics.typeTag', '')
-  const [analysisFilter, setAnalysisFilter] = usePageState('topics.analysis', '')
-  const [minLikesFilter, setMinLikesFilter] = usePageState('topics.minLikes', 0)
   const [sourceChannel, setSourceChannel] = usePageState('topics.sourceChannel', '')
   const [decisionFilter, setDecisionFilter] = usePageState('topics.decision', '')
-  const [hideAutoSynced, setHideAutoSynced] = usePageState('topics.hideAuto', false)
   const [sortBy, setSortBy] = usePageState('topics.sort', 'recent')
   const [query, setQuery] = usePageState('topics.query', '')
 
@@ -806,10 +804,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     return memberScoped.filter(item => item.category === activePartition)
   }, [memberScoped, activePartition])
 
-  const autoSyncedInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isAutoSyncedTopic(item)).length,
-  [partitionScoped])
-
   const weeklyHotInScopeCount = useMemo(() =>
     partitionScoped.filter(item => isWeeklyHotTopic(item)).length,
   [partitionScoped])
@@ -830,8 +824,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     const pool = activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
-      matchesTopicSourceChannel(item, activeSourceChannel) &&
-      (!hideAutoSynced || !isAutoSyncedTopic(item))
+      matchesTopicSourceChannel(item, activeSourceChannel)
     )
     for (const item of pool) {
       for (const wk of itemActiveWeeks(item)) {
@@ -842,15 +835,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       weeksList: [...counts.keys()].sort((a, b) => b.localeCompare(a)),
       weekCounts: counts,
     }
-  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, hideAutoSynced, currentWeek])
+  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, currentWeek])
 
   const { monthsList, monthCounts } = useMemo(() => {
     const counts = new Map()
     const pool = activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
-      matchesTopicSourceChannel(item, activeSourceChannel) &&
-      (!hideAutoSynced || !isAutoSyncedTopic(item))
+      matchesTopicSourceChannel(item, activeSourceChannel)
     )
     for (const item of pool) {
       for (const m of itemActiveMonths(item)) {
@@ -861,16 +853,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       monthsList: [...counts.keys()].sort((a, b) => b.localeCompare(a)),
       monthCounts: counts,
     }
-  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, hideAutoSynced])
+  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel])
 
   const sidebarTotalActiveCount = useMemo(() =>
     activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
-      matchesTopicSourceChannel(item, activeSourceChannel) &&
-      (!hideAutoSynced || !isAutoSyncedTopic(item))
+      matchesTopicSourceChannel(item, activeSourceChannel)
     ).length,
-  [activeItems, activePartition, selectedMember, members, activeSourceChannel, hideAutoSynced])
+  [activeItems, activePartition, selectedMember, members, activeSourceChannel])
 
   const platformsList = useMemo(() =>
     [...new Set(partitionScoped.map(item => sourceLabel(item.url, item)))],
@@ -881,13 +872,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     for (const tag of TOPIC_TYPE_TAGS) counts.set(tag, 0)
     for (const item of partitionScoped) {
       if (!matchesTopicSourceChannel(item, activeSourceChannel)) continue
-      if (hideAutoSynced && isAutoSyncedTopic(item)) continue
       for (const tag of item.typeTags || []) {
         if (counts.has(tag)) counts.set(tag, (counts.get(tag) || 0) + 1)
       }
     }
     return counts
-  }, [partitionScoped, activeSourceChannel, hideAutoSynced])
+  }, [partitionScoped, activeSourceChannel])
 
   const hasAnyTypeTags = useMemo(
     () => [...typeTagCounts.values()].some(v => v > 0),
@@ -918,18 +908,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
     const q = query.trim().toLowerCase()
     const qTokens = q ? q.split(/\s+/).filter(Boolean) : []
-    const minLikesNum = Number(minLikesFilter) || 0
     const filtered = partitionScoped.filter(item => {
       if (!matchesTopicSourceChannel(item, activeSourceChannel)) return false
-      if (hideAutoSynced && isAutoSyncedTopic(item)) return false
       if (platformFilter && sourceLabel(item.url, item) !== platformFilter) return false
       if (typeTagFilter && !(Array.isArray(item.typeTags) && item.typeTags.includes(typeTagFilter))) return false
-      if (analysisFilter && activePartition === '参考') {
-        if (analysisFilter === 'analyzed' && item.analysisStatus !== 'analyzed') return false
-        if (analysisFilter === 'available' && item.analysisStatus === 'unavailable') return false
-        if (analysisFilter === 'pending' && item.analysisStatus !== 'pending') return false
-      }
-      if (minLikesNum > 0 && (Number(item.likes) || 0) < minLikesNum) return false
       if (decisionFilter && activePartition !== '参考') {
         if (decisionFilter === 'pending') {
           if (item.meetingDecision) return false
@@ -962,11 +944,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       })
     }
     return filtered
-  }, [agentResult, partitionActiveItems, partitionScoped, activeSourceChannel, hideAutoSynced, platformFilter, typeTagFilter, analysisFilter, minLikesFilter, decisionFilter, activePartition, query, sortBy])
+  }, [agentResult, partitionActiveItems, partitionScoped, activeSourceChannel, platformFilter, typeTagFilter, decisionFilter, activePartition, query, sortBy])
 
   useEffect(() => {
     setVisibleLimit(PAGE_BATCH_SIZE)
-  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, typeTagFilter, analysisFilter, minLikesFilter, activeSourceChannel, decisionFilter, hideAutoSynced, sortBy, query, agentResult])
+  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, typeTagFilter, activeSourceChannel, decisionFilter, sortBy, query, agentResult])
 
   const visibleItems = shown.slice(0, visibleLimit)
   const playingItem = allItems.find(item => item.id === playingId) || null
@@ -1338,56 +1320,56 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             }}>
             {collectOpen ? '收起' : <><Pencil size={15}/>{url || title || topicDesc || reason ? '继续填写' : (draftCategory === '选题' ? '填写选题描述' : '写推荐理由')}</>}
           </Button>
-          {draftCategory === '选题'
-            ? <Button type="button" size="sm" variant="outline" disabled={busy} onClick={startNewReferenceForm}><Film size={14}/>收参考视频</Button>
-            : <Button type="button" size="sm" variant="outline" disabled={busy} onClick={startNewTopicForm}><Lightbulb size={14}/>＋提交选题</Button>}
           <FavoriteSync user={user} library={library} refresh={refresh} showWeek={() => {
             setAgentResult(null)
             setPartitionPref('参考')
             setSourceChannel('')
-            setHideAutoSynced(false)
             setPeriodMode('week')
             setSelectedWeek(currentWeek)
             setSelectedMember('all')
             setQuery('')
             setPlatformFilter('')
           }}/>
+          <Tooltip label={`自动抓取规则：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}（前往运维配置）`}>
+            <Button asChild variant="outline" size="icon" className="topic-ops-rule-link">
+              <a href="#monitor" aria-label={`自动抓取规则：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}，前往运维配置`}>
+                <SlidersHorizontal size={16}/>
+              </a>
+            </Button>
+          </Tooltip>
         </div>
 
         {hasTypedUnrecognizedLink && (
           <p className="topic-inline-warn" role="status">
-            未识别到 http/https 网址：不含链接的纯口令无法解析，请粘贴带网址的分享文案（若为无外链原创选题，请清空链接框并点「＋提交选题」）。
+            未识别到 http/https 网址：不含链接的纯口令无法解析，请粘贴带网址的分享文案（若为无外链原创选题，请清空链接框并在下方切换为「存入：选题库」）。
           </p>
         )}
 
         <fieldset id="topic-entry" className="topic-entry" hidden={!collectOpen} disabled={!collectOpen || busy}>
           <div className="topic-input-top">
-            <input ref={titleInput} className="topic-title-input" aria-label="标题"
+            <Input ref={titleInput} className="topic-title-input" aria-label="标题"
               placeholder={draftCategory === '选题' && !url.trim() ? '原创选题标题（必填）' : '标题（可选，留空自动抓取原帖标题）'}
               required={draftCategory === '选题' && !url.trim()} maxLength={300}
               value={title} onKeyDown={focusNextField} onChange={event => setTitle(event.target.value)}/>
-            <input className="topic-title-input" aria-label="标签（可选）"
+            <Input className="topic-title-input" aria-label="标签（可选）"
               placeholder="标签（用顿号或逗号分隔，如：实测、对比）" maxLength={200}
               value={tagsInput} onChange={event => setTagsInput(event.target.value)}/>
-            <label className="topic-category-select">
-              <select aria-label="入库目标" value={draftCategory} onChange={event => setDraftCategory(event.target.value)}>
-                <option value="参考">存入：参考视频库</option>
-                <option value="选题">存入：选题库（需填描述）</option>
-              </select>
-              <ChevronDown size={14}/>
-            </label>
+            <Select aria-label="入库目标" className="topic-category-input" value={draftCategory} onChange={event => setDraftCategory(event.target.value)}>
+              <option value="参考">存入：参考视频库</option>
+              <option value="选题">存入：选题库（需填描述）</option>
+            </Select>
           </div>
 
           {draftCategory === '选题' ? <>
             <div className="topic-angle-row">
-              <input className="topic-title-input" aria-label="切入角度（可选）"
+              <Input className="topic-title-input" aria-label="切入角度（可选）"
                 placeholder="切入角度（可选，例如：直接拿真实工作流对比踩坑）" maxLength={300}
                 value={angleInput} onChange={event => setAngleInput(event.target.value)}/>
             </div>
             <div className="topic-reason-row">
               <label className="topic-reason-field">
                 <span>选题描述<small>必填 · 说明这期准备拍什么、核心看点与切入方向</small></span>
-                <textarea ref={descInput} aria-label="选题描述" rows={3} maxLength={3000} required
+                <Textarea ref={descInput} aria-label="选题描述" rows={3} maxLength={3000} required
                   aria-describedby={topicDesc && descIssue ? 'topic-desc-issue' : undefined}
                   placeholder="必填：这期视频准备讲什么？开头怎么抓人、核心实测或演示哪些内容？"
                   value={topicDesc} onChange={event => setTopicDesc(event.target.value)}/>
@@ -1400,7 +1382,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             {extractedUrlInfo.url && (
               <label className="topic-reason-field">
                 <span>参考视频借鉴点<small>可选 · 单独记录这条参考链接哪点值得借鉴</small></span>
-                <textarea aria-label="参考借鉴点" rows={2} maxLength={2000}
+                <Textarea aria-label="参考借鉴点" rows={2} maxLength={2000}
                   placeholder="可选：原视频的节奏、视觉或案例有什么可借鉴之处？（不填则默认同步选题描述）"
                   value={reason} onChange={event => setReason(event.target.value)}/>
                 {reason && reasonIssue && <small className="is-issue" role="status">{reasonIssue}</small>}
@@ -1410,7 +1392,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <div className="topic-reason-row">
               <label className="topic-reason-field">
                 <span>推荐理由<small>必填</small></span>
-                <textarea ref={reasonInput} aria-label="推荐理由" rows={2} maxLength={2000} required
+                <Textarea ref={reasonInput} aria-label="推荐理由" rows={2} maxLength={2000} required
                   aria-describedby={reason && reasonIssue ? 'topic-reason-issue' : undefined}
                   placeholder="这条视频或图文哪一点值得借鉴？怎么用到我们的内容里？"
                   value={reason} onChange={event => setReason(event.target.value)}/>
@@ -1424,13 +1406,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           {collectProblem && <p className="form-error" role="alert">{collectProblem}</p>}
         </fieldset>
 
-        <div className="topic-collect-foot">
+        {(notice || externalLibrary?.startsWith('https://')) && <div className="topic-collect-foot">
           {notice && <span className="topic-notice-inline" role="status"><Check size={14}/>{notice}</span>}
-          <a href="#monitor" className="topic-ops-rule-link">
-            自动抓取：{formatWeeklyHotSchedule(library?.weeklyHotConfig)}（运维配置 →）
-          </a>
           {externalLibrary?.startsWith('https://') && <a href={externalLibrary} target="_blank" rel="noopener noreferrer">原团队选题库<ArrowUpRight size={14}/></a>}
-        </div>
+        </div>}
       </form>
     </Card>
 
@@ -1486,101 +1465,69 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           </div>
           <Button type="button" size="sm" variant="outline" onClick={() => setAgentResult(null)}><RotateCcw size={13}/>恢复原筛选</Button>
         </div> : <div className="topic-toolbar">
-          <div className="topic-filter-pills">
-            <label className="topic-member-select">
-              <Users size={14}/><span>{currentMember.label} · {activePartition === '选题' ? currentMember.topics : activePartition === '参考' ? currentMember.references : currentMember.total}</span><ChevronDown size={13}/>
-              <select value={selectedMember} onChange={event => setSelectedMember(event.target.value)} aria-label="按成员筛选">
-                {memberOptions.map(option => <option key={option.name} value={option.name}>
-                  {option.label} · 选题 {option.topics} · 参考 {option.references}
-                </option>)}
-              </select>
-            </label>
-
-            {activePartition !== '参考' && (
-              <select aria-label="选题会结论筛选" className="topic-platform-select" value={decisionFilter} onChange={e => setDecisionFilter(e.target.value)}>
-                <option value="">全部会议结论</option>
-                <option value="pending">待上会</option>
-                {topicDecisions.map(d => <option key={d} value={d}>会议：{d}</option>)}
-              </select>
-            )}
-
-            {platformsList.length > 0 && (
-              <select aria-label="平台筛选" className="topic-platform-select" value={platformFilter} onChange={event => setPlatformFilter(event.target.value)}>
-                <option value="">全部平台</option>
-                {platformsList.map(p => <option key={p} value={p}>{p}</option>)}
-              </select>
-            )}
-
-            {activePartition !== '选题' && (
-              <select aria-label="入库来源筛选" className="topic-platform-select" value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
-                <option value="">全部来源</option>
-                <option value="weekly_hot">每周高赞（全部）{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
-                <option value="overseas_hot">海外高赞（全部）{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}</option>
-                <option value="overseas_feed">海外刷流推荐{overseasFeedInScopeCount > 0 ? `（${overseasFeedInScopeCount}）` : ''}</option>
-                <option value="domestic_hot">国内搜索高赞</option>
-                <option value="favorite_sync">收藏夹同步</option>
-                <option value="manual">人工收录</option>
-              </select>
-            )}
-
-            {activePartition !== '选题' && (
-              <button type="button" className="topic-weekly-filter-btn" aria-pressed={sourceChannel === 'weekly_hot'}
-                title="只查看外部定时任务抓取的每周高赞参考视频，与收藏夹同步筛选互不干扰"
-                onClick={() => setSourceChannel(sourceChannel === 'weekly_hot' ? '' : 'weekly_hot')}>
-                <Flame size={13}/>
-                每周高赞{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}
-              </button>
-            )}
-
-            {activePartition !== '选题' && (overseasHotInScopeCount > 0 || sourceChannel === 'overseas_hot' || sourceChannel === 'overseas_feed') && (
-              <button type="button" className="topic-weekly-filter-btn" aria-pressed={sourceChannel === 'overseas_hot'}
-                title="查看 Mac mini 海外高赞检索与推荐刷流收录的全部内容（X / TikTok / INS）"
-                onClick={() => setSourceChannel(sourceChannel === 'overseas_hot' ? '' : 'overseas_hot')}>
-                <Sparkles size={13}/>
-                海外高赞{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}
-              </button>
-            )}
-
-            {activePartition !== '选题' && (autoSyncedInScopeCount > 0 || hideAutoSynced) && (
-              <button type="button" className="topic-sync-filter-btn" aria-pressed={hideAutoSynced}
-                title="一键隐藏收藏夹自动同步进来的历史收藏，聚焦人工挑选与每周高赞参考"
-                onClick={() => setHideAutoSynced(!hideAutoSynced)}>
-                <EyeOff size={13}/>
-                {hideAutoSynced ? `已隐藏同步收藏（${autoSyncedInScopeCount}）` : `隐藏收藏夹同步（${autoSyncedInScopeCount}）`}
-              </button>
-            )}
-
-            {activePartition === '参考' && (
-              <select aria-label="拆解状态筛选" className="topic-platform-select" value={analysisFilter} onChange={e => setAnalysisFilter(e.target.value)}>
-                <option value="">全部参考记录</option>
-                <option value="analyzed">已深度看片拆解</option>
-                <option value="available">有效原帖（排除失效）</option>
-                <option value="pending">待低频补抓</option>
-              </select>
-            )}
-
-            <select aria-label="最低点赞筛选" className="topic-platform-select" value={minLikesFilter} onChange={e => setMinLikesFilter(Number(e.target.value) || 0)}>
-              <option value={0}>不限点赞量</option>
-              <option value={1000}>≥ 1,000 赞</option>
-              <option value={5000}>≥ 5,000 赞</option>
-              <option value={10000}>≥ 1万赞</option>
-              <option value={50000}>≥ 5万赞</option>
+          <label className="vf-select topic-member-select" data-active={selectedMember !== 'all' || undefined}>
+            <span className="vf-input topic-member-display">
+              <Users size={14} aria-hidden="true"/>
+              <span>{currentMember.label} · {activePartition === '选题' ? currentMember.topics : activePartition === '参考' ? currentMember.references : currentMember.total}</span>
+            </span>
+            <select value={selectedMember} onChange={event => setSelectedMember(event.target.value)} aria-label="按成员筛选">
+              {memberOptions.map(option => <option key={option.name} value={option.name}>
+                {option.label} · 选题 {option.topics} · 参考 {option.references}
+              </option>)}
             </select>
-
-            <select aria-label="排序方式" className="topic-platform-select" value={sortBy} onChange={e => setSortBy(e.target.value)}>
-              <option value="recent">按最新活跃</option>
-              <option value="published">按原帖发布日</option>
-              <option value="likes">按点赞从高到低</option>
-              <option value="views">按播放从高到低</option>
-              <option value="comments">按评论从高到低</option>
-              <option value="recs">按推荐人数</option>
-            </select>
-          </div>
-          <label className="search topic-search">
-            <Search size={15}/>
-            <input aria-label="搜索灵感" placeholder={activePartition === '选题' ? '搜选题标题、选题描述、角度或成员…' : '搜标题、深度拆解、工具名（如 Seedance）、标签或作者…'}
-              value={query} onChange={event => setQuery(event.target.value)}/>
+            <ChevronDown size={14} aria-hidden="true"/>
           </label>
+
+          {activePartition !== '参考' && (
+            <Select aria-label="选题会结论筛选" className="topic-filter-select" data-active={Boolean(decisionFilter) || undefined} value={decisionFilter} onChange={e => setDecisionFilter(e.target.value)}>
+              <option value="">全部会议结论</option>
+              <option value="pending">待上会</option>
+              {topicDecisions.map(d => <option key={d} value={d}>会议：{d}</option>)}
+            </Select>
+          )}
+
+          {platformsList.length > 0 && (
+            <Select aria-label="平台筛选" className="topic-filter-select" data-active={Boolean(platformFilter) || undefined} value={platformFilter} onChange={event => setPlatformFilter(event.target.value)}>
+              <option value="">全部平台</option>
+              {platformsList.map(p => <option key={p} value={p}>{p}</option>)}
+            </Select>
+          )}
+
+          {activePartition !== '选题' && (
+            <Select aria-label="入库来源筛选" className="topic-filter-select" data-active={Boolean(sourceChannel) || undefined} value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
+              <option value="">全部来源</option>
+              <option value="weekly_hot">每周高赞（全部）{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
+              <option value="overseas_hot">海外高赞（全部）{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}</option>
+              <option value="overseas_feed">海外刷流推荐{overseasFeedInScopeCount > 0 ? `（${overseasFeedInScopeCount}）` : ''}</option>
+              <option value="domestic_hot">国内搜索高赞</option>
+              <option value="favorite_sync">收藏夹同步</option>
+              <option value="manual">人工收录</option>
+            </Select>
+          )}
+
+          <Select aria-label="排序方式" className="topic-filter-select topic-sort-select" value={sortBy} onChange={e => setSortBy(e.target.value)}>
+            <option value="recent">按最新活跃</option>
+            <option value="published">按原帖发布日</option>
+            <option value="likes">按点赞从高到低</option>
+            <option value="views">按播放从高到低</option>
+            <option value="comments">按评论从高到低</option>
+            <option value="recs">按推荐人数</option>
+          </Select>
+
+          <div className="topic-search">
+            <Search size={15} aria-hidden="true"/>
+            <Input
+              aria-label="搜索灵感"
+              placeholder={activePartition === '选题' ? '搜选题标题、选题描述、角度或成员…' : '搜标题、深度拆解、工具名（如 Seedance）、标签或作者…'}
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+            />
+            {query && (
+              <button type="button" className="icon-button small topic-search-clear" aria-label="清空搜索" onClick={() => setQuery('')}>
+                <X size={14}/>
+              </button>
+            )}
+          </div>
         </div>}
 
         {!agentResult && (hasAnyTypeTags || Boolean(typeTagFilter)) && (
@@ -1759,12 +1706,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <p>{agentResult
                 ? '可以换个关键词，或补充作者、平台和画面细节。'
                 : activePartition === '选题' && totalRefsCount > 0
-                  ? `「参考视频库」中有 ${totalRefsCount} 条素材，可切过去挑好内容点击「转为选题」并填写选题描述，或直接点击上方「＋提交选题」。`
-                  : hideAutoSynced && autoSyncedInScopeCount > 0
-                    ? `当前隐藏了 ${autoSyncedInScopeCount} 条收藏夹自动同步的内容，点击上方按钮即可恢复显示。`
-                    : periodMode === 'week' && selectedWeek !== 'all'
-                      ? `${topicWeekLabel(selectedWeek)} 暂无符合条件的内容，试试切换左侧周表或调整筛选。`
-                      : '换个成员、日期或关键词试试。'}</p>
+                  ? `「参考视频库」中有 ${totalRefsCount} 条素材，可切过去挑好内容点击「转为选题」并填写选题描述，或点击上方「填写选题描述」新建正式选题。`
+                  : periodMode === 'week' && selectedWeek !== 'all'
+                    ? `${topicWeekLabel(selectedWeek)} 暂无符合条件的内容，试试切换左侧周表或调整筛选。`
+                    : '换个成员、日期或关键词试试。'}</p>
               {!agentResult && activePartition === '选题' && totalRefsCount > 0 && (
                 <div className="topic-empty-actions">
                   <Button type="button" size="sm" onClick={startNewTopicForm}><Plus size={14}/>新建正式选题</Button>
@@ -1857,7 +1802,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     </Dialog.Root>
 
     {/* 选题详情弹窗 */}
-    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setLinkError(''); setSupplementErr('') } }}>
+    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setSupplementErr('') } }}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay"/>
         <Dialog.Content
@@ -1987,21 +1932,21 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             )}
 
             <label>选题标题
-              <input value={convertDraft.title} maxLength={300} placeholder="拟定选题标题或保留参考标题"
+              <Input value={convertDraft.title} maxLength={300} placeholder="拟定选题标题或保留参考标题"
                 onChange={e => setConvertDraft(prev => ({ ...prev, title: e.target.value }))}/>
             </label>
             <label>选题描述（必填）
-              <textarea rows={4} required maxLength={3000} value={convertDraft.description}
+              <Textarea rows={4} required maxLength={3000} value={convertDraft.description}
                 placeholder="必填：这期视频我们准备拍什么？核心实测、案例或叙事结构怎么安排？"
                 onChange={e => setConvertDraft(prev => ({ ...prev, description: e.target.value }))}/>
             </label>
             {convertDraft.description && convertDescIssue && <p className="form-error" role="status">{convertDescIssue}</p>}
             <label>切入角度（可选）
-              <input value={convertDraft.angle} maxLength={300} placeholder="例如：用日常真实踩坑做前后对比"
+              <Input value={convertDraft.angle} maxLength={300} placeholder="例如：用日常真实踩坑做前后对比"
                 onChange={e => setConvertDraft(prev => ({ ...prev, angle: e.target.value }))}/>
             </label>
             <label>标签（顿号或逗号分隔）
-              <input value={convertDraft.tagsText} maxLength={200} placeholder="例如：实测、对比、AI工作流"
+              <Input value={convertDraft.tagsText} maxLength={200} placeholder="例如：实测、对比、AI工作流"
                 onChange={e => setConvertDraft(prev => ({ ...prev, tagsText: e.target.value }))}/>
             </label>
             {convertError && <p className="form-error" role="alert">{convertError}</p>}
@@ -2029,21 +1974,21 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <Dialog.Close className="icon-button dialog-close" aria-label="关闭编辑窗口"><X size={18}/></Dialog.Close>
 
             <label>所属分区
-              <select value={editItem.category} disabled={!editItem.url}
+              <Select value={editItem.category} disabled={!editItem.url}
                 onChange={e => setEditItem(prev => ({ ...prev, category: e.target.value }))}>
                 {editItem.url && <option value="参考">参考视频库</option>}
                 <option value="选题">选题库（正式选题）</option>
-              </select>
+              </Select>
             </label>
             <label>标题{!editItem.url ? '（必填）' : '（可选）'}
-              <input value={editItem.title} required={!editItem.url} maxLength={300}
+              <Input value={editItem.title} required={!editItem.url} maxLength={300}
                 onChange={e => setEditItem(prev => ({ ...prev, title: e.target.value }))}/>
             </label>
             {editTitleIssue && <p className="form-error" role="status">{editTitleIssue}</p>}
 
             {editItem.category === '选题' && (
               <label>选题描述（必填）
-                <textarea rows={3} required maxLength={3000} value={editItem.description || ''}
+                <Textarea rows={3} required maxLength={3000} value={editItem.description || ''}
                   placeholder="写明这期准备拍什么、核心看点与切入方向"
                   onChange={e => setEditItem(prev => ({ ...prev, description: e.target.value }))}/>
               </label>
@@ -2069,35 +2014,35 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             </div>
 
             <label>深度看片拆解（可选）
-              <textarea rows={3} maxLength={3000} value={editItem.longDescription || ''}
+              <Textarea rows={3} maxLength={3000} value={editItem.longDescription || ''}
                 placeholder="记录视频前3秒钩子、核心工具方法与可借鉴点"
                 onChange={e => setEditItem(prev => ({ ...prev, longDescription: e.target.value }))}/>
             </label>
 
             <label>标签（顿号或逗号分隔）
-              <input value={editItem.tagsText || ''} maxLength={200} placeholder="例如：实测、对比、AI编程"
+              <Input value={editItem.tagsText || ''} maxLength={200} placeholder="例如：实测、对比、AI编程"
                 onChange={e => setEditItem(prev => ({ ...prev, tagsText: e.target.value }))}/>
             </label>
             {editItem.category === '选题' && (
               <label>切入角度（可选）
-                <input value={editItem.angle || ''} maxLength={300}
+                <Input value={editItem.angle || ''} maxLength={300}
                   onChange={e => setEditItem(prev => ({ ...prev, angle: e.target.value }))}/>
               </label>
             )}
             <label>选题会决定
-              <select value={editItem.meetingDecision || ''} onChange={e => setEditItem(prev => ({ ...prev, meetingDecision: e.target.value }))}>
+              <Select value={editItem.meetingDecision || ''} onChange={e => setEditItem(prev => ({ ...prev, meetingDecision: e.target.value }))}>
                 <option value="">待上会</option>
                 {options(topicDecisions)}
-              </select>
+              </Select>
             </label>
             <label>会议结论与决定理由（可选）
-              <textarea rows={2} maxLength={2000} value={editItem.meetingNote || ''}
+              <Textarea rows={2} maxLength={2000} value={editItem.meetingNote || ''}
                 onChange={e => setEditItem(prev => ({ ...prev, meetingNote: e.target.value }))}
                 placeholder="记录为什么定题、暂缓或放弃"/>
             </label>
             {editItem.recommendation !== undefined && (
               <label>我的推荐理由
-                <textarea rows={2} required maxLength={2000} value={editItem.recommendation}
+                <Textarea rows={2} required maxLength={2000} value={editItem.recommendation}
                   onChange={e => setEditItem(prev => ({ ...prev, recommendation: e.target.value }))}/>
               </label>
             )}
@@ -2131,7 +2076,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
               {!promoteDraft.existingProjectId && <>
                 <label className="span-2">项目名称
-                  <input required value={promoteDraft.name}
+                  <Input required value={promoteDraft.name}
                     onChange={e => setPromoteDraft(cur => ({ ...cur, name: e.target.value }))}/>
                 </label>
 
@@ -2165,21 +2110,21 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   onChange={next => setPromoteDraft(cur => ({ ...cur, ownerIds: next, ownerId: next[0] || '' }))}/>
 
                 <label>审核人
-                  <select value={promoteDraft.reviewerId}
+                  <Select value={promoteDraft.reviewerId}
                     onChange={e => setPromoteDraft(cur => ({ ...cur, reviewerId: e.target.value }))}>
                     <OwnerOptions members={members} empty="项目负责人兼任"/>
-                  </select>
+                  </Select>
                 </label>
 
                 <label>归属月份
-                  <input type="month" required value={promoteDraft.month}
+                  <Input type="month" required value={promoteDraft.month}
                     onChange={e => setPromoteDraft(cur => ({ ...cur, month: e.target.value }))}/>
                 </label>
 
                 <div className="date-field span-2">
                   <label htmlFor="promote-topic-end">计划发布日（选填）</label>
                   <div>
-                    <input id="promote-topic-end" type="date" value={promoteDraft.end}
+                    <Input id="promote-topic-end" type="date" value={promoteDraft.end}
                       onChange={e => {
                         const nextEnd = e.target.value
                         setPromoteDraft(cur => ({
@@ -2188,16 +2133,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                           ...(nextEnd ? { month: nextEnd.slice(0, 7) } : {}),
                         }))
                       }}/>
-                    <select value={promoteDraft.endPeriod}
+                    <Select value={promoteDraft.endPeriod}
                       onChange={e => setPromoteDraft(cur => ({ ...cur, endPeriod: e.target.value }))}>
                       <option value="am">上午</option><option value="pm">下午</option>
-                    </select>
+                    </Select>
                   </div>
                 </div>
               </>}
 
               <label className="span-2">定题理由 / 会议结论
-                <textarea rows={2} value={promoteDraft.meetingNote}
+                <Textarea rows={2} value={promoteDraft.meetingNote}
                   onChange={e => setPromoteDraft(cur => ({ ...cur, meetingNote: e.target.value }))}
                   placeholder="记录会上拍板的核心方向和注意事项（留空可清除旧备注）"/>
               </label>
