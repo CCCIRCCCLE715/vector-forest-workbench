@@ -348,6 +348,11 @@
   border-color: var(--vf-success-border, #a7f3d0);
 }
 
+.ops-account-control-card.is-yellow {
+  border-color: var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+}
+
 .ops-account-control-card.is-red {
   border-color: var(--vf-danger-border, #fca5a5);
   background: var(--vf-danger-soft, #fef2f2);
@@ -390,6 +395,11 @@
 .ops-account-state-tag.is-green {
   background: var(--vf-success-soft, #ecfdf5);
   color: var(--vf-success, #047857);
+}
+
+.ops-account-state-tag.is-yellow {
+  background: var(--vf-warning-soft, #fffbeb);
+  color: var(--vf-warning, #b45309);
 }
 
 .ops-account-state-tag.is-red {
@@ -1037,6 +1047,11 @@
   min-width: 0;
 }
 
+.ops-xhs-slot-pill.is-yellow {
+  border-color: var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+}
+
 .ops-xhs-slot-pill.is-red {
   border-color: var(--vf-danger-border, #fca5a5);
   background: var(--vf-danger-soft, #fef2f2);
@@ -1067,6 +1082,11 @@
 
 .ops-xhs-slot-pill.is-green .ops-xhs-slot-top span {
   color: var(--vf-success, #047857);
+  font-weight: 580;
+}
+
+.ops-xhs-slot-pill.is-yellow .ops-xhs-slot-top span {
+  color: var(--vf-warning, #b45309);
   font-weight: 580;
 }
 

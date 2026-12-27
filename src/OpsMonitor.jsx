@@ -66,7 +66,10 @@ function workerStatusMeta(worker) {
   if (st === 'online_busy') return { label: '在线 · 正在执行', lamp: 'is-blue' }
   if (st === 'online_idle') {
     if (lamp === 'red') return { label: '在线 · 账号需验证', lamp: 'is-red' }
-    if (lamp === 'yellow') return { label: '在线 · 单号需验证', lamp: 'is-yellow' }
+    if (lamp === 'yellow') {
+      const hasBlockedXhs = (worker?.xhsAccounts?.blockedCount || 0) > 0
+      return { label: hasBlockedXhs ? '在线 · 单号需验证' : '在线 · 曾异常已恢复', lamp: 'is-yellow' }
+    }
     return { label: '在线空闲', lamp: 'is-green' }
   }
   if (st === 'offline') return { label: '已掉线', lamp: 'is-red' }
@@ -565,7 +568,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       }
       return
     }
-    const deadline = Date.now() + 18_000
+    const deadline = Date.now() + 25_000
     while (Date.now() < deadline && isVisibleRef.current) {
       await new Promise(r => setTimeout(r, 900))
       if (!isVisibleRef.current) return
@@ -1086,13 +1089,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const xAlert = data.xAccountAlert || data.worker?.xAccount || null
   const tiktokAlert = data.tiktokAccountAlert || data.worker?.tiktokAccount || null
   const instagramAlert = data.instagramAccountAlert || data.worker?.instagramAccount || null
-  const singlePlatformErrorAlerts = [
+  const singlePlatformAlerts = [
     { key: 'douyin', label: '抖音', alert: douyinAlert },
     { key: 'bilibili', label: 'B站', alert: bilibiliAlert },
     { key: 'x', label: 'X', alert: xAlert },
     { key: 'tiktok', label: 'TikTok', alert: tiktokAlert },
     { key: 'instagram', label: 'Instagram', alert: instagramAlert },
-  ].filter(entry => entry.alert?.level === 'error')
+  ]
+  const singlePlatformErrorAlerts = singlePlatformAlerts.filter(entry => entry.alert?.level === 'error')
+  const singlePlatformWarningAlerts = singlePlatformAlerts.filter(entry => entry.alert?.level === 'warning' && entry.alert?.autoRecovered)
   const worker = data.worker || {}
   const workerMeta = workerStatusMeta(worker)
   const metrics = worker.systemMetrics || null
@@ -1111,125 +1116,117 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
   const singleIdleText = alertObj => (alertObj?.pendingVerification ? '待核验' : '待检测')
 
-  const accountMatrix = [
-    {
-      id: 'xiaohongshu:default',
+  const buildXhsAccountCard = (slotObj, { id, slot, title, slotBadge, idleHint, blockedHint }) => {
+    const isBlocked = slotObj.status === 'blocked'
+    const isAutoRecovered = Boolean(slotObj.status === 'ok' && slotObj.autoRecovered)
+    const lamp = isBlocked ? 'red' : isAutoRecovered ? 'yellow' : slotObj.status === 'ok' ? 'green' : 'idle'
+    const statusText = isBlocked
+      ? '需扫码验证'
+      : isAutoRecovered
+        ? '曾异常·已恢复'
+        : slotObj.status === 'ok'
+          ? '已登录正常'
+          : (slotObj.pendingVerification ? '待核验' : '待检测')
+    const hbTime = slotObj.lastCheckedAt || slotObj.lastSuccessAt
+    const detail = isBlocked
+      ? (slotObj.keyword ? `在关键词「${slotObj.keyword}」触发验证，${blockedHint}` : `触发登录或安全验证，${blockedHint}`)
+      : isAutoRecovered
+        ? `曾触发验证，已于 ${formatMonitorTime(slotObj.recoveredAt || hbTime)} 自动复检恢复正常（当前可用，点右侧确认可恢复绿灯）`
+        : slotObj.pendingVerification
+          ? '已提交恢复申请，等待 Mac mini 实时核验该槽位会话'
+          : (hbTime ? `最近心跳：${formatMonitorTime(hbTime)}` : idleHint)
+    return {
+      id,
       platform: 'xiaohongshu',
+      slot,
+      title,
+      slotBadge,
+      lamp,
+      statusText,
+      detail,
+      isBlocked,
+      isAutoRecovered,
+      onRecover: () => manageQueue('resetXhsSlot', '', { slot }),
+      onAckRecovered: () => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot }),
+    }
+  }
+
+  const buildSingleAccountCard = (platform, title, alertObj, { blockedFallback, idleFallback }) => {
+    const isBlocked = alertObj?.status === 'blocked'
+    const isAutoRecovered = Boolean(alertObj?.status === 'ok' && alertObj?.autoRecovered)
+    const slot = alertObj?.slot || 'default'
+    return {
+      id: `${platform}:default`,
+      platform,
+      slot,
+      title,
+      slotBadge: formatSlotBadge(slot),
+      lamp: alertObj?.lamp || 'idle',
+      statusText: isBlocked
+        ? '未登录 / 需验证'
+        : isAutoRecovered
+          ? '曾异常·已恢复'
+          : alertObj?.status === 'ok'
+            ? '已登录正常'
+            : singleIdleText(alertObj),
+      detail: isBlocked
+        ? (alertObj.reason || blockedFallback)
+        : isAutoRecovered
+          ? `曾触发验证，已于 ${formatMonitorTime(alertObj.recoveredAt || alertObj.lastCheckedAt)} 自动复检恢复正常（当前可用）`
+          : alertObj?.pendingVerification
+            ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
+            : (alertObj?.lastCheckedAt ? `最近心跳：${formatMonitorTime(alertObj.lastCheckedAt)}` : idleFallback),
+      isBlocked,
+      isAutoRecovered,
+      onRecover: () => manageQueue('resetPlatformAccount', '', { platform, slot }),
+      onAckRecovered: () => manageQueue('ackRecoveredAccount', '', { platform, slot }),
+    }
+  }
+
+  const accountMatrix = [
+    buildXhsAccountCard(xhsSlot1, {
+      id: 'xiaohongshu:default',
       slot: 'default',
       title: '小红书 · 小号 1',
       slotBadge: '默认槽 · ego lite',
-      lamp: xhsSlot1.status === 'blocked' ? 'red' : xhsSlot1.status === 'ok' ? 'green' : 'idle',
-      statusText: xhsSlot1.status === 'blocked' ? '需扫码验证' : xhsSlot1.status === 'ok' ? '已登录正常' : (xhsSlot1.pendingVerification ? '待核验' : '待检测'),
-      detail: xhsSlot1.status === 'blocked'
-        ? (xhsSlot1.keyword ? `在关键词「${xhsSlot1.keyword}」触发验证，请点下方打开窗口扫码` : '触发登录或安全验证，请打开窗口扫码恢复')
-        : xhsSlot1.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验该槽位会话'
-          : (xhsSlot1.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot1.lastSuccessAt)}` : '独立默认槽浏览器会话'),
-      isBlocked: xhsSlot1.status === 'blocked',
-      onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'default' }),
-    },
-    {
+      idleHint: '独立默认槽浏览器会话',
+      blockedHint: '请点下方打开窗口扫码',
+    }),
+    buildXhsAccountCard(xhsSlot2, {
       id: 'xiaohongshu:xhs-backup',
-      platform: 'xiaohongshu',
       slot: 'xhs-backup',
       title: '小红书 · 小号 2',
       slotBadge: '备用槽 · ego-lite-backup',
-      lamp: xhsSlot2.status === 'blocked' ? 'red' : xhsSlot2.status === 'ok' ? 'green' : 'idle',
-      statusText: xhsSlot2.status === 'blocked' ? '需扫码验证' : xhsSlot2.status === 'ok' ? '已登录正常' : (xhsSlot2.pendingVerification ? '待核验' : '待检测'),
-      detail: xhsSlot2.status === 'blocked'
-        ? (xhsSlot2.keyword ? `在关键词「${xhsSlot2.keyword}」触发验证，请点下方打开备用槽扫码` : '触发登录或安全验证，请打开备用槽扫码恢复')
-        : xhsSlot2.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验备用槽会话'
-          : (xhsSlot2.lastSuccessAt ? `最近正常：${formatMonitorTime(xhsSlot2.lastSuccessAt)}` : '独立备用槽浏览器会话（防串号隔离）'),
-      isBlocked: xhsSlot2.status === 'blocked',
-      onRecover: () => manageQueue('resetXhsSlot', '', { slot: 'xhs-backup' }),
-    },
-    {
-      id: 'douyin:default',
-      platform: 'douyin',
-      slot: douyinAlert?.slot || 'default',
-      title: '抖音（飞翔的海燕）',
-      slotBadge: formatSlotBadge(douyinAlert?.slot || 'default'),
-      lamp: douyinAlert?.lamp || 'idle',
-      statusText: douyinAlert?.status === 'blocked' ? '未登录 / 需验证' : douyinAlert?.status === 'ok' ? '已登录正常' : singleIdleText(douyinAlert),
-      detail: douyinAlert?.status === 'blocked'
-        ? (douyinAlert.reason || '未检测到有效抖音会话或触发验证码')
-        : douyinAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (douyinAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(douyinAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
-      isBlocked: douyinAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'douyin', slot: douyinAlert?.slot || 'default' }),
-    },
-    {
-      id: 'bilibili:default',
-      platform: 'bilibili',
-      slot: bilibiliAlert?.slot || 'default',
-      title: 'B站（哔哩哔哩）',
-      slotBadge: formatSlotBadge(bilibiliAlert?.slot || 'default'),
-      lamp: bilibiliAlert?.lamp || 'idle',
-      statusText: bilibiliAlert?.status === 'blocked' ? '未登录 / 需验证' : bilibiliAlert?.status === 'ok' ? '已登录正常' : singleIdleText(bilibiliAlert),
-      detail: bilibiliAlert?.status === 'blocked'
-        ? (bilibiliAlert.reason || '未检测到有效 B站会话，请扫码恢复')
-        : bilibiliAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (bilibiliAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(bilibiliAlert.lastCheckedAt)}` : '随心跳只读校验本地会话'),
-      isBlocked: bilibiliAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'bilibili', slot: bilibiliAlert?.slot || 'default' }),
-    },
-    {
-      id: 'x:default',
-      platform: 'x',
-      slot: xAlert?.slot || 'default',
-      title: 'X (Twitter)',
-      slotBadge: formatSlotBadge(xAlert?.slot || 'default'),
-      lamp: xAlert?.lamp || 'idle',
-      statusText: xAlert?.status === 'blocked' ? '未登录 / 需验证' : xAlert?.status === 'ok' ? '已登录正常' : singleIdleText(xAlert),
-      detail: xAlert?.status === 'blocked'
-        ? (xAlert.reason || '未检测到有效 X 会话，请打开窗口登录')
-        : xAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (xAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(xAlert.lastCheckedAt)}` : '海外周高赞搜索与自动书签账号'),
-      isBlocked: xAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'x', slot: xAlert?.slot || 'default' }),
-    },
-    {
-      id: 'tiktok:default',
-      platform: 'tiktok',
-      slot: tiktokAlert?.slot || 'default',
-      title: 'TikTok',
-      slotBadge: formatSlotBadge(tiktokAlert?.slot || 'default'),
-      lamp: tiktokAlert?.lamp || 'idle',
-      statusText: tiktokAlert?.status === 'blocked' ? '未登录 / 需验证' : tiktokAlert?.status === 'ok' ? '已登录正常' : singleIdleText(tiktokAlert),
-      detail: tiktokAlert?.status === 'blocked'
-        ? (tiktokAlert.reason || '触发滑块或登录失效，请打开窗口处理')
-        : tiktokAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (tiktokAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(tiktokAlert.lastCheckedAt)}` : '海外 For You 慢速刷流与收藏账号'),
-      isBlocked: tiktokAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'tiktok', slot: tiktokAlert?.slot || 'default' }),
-    },
-    {
-      id: 'instagram:default',
-      platform: 'instagram',
-      slot: instagramAlert?.slot || 'default',
-      title: 'Instagram',
-      slotBadge: formatSlotBadge(instagramAlert?.slot || 'default'),
-      lamp: instagramAlert?.lamp || 'idle',
-      statusText: instagramAlert?.status === 'blocked' ? '未登录 / 需验证' : instagramAlert?.status === 'ok' ? '已登录正常' : singleIdleText(instagramAlert),
-      detail: instagramAlert?.status === 'blocked'
-        ? (instagramAlert.reason || '未检测到有效 Instagram 会话，请打开窗口登录')
-        : instagramAlert?.pendingVerification
-          ? '已提交恢复申请，等待 Mac mini 实时核验登录态'
-          : (instagramAlert?.lastCheckedAt ? `最近检测：${formatMonitorTime(instagramAlert.lastCheckedAt)}` : '海外 Reels 慢速刷流与收藏账号'),
-      isBlocked: instagramAlert?.status === 'blocked',
-      onRecover: () => manageQueue('resetPlatformAccount', '', { platform: 'instagram', slot: instagramAlert?.slot || 'default' }),
-    },
+      idleHint: '独立备用槽浏览器会话（防串号隔离）',
+      blockedHint: '请点下方打开备用槽扫码',
+    }),
+    buildSingleAccountCard('douyin', '抖音（飞翔的海燕）', douyinAlert, {
+      blockedFallback: '未检测到有效抖音会话或触发验证码',
+      idleFallback: '随心跳只读校验本地会话',
+    }),
+    buildSingleAccountCard('bilibili', 'B站（哔哩哔哩）', bilibiliAlert, {
+      blockedFallback: '未检测到有效 B站会话，请扫码恢复',
+      idleFallback: '随心跳只读校验本地会话',
+    }),
+    buildSingleAccountCard('x', 'X (Twitter)', xAlert, {
+      blockedFallback: '未检测到有效 X 会话，请打开窗口登录',
+      idleFallback: '海外周高赞搜索与自动书签账号',
+    }),
+    buildSingleAccountCard('tiktok', 'TikTok', tiktokAlert, {
+      blockedFallback: '触发滑块或登录失效，请打开窗口处理',
+      idleFallback: '海外 For You 慢速刷流与收藏账号',
+    }),
+    buildSingleAccountCard('instagram', 'Instagram', instagramAlert, {
+      blockedFallback: '未检测到有效 Instagram 会话，请打开窗口登录',
+      idleFallback: '海外 Reels 慢速刷流与收藏账号',
+    }),
   ]
 
   const blockedAccountsCount = accountMatrix.filter(a => a.lamp === 'red').length
+  const yellowAccountsCount = accountMatrix.filter(a => a.lamp === 'yellow').length
   const nodeTabLamp = worker.status === 'offline' || blockedAccountsCount >= 2 || metrics?.lamp === 'red'
     ? 'is-red'
-    : (blockedAccountsCount > 0 || metrics?.lamp === 'yellow')
+    : (blockedAccountsCount > 0 || yellowAccountsCount > 0 || metrics?.lamp === 'yellow')
       ? 'is-yellow'
       : (worker.lastHeartbeatAt ? 'is-green' : 'is-idle')
 
@@ -1440,7 +1437,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
           <div className="ops-accounts-matrix-grid">
             {accountMatrix.map(acc => {
-              const lampCls = acc.lamp === 'red' ? 'is-red' : acc.lamp === 'green' ? 'is-green' : 'is-idle'
+              const lampCls = acc.lamp === 'red' ? 'is-red' : acc.lamp === 'yellow' ? 'is-yellow' : acc.lamp === 'green' ? 'is-green' : 'is-idle'
               const busyOpenKey = `open:${acc.platform}:${acc.slot}`
               return (
                 <div key={acc.id} className={'ops-account-control-card ' + lampCls}>
@@ -1482,6 +1479,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         disabled={Boolean(queueBusyKey)}
                         onClick={acc.onRecover}>
                         <Check size={12}/>已登录恢复
+                      </Button>
+                    )}
+
+                    {acc.isAutoRecovered && acc.onAckRecovered && (
+                      <Button type="button" size="xs" variant="ghost"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={acc.onAckRecovered}>
+                        <Check size={12}/>确认恢复绿灯
                       </Button>
                     )}
                   </div>
@@ -1707,20 +1712,55 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       </div>
     )}
 
+    {singlePlatformWarningAlerts.map(({ key, label, alert }) => (
+      <div key={`warn-${key}`} className="ops-overdue-banner is-warning" role="status">
+        <div className="ops-overdue-main">
+          <AlertTriangle size={17}/>
+          <div>
+            <strong>{alert.message}</strong>
+            <small>
+              {label} 曾触发验证，节点已于 {formatMonitorTime(alert.recoveredAt || alert.lastCheckedAt)} 自动复检确认恢复正常；点击右侧确认后即可恢复绿灯。
+            </small>
+          </div>
+        </div>
+        <Button type="button" size="xs" variant="outline"
+          disabled={Boolean(queueBusyKey)}
+          onClick={() => manageQueue('ackRecoveredAccount', '', { platform: key, slot: alert.slot || 'default' })}>
+          已知悉，恢复绿灯
+        </Button>
+      </div>
+    ))}
+
     {xhsAlert?.level === 'warning' && (
       <div className="ops-overdue-banner is-warning" role="status">
         <div className="ops-overdue-main">
           <AlertTriangle size={17}/>
           <div>
             <strong>{xhsAlert.message}</strong>
-            <small>侧边栏已亮黄点提醒；可在空闲时打开 Mac mini 对应 Ego Lite 小号窗口扫码恢复，不影响当前自动抓取。</small>
+            <small>
+              {xhsAlert.autoRecoveredOnly
+                ? '曾经触发过验证的小号已通过 Mac mini 自动复检恢复可用，当前以黄灯标记提醒，确认知悉后可恢复绿灯。'
+                : '侧边栏已亮黄点提醒；可在空闲时打开 Mac mini 对应 Ego Lite 小号窗口扫码恢复，不影响当前自动抓取。'}
+            </small>
           </div>
         </div>
-        <Button type="button" size="xs" variant="outline"
-          disabled={Boolean(queueBusyKey)}
-          onClick={() => manageQueue('resetXhsSlot', '', { slot: 'all' })}>
-          已扫码恢复小号
-        </Button>
+        {xhsAlert.autoRecoveredOnly ? (
+          <Button type="button" size="xs" variant="outline"
+            disabled={Boolean(queueBusyKey)}
+            onClick={() => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot: 'all' })}>
+            已知悉，恢复绿灯
+          </Button>
+        ) : (
+          <Button type="button" size="xs" variant="outline"
+            disabled={Boolean(queueBusyKey)}
+            onClick={() => {
+              const blockedSlots = xhsSlots.filter(s => s.status === 'blocked').map(s => s.slot)
+              const targetSlot = blockedSlots.length === 1 ? blockedSlots[0] : 'all'
+              manageQueue('resetXhsSlot', '', { slot: targetSlot })
+            }}>
+            已扫码恢复小号
+          </Button>
+        )}
       </div>
     )}
 
@@ -1796,7 +1836,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               </div>
               <div className="ops-xhs-slots-grid">
                 {xhsSlots.map(slot => {
-                  const slotLamp = slot.status === 'blocked' ? 'is-red' : slot.status === 'ok' ? 'is-green' : 'is-idle'
+                  const slotLamp = slot.status === 'blocked'
+                    ? 'is-red'
+                    : (slot.status === 'ok' && slot.autoRecovered)
+                      ? 'is-yellow'
+                      : slot.status === 'ok'
+                        ? 'is-green'
+                        : 'is-idle'
+                  const hbTs = slot.lastCheckedAt || slot.lastSuccessAt
                   return (
                     <div key={slot.slot} className={'ops-xhs-slot-pill ' + slotLamp}>
                       <div className="ops-xhs-slot-top">
@@ -1813,8 +1860,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                             已恢复
                           </button>
                         </div>
-                      ) : slot.lastSuccessAt ? (
-                        <small className="ops-xhs-slot-time numeric">心跳正常：{formatMonitorTime(slot.lastSuccessAt)}</small>
+                      ) : slot.autoRecovered ? (
+                        <div className="ops-xhs-slot-sub">
+                          <small className="numeric">已自动恢复：{formatMonitorTime(slot.recoveredAt || hbTs)}</small>
+                          <button type="button" className="ops-xhs-recover-link"
+                            disabled={Boolean(queueBusyKey)}
+                            onClick={() => manageQueue('ackRecoveredAccount', '', { platform: 'xiaohongshu', slot: slot.slot })}>
+                            确认绿灯
+                          </button>
+                        </div>
+                      ) : hbTs ? (
+                        <small className="ops-xhs-slot-time numeric">心跳正常：{formatMonitorTime(hbTs)}</small>
                       ) : (
                         <small className="ops-xhs-slot-time">{slot.pendingVerification ? '等待节点实时核验' : '独立实例待检测'}</small>
                       )}
@@ -1829,7 +1885,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   { key: 'tiktok', title: 'TikTok', alert: tiktokAlert },
                   { key: 'instagram', title: 'Instagram', alert: instagramAlert },
                 ].map(({ key, title, alert, readOnly }) => {
-                  const cls = alert?.lamp === 'red' ? 'is-red' : alert?.lamp === 'green' ? 'is-green' : 'is-idle'
+                  const cls = alert?.lamp === 'red'
+                    ? 'is-red'
+                    : alert?.lamp === 'yellow'
+                      ? 'is-yellow'
+                      : alert?.lamp === 'green'
+                        ? 'is-green'
+                        : 'is-idle'
                   return (
                     <div key={key} className={'ops-xhs-slot-pill ' + cls}>
                       <div className="ops-xhs-slot-top">
@@ -1844,6 +1906,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                             disabled={Boolean(queueBusyKey)}
                             onClick={() => manageQueue('resetPlatformAccount', '', { platform: key })}>
                             已恢复
+                          </button>
+                        </div>
+                      ) : !readOnly && alert?.autoRecovered ? (
+                        <div className="ops-xhs-slot-sub">
+                          <small className="numeric">已自动恢复：{formatMonitorTime(alert.recoveredAt || alert.lastCheckedAt)}</small>
+                          <button type="button" className="ops-xhs-recover-link"
+                            disabled={Boolean(queueBusyKey)}
+                            onClick={() => manageQueue('ackRecoveredAccount', '', { platform: key, slot: alert.slot || 'default' })}>
+                            确认绿灯
                           </button>
                         </div>
                       ) : (
