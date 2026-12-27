@@ -18,7 +18,9 @@ import WeeklyHotConfigPanel, {
 } from './WeeklyHotConfigPanel.jsx'
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import {
-  formatLikes, isAiProposedTopic, isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isWeeklyHotTopic, sourceLabel, topicWeeklyKeywords,
+  cleanScrapedTitleNoise, formatLikes, isAiProposedTopic, isGenericSystemRecommendationText,
+  isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isWeeklyHotTopic,
+  resolveDisplayTopicTitle, resolveTopicAiSummary, sanitizeTopicWording, sourceLabel, topicWeeklyKeywords,
 } from './topic-week.js'
 import './ops-monitor.css'
 
@@ -2958,7 +2960,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         {visibleTopicCards.map(item => {
                           const likesText = item.likesLabel || formatLikes(item.likes)
                           const weeklyKeywords = topicWeeklyKeywords(item)
-                          const recText = item.recommendations?.[0]?.text || item.sourceDescription || ''
+                          const displayTitle = resolveDisplayTopicTitle(item) || cleanScrapedTitleNoise(item.sourceDescription || '').slice(0, 60) || '无标题参考内容'
+                          const aiSummary = resolveTopicAiSummary(item)
+                          const rawRecText = sanitizeTopicWording(item.recommendations?.[0]?.text || '')
+                          const summaryLine = aiSummary
+                            || cleanScrapedTitleNoise(item.sourceDescription || '')
+                            || (!isGenericSystemRecommendationText(rawRecText, item) ? rawRecText : '')
                           const isDup = item.runMatchType === 'duplicate'
                           const playable = isPlayableTopicMedia(item)
                           const cardOwner = resolveTopicCardOwnerDisplay(item)
@@ -2988,14 +2995,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                                   {likesText && <span className="topic-stat-chip is-hot-likes"><Heart size={11}/>{likesText}</span>}
+                                  {(item.typeTags || []).slice(0, 2).map(t => <span key={t} className="topic-type-chip">{t}</span>)}
                                   {weeklyKeywords.slice(0, 2).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                                 </div>
 
-                                <h3 className="topic-row-title">
-                                  {item.title || item.sourceDescription?.slice(0, 60) || '无标题参考内容'}
-                                </h3>
+                                <h3 className="topic-row-title">{displayTitle}</h3>
 
-                                {recText && <p className="topic-row-summary">{recText}</p>}
+                                {summaryLine && <p className={aiSummary ? 'topic-row-long is-clamped' : 'topic-row-summary'}>{summaryLine}</p>}
 
                                 <div className="topic-row-foot">
                                   {item.url ? (
@@ -3046,7 +3052,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 <aside className="topic-player-sidebar">
                   <div className="topic-player-side-head">
                     <div>
-                      <Dialog.Title>{previewPlayingItem.title || '抓取视频预览'}</Dialog.Title>
+                      <Dialog.Title>{resolveDisplayTopicTitle(previewPlayingItem) || '抓取视频预览'}</Dialog.Title>
                       <div className="topic-player-stats">
                         <span>{resolveTopicCardOwnerDisplay(previewPlayingItem)}</span>
                         <span>{sourceLabel(previewPlayingItem.url, previewPlayingItem)}</span>
