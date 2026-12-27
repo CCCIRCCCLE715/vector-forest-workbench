@@ -347,9 +347,27 @@
   opacity: 0.9;
 }
 
+.skill-sync-pill.is-local-push {
+  background: color-mix(in oklab, #d97706 11%, var(--card));
+  color: color-mix(in oklab, #b45309 85%, var(--foreground));
+  border-color: color-mix(in oklab, #d97706 32%, var(--border));
+}
+
+.skill-sync-pill.is-local-push:hover:not(:disabled) {
+  background: color-mix(in oklab, #d97706 18%, var(--card));
+  border-color: color-mix(in oklab, #d97706 52%, var(--border));
+}
+
+.skill-sync-pill.is-busy {
+  cursor: progress;
+  color: var(--muted-foreground);
+  background: var(--muted);
+  border-color: var(--border);
+}
+
 .skill-sync-pill:disabled {
-  opacity: 0.55;
-  cursor: default;
+  opacity: 0.72;
+  cursor: progress;
 }
 
 .skill-sync-state {
@@ -655,6 +673,10 @@
 }
 
 .skill-dropzone-title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--foreground);

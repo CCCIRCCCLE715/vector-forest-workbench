@@ -48,6 +48,16 @@ export function isWeeklyHotTopic(item) {
   return Boolean(item?.topicSource === 'weekly_hot')
 }
 
+const LEGACY_AI_MEMBER_NAMES = new Set(['AI', '每周高赞', '海外高赞'])
+
+export function isAiProposedTopic(item) {
+  if (!item) return false
+  if (isWeeklyHotTopic(item)) return true
+  if (item.owner?.id === 'weekly-hot') return true
+  if (item.owner?.name && LEGACY_AI_MEMBER_NAMES.has(String(item.owner.name).trim())) return true
+  return Boolean((item.recommendations || []).some(rec => rec && rec.sourceType === 'weekly-hot'))
+}
+
 export function topicWeeklyKeywords(item) {
   if (!item) return []
   const list = Array.isArray(item.weeklyHotKeywords) && item.weeklyHotKeywords.length
@@ -255,19 +265,23 @@ export function topicEditChanges({ id, url, itemRevision, original, typeTags, ..
 
 export function matchesTopicMember(item, name, members = []) {
   if (!name || name === 'all') return true
+  if (name === 'AI') return isAiProposedTopic(item)
   const targetMember = members.find(m => m?.id === name || m?.name === name)
   const targetId = targetMember?.id || ''
   const targetName = targetMember?.name || name
+  if (targetName === 'AI') return isAiProposedTopic(item)
   if (targetId && item.owner?.id) {
     if (item.owner.id === targetId) return true
-  } else if (item.owner?.name === targetName) {
+  } else if (item.owner?.id !== 'weekly-hot' && !LEGACY_AI_MEMBER_NAMES.has(item.owner?.name) && item.owner?.name === targetName) {
     return true
   }
   if (Array.isArray(item?.contributors) && targetName && item.contributors.includes(targetName)) {
     return true
   }
   return Boolean(item.recommendations?.some(rec =>
-    (targetId && rec.accountId) ? rec.accountId === targetId : rec.author === targetName
+    rec && rec.sourceType !== 'weekly-hot' && (
+      (targetId && rec.accountId) ? rec.accountId === targetId : rec.author === targetName
+    )
   ))
 }
 
@@ -576,18 +590,26 @@ export function formatLikes(value) {
 export function orderedMemberNames(members = [], items = []) {
   const names = new Set()
   for (const member of members) {
-    if (member?.name) names.add(member.name)
+    if (member?.name && !LEGACY_AI_MEMBER_NAMES.has(member.name)) names.add(member.name)
   }
+  let hasAiItems = false
   for (const item of items) {
-    if (item.owner?.name && item.owner?.id !== 'weekly-hot') names.add(item.owner.name)
+    if (isAiProposedTopic(item)) hasAiItems = true
+    if (item.owner?.name && item.owner?.id !== 'weekly-hot' && !LEGACY_AI_MEMBER_NAMES.has(item.owner.name)) {
+      names.add(item.owner.name)
+    }
     if (Array.isArray(item.contributors)) {
       for (const c of item.contributors) {
-        if (typeof c === 'string' && c.trim() && c.trim() !== '每周高赞') names.add(c.trim())
+        const clean = typeof c === 'string' ? c.trim() : ''
+        if (clean && !LEGACY_AI_MEMBER_NAMES.has(clean)) names.add(clean)
       }
     }
     for (const rec of item.recommendations || []) {
-      if (rec?.author && !isSystemTopicSourceType(rec.sourceType)) names.add(rec.author)
+      if (rec?.author && !isSystemTopicSourceType(rec.sourceType) && !LEGACY_AI_MEMBER_NAMES.has(rec.author)) {
+        names.add(rec.author)
+      }
     }
   }
+  if (hasAiItems) names.add('AI')
   return [...names]
 }

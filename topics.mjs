@@ -728,6 +728,16 @@ export async function importWeeklyHot(input = {}) {
     const weekStart = topicWeekStart(collectedOn)
     const weekEnd = topicWeekEnd(weekStart)
     const addedItems = []
+    const duplicateMatchedIds = []
+    const channelIngestStats = new Map()
+    const recordChannelIngest = (platKey, slotKey, kindKey) => {
+      const cleanPlat = platKey || 'unknown'
+      const cleanSlot = (slotKey === 'default' || slotKey === 'xhs-backup') ? slotKey : ''
+      const k = cleanSlot ? `${cleanPlat}::${cleanSlot}` : cleanPlat
+      const cur = channelIngestStats.get(k) || { added: 0, duplicates: 0 }
+      cur[kindKey] = (cur[kindKey] || 0) + 1
+      channelIngestStats.set(k, cur)
+    }
     const addedItemSourceIndex = new WeakMap()
     let duplicates = 0
     let skipped = 0
@@ -985,10 +995,18 @@ export async function importWeeklyHot(input = {}) {
           existing = winner
         }
       }
+      const rowSlot = typeof row.slot === 'string' && (row.slot === 'default' || row.slot === 'xhs-backup') ? row.slot : ''
       if (existing) {
         duplicates++
+        recordChannelIngest(platform, rowSlot, 'duplicates')
         acceptedRowsForAutoStats.push({ platform, keyword, passed: rowQualifiesThreshold })
         if (!existing.deletedAt) {
+          if (existing.id) duplicateMatchedIds.push(existing.id)
+          const nextRecentRunIds = [...new Set([runId, ...(Array.isArray(existing.recentWeeklyHotRunIds) ? existing.recentWeeklyHotRunIds : [])])].slice(0, 20)
+          if (nextRecentRunIds.length !== (existing.recentWeeklyHotRunIds?.length || 0) || existing.recentWeeklyHotRunIds?.[0] !== runId) {
+            existing.recentWeeklyHotRunIds = nextRecentRunIds
+            mutatedExisting = true
+          }
           const prevPrimaryUrl = existing.url
           if (key) {
             if (!existing.sourcePostId) {
@@ -1260,7 +1278,7 @@ export async function importWeeklyHot(input = {}) {
         ...(embedUrl ? { embedUrl } : {}),
         parseStatus: hasCoreFields && hasPersistedCoverNow ? 'done' : 'partial',
         mediaStatus: embedUrl ? 'link_only' : 'pending',
-        owner: { id: 'weekly-hot', name: isOverseasPlatform ? '海外高赞' : '每周高赞' },
+        owner: { id: 'weekly-hot', name: 'AI' },
         collectedOn,
         weekStart,
         weekEnd,
@@ -1270,7 +1288,7 @@ export async function importWeeklyHot(input = {}) {
           id: randomUUID(),
           accountId: 'weekly-hot',
           username: 'automation',
-          author: isOverseasPlatform ? '海外高赞' : '每周高赞',
+          author: 'AI',
           sourceType: 'weekly-hot',
           text: recBadge,
           createdAt: now,
@@ -1301,6 +1319,7 @@ export async function importWeeklyHot(input = {}) {
       knownByUrl.set(url, item)
       addedItemSourceIndex.set(item, rowIdx)
       addedItems.push(item)
+      recordChannelIngest(platform, rowSlot, 'added')
     }
 
     const topicsChanged = addedItems.length > 0 || mutatedExisting
@@ -1346,6 +1365,48 @@ export async function importWeeklyHot(input = {}) {
       }
       platformResults = [...grouped.values()]
     }
+    const channelIngestByPlat = Object.fromEntries(channelIngestStats.entries())
+    if (Array.isArray(platformResults) && platformResults.length > 0 && channelIngestStats.size > 0) {
+      const clonedResults = platformResults.map(pr => (pr && typeof pr === 'object' ? { ...pr } : pr))
+      for (const [statKey, ch] of channelIngestStats.entries()) {
+        const [pKey, slotKey = ''] = statKey.split('::')
+        const normP = normalizePlatformKey(pKey) || pKey || 'unknown'
+        let bestIdx = -1
+        if (slotKey) {
+          bestIdx = clonedResults.findIndex(pr => pr && (normalizePlatformKey(pr.platform) || pr.platform) === normP && pr.slot === slotKey && (pr.status || 'ok') === 'ok' && !pr.error)
+          if (bestIdx < 0) bestIdx = clonedResults.findIndex(pr => pr && (normalizePlatformKey(pr.platform) || pr.platform) === normP && pr.slot === slotKey)
+        }
+        if (bestIdx < 0) {
+          bestIdx = clonedResults.findIndex(pr =>
+            pr &&
+            (normalizePlatformKey(pr.platform) || pr.platform) === normP &&
+            (pr.status || 'ok') === 'ok' &&
+            !pr.error &&
+            ((Number(pr.aboveThreshold) || 0) > 0 || (Number(pr.found) || 0) > 0)
+          )
+        }
+        if (bestIdx < 0) {
+          bestIdx = clonedResults.findIndex(pr =>
+            pr &&
+            (normalizePlatformKey(pr.platform) || pr.platform) === normP &&
+            (pr.status || 'ok') === 'ok' &&
+            !pr.error
+          )
+        }
+        if (bestIdx < 0) {
+          bestIdx = clonedResults.findIndex(pr => pr && (normalizePlatformKey(pr.platform) || pr.platform) === normP)
+        }
+        if (bestIdx >= 0) {
+          const targetRow = clonedResults[bestIdx]
+          targetRow.added = (Number(targetRow.added) || 0) + (ch.added || 0)
+          targetRow.duplicates = (Number(targetRow.duplicates) || 0) + (ch.duplicates || 0)
+        }
+      }
+      platformResults = clonedResults
+    }
+    const addedTopicIds = addedItems.map(it => it.id).filter(Boolean)
+    const addedIdSet = new Set(addedTopicIds)
+    const duplicateTopicIds = [...new Set(duplicateMatchedIds.filter(id => id && !addedIdSet.has(id)))]
     const normalizedRunInput = {
       ...input,
       runId,
@@ -1356,7 +1417,14 @@ export async function importWeeklyHot(input = {}) {
       triggerSource: derivedTrigger,
       ...(platformResults ? { platformResults } : {}),
     }
-    const counts = { added: addedItems.length, duplicates, skipped }
+    const counts = {
+      added: addedItems.length,
+      duplicates,
+      skipped,
+      ...(addedTopicIds.length > 0 ? { addedTopicIds } : {}),
+      ...(duplicateTopicIds.length > 0 ? { duplicateTopicIds } : {}),
+      ...(channelIngestStats.size > 0 ? { channelIngestByPlat } : {}),
+    }
     const addedIndices = addedItems.map(it => addedItemSourceIndex.get(it)).filter(Number.isInteger)
     const addedKeys = addedItems.map(it => it.sourcePostId || it.url || it.id).filter(Boolean)
     const runRecord = await commitJobRunAtomic(

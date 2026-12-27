@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownToLine, Bell, X } from 'lucide-react'
+import { ArrowDownToLine, Bell, RefreshCw, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { watchRefresh } from './background-refresh.js'
 import {
@@ -7,6 +7,7 @@ import {
   refreshLocalSkills, sendDesktopSkillNotification,
   subscribeLocalSkills, syncSkillToLocal,
 } from './local-skills-bridge.js'
+import { skillDisplayName, sortSkillsByCategory } from './skill-summary.js'
 import './skills.css'
 
 const DISMISSED_KEY = 'vf-dismissed-skill-sync-sig'
@@ -69,7 +70,11 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
     if (!user?.id || !localSnap.supported || !localSnap.ready || !cloudItems.length) return null
     const updated = []
     const missing = []
-    for (const skill of cloudItems) {
+    const ordered = sortSkillsByCategory(cloudItems).map(s => {
+      const displayName = skillDisplayName(s)
+      return displayName && displayName !== s.name ? { ...s, name: displayName } : s
+    })
+    for (const skill of ordered) {
       const cmp = compareSkillWithLocal(skill, localSnap)
       if (!cmp.needsSync) continue
       if (cmp.isUpdate) updated.push(skill)
@@ -167,7 +172,7 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
           查看库
         </Button>
         <Button type="button" size="sm" disabled={syncing} onClick={handleSyncNow}>
-          <ArrowDownToLine size={14}/>
+          {syncing ? <RefreshCw size={14} className="is-spinning"/> : <ArrowDownToLine size={14}/>}
           {syncing ? '正在同步…' : '立即同步'}
         </Button>
       </div>

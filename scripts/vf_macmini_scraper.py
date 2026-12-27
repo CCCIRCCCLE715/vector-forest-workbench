@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import html
+import ipaddress
 import json
 import os
 import random
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -33,7 +36,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -681,7 +685,175 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
         **({"alreadyBookmarked": True} if already_bm else {}),
         **({"newlyBookmarked": True} if newly_bm else {}),
         **({"captureMode": raw.get("capture_mode")} if raw.get("capture_mode") else {}),
+        **({"slot": raw.get("slot")} if raw.get("slot") else {}),
     }
+
+
+def _is_safe_public_target_url(raw_url: str) -> tuple[bool, str]:
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+    except Exception:
+        return False, "URL 解析失败"
+    if parsed.scheme not in ("http", "https"):
+        return False, "仅支持 http/https 协议"
+    if parsed.username or parsed.password:
+        return False, "不允许包含认证凭据的 URL"
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
+        return False, "拒绝访问本地或内网主机名"
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except Exception as exc:
+        return False, f"域名解析失败: {str(exc)[:80]}"
+    if not infos:
+        return False, "域名无有效解析地址"
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                return False, f"安全策略拦截非公网目标地址 ({ip_str})"
+        except ValueError:
+            return False, "解析出非法 IP 格式"
+    return True, ""
+
+
+def _fetch_public_website_entries(target_url: str, max_items: int = 10) -> tuple[int, list[dict[str, Any]]]:
+    safe_ok, reason = _is_safe_public_target_url(target_url)
+    if not safe_ok:
+        raise RuntimeError(reason)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(
+        target_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml,application/rss+xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    current_url = target_url
+    raw_bytes = b""
+    content_type = ""
+    fetched_ok = False
+    for _ in range(3):
+        try:
+            with opener.open(req, timeout=20) as resp:
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                raw_bytes = resp.read(1_500_000)
+                fetched_ok = True
+                break
+        except urllib.error.HTTPError as herr:
+            if herr.code in (301, 302, 303, 307, 308):
+                loc = herr.headers.get("Location") if herr.headers else ""
+                if not loc:
+                    raise
+                next_url = urllib.parse.urljoin(current_url, loc)
+                ok_next, r_next = _is_safe_public_target_url(next_url)
+                if not ok_next:
+                    raise RuntimeError(f"重定向目标被拦截: {r_next}")
+                current_url = next_url
+                req = urllib.request.Request(current_url, headers=req.headers)
+                continue
+            raise
+    if not fetched_ok:
+        raise RuntimeError("目标网址重定向次数过多（超过 3 次）")
+    text = raw_bytes.decode("utf-8", errors="replace")
+    base_parsed = urllib.parse.urlparse(current_url)
+    base_host = (base_parsed.hostname or "").lower().replace("www.", "")
+    entries: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    # 1) 优先尝试 RSS / Atom XML 解析
+    if "<rss" in text[:1000].lower() or "<feed" in text[:1000].lower() or "xml" in content_type:
+        try:
+            root = ET.fromstring(text)
+            for item_el in root.findall(".//item") + root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+                title_el = item_el.find("title")
+                if title_el is None:
+                    title_el = item_el.find("{http://www.w3.org/2005/Atom}title")
+                link_el = item_el.find("link")
+                if link_el is None:
+                    link_el = item_el.find("{http://www.w3.org/2005/Atom}link")
+                link_val = ""
+                if link_el is not None:
+                    link_val = (link_el.attrib.get("href") or link_el.text or "").strip()
+                title_val = html.unescape((title_el.text if title_el is not None and title_el.text else "")).strip()
+                if not link_val or not title_val:
+                    continue
+                full_u = urllib.parse.urljoin(current_url, link_val)
+                ok_u, _ = _is_safe_public_target_url(full_u)
+                if not ok_u or full_u in seen_urls:
+                    continue
+                seen_urls.add(full_u)
+                entries.append({
+                    "platform": "website",
+                    "url": full_u,
+                    "title": title_val[:220],
+                    "author": base_host,
+                    "capture_mode": "target_watch",
+                })
+                if len(entries) >= max_items:
+                    break
+            if entries:
+                return len(entries), entries
+        except Exception:
+            pass
+
+    # 2) HTML 页面提取有明确语义标题的文章/作品链接
+    anchor_matches = re.findall(r'<a\b[^>]*href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>', text, flags=re.IGNORECASE | re.DOTALL)
+    scanned = 0
+    ignore_seg_re = re.compile(r"/(?:login|signin|signup|register|privacy|terms|about|contact|tag|tags|author|category|account|settings)(?:/|$|\?)", re.I)
+    for href_raw, inner_html in anchor_matches:
+        clean_title = re.sub(r"<[^>]+>", " ", inner_html)
+        clean_title = " ".join(html.unescape(clean_title).split()).strip()
+        if len(clean_title) < 10 or len(clean_title) > 260:
+            continue
+        full_u = urllib.parse.urljoin(current_url, html.unescape(href_raw.strip()))
+        p_u = urllib.parse.urlparse(full_u)
+        if p_u.scheme not in ("http", "https"):
+            continue
+        if full_u.rstrip("/") == current_url.rstrip("/") or ignore_seg_re.search(p_u.path or ""):
+            continue
+        if len([seg for seg in (p_u.path or "").split("/") if seg]) < 1 and not p_u.query:
+            continue
+        scanned += 1
+        if full_u in seen_urls:
+            continue
+        ok_u, _ = _is_safe_public_target_url(full_u)
+        if not ok_u:
+            continue
+        seen_urls.add(full_u)
+        entries.append({
+            "platform": "website",
+            "url": full_u,
+            "title": clean_title,
+            "author": (p_u.hostname or base_host).replace("www.", ""),
+            "capture_mode": "target_watch",
+        })
+        if len(entries) >= max_items:
+            break
+
+    # 若目标本身是一篇单页文章且未提取出子列表，收录该目标页本身标题
+    if not entries:
+        m_title = re.search(r"<title[^>]*>(.*?)</title>", text, flags=re.IGNORECASE | re.DOTALL)
+        page_title = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", m_title.group(1) if m_title else "")).split()).strip()
+        if page_title:
+            entries.append({
+                "platform": "website",
+                "url": current_url,
+                "title": page_title[:220],
+                "author": base_host,
+                "capture_mode": "target_watch",
+            })
+            scanned = max(1, scanned)
+
+    return scanned, entries
 
 
 def main() -> int:
@@ -717,10 +889,27 @@ def main() -> int:
     task_id = os.environ.get("VF_TASK_ID", "").strip() or str(task.get("id") or "").strip() or f"local-{int(time.time())}"
     attempt_id = str(os.environ.get("VF_TASK_ATTEMPT_ID", "") or task.get("attemptId") or "").strip()
     trigger_source = "schedule" if (task.get("triggerSource") == "schedule" or task_id.startswith("sched-")) else "manual"
+    rule_id = str(task.get("ruleId") or "").strip()
+    rule_name = str(task.get("ruleName") or "").strip()
+    rule_mode = str(task.get("ruleMode") or "").strip()
+    is_target_task = bool(rule_mode == "target" or task.get("kind") == "target_watch")
+    task_targets = task.get("targets") if isinstance(task.get("targets"), list) else []
+    rule_meta_payload = {
+        **({"ruleId": rule_id} if rule_id else {}),
+        **({"ruleName": rule_name} if rule_name else {}),
+        **({"ruleMode": rule_mode} if rule_mode else {}),
+    }
 
-    raw_platforms = args.platform or task.get("platforms") or ["xiaohongshu", "douyin", "bilibili"]
+    if args.platform:
+        raw_platforms = args.platform
+    elif "platforms" in task and isinstance(task.get("platforms"), list):
+        raw_platforms = task["platforms"]
+    elif is_target_task:
+        raw_platforms = []
+    else:
+        raw_platforms = ["xiaohongshu", "douyin", "bilibili"]
     platforms = list(dict.fromkeys(str(p).strip().lower() for p in raw_platforms if str(p).strip()))
-    keywords = args.keyword if args.keyword is not None else (task.get("keywords") if "keywords" in task else ["Seedance"])
+    keywords = args.keyword if args.keyword is not None else (task.get("keywords") if "keywords" in task else ([] if is_target_task else ["Seedance"]))
     thresholds = task.get("thresholds") or {}
     min_likes_map = {
         "xiaohongshu": 1000,
@@ -913,7 +1102,153 @@ def main() -> int:
         return True
 
     try:
-        for p_idx, plat in enumerate(platforms):
+        if is_target_task:
+            total_tgts = max(1, len(task_targets))
+            for t_idx, raw_tgt in enumerate(task_targets):
+                if task_stopped or len(collected_by_id) >= max_per_run:
+                    break
+                if isinstance(raw_tgt, dict):
+                    t_val = str(raw_tgt.get("value") or raw_tgt.get("url") or "").strip()
+                    t_plat = str(raw_tgt.get("platform") or "website").strip().lower() or "website"
+                    t_label = str(raw_tgt.get("label") or t_val).strip()[:48]
+                else:
+                    t_val = str(raw_tgt or "").strip()
+                    t_plat = "website" if t_val.startswith(("http://", "https://")) else "x"
+                    t_label = t_val[:48]
+                if not t_val:
+                    continue
+                pct_tgt = min(90, 18 + int((t_idx / total_tgts) * 70))
+                if report_progress_and_check_cancel(f"正在定点巡检 [{t_plat}]「{t_label}」({t_idx + 1}/{total_tgts})", pct_tgt):
+                    task_stopped = True
+                    break
+
+                # 若是 X 博主账号/主页，复用已登录 Ego Lite 的 from:handle 精准高赞检索闭环
+                x_handle = ""
+                if t_plat == "x":
+                    if t_val.startswith(("http://", "https://")):
+                        try:
+                            segs = [s for s in urllib.parse.urlparse(t_val).path.split("/") if s]
+                            if segs and segs[0].lower() not in ("home", "explore", "search", "i", "intent", "hashtag"):
+                                x_handle = segs[0].lstrip("@")
+                        except Exception:
+                            x_handle = ""
+                    else:
+                        x_handle = t_val.lstrip("@").split("/")[0].strip()
+
+                if t_plat == "x" and x_handle:
+                    cur_plat_state = load_platform_state()
+                    p_info = cur_plat_state.get("x") if isinstance(cur_plat_state.get("x"), dict) else {}
+                    if p_info.get("status") in ("blocked", "pending_verify", "offline"):
+                        msg = f"[x] 账号当前处于风控待验证状态，已暂停定点巡检 @{x_handle}"
+                        risk_errors.append(msg)
+                        platform_logs.append({"platform": "x", "keyword": f"博主:@{x_handle}", "status": "blocked", "found": 0, "kept": 0, "error": msg})
+                        continue
+                    if args.dry_run:
+                        platform_logs.append({"platform": "x", "keyword": f"博主:@{x_handle}", "status": "ok", "found": 0, "kept": 0})
+                        continue
+                    ov_slot = resolve_overseas_ego_slot("x", "default")
+                    ck_snap = snapshot_slot_cookie_presence(ov_slot)
+                    if not ck_snap.get("ok") or not ck_snap.get("x"):
+                        reason_txt = "Cookies 读库繁忙" if not ck_snap.get("ok") else "未检测到 X 登录会话 Cookie"
+                        msg = f"[x:{ov_slot}] {reason_txt}，已跳过 @{x_handle}"
+                        exec_errors.append(msg)
+                        platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"博主:@{x_handle}", "status": "failed", "found": 0, "kept": 0, "error": msg})
+                        continue
+                    ov_srv = ensure_egolite_slot_running(ov_slot)
+                    open_overseas_spaces.add(ov_srv)
+                    since_str = (datetime.now(SH_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+                    plat_min = int(min_likes_map.get("x", 0)) if enforce_min else 0
+                    from_q = f"from:{x_handle}" + (f" min_faves:{plat_min}" if plat_min > 0 else "") + f" since:{since_str}"
+                    call_max = min(max_per_kw, max_per_run - len(collected_by_id))
+                    try:
+                        x_res = run_overseas_ego(
+                            ov_srv,
+                            {
+                                "platform": "x",
+                                "mode": "search",
+                                "keyword": f"@{x_handle}",
+                                "query": from_q,
+                                "minLikes": plat_min,
+                                "publishWindowDays": days,
+                                "maxItems": call_max,
+                                "bookmarkBudget": 0,
+                                "scrollSteps": max(1, min(8, round(feed_steps / 4))),
+                                "autoBookmark": False,
+                            },
+                        )
+                        if x_res.get("nav_failed"):
+                            err_msg = f"[x] 博主 @{x_handle} 检索导航失败: {x_res.get('reason') or ''}"
+                            exec_errors.append(err_msg)
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"博主:@{x_handle}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
+                        elif x_res.get("blocked"):
+                            b_reason = x_res.get("reason") or "触发安全验证"
+                            msg = f"[x] 定点检索 @{x_handle} 触发验证: {b_reason}"
+                            update_platform_state("x", {"status": "blocked", "slot": ov_slot, "blockedAt": datetime.now(SH_TZ).isoformat(), "reason": b_reason})
+                            risk_errors.append(msg)
+                            _safe_close_overseas_once(ov_srv)
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"博主:@{x_handle}", "status": "blocked", "found": int(x_res.get("scanned") or 0), "kept": 0, "error": msg})
+                        else:
+                            kept_t = 0
+                            for raw_row in (x_res.get("items") or []):
+                                if len(collected_by_id) >= max_per_run or kept_t >= call_max:
+                                    break
+                                norm = normalize_scraped_item({**raw_row, "capture_mode": "target_watch", "slot": ov_slot}, f"博主:@{x_handle}")
+                                if norm and norm["sourcePostId"] not in collected_by_id:
+                                    collected_by_id[norm["sourcePostId"]] = norm
+                                    kept_t += 1
+                            platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"博主:@{x_handle}", "status": "ok", "found": int(x_res.get("scanned") or kept_t), "kept": kept_t})
+                    except Exception as exc:
+                        err_msg = f"[x] 定点巡检 @{x_handle} 异常: {str(exc)[:160]}"
+                        exec_errors.append(err_msg)
+                        platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"博主:@{x_handle}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
+                    continue
+
+                if t_plat in ("xiaohongshu", "douyin", "bilibili", "tiktok", "instagram"):
+                    err_msg = f"[{t_plat}] 定点追更当前支持 X 博主（@账号或主页）与公开网站/RSS，暂不支持 {t_plat} 主页免登录直抓"
+                    exec_errors.append(err_msg)
+                    platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
+                    continue
+
+                # 网站或公开 RSS URL 定点抓取
+                target_url = t_val if t_val.startswith(("http://", "https://")) else ""
+                if not target_url:
+                    err_msg = f"[{t_plat}] 目标「{t_label}」缺少完整的 https:// 主页或网页链接"
+                    exec_errors.append(err_msg)
+                    platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
+                    continue
+                if args.dry_run:
+                    ok_u, r_u = _is_safe_public_target_url(target_url)
+                    if not ok_u:
+                        exec_errors.append(f"[{t_plat}] {r_u}")
+                        platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": r_u})
+                    else:
+                        platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "ok", "found": 0, "kept": 0})
+                    continue
+                call_max = min(max_per_kw, max_per_run - len(collected_by_id))
+                try:
+                    scanned_cnt, web_entries = _fetch_public_website_entries(target_url, max_items=call_max)
+                    kept_w = 0
+                    for w_row in web_entries:
+                        if len(collected_by_id) >= max_per_run or kept_w >= call_max:
+                            break
+                        norm = normalize_scraped_item({**w_row, "platform": t_plat}, f"定点:{t_label}")
+                        if norm and norm["sourcePostId"] not in collected_by_id:
+                            collected_by_id[norm["sourcePostId"]] = norm
+                            kept_w += 1
+                    platform_logs.append({
+                        "platform": t_plat,
+                        "keyword": f"定点:{t_label}",
+                        "status": "ok",
+                        "found": max(scanned_cnt, kept_w),
+                        "kept": kept_w,
+                    })
+                    log(f"✅ [{t_plat}] 定点「{t_label}」扫描 {scanned_cnt} 条，收录 {kept_w} 条")
+                except Exception as exc:
+                    err_msg = f"[{t_plat}] 定点巡检「{t_label}」失败: {str(exc)[:160]}"
+                    exec_errors.append(err_msg)
+                    platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
+
+        for p_idx, plat in enumerate([] if is_target_task else platforms):
             if task_stopped or len(collected_by_id) >= max_per_run:
                 break
 
@@ -981,6 +1316,10 @@ def main() -> int:
                     x_failed = False
                     x_valid_cards = 0
                     x_queries_executed = 0
+                    allow_x_search = rule_mode not in ("feed", "target")
+                    allow_x_feed = rule_mode not in ("search", "target")
+                    if not allow_x_search:
+                        x_queries = []
 
                     for q_idx, (kw_label, full_query) in enumerate(x_queries):
                         rem_run = max_per_run - len(collected_by_id)
@@ -1079,7 +1418,7 @@ def main() -> int:
                         update_platform_state("_meta", {"status": "meta", "xKwOffset": (x_rot_offset + x_queries_executed) % len(cleaned_x_kws)})
 
                     rem_for_feed = max_per_run - len(collected_by_id)
-                    if not x_blocked and not x_failed and not task_stopped and rem_for_feed > 0:
+                    if allow_x_feed and not x_blocked and not x_failed and not task_stopped and rem_for_feed > 0:
                         if report_progress_and_check_cancel("准备执行 [x] For You 推荐流巡航", pct):
                             task_stopped = True
                             break
@@ -1554,7 +1893,7 @@ def main() -> int:
     has_exec_failure = bool(exec_errors)
     effective_platform_logs = list(platform_logs)
     if has_exec_failure and not any(r.get("status") not in ("ok", None) for r in effective_platform_logs):
-        fallback_plat = platforms[-1] if platforms else "instagram"
+        fallback_plat = platforms[-1] if platforms else ("website" if is_target_task else "instagram")
         effective_platform_logs.append({
             "platform": fallback_plat,
             "keyword": "浏览器空间收尾校验",
@@ -1786,6 +2125,7 @@ def main() -> int:
                         "runId": task_id,
                         "taskId": task_id,
                         **({"attemptId": attempt_id} if attempt_id else {}),
+                        **rule_meta_payload,
                         "batchId": f"{batch_prefix}:b{b_idx}",
                         **({"accumulateBatch": True} if b_idx > 0 else {}),
                         "triggerSource": trigger_source,
@@ -1890,6 +2230,7 @@ def main() -> int:
                     {
                         "runId": task_id,
                         **({"attemptId": attempt_id} if attempt_id else {}),
+                        **rule_meta_payload,
                         "triggerSource": trigger_source,
                         "platforms": platforms,
                         "status": "blocked" if fatal_risk else "failed",
@@ -1926,7 +2267,8 @@ def main() -> int:
         return 1
 
     warn_suffix = f"（提醒：{ '；'.join(risk_errors) }）" if risk_errors else ""
-    summary = f"低频抓取与刷流完成（{','.join(platforms)}）：共收录达标高赞内容 {len(items_list)} 条（记录: {run_file.name}）{warn_suffix}"
+    plat_summary_label = ",".join(platforms) if platforms else ("定点目标" if is_target_task else "无平台")
+    summary = f"低频抓取与刷流完成（{plat_summary_label}）：共收录达标高赞内容 {len(items_list)} 条（记录: {run_file.name}）{warn_suffix}"
     print(summary)
     return 0
 

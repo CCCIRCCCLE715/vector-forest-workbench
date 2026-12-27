@@ -13,6 +13,71 @@ export const SKILL_CATEGORY_TABS = [
 export const SKILL_CATEGORY_OPTIONS = SKILL_CATEGORY_TABS.filter(([key]) => key !== 'all')
 
 const categoryLabels = Object.fromEntries(SKILL_CATEGORY_OPTIONS)
+const categoryRank = {
+  planning: 0,
+  production: 1,
+  operations: 2,
+  general: 3,
+}
+
+const builtinWorkflowRank = {
+  'video-collect': 0,
+  'huangbai-script': 1,
+  'huangbai-aroll-maker': 0,
+  'huangbai-broll-maker': 1,
+  'huangbai-video-editor': 2,
+  'huangbai-videocheck': 3,
+  'huangbai-cover-and-copy': 4,
+  'short-video-cover-generator': 5,
+  'huangbai-guoshen': 0,
+}
+
+const legacyNameMap = new Map([
+  ['黄白写稿', '写稿'],
+  ['黄白做 B-roll 配画', 'B-roll 配画'],
+  ['黄白 B-roll 配画', 'B-roll 配画'],
+  ['黄白 Broll Maker', 'B-roll 配画'],
+  ['黄白封面设计与文案', '封面设计与文案'],
+  ['黄白封面与文案', '封面设计与文案'],
+  ['黄白 A-roll 口播制作', 'A-roll 口播制作'],
+  ['黄白成片剪辑', '成片剪辑'],
+  ['黄白视频拆表与审片批注', '视频拆表与审片批注'],
+])
+
+export function cleanSkillDisplayName(name) {
+  const raw = typeof name === 'string' ? name.trim() : ''
+  if (!raw) return ''
+  if (legacyNameMap.has(raw)) return legacyNameMap.get(raw)
+  const stripped = raw.replace(/^黄白的?(?:做\s*)?/, '').trim()
+  return stripped || raw
+}
+
+export function skillDisplayName(skill) {
+  if (!skill) return ''
+  const raw = typeof skill.name === 'string' ? skill.name.trim() : ''
+  if (legacyNameMap.has(raw)) return legacyNameMap.get(raw)
+  if (skill.builtin) return cleanSkillDisplayName(raw)
+  return raw
+}
+
+export function sortSkillsByCategory(items) {
+  if (!Array.isArray(items)) return []
+  return [...items].sort((a, b) => {
+    const ca = categoryRank[a?.category] ?? categoryRank.general
+    const cb = categoryRank[b?.category] ?? categoryRank.general
+    if (ca !== cb) return ca - cb
+
+    const wa = Object.prototype.hasOwnProperty.call(builtinWorkflowRank, a?.slug) ? builtinWorkflowRank[a.slug] : 999
+    const wb = Object.prototype.hasOwnProperty.call(builtinWorkflowRank, b?.slug) ? builtinWorkflowRank[b.slug] : 999
+    if (wa !== wb) return wa - wb
+
+    const ta = Date.parse(a?.updatedAt || '') || 0
+    const tb = Date.parse(b?.updatedAt || '') || 0
+    if (tb !== ta) return tb - ta
+
+    return String(a?.name || '').localeCompare(String(b?.name || ''), 'zh-CN')
+  })
+}
 
 export function skillCategoryLabel(category) {
   return categoryLabels[category] || '通用'

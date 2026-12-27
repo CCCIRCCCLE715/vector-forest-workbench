@@ -1109,8 +1109,12 @@ test('P1-1, P1-2, P1-5 & P2-3 WebKit 真机 UI 回归：二维码到期主动销
     document.querySelector(".ops-monitor-refresh-btn").click();
     await until(() => typeof releaseDelayedMonitor === "function", "monitor refresh trapped");
 
-    // 打开自动抓取「配置」弹窗，取消勾选「自动抓取已开启」并保存
-    const openCfgBtn = [...document.querySelectorAll(".ops-clean-rule-card button")].find(b => b.innerText.includes("配置"));
+    // 展开「任务配置」并打开第一条启用规则的「配置」弹窗，取消勾选开启开关并保存
+    if (!document.querySelector(".ops-parallel-rules-list")) {
+      document.querySelector(".ops-minimal-rule-toggle")?.click();
+      await until(() => document.querySelector(".ops-parallel-rule-row"), "parallel rules expanded");
+    }
+    const openCfgBtn = [...document.querySelectorAll(".ops-parallel-rule-row button")].find(b => b.innerText.trim() === "配置");
     openCfgBtn.click();
     await until(() => document.querySelector(".weekly-hot-dialog"), "rule config dialog open");
     const enableCheckbox = document.querySelector(".weekly-hot-dialog .weekly-hot-switch input[type='checkbox']");
@@ -1120,7 +1124,7 @@ test('P1-1, P1-2, P1-5 & P2-3 WebKit 真机 UI 回归：二维码到期主动销
     await sleep(40);
     const saveCfgBtn = [...document.querySelectorAll(".weekly-hot-dialog button")].find(b => b.innerText.includes("保存抓取规则"));
     saveCfgBtn.click();
-    await until(() => document.querySelector(".ops-clean-rule-card").innerText.includes("已暂停"), "rule paused saved");
+    await until(() => document.querySelector(".weekly-hot-dialog")?.innerText.includes("抓取规则已保存") && document.querySelector(".ops-minimal-rule-time")?.innerText.includes("已暂停"), "rule paused saved");
     document.querySelector(".weekly-hot-dialog [aria-label='关闭抓取规则弹窗']")?.click();
     await until(() => !document.querySelector(".weekly-hot-dialog"), "rule dialog closed");
 

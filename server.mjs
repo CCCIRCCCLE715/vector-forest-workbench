@@ -43,10 +43,10 @@ import {
   readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader,
+  acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, findOpsRunById, hasAutomationHeader,
   invalidateOpsInfraCache, manageWorkerQueue, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
   readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
-  sendWorkerCommand, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  sendWorkerCommand, standbyWorkerHeartbeat, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -574,6 +574,53 @@ export async function api(request, response) {
       if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
       if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id, actor }))
+      if (query.has('opsRunTopics')) {
+        const targetRunId = String(query.get('opsRunTopics') || '').trim()
+        if (!targetRunId) return json(response, 200, { ok: true, runId: '', items: [] })
+        const [runRecord, topicsData] = await Promise.all([
+          findOpsRunById(targetRunId),
+          readTopics(),
+        ])
+        const allItems = Array.isArray(topicsData?.items) ? topicsData.items.filter(it => it && !it.deletedAt) : []
+        const byId = new Map(allItems.map(it => [it.id, it]))
+        const addedSet = new Set(Array.isArray(runRecord?.addedTopicIds) ? runRecord.addedTopicIds : [])
+        const dupSet = new Set(Array.isArray(runRecord?.duplicateTopicIds) ? runRecord.duplicateTopicIds : [])
+        const matched = []
+        const seenIds = new Set()
+        for (const id of addedSet) {
+          const card = byId.get(id)
+          if (card && !seenIds.has(card.id)) {
+            seenIds.add(card.id)
+            matched.push({ ...card, runMatchType: 'added' })
+          }
+        }
+        for (const card of allItems) {
+          if (seenIds.has(card.id)) continue
+          if (card.weeklyHotRunId === targetRunId) {
+            seenIds.add(card.id)
+            matched.push({ ...card, runMatchType: 'added' })
+          }
+        }
+        for (const id of dupSet) {
+          const card = byId.get(id)
+          if (card && !seenIds.has(card.id)) {
+            seenIds.add(card.id)
+            matched.push({ ...card, runMatchType: 'duplicate' })
+          }
+        }
+        for (const card of allItems) {
+          if (seenIds.has(card.id)) continue
+          if (Array.isArray(card.recentWeeklyHotRunIds) && card.recentWeeklyHotRunIds.includes(targetRunId)) {
+            seenIds.add(card.id)
+            matched.push({ ...card, runMatchType: 'duplicate' })
+          }
+        }
+        return json(response, 200, {
+          ok: true,
+          runId: targetRunId,
+          items: matched,
+        })
+      }
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('trafficTags')) return json(response, 200, await trafficTags.read())
@@ -848,6 +895,12 @@ export async function api(request, response) {
         }
       }
       const result = await reportWorkerCommand(payload)
+      return json(response, 200, result)
+    }
+    if (body?.action === 'ops.standbyHeartbeat') {
+      actor = verifyAutomationKey(request)
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      const result = await standbyWorkerHeartbeat(payload)
       return json(response, 200, result)
     }
     if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {
@@ -1481,7 +1534,8 @@ export async function api(request, response) {
     }
     if (body.action === 'topics.saveWeeklyHotConfig') {
       const savedConfig = await saveWeeklyHotConfig(body.input, actor)
-      activityTarget = `${savedConfig.enabled ? '已开启' : '已暂停'} · ${savedConfig.platforms.length} 个平台 · ${savedConfig.keywords.length} 个关键词`
+      const enabledRulesCount = Array.isArray(savedConfig.rules) ? savedConfig.rules.filter(r => r?.enabled).length : (savedConfig.enabled ? 1 : 0)
+      activityTarget = `${savedConfig.enabled ? `已启用 ${enabledRulesCount} 条规则` : '已暂停'} · ${savedConfig.platforms.length} 个平台`
       return await success({ ok: true, config: savedConfig })
     }
     if (body.action === 'topics.add') {
