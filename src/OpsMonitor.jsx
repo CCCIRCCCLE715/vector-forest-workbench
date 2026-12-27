@@ -1596,36 +1596,41 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     [selectedAccount, runs]
   )
 
-  // 设备与云服务外层一行极简摘要
-  const macDot = worker.status === 'offline' || metrics?.lamp === 'red'
-    ? 'is-red'
-    : worker.status === 'online_busy'
+  const toggleCatalog = Array.isArray(data.toggleCatalog) ? data.toggleCatalog : []
+  const deviceConfigs = data.deviceConfigs && typeof data.deviceConfigs === 'object' ? data.deviceConfigs : {}
+  const macHost = data.macminiHost || worker
+  const macMetrics = macHost?.systemMetrics || null
+  const macIsPrimaryScraper = deviceConfigs?.macmini?.toggles?.scraperWorker !== false
+
+  // 设备与云服务外层一行极简摘要（Mac mini 始终绑定 Mac mini 物理本机状态，不受切主到备用机影响）
+  const macDot = macHost.status === 'offline' || macMetrics?.lamp === 'red'
+    ? (macIsPrimaryScraper ? 'is-red' : 'is-idle')
+    : macHost.status === 'online_busy' && macIsPrimaryScraper
       ? 'is-blue'
-      : metrics?.lamp === 'yellow'
+      : macMetrics?.lamp === 'yellow'
         ? 'is-yellow'
-        : worker.lastHeartbeatAt
+        : macHost.lastHeartbeatAt
           ? 'is-green'
           : 'is-idle'
 
   const macSummaryText = useMemo(() => {
-    if (worker.status === 'offline') return '已掉线'
-    if (!worker.lastHeartbeatAt) return '待心跳接入'
+    if (macHost.status === 'offline') return macIsPrimaryScraper ? '已掉线' : '离线待命'
+    if (!macHost.lastHeartbeatAt) return '待心跳接入'
     const parts = []
-    if (typeof metrics?.memPercent === 'number') parts.push(`内存 ${Math.round(metrics.memPercent)}%`)
-    if (metrics?.nasStatus === 'timeout') parts.push('素材盘超时')
-    else if (metrics?.nasStatus === 'access_error') parts.push('素材盘受限')
-    else if (metrics?.nasMounted === true) parts.push('素材盘已挂载')
-    else if (metrics?.nasMounted === false) parts.push('素材盘未挂载')
+    if (!macIsPrimaryScraper) parts.push('在线待命')
+    if (typeof macMetrics?.memPercent === 'number') parts.push(`内存 ${Math.round(macMetrics.memPercent)}%`)
+    if (macMetrics?.nasStatus === 'timeout') parts.push('素材盘超时')
+    else if (macMetrics?.nasStatus === 'access_error') parts.push('素材盘受限')
+    else if (macMetrics?.nasMounted === true) parts.push('素材盘已挂载')
+    else if (macMetrics?.nasMounted === false) parts.push('素材盘未挂载')
     return parts.join(' · ') || '在线'
-  }, [worker.status, worker.lastHeartbeatAt, metrics])
+  }, [macHost.status, macHost.lastHeartbeatAt, macMetrics, macIsPrimaryScraper])
 
   const volcDot = lampToDotClass(serverStatus?.lamp || 'green')
   const volcSummaryText = typeof serverStatus?.diskFreeGb === 'number'
     ? `系统盘剩 ${serverStatus.diskFreeGb} GB`
     : '运行中'
 
-  const toggleCatalog = Array.isArray(data.toggleCatalog) ? data.toggleCatalog : []
-  const deviceConfigs = data.deviceConfigs && typeof data.deviceConfigs === 'object' ? data.deviceConfigs : {}
   const SERVICE_ID_TO_TOGGLE = {
     'vf-worker': 'scraperWorker',
     'keepawake': 'keepawake',
@@ -1972,11 +1977,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             onClick={() => toggleInfra('mac')}>
             <span className="ops-fold-left">
               <i className={'ops-lamp-dot ' + macDot} aria-hidden="true"/>
-              <strong>
-                {worker?.name && !/^Mac\s*mini/i.test(worker.name)
-                  ? `Mac mini（${worker.name}）`
-                  : 'Mac mini'}
-              </strong>
+              <strong>Mac mini</strong>
+              {!macIsPrimaryScraper && <span className="ops-standby-badge">待命</span>}
             </span>
             <span className="ops-fold-right numeric">
               <span>{macSummaryText}</span>
@@ -1986,7 +1988,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
           {openInfraKeys.has('mac') && (
             <div className="ops-fold-body">
-              {workerOffline?.active && (
+              {macIsPrimaryScraper && workerOffline?.active && (
                 <div className="ops-fold-inline-alert" role="alert">
                   <span>{workerOffline.message}</span>
                   {workerOffline.unresolved && (
@@ -2003,15 +2005,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 <div className="ops-mini-stat">
                   <div className="ops-mini-stat-top">
                     <span>CPU</span>
-                    <strong>{typeof metrics?.cpuPercent === 'number' ? `${metrics.cpuPercent}%` : '--'}</strong>
+                    <strong>{typeof macMetrics?.cpuPercent === 'number' ? `${macMetrics.cpuPercent}%` : '--'}</strong>
                   </div>
                   <div className="ops-metric-bar-track">
-                    <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.cpuPercent, 70, 85)}
-                      style={{ width: `${typeof metrics?.cpuPercent === 'number' ? Math.max(4, Math.min(100, metrics.cpuPercent)) : 0}%` }}/>
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(macMetrics?.cpuPercent, 70, 85)}
+                      style={{ width: `${typeof macMetrics?.cpuPercent === 'number' ? Math.max(4, Math.min(100, macMetrics.cpuPercent)) : 0}%` }}/>
                   </div>
                   <small>
-                    {metrics?.loadAvg1m !== null && metrics?.loadAvg1m !== undefined
-                      ? `均值 ${metrics.loadAvg1m}${metrics.cpuCores ? ` / ${metrics.cpuCores} 核` : ''}`
+                    {macMetrics?.loadAvg1m !== null && macMetrics?.loadAvg1m !== undefined
+                      ? `均值 ${macMetrics.loadAvg1m}${macMetrics.cpuCores ? ` / ${macMetrics.cpuCores} 核` : ''}`
                       : '等待上报'}
                   </small>
                 </div>
@@ -2020,18 +2022,18 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   <div className="ops-mini-stat-top">
                     <span>内存</span>
                     <strong>
-                      {typeof metrics?.memUsedGb === 'number' && metrics?.memTotalGb
-                        ? `${metrics.memUsedGb} / ${metrics.memTotalGb} GB`
-                        : (typeof metrics?.memPercent === 'number' ? `${metrics.memPercent}%` : '--')}
+                      {typeof macMetrics?.memUsedGb === 'number' && macMetrics?.memTotalGb
+                        ? `${macMetrics.memUsedGb} / ${macMetrics.memTotalGb} GB`
+                        : (typeof macMetrics?.memPercent === 'number' ? `${macMetrics.memPercent}%` : '--')}
                     </strong>
                   </div>
                   <div className="ops-metric-bar-track">
-                    <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.memPercent, 78, 88)}
-                      style={{ width: `${typeof metrics?.memPercent === 'number' ? Math.max(4, Math.min(100, metrics.memPercent)) : 0}%` }}/>
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(macMetrics?.memPercent, 78, 88)}
+                      style={{ width: `${typeof macMetrics?.memPercent === 'number' ? Math.max(4, Math.min(100, macMetrics.memPercent)) : 0}%` }}/>
                   </div>
                   <small>
-                    {metrics?.egoMemMb !== null && metrics?.egoMemMb !== undefined
-                      ? `浏览器驻留 ${metrics.egoMemMb} MB`
+                    {macMetrics?.egoMemMb !== null && macMetrics?.egoMemMb !== undefined
+                      ? `浏览器驻留 ${macMetrics.egoMemMb} MB`
                       : '内存与浏览器占用'}
                   </small>
                 </div>
@@ -2039,47 +2041,47 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 <div className="ops-mini-stat">
                   <div className="ops-mini-stat-top">
                     <span>本机磁盘</span>
-                    <strong>{typeof metrics?.diskFreeGb === 'number' ? `剩 ${metrics.diskFreeGb} GB` : '--'}</strong>
+                    <strong>{typeof macMetrics?.diskFreeGb === 'number' ? `剩 ${macMetrics.diskFreeGb} GB` : '--'}</strong>
                   </div>
                   <div className="ops-metric-bar-track">
-                    <div className={'ops-metric-bar-fill ' + metricBarTone(metrics?.diskUsedPercent, 80, 92)}
-                      style={{ width: `${typeof metrics?.diskUsedPercent === 'number' ? Math.max(4, Math.min(100, metrics.diskUsedPercent)) : 0}%` }}/>
+                    <div className={'ops-metric-bar-fill ' + metricBarTone(macMetrics?.diskUsedPercent, 80, 92)}
+                      style={{ width: `${typeof macMetrics?.diskUsedPercent === 'number' ? Math.max(4, Math.min(100, macMetrics.diskUsedPercent)) : 0}%` }}/>
                   </div>
-                  <small>{metrics?.diskTotalGb ? `总计 ${metrics.diskTotalGb} GB` : '系统磁盘'}</small>
+                  <small>{macMetrics?.diskTotalGb ? `总计 ${macMetrics.diskTotalGb} GB` : '系统磁盘'}</small>
                 </div>
 
                 <div className="ops-mini-stat">
                   <div className="ops-mini-stat-top">
                     <span>外接素材盘</span>
                     <strong>
-                      {metrics?.nasMounted === true
-                        ? `剩 ${formatStorageGbOrTb(metrics.nasFreeGb)}`
-                        : metrics?.nasStatus === 'timeout'
+                      {macMetrics?.nasMounted === true
+                        ? `剩 ${formatStorageGbOrTb(macMetrics.nasFreeGb)}`
+                        : macMetrics?.nasStatus === 'timeout'
                           ? '访问超时'
-                          : metrics?.nasStatus === 'optional'
+                          : macMetrics?.nasStatus === 'optional'
                             ? '本机暂存'
-                            : metrics?.nasMounted === false
+                            : macMetrics?.nasMounted === false
                               ? '未挂载'
                               : '--'}
                     </strong>
                   </div>
                   <div className="ops-metric-bar-track">
-                    <div className={'ops-metric-bar-fill ' + (metrics?.nasMounted === true ? 'is-green' : metrics?.nasMounted === false ? 'is-yellow' : 'is-idle')}
+                    <div className={'ops-metric-bar-fill ' + (macMetrics?.nasMounted === true ? 'is-green' : macMetrics?.nasMounted === false ? 'is-yellow' : 'is-idle')}
                       style={{
-                        width: metrics?.nasMounted === true && metrics?.nasTotalGb && typeof metrics?.nasFreeGb === 'number'
-                          ? `${Math.max(4, Math.min(100, Math.round(((metrics.nasTotalGb - metrics.nasFreeGb) / metrics.nasTotalGb) * 100)))}%`
+                        width: macMetrics?.nasMounted === true && macMetrics?.nasTotalGb && typeof macMetrics?.nasFreeGb === 'number'
+                          ? `${Math.max(4, Math.min(100, Math.round(((macMetrics.nasTotalGb - macMetrics.nasFreeGb) / macMetrics.nasTotalGb) * 100)))}%`
                           : '0%',
                       }}/>
                   </div>
-                  <small>{metrics?.nasName || 'SANDISK ELE'}</small>
+                  <small>{macMetrics?.nasName || 'SANDISK ELE'}</small>
                 </div>
               </div>
 
               {renderNodeServicesGrid(
                 'mac',
-                worker?.services,
-                Boolean(worker?.lastHeartbeatAt && worker?.status !== 'offline' && worker?.status !== 'never_connected'),
-                worker?.status === 'offline' ? '离线' : '待上报',
+                macHost?.services,
+                Boolean(macHost?.lastHeartbeatAt && macHost?.status !== 'offline' && macHost?.status !== 'never_connected'),
+                macHost?.status === 'offline' ? '离线' : '待上报',
                 deviceConfigs?.macmini ? {
                   targetId: 'macmini',
                   scope: 'duty',
@@ -2093,23 +2095,27 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
               <div className="ops-fold-foot numeric">
                 <span>
-                  上次心跳 {formatMonitorTime(worker.lastHeartbeatAt, true)}
-                  {metrics?.uptimeSeconds ? ` · 连续运行 ${formatUptime(metrics.uptimeSeconds)}` : ''}
+                  上次心跳 {formatMonitorTime(macHost.lastHeartbeatAt, true)}
+                  {macMetrics?.uptimeSeconds ? ` · 连续运行 ${formatUptime(macMetrics.uptimeSeconds)}` : ''}
                 </span>
-                <div className="ops-fold-foot-btns">
-                  <Button type="button" size="xs" variant="outline"
-                    disabled={Boolean(cmdBusyKey) || queue.runningCount > 0 || worker.status === 'online_busy'}
-                    onClick={() => sendControlCommand({ command: 'recycle_browsers' }, 'recycle_browsers')}>
-                    <Zap size={12}/>
-                    {cmdBusyKey === 'recycle_browsers' ? '释放中…' : '释放浏览器内存'}
-                  </Button>
-                  <Button type="button" size="xs" variant="outline"
-                    disabled={Boolean(cmdBusyKey)}
-                    onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
-                    <RefreshCw size={12} className={cmdBusyKey === 'refresh_metrics' ? 'spin' : ''}/>
-                    {cmdBusyKey === 'refresh_metrics' ? '采样中…' : '实时采样'}
-                  </Button>
-                </div>
+                {macIsPrimaryScraper ? (
+                  <div className="ops-fold-foot-btns">
+                    <Button type="button" size="xs" variant="outline"
+                      disabled={Boolean(cmdBusyKey) || queue.runningCount > 0 || worker.status === 'online_busy'}
+                      onClick={() => sendControlCommand({ command: 'recycle_browsers' }, 'recycle_browsers')}>
+                      <Zap size={12}/>
+                      {cmdBusyKey === 'recycle_browsers' ? '释放中…' : '释放浏览器内存'}
+                    </Button>
+                    <Button type="button" size="xs" variant="outline"
+                      disabled={Boolean(cmdBusyKey)}
+                      onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
+                      <RefreshCw size={12} className={cmdBusyKey === 'refresh_metrics' ? 'spin' : ''}/>
+                      {cmdBusyKey === 'refresh_metrics' ? '采样中…' : '实时采样'}
+                    </Button>
+                  </div>
+                ) : (
+                  <span className="ops-standby-hint">当前已切换为待命 · 不抢占主节点抓取队列</span>
+                )}
               </div>
             </div>
           )}
@@ -2245,7 +2251,24 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       {sb.online && sbMetrics?.uptimeSeconds ? ` · 连续运行 ${formatUptime(sbMetrics.uptimeSeconds)}` : ''}
                       {sb.sshAlias ? ` · 入口 ${sb.sshAlias}` : ''}
                     </span>
-                    <span className="ops-standby-hint">{sbIsPrimaryScraper ? '当前作为主抓片节点运行中' : '可选在线 · 不抢占主节点抓取队列'}</span>
+                    {sbIsPrimaryScraper ? (
+                      <div className="ops-fold-foot-btns">
+                        <Button type="button" size="xs" variant="outline"
+                          disabled={Boolean(cmdBusyKey) || queue.runningCount > 0 || worker.status === 'online_busy'}
+                          onClick={() => sendControlCommand({ command: 'recycle_browsers' }, 'recycle_browsers')}>
+                          <Zap size={12}/>
+                          {cmdBusyKey === 'recycle_browsers' ? '释放中…' : '释放浏览器内存'}
+                        </Button>
+                        <Button type="button" size="xs" variant="outline"
+                          disabled={Boolean(cmdBusyKey)}
+                          onClick={() => sendControlCommand({ command: 'refresh_metrics' }, 'refresh_metrics')}>
+                          <RefreshCw size={12} className={cmdBusyKey === 'refresh_metrics' ? 'spin' : ''}/>
+                          {cmdBusyKey === 'refresh_metrics' ? '采样中…' : '实时采样'}
+                        </Button>
+                      </div>
+                    ) : (
+                      <span className="ops-standby-hint">可选在线 · 不抢占主节点抓取队列</span>
+                    )}
                   </div>
                 </div>
               )}

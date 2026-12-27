@@ -44,7 +44,7 @@ import {
 } from './topics.mjs'
 import {
   acknowledgeOpsErrors, assertOpsControlAccess, assertOpsSystemAdminAccess, assertSingleOpsInstance, calibrateTosDatabaseBackups, clearQrSnapshot, enqueueWorkerTask, findOpsRunById, hasAutomationHeader,
-  invalidateOpsInfraCache, manageWorkerQueue, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
+  invalidateOpsInfraCache, manageWorkerQueue, notifyWorkerTogglesUpdated, pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor,
   readQrSnapshot, readWeeklyHotConfig, releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig,
   sendWorkerCommand, standbyWorkerHeartbeat, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
@@ -1483,6 +1483,7 @@ export async function api(request, response) {
     }
     if (body.action === 'ops.updateDeviceConfig') {
       const result = await updateDeviceConfig(body.input, actor)
+      notifyWorkerTogglesUpdated()
       activityTarget = result.targetId || '设备后台开关'
       return await success({
         ...result,

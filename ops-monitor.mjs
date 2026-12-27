@@ -1577,6 +1577,10 @@ export async function clearQrSnapshot(input = {}, actor, nowMs = Date.now()) {
   return { ok: true, burned: existed || burnedByCommandOwner, existed }
 }
 
+export function notifyWorkerTogglesUpdated() {
+  wakeCommandWaiters()
+}
+
 function wakeCommandWaiters() {
   for (const notify of [...commandWaiters]) {
     commandWaiters.delete(notify)
@@ -5138,18 +5142,18 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       data.worker.workerId !== effectiveDutyId
     )
     if (isDemotedWhileOtherActive) {
-      const snapMetrics = normalizeSystemMetrics(input.systemMetrics, data.standbyHostSnapshots?.[effectiveDutyId]?.systemMetrics)
-      const snapServices = normalizeStandbyServices(input.services, data.standbyHostSnapshots?.[effectiveDutyId]?.services)
-      data.standbyHostSnapshots = {
-        ...(data.standbyHostSnapshots && typeof data.standbyHostSnapshots === 'object' ? data.standbyHostSnapshots : {}),
-        [effectiveDutyId]: {
-          workerId: effectiveDutyId,
-          name,
-          host,
+      if (effectiveDutyId === 'macmini') {
+        const prevMac = data.macminiHost || {}
+        const snapMetrics = normalizeSystemMetrics(input.systemMetrics, prevMac.systemMetrics)
+        const snapServices = normalizeStandbyServices(input.services, prevMac.services)
+        data.macminiHost = {
+          workerId: 'macmini',
+          name: 'Mac mini',
+          host: host || prevMac.host || '',
           lastHeartbeatAt: nowIso,
           ...(snapMetrics ? { systemMetrics: snapMetrics } : {}),
           ...(snapServices.length > 0 ? { services: snapServices } : {}),
-        },
+        }
       }
       data.revision = (data.revision || 0) + 1
       await writeJson(monitorPath, data, etag)
@@ -5221,7 +5225,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       : (input.nextScheduledRunAt ? (safeIsoTime(input.nextScheduledRunAt, '') || null) : null)
 
     data.worker = {
-      workerId,
+      workerId: effectiveDutyId,
       name,
       host,
       state: rawState,
@@ -5239,6 +5243,16 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ...(xAccount ? { xAccount } : {}),
       ...(tiktokAccount ? { tiktokAccount } : {}),
       ...(instagramAccount ? { instagramAccount } : {}),
+    }
+    if (effectiveDutyId === 'macmini') {
+      data.macminiHost = {
+        workerId: 'macmini',
+        name: 'Mac mini',
+        host,
+        lastHeartbeatAt: nowIso,
+        ...(systemMetrics ? { systemMetrics } : {}),
+        ...(services.length > 0 ? { services } : (Array.isArray(data.macminiHost?.services) ? { services: data.macminiHost.services } : {})),
+      }
     }
     // 收到新心跳后自动清除旧的掉线确认状态；按每个具体恢复槽位与故障时间窗口精确消除对应纯登录拦截 run（未恢复槽位的拦截记录保持未处理）
     data.workerOfflineAck = null
@@ -6440,10 +6454,15 @@ function materializeDeferredCloseLoginTabs(data, list, nowMs, nowIso) {
 async function claimPendingControlCommands(nowMs = Date.now(), signal = null, workerId = '', onlyReadOnly = false) {
   if (signal?.aborted) return { commands: [], hasQueuedTask: false, accountResets: [] }
   const cleanWorkerId = cleanIdentifier(workerId, 60, '')
-  if (cleanWorkerId) {
-    const pollingToggles = await readDutyDesiredToggles(cleanWorkerId).catch(() => null)
-    if (pollingToggles?.scraperWorker === false) {
-      return { commands: [], hasQueuedTask: false, accountResets: [], hasUnnotifiedReset: false }
+  const desiredToggles = cleanWorkerId ? await readDutyDesiredToggles(cleanWorkerId).catch(() => null) : null
+  if (desiredToggles?.scraperWorker === false) {
+    return {
+      commands: [],
+      hasQueuedTask: false,
+      accountResets: [],
+      hasUnnotifiedReset: false,
+      desiredToggles,
+      demoted: true,
     }
   }
   return queueMonitorWrite(async () => {
@@ -6482,7 +6501,13 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null, wo
         data.revision = (data.revision || 0) + 1
         await writeJson(monitorPath, data, etag)
       }
-      return { commands: [], hasQueuedTask, accountResets, hasUnnotifiedReset }
+      return {
+        commands: [],
+        hasQueuedTask,
+        accountResets,
+        hasUnnotifiedReset,
+        ...(desiredToggles ? { desiredToggles } : {}),
+      }
     }
 
     // 按创建先后顺序逐条检查，单次最多认领 1 条，确保串行节点确认一条再领下一条且断线不会卷走整批指令
@@ -6552,7 +6577,13 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null, wo
         data.revision = (data.revision || 0) + 1
         await writeJson(monitorPath, data, etag)
       }
-      return { commands: [], hasQueuedTask, accountResets, hasUnnotifiedReset }
+      return {
+        commands: [],
+        hasQueuedTask,
+        accountResets,
+        hasUnnotifiedReset,
+        ...(desiredToggles ? { desiredToggles } : {}),
+      }
     }
 
     chosen.status = 'executing'
@@ -6563,7 +6594,13 @@ async function claimPendingControlCommands(nowMs = Date.now(), signal = null, wo
     if (cleanWorkerId) chosen.claimedByWorkerId = cleanWorkerId
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
-    return { commands: [{ ...chosen }], hasQueuedTask, accountResets, hasUnnotifiedReset }
+    return {
+      commands: [{ ...chosen }],
+      hasQueuedTask,
+      accountResets,
+      hasUnnotifiedReset,
+      ...(desiredToggles ? { desiredToggles } : {}),
+    }
   })
 }
 
@@ -6608,17 +6645,25 @@ export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Da
   const pollWorkerId = cleanIdentifier(input?.workerId, 60, '')
   const onlyReadOnly = Boolean(input?.onlyReadOnly)
   const firstClaim = await claimPendingControlCommands(nowMs, signal, pollWorkerId, onlyReadOnly)
-  if (firstClaim.commands.length > 0 || firstClaim.hasQueuedTask || firstClaim.hasUnnotifiedReset) {
+  if (firstClaim.demoted || firstClaim.commands.length > 0 || firstClaim.hasQueuedTask || firstClaim.hasUnnotifiedReset) {
     return {
       ok: true,
       commands: firstClaim.commands,
       hasQueuedTask: firstClaim.hasQueuedTask,
       ...(firstClaim.accountResets.length > 0 ? { accountResets: firstClaim.accountResets } : {}),
+      ...(firstClaim.desiredToggles ? { desiredToggles: firstClaim.desiredToggles } : {}),
+      ...(firstClaim.demoted ? { demoted: true } : {}),
     }
   }
   const waitMs = Math.max(0, Math.min(25000, safeNonNegInt(input?.waitMs, 0)))
   if (waitMs <= 0 || signal?.aborted) {
-    return { ok: true, commands: [], hasQueuedTask: firstClaim.hasQueuedTask, accountResets: [] }
+    return {
+      ok: true,
+      commands: [],
+      hasQueuedTask: firstClaim.hasQueuedTask,
+      accountResets: [],
+      ...(firstClaim.desiredToggles ? { desiredToggles: firstClaim.desiredToggles } : {}),
+    }
   }
 
   await new Promise(resolve => {
@@ -6645,6 +6690,8 @@ export async function pollWorkerCommands(input = {}, { signal = null, nowMs = Da
     commands: secondClaim.commands,
     hasQueuedTask: secondClaim.hasQueuedTask,
     ...(secondClaim.accountResets.length > 0 ? { accountResets: secondClaim.accountResets } : {}),
+    ...(secondClaim.desiredToggles ? { desiredToggles: secondClaim.desiredToggles } : {}),
+    ...(secondClaim.demoted ? { demoted: true } : {}),
   }
 }
 
@@ -7358,11 +7405,49 @@ function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHeal
   return set
 }
 
+function evaluateMacminiHostView(data, workerView, nowMs = Date.now(), config = null) {
+  if (!data?.worker?.workerId || data.worker.workerId === 'macmini') {
+    return workerView
+  }
+  const rawMac = data?.macminiHost || data?.standbyHostSnapshots?.macmini || null
+  const services = Array.isArray(rawMac?.services) && rawMac.services.length > 0
+    ? rawMac.services
+    : DEFAULT_PRIMARY_WORKER_SERVICES
+  if (!rawMac || !rawMac.lastHeartbeatAt) {
+    return {
+      workerId: 'macmini',
+      name: 'Mac mini',
+      host: rawMac?.host || '',
+      status: 'never_connected',
+      lamp: 'idle',
+      lastHeartbeatAt: null,
+      systemMetrics: null,
+      services,
+    }
+  }
+  const thresholdMinutes = computeWorkerOfflineThresholdMinutes(config)
+  const hbMs = Date.parse(rawMac.lastHeartbeatAt)
+  const elapsedMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : 0
+  const isOffline = Number.isFinite(hbMs) && elapsedMs > thresholdMinutes * 60000
+  const systemMetrics = evaluateSystemMetrics(rawMac.systemMetrics)
+  return {
+    workerId: 'macmini',
+    name: 'Mac mini',
+    host: rawMac.host || '',
+    status: isOffline ? 'offline' : 'online_idle',
+    lamp: isOffline ? 'idle' : (systemMetrics?.lamp === 'red' ? 'red' : systemMetrics?.lamp === 'yellow' ? 'yellow' : 'green'),
+    lastHeartbeatAt: rawMac.lastHeartbeatAt,
+    systemMetrics,
+    services,
+  }
+}
+
 async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '', actor = null } = {}) {
   const deviceNodes = await readDeviceNodesSnapshot(nowMs)
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const workerState = evaluateWorkerStatus(data, nowMs, config)
+  const macminiHost = evaluateMacminiHostView(data, workerState.worker, nowMs, config)
   const xhsHealth = workerState.xhsAccounts
   const douyinHealth = workerState.douyinAccount
   const bilibiliHealth = workerState.bilibiliAccount
@@ -7419,6 +7504,7 @@ async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = 
     tiktokAccountAlert: tiktokHealth,
     instagramAccountAlert: instagramHealth,
     worker: workerState.worker,
+    macminiHost,
     standbyWorkers: evaluateStandbyWorkers(data, nowMs),
     toggleCatalog: deviceNodes.toggleCatalog,
     deviceConfigs: deviceNodes.deviceConfigs,

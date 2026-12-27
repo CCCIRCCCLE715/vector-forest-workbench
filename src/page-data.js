@@ -67,6 +67,7 @@ export function pageResult(key, data) {
       tiktokAccountAlert: data?.tiktokAccountAlert || null,
       instagramAccountAlert: data?.instagramAccountAlert || null,
       worker: data?.worker || null,
+      macminiHost: data?.macminiHost || null,
       standbyWorkers: Array.isArray(data?.standbyWorkers) ? data.standbyWorkers : [],
       toggleCatalog: Array.isArray(data?.toggleCatalog) ? data.toggleCatalog : [],
       deviceConfigs: data?.deviceConfigs && typeof data.deviceConfigs === 'object' ? data.deviceConfigs : {},

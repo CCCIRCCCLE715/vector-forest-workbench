@@ -35,6 +35,7 @@ test('team client devices, configurable switches, single-primary scraper mutex &
     enqueueWorkerTask,
     sendWorkerCommand,
     pollWorkerCommands,
+    notifyWorkerTogglesUpdated,
   } = await import(`../ops-monitor.mjs?t=${tag}`)
 
   const adminActor = { id: 'u-admin', name: '黄白', username: 'admin@huangbai.top', role: 'admin' }
@@ -129,11 +130,21 @@ test('team client devices, configurable switches, single-primary scraper mutex &
       err => err?.status === 403,
     )
 
-    // 管理员开启 huangremote 的「多平台抓片执行」 -> 自动将 macmini 降为待命 (scraperWorker=false)
+    // P1-3 回归：长轮询期间切换开关或切主必须秒级唤醒（无需苦等 20s 或 60min 心跳），并即时下发 desiredToggles
+    await updateDeviceConfig({ targetId: 'macmini', toggles: { scraperWorker: true, nasBackup: true } }, adminActor, t0 + 188_000)
+    const pollStartMs = Date.now()
+    const longPollPromise = pollWorkerCommands({ workerId: 'macmini', waitMs: 15000 }, { nowMs: t0 + 188_500 })
+    await new Promise(r => setTimeout(r, 60))
+    // 管理员开启 huangremote 的「多平台抓片执行」 -> 自动将 macmini 降为待命并唤醒长轮询
     const switchPrimary = await updateDeviceConfig({
       targetId: 'huangremote',
       toggles: { scraperWorker: true },
     }, adminActor, t0 + 190_000)
+    notifyWorkerTogglesUpdated()
+    const wokeRes = await longPollPromise
+    assert.ok(Date.now() - pollStartMs < 1500, 'long poll must wake immediately upon toggle update')
+    assert.equal(wokeRes.demoted, true)
+    assert.equal(wokeRes.desiredToggles?.scraperWorker, false)
     assert.equal(switchPrimary.toggles.scraperWorker, true)
     assert.equal(switchPrimary.deviceNodes.deviceConfigs.macmini.toggles.scraperWorker, false)
     assert.ok(switchPrimary.notice.includes('Mac mini'))
@@ -178,11 +189,16 @@ test('team client devices, configurable switches, single-primary scraper mutex &
       workerName: 'Mac mini',
       host: 'macmini.local',
       state: 'idle',
+      systemMetrics: { cpuPercent: 7.5, memPercent: 36, diskFreeGb: 120, diskTotalGb: 228, nasMounted: true, nasFreeGb: 1710, nasTotalGb: 2000 },
       claimNext: false,
     }, t0 + 195_000)
     assert.equal(passiveMiniWhileRunning.worker.workerId, 'huangremote', 'passive macmini heartbeat must not overwrite active huangremote worker')
     const checkQueueMidRun = await readOpsMonitor({ nowMs: t0 + 195_500, actor: adminActor })
     assert.equal(checkQueueMidRun.queue.runningCount, 1, 'passive macmini heartbeat must not abort huangremote running task')
+    assert.equal(checkQueueMidRun.worker.workerId, 'huangremote')
+    assert.equal(checkQueueMidRun.macminiHost.workerId, 'macmini', 'P1-1: macminiHost must preserve Mac mini independent metrics')
+    assert.equal(checkQueueMidRun.macminiHost.systemMetrics.cpuPercent, 7.5)
+    assert.equal(checkQueueMidRun.macminiHost.systemMetrics.nasMounted, true)
 
     const promotedPoll = await pollWorkerCommands({ workerId: 'huangremote', waitMs: 0 }, t0 + 196_000)
     assert.equal(promotedPoll.commands.length, 1, 'promoted huangremote claims the control command')
@@ -328,6 +344,8 @@ test('HTTP server end-to-end callback via X-VF-Dispatch-Token without browser co
   assert.ok(mainSrc.includes("'repo','add','--path',taskDir,'--json'"), 'must call orca repo add with --path')
   assert.ok(mainSrc.includes('function shQuote(s)'), 'must use POSIX single-quote escaping in start_agent.command')
   assert.ok(!mainSrc.includes('req?.workbenchUrl'), 'must never trust renderer-supplied workbenchUrl for token callback')
+  assert.ok(mainSrc.includes('hasHostKeepawakeAgent'), 'P1-2: duty machine with LaunchAgent must not spawn duplicate caffeinate')
+  assert.ok(mainSrc.includes('viewOwners.get(senderWc)'), 'P2-1: WebContentsView owner lookup via viewOwners WeakMap')
   assert.ok(preloadSrc.includes("ipc.on('vf:hide-workbench',hide)"), 'preload must hide workbench overlay when revealing launched Orca chat')
 
   // 2. 启动真实 server.mjs 子进程验证无 Cookie 的 submit_result.mjs X-VF-Dispatch-Token 回传通路

@@ -90,7 +90,13 @@ export async function syncLocalDeviceNow({ triggerAutoAccept = true } = {}) {
       }
 
       const anyRunningHere = pendingList.some(d => d && d.status === 'running')
-      if (triggerAutoAccept && desiredToggles.autoAcceptTasks && !anyRunningHere && !state.launchingId) {
+      if (
+        triggerAutoAccept &&
+        desiredToggles.taskReceiver !== false &&
+        desiredToggles.autoAcceptTasks &&
+        !anyRunningHere &&
+        !state.launchingId
+      ) {
         const nextPending = pendingList.find(d => d && d.status === 'pending' && !autoClaimedDispatchIds.has(d.id))
         if (nextPending) {
           autoClaimedDispatchIds.add(nextPending.id)
@@ -136,14 +142,38 @@ export async function acceptAndLaunchLocalDispatch(dispatch) {
       throw new Error(claimJson?.error || '接单失败，可能已被取消或由其他节点认领')
     }
 
-    const launchRes = await window.vfDeviceAgent.invoke({
-      op: 'launchDispatch',
-      dispatch: claimJson.dispatch || dispatch,
-      claimToken: claimJson.claimToken,
-      workbenchUrl: window.location.origin,
-    })
-    if (!launchRes?.ok) {
-      throw new Error(launchRes?.error || '唤起本地智能体失败')
+    let launchRes = null
+    let launchErrMsg = ''
+    try {
+      launchRes = await window.vfDeviceAgent.invoke({
+        op: 'launchDispatch',
+        dispatch: claimJson.dispatch || dispatch,
+        claimToken: claimJson.claimToken,
+      })
+      if (!launchRes?.ok) {
+        launchErrMsg = launchRes?.error || '唤起本地智能体失败'
+      }
+    } catch (invokeErr) {
+      launchErrMsg = invokeErr?.message || '唤起本地智能体通信异常'
+    }
+    if (launchErrMsg) {
+      await fetch('/api/workbench', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VF-Dispatch-Token': claimJson.claimToken,
+        },
+        body: JSON.stringify({
+          action: 'ops.reportAgentDispatch',
+          input: {
+            dispatchId: dispatch.id,
+            status: 'failed',
+            summary: `本机启动智能体失败：${launchErrMsg}`,
+          },
+        }),
+      }).catch(() => {})
+      await syncLocalDeviceNow({ triggerAutoAccept: false })
+      throw new Error(launchErrMsg)
     }
 
     await syncLocalDeviceNow({ triggerAutoAccept: false })

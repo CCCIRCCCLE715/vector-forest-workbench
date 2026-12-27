@@ -4828,6 +4828,12 @@ def sleep_with_command_polling(base_url: str, api_key: str, host: str, total_sle
                 {"workerId": _ACTIVE_WORKER_ID, "waitMs": wait_ms},
                 timeout_s=max(10, int(wait_ms / 1000) + 10),
             )
+            poll_toggles = resp.get("desiredToggles") if isinstance(resp, dict) else None
+            if isinstance(poll_toggles, dict):
+                apply_duty_desired_toggles(poll_toggles, _ACTIVE_WORKER_ID)
+                if poll_toggles.get("scraperWorker") is False or resp.get("demoted") is True:
+                    log(f"收到主节点切换待命信号 ({_ACTIVE_WORKER_ID})，立即退出长轮询切入待命心跳")
+                    return True
             resets = resp.get("accountResets") if isinstance(resp, dict) else []
             if isinstance(resets, list) and resets:
                 process_account_resets(base_url, api_key, host, resets)
