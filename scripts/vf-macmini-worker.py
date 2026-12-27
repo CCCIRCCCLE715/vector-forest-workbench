@@ -2188,8 +2188,23 @@ _JS_DETECT_PAGE_GATE_FN = r"""const detectPageGateInDom = () => {
   const pathStr = String(location.pathname || "");
   if (/\/website-login\/|\/captcha|\/login\b|\/accounts\/login|\/challenge(?:\/|$)|\/suspended(?:\/|$)|\/i\/flow\/login|\/account\/access|\/i\/challenges/i.test(pathStr)) return true;
   if (/安全验证|人机验证|身份验证|滑块验证|短信验证|登录验证|Verify|Captcha|Challenge|Suspicious/i.test(titleStr)) return true;
-  if (document.querySelector(".login-container, .captcha-container, .captcha_verify_container, #captcha-div, #captcha-verify-image, .secsdk-captcha-wrapper, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='captcha_verify' i], [class*='puzzle' i], [id*='captcha' i], [id*='arkose' i], #arkoseFrame, iframe[src*='arkose' i], iframe[src*='challenge' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i], [data-e2e='login-modal'], #loginContainer, [role='dialog'] input[type='password'], input[autocomplete='username'], a[href='/login'][data-testid='loginButton']")) return true;
-  if (document.querySelector("input[name='username']") && /log\s*in|sign\s*in|登录/i.test(combinedText)) return true;
+  const isActiveGateNode = (el) => {
+    if (!el || /^(?:SCRIPT|STYLE|LINK|META|NOSCRIPT|TEMPLATE)$/i.test(el.tagName || "")) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    try {
+      const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (st && (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.02)) return false;
+      if (el.getBoundingClientRect) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 8 || r.height < 8) return false;
+      }
+    } catch {}
+    return true;
+  };
+  const gateNodes = [...document.querySelectorAll(".login-container, .captcha-container, .captcha_verify_container, #captcha-div, #captcha-verify-image, .secsdk-captcha-wrapper, [class*='secsdk' i], [id*='secsdk' i], [class*='geetest' i], [class*='slider-verify' i], [class*='slide-verify' i], [class*='captcha-slider' i], [class*='captcha_verify' i], [class*='puzzle' i], [id*='captcha' i], [id*='arkose' i], #arkoseFrame, iframe[src*='arkose' i], iframe[src*='challenge' i], iframe[src*='turnstile' i], iframe[src*='hcaptcha' i], iframe[src*='recaptcha' i], [data-e2e='login-modal'], #loginContainer, [role='dialog'] input[type='password'], input[autocomplete='username'], a[href='/login'][data-testid='loginButton']")];
+  if (gateNodes.some(isActiveGateNode)) return true;
+  const userInputs = [...document.querySelectorAll("input[name='username']")];
+  if (userInputs.some(isActiveGateNode) && /log\s*in|sign\s*in|登录/i.test(combinedText)) return true;
   if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|解锁你的账号|检测到异常活动|登录\s*x\b|登录\s*instagram|verify you are human|arkose|authenticate your account|suspicious activity|suspicious login|confirm your identity|confirm it['’]s you|enter the code|help us confirm|verify to continue|drag the slider|select 2 objects|fit the puzzle|log in to x\b|sign in to x\b|log in to instagram/i.test(combinedText)) return true;
   return false;
 };"""

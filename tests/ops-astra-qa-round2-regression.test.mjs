@@ -303,6 +303,7 @@ spec.loader.exec_module(mod)
 
 # 导出 _JS_EXTRACT_ACCOUNT_NICK_FN 供 Node 在模拟 DOM 下直接核验小红书发现页与 Instagram 帖子头像防串号
 print("JS_FN_START")
+print(mod._JS_DETECT_PAGE_GATE_FN)
 print(mod._JS_EXTRACT_ACCOUNT_NICK_FN)
 print("JS_FN_END")
 
@@ -487,17 +488,22 @@ print("PY_P2_4_OK")
         const igDivSidebarNick = extractAccountNicknameInDom("instagram", "");
         if (igDivSidebarNick !== "@yellowwhite.rom") failures.push("ig div sidebar expected @yellowwhite.rom but got: " + igDivSidebarNick);
 
-        // 场景 10：抖音新版顶栏 #douyin-header（无「的」字头像 alt / personal_panel 个人面板链接）及 /user/self 主页提取本人昵称，不误采视频流作者
-        history.replaceState(null, "", "/");
+        // 场景 10：抖音新版顶栏 #douyin-header（无「的」字头像 alt / personal_panel 个人面板链接）及 /user/self 主页提取本人昵称，不误采视频流作者，且抖音常驻隐藏 <script id="ssg-secsdk"> 与 <iframe id="nocaptcha-container" style="display:none"> 不误判为验证码拦截页
+        history.replaceState(null, "", "/user/self");
         document.body.innerHTML = \`
+          <script id="ssg-secsdk"></script>
+          <iframe id="nocaptcha-container" style="display:none;width:0;height:0;"></iframe>
           <div id="douyin-header">
             <a href="//www.douyin.com/user/self?enter_from=recommend&enter_method=personal_panel&from_tab_name=main">飞翔的海燕</a>
             <a href="//www.douyin.com/user/self?from_tab_name=main&showTab=like">我的喜欢266</a>
           </div>
           <main><article><a href="/user/MS4wLjABAAAAother">视频作者甲</a></article></main>
         \`;
+        if (detectPageGateInDom() !== false) failures.push("douyin hidden secsdk/nocaptcha falsely triggered detectPageGateInDom");
         const dyHeaderNick = extractAccountNicknameInDom("douyin", "");
         if (dyHeaderNick !== "飞翔的海燕") failures.push("douyin header personal_panel expected 飞翔的海燕 but got: " + dyHeaderNick);
+        document.body.innerHTML += \`<div class="captcha_verify_container" style="display:block;width:320px;height:240px;">滑块验证</div>\`;
+        if (detectPageGateInDom() !== true) failures.push("visible captcha_verify_container must trigger detectPageGateInDom");
 
         delete window.__INITIAL_STATE__;
         return JSON.stringify({ failures });
