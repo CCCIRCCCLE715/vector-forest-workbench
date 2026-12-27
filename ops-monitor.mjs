@@ -2987,7 +2987,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
     let status = rawStatus === 'blocked' || rawStatus === 'verify_required' || rawStatus === 'error'
       ? 'blocked'
       : rawStatus === 'ok' || rawStatus === 'healthy' || rawStatus === 'normal'
-        ? 'ok'
+        ? ((!isSeedFromPrev && (src.readError === true || src.probeUnknown === true)) ? 'idle' : 'ok')
         : 'idle'
     const reqIdMismatchForPending = Boolean(prevSlot?.pendingVerification && prevSlot?.resetRequestId && effIncomingReqId !== prevSlot.resetRequestId)
     const incomingBlockedAt = status === 'blocked'
@@ -3001,7 +3001,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
     const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
     // P1-3 & Round-4 P1-2 & Round-5 P1-2：当前同槽已处于自动恢复黄灯、人工核验绿灯、已确认恢复绿灯或后续读库未知 idle 态时，一律拒绝时间戳早于或等于该槽恢复/核验墙（含独立保存的 lastAutoRecoveredAt）的迟到旧红灯重放
     if (status === 'blocked' && prevSlot?.status !== 'blocked') {
-      const okWallIso = maxIsoTime(prevSlot?.recoveredAt, prevSlot?.lastAutoRecoveredAt, prevSlot?.recoveredAckedAt, prevSlot?.lastVerifiedOkAt)
+      const okWallIso = maxIsoTime(prevSlot?.recoveredAt, prevSlot?.lastAutoRecoveredAt, prevSlot?.lastVerifiedOkAt)
       const prevRecFromBlockIso = safeIsoTime(prevSlot?.recoveredFromBlockedAt || prevSlot?.lastRecoveredFromBlockedAt, '')
       const incomingBlockWallIso = maxIsoTime(incomingBlockedAt, verifyFailedIso)
       const sameRecoveredBlock = Boolean(prevRecFromBlockIso && incomingBlockedAt && sameIsoInstant(incomingBlockedAt, prevRecFromBlockIso))
@@ -3136,11 +3136,18 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       !platformMismatch &&
       !slotMismatchForSlot &&
       !reqIdConflict &&
+      src.readError !== true &&
+      src.probeUnknown !== true &&
       src.autoRecovered !== true &&
       src.passiveProbe !== true &&
       explicitVerifiedIso &&
       (!prevLastAutoRecAt || Date.parse(explicitVerifiedIso) > Date.parse(prevLastAutoRecAt)) &&
       (!prevLastVerifiedOkAt || Date.parse(explicitVerifiedIso) >= Date.parse(prevLastVerifiedOkAt))
+    )
+    const strictlyNewerManualVerify = Boolean(
+      explicitManualOk &&
+      !isSeedFromPrev &&
+      (!prevLastVerifiedOkAt || Date.parse(explicitVerifiedIso) > Date.parse(prevLastVerifiedOkAt))
     )
     const nextLastVerifiedOkAt = explicitManualOk
       ? maxIsoTime(prevLastVerifiedOkAt, explicitVerifiedIso)
@@ -3245,6 +3252,15 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       ...(status === 'blocked' && (src.keyword || prevSlot?.keyword)
         ? { keyword: sanitizeOpsText(String(src.keyword || prevSlot?.keyword), 60) }
         : {}),
+      ...(prevSlot?.lastCommandReceivedAt ? { lastCommandReceivedAt: prevSlot.lastCommandReceivedAt } : {}),
+      ...(prevSlot?.recoveredAckedWallAt ? { recoveredAckedWallAt: prevSlot.recoveredAckedWallAt } : {}),
+    }
+    if (strictlyNewerManualVerify) {
+      Object.defineProperty(merged[cleanSlot], '_acceptedManualVerifyIso', {
+        value: explicitVerifiedIso,
+        enumerable: false,
+        configurable: true,
+      })
     }
   }
 
@@ -3452,7 +3468,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   let status = ['blocked', 'offline', 'verify_required', 'login_required', 'error'].includes(rawStatus)
     ? 'blocked'
     : ['ok', 'online', 'healthy', 'normal'].includes(rawStatus)
-      ? 'ok'
+      ? ((src.readError === true || src.probeUnknown === true) ? 'idle' : 'ok')
       : 'idle'
   const incomingSlot = src.slot ? cleanIdentifier(src.slot, 40, 'default') : ''
   const expectedSlot = cleanIdentifier(prevObj?.slot || 'default', 40, 'default')
@@ -3496,7 +3512,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const isSameSlotAsPrev = !incomingSlot || incomingSlot === expectedSlot
   if (status === 'blocked' && prevObj?.status !== 'blocked' && (prevObj?.status === 'ok' || isSameSlotAsPrev)) {
     const okWallIso = isSameSlotAsPrev
-      ? maxIsoTime(prevObj?.recoveredAt, prevObj?.lastAutoRecoveredAt, prevObj?.recoveredAckedAt, prevObj?.lastVerifiedOkAt)
+      ? maxIsoTime(prevObj?.recoveredAt, prevObj?.lastAutoRecoveredAt, prevObj?.lastVerifiedOkAt)
       : ''
     const prevRecFromBlockIso = isSameSlotAsPrev
       ? safeIsoTime(prevObj?.recoveredFromBlockedAt || prevObj?.lastRecoveredFromBlockedAt, '')
@@ -3632,18 +3648,24 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const prevRecAt = safeIsoTime(prevObj?.recoveredAt, '')
   const prevLastAutoRecAt = isSameSlotAsPrev ? maxIsoTime(prevObj?.lastAutoRecoveredAt, prevRecAt) : ''
   const prevLastRecFromBlockedAt = isSameSlotAsPrev ? safeIsoTime(prevObj?.lastRecoveredFromBlockedAt || prevObj?.recoveredFromBlockedAt, '') : ''
-  const prevLastVerifiedOkAt = safeIsoTime(prevObj?.lastVerifiedOkAt, '')
+  const prevLastVerifiedOkAt = isSameSlotAsPrev ? safeIsoTime(prevObj?.lastVerifiedOkAt, '') : ''
 
   const explicitManualOk = Boolean(
     status === 'ok' &&
     !platformMismatch &&
     !slotRejected &&
     !reqIdConflict &&
+    src.readError !== true &&
+    src.probeUnknown !== true &&
     src.autoRecovered !== true &&
     src.passiveProbe !== true &&
     explicitVerifiedIso &&
     (!prevLastAutoRecAt || Date.parse(explicitVerifiedIso) > Date.parse(prevLastAutoRecAt)) &&
     (!prevLastVerifiedOkAt || Date.parse(explicitVerifiedIso) >= Date.parse(prevLastVerifiedOkAt))
+  )
+  const strictlyNewerManualVerify = Boolean(
+    explicitManualOk &&
+    (!prevLastVerifiedOkAt || Date.parse(explicitVerifiedIso) > Date.parse(prevLastVerifiedOkAt))
   )
   const nextLastVerifiedOkAt = explicitManualOk
     ? maxIsoTime(prevLastVerifiedOkAt, explicitVerifiedIso)
@@ -3740,7 +3762,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   }
   const finalAccountName = nextNamesBySlot[slot] || ''
 
-  return {
+  const normalizedResult = {
     status,
     slot,
     ...(Object.keys(nextNamesBySlot).length > 0 ? { accountNamesBySlot: nextNamesBySlot } : {}),
@@ -3778,7 +3800,17 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
           : (prevObj?.reason ? { reason: prevObj.reason } : {})),
       }
       : {}),
+    ...(isSameSlotAsPrev && prevObj?.lastCommandReceivedAt ? { lastCommandReceivedAt: prevObj.lastCommandReceivedAt } : {}),
+    ...(isSameSlotAsPrev && prevObj?.recoveredAckedWallAt ? { recoveredAckedWallAt: prevObj.recoveredAckedWallAt } : {}),
   }
+  if (strictlyNewerManualVerify) {
+    Object.defineProperty(normalizedResult, '_acceptedManualVerifyIso', {
+      value: explicitVerifiedIso,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return normalizedResult
 }
 
 const SINGLE_ACCOUNT_META = {
@@ -4923,13 +4955,18 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
             const curObj = data.worker.xhsAccounts[sl]
             if (!curObj || typeof curObj !== 'object') continue
             if (curObj.status !== 'ok' || curObj.autoRecovered !== true) continue
-            const ackedAt = maxIsoTime(nowIso, curObj.recoveredAt, curObj.verifiedAt, curObj.recoveredAckedAt)
+            const ackedEventAt = maxIsoTime(curObj.recoveredAt, curObj.lastAutoRecoveredAt, curObj.verifiedAt, curObj.lastVerifiedOkAt, curObj.recoveredAckedAt)
+            const preservedLastAutoRec = maxIsoTime(curObj.lastAutoRecoveredAt, curObj.recoveredAt)
+            const preservedLastRecFrom = safeIsoTime(curObj.recoveredFromBlockedAt || curObj.lastRecoveredFromBlockedAt, '')
             const evKey = makeRecoveryEventKey(curObj.recoveredFromBlockedAt, curObj.recoveredAt)
             const prevKeys = Array.isArray(curObj.ackedRecoveryKeys) ? curObj.ackedRecoveryKeys.filter(k => typeof k === 'string' && k) : []
             const nextKeys = evKey && !prevKeys.includes(evKey) ? [...prevKeys, evKey].slice(-16) : prevKeys.slice(-16)
             data.worker.xhsAccounts[sl] = {
               ...curObj,
-              recoveredAckedAt: ackedAt || nowIso,
+              ...(ackedEventAt ? { recoveredAckedAt: ackedEventAt } : {}),
+              recoveredAckedWallAt: nowIso,
+              ...(preservedLastAutoRec ? { lastAutoRecoveredAt: preservedLastAutoRec } : {}),
+              ...(preservedLastRecFrom ? { lastRecoveredFromBlockedAt: preservedLastRecFrom } : {}),
               ...(nextKeys.length ? { ackedRecoveryKeys: nextKeys } : {}),
             }
             delete data.worker.xhsAccounts[sl].autoRecovered
@@ -4951,13 +4988,18 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
           curObj.autoRecovered === true &&
           (!reqSlot || reqSlot === curSlot)
         ) {
-          const ackedAt = maxIsoTime(nowIso, curObj.recoveredAt, curObj.verifiedAt, curObj.recoveredAckedAt)
+          const ackedEventAt = maxIsoTime(curObj.recoveredAt, curObj.lastAutoRecoveredAt, curObj.verifiedAt, curObj.lastVerifiedOkAt, curObj.recoveredAckedAt)
+          const preservedLastAutoRec = maxIsoTime(curObj.lastAutoRecoveredAt, curObj.recoveredAt)
+          const preservedLastRecFrom = safeIsoTime(curObj.recoveredFromBlockedAt || curObj.lastRecoveredFromBlockedAt, '')
           const evKey = makeRecoveryEventKey(curObj.recoveredFromBlockedAt, curObj.recoveredAt)
           const prevKeys = Array.isArray(curObj.ackedRecoveryKeys) ? curObj.ackedRecoveryKeys.filter(k => typeof k === 'string' && k) : []
           const nextKeys = evKey && !prevKeys.includes(evKey) ? [...prevKeys, evKey].slice(-16) : prevKeys.slice(-16)
           data.worker[meta.workerField] = {
             ...curObj,
-            recoveredAckedAt: ackedAt || nowIso,
+            ...(ackedEventAt ? { recoveredAckedAt: ackedEventAt } : {}),
+            recoveredAckedWallAt: nowIso,
+            ...(preservedLastAutoRec ? { lastAutoRecoveredAt: preservedLastAutoRec } : {}),
+            ...(preservedLastRecFrom ? { lastRecoveredFromBlockedAt: preservedLastRecFrom } : {}),
             ...(nextKeys.length ? { ackedRecoveryKeys: nextKeys } : {}),
           }
           delete data.worker[meta.workerField].autoRecovered
@@ -5834,6 +5876,12 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     })()
 
     const targetSummaryVerifiedIso = safeIsoTime(targetSummaryObj?.verifiedAt || input.verifiedAt, '')
+    const prevTargetIsSameSlot = qrPlat === 'xiaohongshu'
+      ? Boolean(prevTargetStateObj)
+      : Boolean(prevTargetStateObj && cleanIdentifier(prevTargetStateObj.slot || 'default', 40, 'default') === qrSlot)
+    const prevSameSlotLastVerifiedIso = prevTargetIsSameSlot
+      ? safeIsoTime(prevTargetStateObj?.lastVerifiedOkAt, '')
+      : ''
     const prevTargetWallIso = maxIsoTime(
       prevTargetStateObj?.statusUpdatedAt,
       prevTargetStateObj?.verifyFailedAt,
@@ -5841,8 +5889,9 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       prevTargetStateObj?.blockedAt,
       prevTargetStateObj?.originalBlockedAt,
       prevTargetStateObj?.resetRequestedAt,
-      prevTargetStateObj?.recoveredAt,
-      prevTargetStateObj?.lastAutoRecoveredAt,
+      prevTargetIsSameSlot ? prevTargetStateObj?.recoveredAt : '',
+      prevTargetIsSameSlot ? prevTargetStateObj?.lastAutoRecoveredAt : '',
+      prevSameSlotLastVerifiedIso,
     )
     const summaryFreshAgainstPrev = !prevTargetWallIso || (
       Boolean(targetSummaryVerifiedIso) && Date.parse(targetSummaryVerifiedIso) > Date.parse(prevTargetWallIso)
@@ -5891,7 +5940,17 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     const targetSummaryExplicitOk = (() => {
       if (!qrPlat || !qrSlot || !targetSummaryObj || hasCommandTargetIdentityConflict) return false
       if (String(targetSummaryObj.status || '').trim().toLowerCase() !== 'ok') return false
-      if (targetSummaryObj.passiveProbe === true || targetSummaryObj.pendingVerification === true || targetSummaryObj.autoRecovered === true) return false
+      if (
+        targetSummaryObj.passiveProbe === true ||
+        targetSummaryObj.pendingVerification === true ||
+        targetSummaryObj.autoRecovered === true ||
+        targetSummaryObj.readError === true ||
+        targetSummaryObj.probeUnknown === true ||
+        input.readError === true ||
+        input.probeUnknown === true
+      ) {
+        return false
+      }
       if (targetSummaryObj.blockedAt || targetSummaryObj.verifyFailedAt) return false
       if (qrPlat === 'xiaohongshu') {
         const parsedXhs = parseRawXhsEntriesBatch(input.xhsAccounts)
@@ -6107,12 +6166,26 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           }
           : input.xhsAccounts
         const nextXhs = normalizeXhsAccountsMap(patchedXhsInput, data.worker.xhsAccounts, input, qrPlat === 'xiaohongshu' ? qrSlot : '')
-        // P0-02 & P0-05 & P1-7 & Round-6/7 P1-1：当目标指令未通过严格核验/登录确认或存在请求号/平台/核验槽位冲突时，禁止对目标槽位写入状态变更；若存在任何身份或请求号冲突，连检测时间也一并禁止推进
+        // P0-02 & P0-05 & P1-7 & Round-6/7/8 P1-1：当目标指令未通过严格核验/登录确认或存在请求号/平台/核验槽位冲突或迟到旧核验时，禁止对目标槽位写入状态变更；冲突或迟到旧核验同样禁止推进检测时间
+        const isStaleVerifiedReceipt = Boolean(targetSummaryVerifiedIso && !summaryFreshAgainstPrev)
+        const hasTargetProbeErrorFlag = Boolean(
+          targetSummaryObj?.readError === true ||
+          targetSummaryObj?.probeUnknown === true ||
+          input.readError === true ||
+          input.probeUnknown === true
+        )
         if (disallowImplicitRecovery && qrPlat === 'xiaohongshu') {
           const rawTargetSlot = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' && !Array.isArray(input.xhsAccounts[qrSlot])
             ? input.xhsAccounts[qrSlot]
             : null
-          const trustedTargetChecked = (!hasExplicitResetReqConflict && !hasCommandTargetIdentityConflict && rawTargetSlot && isConsistentRawXhsSlotEntry(qrSlot, rawTargetSlot))
+          const trustedTargetChecked = (
+            !hasExplicitResetReqConflict &&
+            !hasCommandTargetIdentityConflict &&
+            !isStaleVerifiedReceipt &&
+            !hasTargetProbeErrorFlag &&
+            rawTargetSlot &&
+            isConsistentRawXhsSlotEntry(qrSlot, rawTargetSlot)
+          )
             ? safeIsoTime(rawTargetSlot.checkedAt, '')
             : ''
           if (prevSlotObj) {
@@ -6130,11 +6203,18 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             nextXhs[qrSlot]?.autoRecovered !== true &&
             !nextXhs[qrSlot]?.pendingVerification &&
             targetSummaryVerifiedIso &&
-            nextXhs[qrSlot]?.lastVerifiedOkAt &&
-            Date.parse(nextXhs[qrSlot].lastVerifiedOkAt) >= Date.parse(targetSummaryVerifiedIso)
+            nextXhs[qrSlot]?._acceptedManualVerifyIso &&
+            sameIsoInstant(nextXhs[qrSlot]._acceptedManualVerifyIso, targetSummaryVerifiedIso)
           )
           if (xhsAcceptedFreshVerify) {
-            const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevSlotObj?.recoveredAt, prevSlotObj?.lastAutoRecoveredAt, prevSlotObj?.recoveredAckedAt)
+            // Round-8 P1-2：事件先后严格仅使用真实核验时间，服务端接收时间独立保存至 lastCommandReceivedAt，严禁用 nowIso 抬高 lastVerifiedOkAt / recoveredAckedAt 吞没中间真实故障
+            const verEventAt = maxIsoTime(
+              targetSummaryVerifiedIso,
+              prevSlotObj?.recoveredAt,
+              prevSlotObj?.lastAutoRecoveredAt,
+              prevSlotObj?.lastVerifiedOkAt,
+            ) || targetSummaryVerifiedIso
+            const ackEventAt = maxIsoTime(verEventAt, prevSlotObj?.recoveredAckedAt)
             const rawSlotIn = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' ? input.xhsAccounts[qrSlot] : {}
             const xhsNickConflict = hasNicknamePayloadConflict({
               targetPlatform: 'xiaohongshu',
@@ -6166,10 +6246,11 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             }
             nextXhs[qrSlot] = {
               status: 'ok',
-              lastSuccessAt: maxIsoTime(nowIso, targetSummaryVerifiedIso, nextXhs[qrSlot]?.lastSuccessAt) || nowIso,
-              lastCheckedAt: maxIsoTime(nowIso, nextXhs[qrSlot]?.lastCheckedAt) || nowIso,
-              recoveredAckedAt: verAt || nowIso,
-              lastVerifiedOkAt: verAt || nowIso,
+              lastSuccessAt: maxIsoTime(targetSummaryVerifiedIso, nextXhs[qrSlot]?.lastSuccessAt) || targetSummaryVerifiedIso || nowIso,
+              lastCheckedAt: maxIsoTime(targetSummaryVerifiedIso, nextXhs[qrSlot]?.lastCheckedAt) || targetSummaryVerifiedIso || nowIso,
+              ...(ackEventAt ? { recoveredAckedAt: ackEventAt } : {}),
+              lastVerifiedOkAt: verEventAt,
+              lastCommandReceivedAt: nowIso,
               ...(prevSlotObj?.lastAutoRecoveredAt ? { lastAutoRecoveredAt: prevSlotObj.lastAutoRecoveredAt } : {}),
               ...(prevSlotObj?.lastRecoveredFromBlockedAt ? { lastRecoveredFromBlockedAt: prevSlotObj.lastRecoveredFromBlockedAt } : {}),
               ...(preservedXhsNick ? { accountName: preservedXhsNick } : {}),
@@ -6232,6 +6313,13 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             : rawFieldInput
           const nextAcc = normalizeSinglePlatformAccount(patchedFieldInput, prevAcc, pKey, qrPlat === pKey ? input : null)
           if (disallowImplicitRecovery && qrPlat === pKey) {
+            const isStaleSingleReceipt = Boolean(targetSummaryVerifiedIso && !summaryFreshAgainstPrev)
+            const hasSingleProbeErrorFlag = Boolean(
+              targetSummaryObj?.readError === true ||
+              targetSummaryObj?.probeUnknown === true ||
+              input.readError === true ||
+              input.probeUnknown === true
+            )
             const rawFieldObj = rawFieldInput && typeof rawFieldInput === 'object' && !Array.isArray(rawFieldInput) ? rawFieldInput : null
             const rawPlatSlotConsistent = Boolean(
               rawFieldObj &&
@@ -6240,7 +6328,13 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               (!rawFieldObj.slot || cleanIdentifier(rawFieldObj.slot, 40, '__invalid_slot__') === cleanIdentifier(prevAcc?.slot || qrSlot || 'default', 40, 'default')) &&
               (!rawFieldObj.verifiedSlot || cleanIdentifier(rawFieldObj.verifiedSlot, 40, '__invalid_slot__') === cleanIdentifier(prevAcc?.slot || qrSlot || 'default', 40, 'default'))
             )
-            const trustedChecked = (!hasExplicitResetReqConflict && !hasCommandTargetIdentityConflict && rawPlatSlotConsistent)
+            const trustedChecked = (
+              !hasExplicitResetReqConflict &&
+              !hasCommandTargetIdentityConflict &&
+              !isStaleSingleReceipt &&
+              !hasSingleProbeErrorFlag &&
+              rawPlatSlotConsistent
+            )
               ? safeIsoTime(rawFieldObj.checkedAt, '')
               : ''
             if (prevAcc) {
@@ -6256,11 +6350,18 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               nextAcc?.autoRecovered !== true &&
               !nextAcc?.pendingVerification &&
               targetSummaryVerifiedIso &&
-              nextAcc?.lastVerifiedOkAt &&
-              Date.parse(nextAcc.lastVerifiedOkAt) >= Date.parse(targetSummaryVerifiedIso)
+              nextAcc?._acceptedManualVerifyIso &&
+              sameIsoInstant(nextAcc._acceptedManualVerifyIso, targetSummaryVerifiedIso)
             )
             if (singleAcceptedFreshVerify) {
-              const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevAcc?.recoveredAt, prevAcc?.lastAutoRecoveredAt, prevAcc?.recoveredAckedAt)
+              const prevSameSl = Boolean(prevAcc && cleanIdentifier(prevAcc.slot || 'default', 40, 'default') === qrSlot)
+              const verEventAt = maxIsoTime(
+                targetSummaryVerifiedIso,
+                prevSameSl ? prevAcc?.recoveredAt : '',
+                prevSameSl ? prevAcc?.lastAutoRecoveredAt : '',
+                prevSameSl ? prevAcc?.lastVerifiedOkAt : '',
+              ) || targetSummaryVerifiedIso
+              const ackEventAt = maxIsoTime(verEventAt, prevSameSl ? prevAcc?.recoveredAckedAt : '')
               const rawFieldObj = rawFieldInput && typeof rawFieldInput === 'object' ? rawFieldInput : {}
               // P1-3 & Round-4 P1-4 & Round-5 P1-4：先完整校验全部显式槽位、平台及映射归属；任何冲突均拒绝整批映射与昵称写入，回退至写入前可信旧值
               const trustedPrevSlotNames = extractSlotNicknamesMap(prevAcc, pKey)
@@ -6312,14 +6413,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               data.worker[meta.workerField] = {
                 status: 'ok',
                 slot: qrSlot,
-                lastCheckedAt: maxIsoTime(nowIso, nextAcc?.lastCheckedAt) || nowIso,
-                recoveredAckedAt: verAt || nowIso,
-                lastVerifiedOkAt: verAt || nowIso,
-                ...(prevAcc?.lastAutoRecoveredAt ? { lastAutoRecoveredAt: prevAcc.lastAutoRecoveredAt } : {}),
-                ...(prevAcc?.lastRecoveredFromBlockedAt ? { lastRecoveredFromBlockedAt: prevAcc.lastRecoveredFromBlockedAt } : {}),
+                lastCheckedAt: maxIsoTime(targetSummaryVerifiedIso, nextAcc?.lastCheckedAt) || targetSummaryVerifiedIso || nowIso,
+                ...(ackEventAt ? { recoveredAckedAt: ackEventAt } : {}),
+                lastVerifiedOkAt: verEventAt,
+                lastCommandReceivedAt: nowIso,
+                ...(prevSameSl && prevAcc?.lastAutoRecoveredAt ? { lastAutoRecoveredAt: prevAcc.lastAutoRecoveredAt } : {}),
+                ...(prevSameSl && prevAcc?.lastRecoveredFromBlockedAt ? { lastRecoveredFromBlockedAt: prevAcc.lastRecoveredFromBlockedAt } : {}),
                 ...(Object.keys(slotNames).length > 0 ? { accountNamesBySlot: slotNames } : {}),
                 ...(preservedNick ? { accountName: preservedNick, accountNameSlot: qrSlot } : {}),
-                ...(Array.isArray(prevAcc?.ackedRecoveryKeys) && prevAcc.ackedRecoveryKeys.length
+                ...(prevSameSl && Array.isArray(prevAcc?.ackedRecoveryKeys) && prevAcc.ackedRecoveryKeys.length
                   ? { ackedRecoveryKeys: prevAcc.ackedRecoveryKeys.slice(-16) }
                   : {}),
               }

@@ -3313,3 +3313,201 @@ test('Round-7 Astra 4 项组合边界全量回归：内外层核验槽位/平台
     'leading-zero NUL &#0000000000; must still be rejected',
   )
 })
+
+test('Round-8 Astra 3 项乱序核验与矛盾摘要全量回归：迟到旧核验禁覆盖更新昵称与时间、真实核验时间与收件时间解耦不吞中间新故障、拒绝 ok+readError/probeUnknown 矛盾摘要', async () => {
+  const actor = { id: 'usr-r8-admin', name: '黄白', email: 'admin@vf-round2.test', role: 'admin' }
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const claimCmdById = async (cmdId, nowMs) => {
+    for (let i = 0; i < 16; i++) {
+      const polled = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs })
+      const cmd = polled.commands?.[0]
+      if (!cmd) break
+      if (cmd.id === cmdId) return cmd
+      await opsMod.reportWorkerCommand({ commandId: cmd.id, claimId: cmd.claimId, status: 'succeeded' }, nowMs)
+    }
+    throw new Error(`failed to claim ${cmdId}`)
+  }
+
+  // ① 抖音与小红书 default 槽的 verify_login、capture_login_qr、open_platform：
+  // 节点 t+3.5s 核验为「旧身份」，t+4s 更新的同槽已核验心跳「最新身份」先到，t+5s 才送达旧回执 -> 均拒绝 verified/alreadyLoggedIn，保持「最新身份」且最近检测保持 t+4s 不推到 t+5s
+  const tBase = Date.now() + 160_000_000
+  for (const [pIdx, plat] of ['douyin', 'xiaohongshu'].entries()) {
+    const url = plat === 'xiaohongshu' ? 'https://www.xiaohongshu.com/explore' : 'https://www.douyin.com/'
+    for (const [cIdx, cmdType] of ['verify_login', 'capture_login_qr', 'open_platform'].entries()) {
+      const t = tBase + (pIdx * 200_000) + (cIdx * 50_000)
+      const t0Iso = new Date(t).toISOString()
+      const t35Iso = new Date(t + 3500).toISOString()
+      const t40Iso = new Date(t + 4000).toISOString()
+
+      // 初始红灯
+      await opsMod.workerHeartbeat({
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        ...(plat === 'xiaohongshu'
+          ? { xhsAccounts: { default: { status: 'blocked', slot: 'default', accountName: '初始名', blockedAt: t0Iso, checkedAt: t0Iso } } }
+          : { douyinAccount: { status: 'blocked', slot: 'default', accountName: '初始名', blockedAt: t0Iso, checkedAt: t0Iso } }),
+      }, t)
+
+      let targetCmd = null
+      let capIdForVer = ''
+      const qrs = `qrs-r8-${plat}-${cmdType}`
+      if (cmdType === 'verify_login') {
+        const cap = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: plat, slot: 'default', qrSessionId: qrs }, actor, t + 1000)
+        const clmCap = await claimCmdById(cap.command.id, t + 1100)
+        await opsMod.reportWorkerCommand({ commandId: clmCap.id, claimId: clmCap.claimId, status: 'succeeded', qrImageDataUrl: tinyPng }, t + 1200)
+        capIdForVer = clmCap.id
+        const ver = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: plat, slot: 'default', qrSessionId: qrs, captureCommandId: capIdForVer }, actor, t + 2000)
+        targetCmd = await claimCmdById(ver.command.id, t + 2100)
+      } else if (cmdType === 'capture_login_qr') {
+        const cap = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: plat, slot: 'default', qrSessionId: qrs }, actor, t + 2000)
+        targetCmd = await claimCmdById(cap.command.id, t + 2100)
+      } else {
+        const opn = await opsMod.sendWorkerCommand({ command: 'open_platform', platform: plat, slot: 'default' }, actor, t + 2000)
+        targetCmd = await claimCmdById(opn.command.id, t + 2100)
+      }
+
+      // t+4s 更新的同槽已核验心跳「最新身份」先到
+      await opsMod.workerHeartbeat({
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        ...(plat === 'xiaohongshu'
+          ? { xhsAccounts: { default: { status: 'ok', slot: 'default', accountName: '最新身份', verifiedAt: t40Iso, lastSuccessAt: t40Iso, checkedAt: t40Iso } } }
+          : { douyinAccount: { status: 'ok', slot: 'default', accountName: '最新身份', accountNameSlot: 'default', verifiedAt: t40Iso, checkedAt: t40Iso } }),
+      }, t + 4000)
+
+      // t+5s 才送达 t+3.5s 的旧回执「旧身份」
+      const staleSummary = plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', accountName: '旧身份', accountNameSlot: 'default', verifiedAt: t35Iso, lastSuccessAt: t35Iso, checkedAt: t35Iso } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', accountName: '旧身份', accountNameSlot: 'default', verifiedAt: t35Iso, checkedAt: t35Iso } }
+      const repLate = await opsMod.reportWorkerCommand({
+        commandId: targetCmd.id,
+        claimId: targetCmd.claimId,
+        status: 'succeeded',
+        ...(cmdType === 'verify_login'
+          ? { verified: true, verifiedPlatform: plat, verifiedSlot: 'default', verifiedAccountSlot: 'default', verifiedAccountName: '旧身份', captureCommandId: capIdForVer }
+          : { alreadyLoggedIn: true, verifiedAccountSlot: 'default', verifiedAccountName: '旧身份' }),
+        finalUrl: url,
+        verifiedAt: t35Iso,
+        ...staleSummary,
+      }, t + 5000)
+
+      if (cmdType === 'verify_login') {
+        assert.equal(repLate.command.verified, false, `${plat} ${cmdType} delayed t+3.5s receipt must NOT report verified=true after t+4s heartbeat`)
+      } else {
+        assert.notEqual(repLate.command.alreadyLoggedIn, true, `${plat} ${cmdType} delayed t+3.5s receipt must NOT report alreadyLoggedIn=true after t+4s heartbeat`)
+      }
+      const monNow = await opsMod.readOpsMonitor({ nowMs: t + 5200 })
+      const accView = plat === 'xiaohongshu'
+        ? monNow.xhsAccountsAlert.slots.find(s => s.slot === 'default')
+        : monNow.douyinAccountAlert
+      assert.equal(accView.lamp, 'green')
+      assert.equal(accView.accountName, '最新身份', `${plat} ${cmdType} must NOT roll back 最新身份 to 旧身份`)
+      assert.equal(accView.lastCheckedAt, t40Iso, `${plat} ${cmdType} lastCheckedAt must remain t+4s (${t40Iso}) and NOT jump to server receive time t+5s`)
+    }
+  }
+
+  // ② 真实核验时间与服务端收件时间解耦：t+3.5s 有效核验在 t+5s 送达，随后 t+6.1s 收到 blockedAt=verifyFailedAt=checkedAt=t+4.5s 的新故障 -> 抖音与小红书均必须立即转红！
+  const tDecouple = tBase + 500_000
+  for (const [idx, plat] of ['douyin', 'xiaohongshu'].entries()) {
+    const t = tDecouple + idx * 50_000
+    const t0Iso = new Date(t).toISOString()
+    const t35Iso = new Date(t + 3500).toISOString()
+    const t45Iso = new Date(t + 4500).toISOString()
+    const url = plat === 'xiaohongshu' ? 'https://www.xiaohongshu.com/explore' : 'https://www.douyin.com/'
+
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'blocked', slot: 'default', blockedAt: t0Iso, checkedAt: t0Iso } } }
+        : { douyinAccount: { status: 'blocked', slot: 'default', blockedAt: t0Iso, checkedAt: t0Iso } }),
+    }, t)
+
+    const cap = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: plat, slot: 'default', qrSessionId: `qrs-r8-dec-${plat}` }, actor, t + 1000)
+    const clmCap = await claimCmdById(cap.command.id, t + 1100)
+    await opsMod.reportWorkerCommand({ commandId: clmCap.id, claimId: clmCap.claimId, status: 'succeeded', qrImageDataUrl: tinyPng }, t + 1200)
+    const ver = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: plat, slot: 'default', qrSessionId: `qrs-r8-dec-${plat}`, captureCommandId: clmCap.id }, actor, t + 2000)
+    const clmVer = await claimCmdById(ver.command.id, t + 2100)
+
+    const repOk = await opsMod.reportWorkerCommand({
+      commandId: clmVer.id,
+      claimId: clmVer.claimId,
+      status: 'succeeded',
+      verified: true,
+      verifiedPlatform: plat,
+      verifiedSlot: 'default',
+      captureCommandId: clmCap.id,
+      finalUrl: url,
+      verifiedAt: t35Iso,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', verifiedAt: t35Iso, lastSuccessAt: t35Iso, checkedAt: t35Iso } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', verifiedAt: t35Iso, checkedAt: t35Iso } }),
+    }, t + 5000)
+    assert.equal(repOk.command.verified, true)
+
+    // t+6.1s 收到发生在 t+4.5s（晚于实际核验 t+3.5s，但早于服务端收件 t+5s）的真实新故障 -> 必须转红！
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'blocked', slot: 'default', blockedAt: t45Iso, verifyFailedAt: t45Iso, checkedAt: t45Iso, keyword: 'AI' } } }
+        : { douyinAccount: { status: 'blocked', slot: 'default', blockedAt: t45Iso, verifyFailedAt: t45Iso, checkedAt: t45Iso, reason: '再次掉线' } }),
+    }, t + 6100)
+
+    const monAfterFault = await opsMod.readOpsMonitor({ nowMs: t + 6200 })
+    const faultView = plat === 'xiaohongshu'
+      ? monAfterFault.xhsAccountsAlert.slots.find(s => s.slot === 'default')
+      : monAfterFault.douyinAccountAlert
+    assert.equal(faultView.status, 'blocked', `${plat} genuine t+4.5s fault after t+3.5s verify (received at t+5s) must turn red`)
+    assert.equal(faultView.lamp, 'red')
+  }
+
+  // ③ 目标摘要同时携带 status='ok' + readError=true + probeUnknown=true 的矛盾字段时，核验与心跳均必须拒绝把红灯转绿
+  const tContra = tBase + 700_000
+  for (const [idx, plat] of ['douyin', 'xiaohongshu'].entries()) {
+    const t = tContra + idx * 20_000
+    const t0Iso = new Date(t).toISOString()
+    const t2Iso = new Date(t + 2000).toISOString()
+    const url = plat === 'xiaohongshu' ? 'https://www.xiaohongshu.com/explore' : 'https://www.douyin.com/'
+
+    await opsMod.workerHeartbeat({
+      workerId: 'macmini',
+      state: 'idle',
+      claimNext: false,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'blocked', slot: 'default', blockedAt: t0Iso, checkedAt: t0Iso } } }
+        : { douyinAccount: { status: 'blocked', slot: 'default', blockedAt: t0Iso, checkedAt: t0Iso } }),
+    }, t)
+
+    const cap = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: plat, slot: 'default', qrSessionId: `qrs-r8-contra-${plat}` }, actor, t + 500)
+    const clmCap = await claimCmdById(cap.command.id, t + 600)
+    await opsMod.reportWorkerCommand({ commandId: clmCap.id, claimId: clmCap.claimId, status: 'succeeded', qrImageDataUrl: tinyPng }, t + 700)
+    const ver = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: plat, slot: 'default', qrSessionId: `qrs-r8-contra-${plat}`, captureCommandId: clmCap.id }, actor, t + 1000)
+    const clmVer = await claimCmdById(ver.command.id, t + 1100)
+
+    const repContra = await opsMod.reportWorkerCommand({
+      commandId: clmVer.id,
+      claimId: clmVer.claimId,
+      status: 'succeeded',
+      verified: true,
+      verifiedPlatform: plat,
+      verifiedSlot: 'default',
+      captureCommandId: clmCap.id,
+      finalUrl: url,
+      verifiedAt: t2Iso,
+      ...(plat === 'xiaohongshu'
+        ? { xhsAccounts: { default: { status: 'ok', slot: 'default', readError: true, probeUnknown: true, verifiedAt: t2Iso, lastSuccessAt: t2Iso, checkedAt: t2Iso } } }
+        : { douyinAccount: { status: 'ok', slot: 'default', readError: true, probeUnknown: true, verifiedAt: t2Iso, checkedAt: t2Iso } }),
+    }, t + 2000)
+    assert.equal(repContra.command.verified, false, `${plat} contradictory ok+readError+probeUnknown summary must NOT verify`)
+    const monContra = await opsMod.readOpsMonitor({ nowMs: t + 2100 })
+    const contraView = plat === 'xiaohongshu'
+      ? monContra.xhsAccountsAlert.slots.find(s => s.slot === 'default')
+      : monContra.douyinAccountAlert
+    assert.equal(contraView.status, 'blocked', `${plat} red lamp must stay red on contradictory ok+readError+probeUnknown summary`)
+  }
+})
