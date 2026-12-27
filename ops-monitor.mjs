@@ -2715,14 +2715,48 @@ function hasNicknamePayloadConflict({ targetPlatform, targetSlot, obj = null, en
   }
   const candidates = [
     sanitizeAccountNickname(obj?.accountName),
+    sanitizeAccountNickname(obj?.verifiedAccountName),
+    sanitizeAccountNickname(envelope?.accountName),
     sanitizeAccountNickname(envelope?.verifiedAccountName),
   ].filter(Boolean)
-  if (candidates.length === 2 && candidates[0] !== candidates[1]) {
+  if (new Set(candidates).size > 1) {
     return true
   }
   for (const carrier of [obj, envelope]) {
-    const map = carrier && typeof carrier === 'object' ? carrier.accountNamesBySlot : null
-    if (!map || typeof map !== 'object' || Array.isArray(map)) continue
+    if (!carrier || typeof carrier !== 'object' || Array.isArray(carrier)) continue
+    if (carrier.accountNamesBySlot !== undefined && (!carrier.accountNamesBySlot || typeof carrier.accountNamesBySlot !== 'object' || Array.isArray(carrier.accountNamesBySlot))) {
+      return true
+    }
+  }
+  const objMap = obj && typeof obj === 'object' && obj.accountNamesBySlot && typeof obj.accountNamesBySlot === 'object' && !Array.isArray(obj.accountNamesBySlot)
+    ? obj.accountNamesBySlot
+    : null
+  const envMap = envelope && typeof envelope === 'object' && envelope.accountNamesBySlot && typeof envelope.accountNamesBySlot === 'object' && !Array.isArray(envelope.accountNamesBySlot)
+    ? envelope.accountNamesBySlot
+    : null
+  if (objMap && envMap) {
+    const normObjMap = new Map()
+    for (const [k, v] of Object.entries(objMap)) {
+      const cs = cleanIdentifier(k, 40, '')
+      if (!cs) continue
+      const nv = sanitizeAccountNickname(v)
+      if (normObjMap.has(cs) && normObjMap.get(cs) !== nv) return true
+      normObjMap.set(cs, nv)
+    }
+    const normEnvMap = new Map()
+    for (const [k, v] of Object.entries(envMap)) {
+      const cs = cleanIdentifier(k, 40, '')
+      if (!cs) continue
+      const nv = sanitizeAccountNickname(v)
+      if (normEnvMap.has(cs) && normEnvMap.get(cs) !== nv) return true
+      normEnvMap.set(cs, nv)
+      if (normObjMap.has(cs) && normObjMap.get(cs) !== nv) {
+        return true
+      }
+    }
+  }
+  for (const map of [objMap, envMap]) {
+    if (!map) continue
     for (const cand of candidates) {
       if (Object.prototype.hasOwnProperty.call(map, targetSlot)) {
         if (sanitizeAccountNickname(map[targetSlot]) !== cand) return true
@@ -2744,22 +2778,56 @@ function resolveBoundSlotNickname({ targetPlatform, targetSlot, candidateName, o
   return nick
 }
 
+function isConsistentRawXhsSlotEntry(expectedSlot, rawObj) {
+  if (!expectedSlot || !rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return false
+  if (rawObj.platform !== undefined && rawObj.platform !== '' && normalizePlatformKey(rawObj.platform) !== 'xiaohongshu') {
+    return false
+  }
+  if (rawObj.verifiedPlatform !== undefined && rawObj.verifiedPlatform !== '' && normalizePlatformKey(rawObj.verifiedPlatform) !== 'xiaohongshu') {
+    return false
+  }
+  if (rawObj.slot !== undefined && rawObj.slot !== '' && cleanIdentifier(rawObj.slot, 40, '') !== expectedSlot) {
+    return false
+  }
+  if (rawObj.verifiedSlot !== undefined && rawObj.verifiedSlot !== '' && cleanIdentifier(rawObj.verifiedSlot, 40, '') !== expectedSlot) {
+    return false
+  }
+  return true
+}
+
 function extractRawXhsReportedSlotsMap(rawInput) {
   const out = {}
+  const claimedSlotCounts = {}
   if (!rawInput || typeof rawInput !== 'object') return out
   if (Array.isArray(rawInput)) {
     rawInput.slice(0, 6).forEach((entry, idx) => {
-      if (!entry || typeof entry !== 'object') return
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
       const sl = cleanIdentifier(entry.slot || (idx === 0 ? 'default' : `slot-${idx + 1}`), 40, '')
-      if (sl) out[sl] = entry
+      if (!sl) return
+      claimedSlotCounts[sl] = (claimedSlotCounts[sl] || 0) + 1
+      if (isConsistentRawXhsSlotEntry(sl, entry)) {
+        out[sl] = entry
+      }
     })
   } else {
     for (const [k, v] of Object.entries(rawInput)) {
       const sl = cleanIdentifier(k, 40, '')
       if (!sl) continue
-      if (typeof v === 'string') out[sl] = { status: v }
-      else if (v && typeof v === 'object' && !Array.isArray(v)) out[sl] = v
+      const entryObj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
+      if (!entryObj) continue
+      const claimedInnerSlot = entryObj.slot !== undefined && entryObj.slot !== ''
+        ? cleanIdentifier(entryObj.slot, 40, '')
+        : sl
+      if (claimedInnerSlot) {
+        claimedSlotCounts[claimedInnerSlot] = (claimedSlotCounts[claimedInnerSlot] || 0) + 1
+      }
+      if (isConsistentRawXhsSlotEntry(sl, entryObj)) {
+        out[sl] = entryObj
+      }
     }
+  }
+  for (const [sl, cnt] of Object.entries(claimedSlotCounts)) {
+    if (cnt > 1) delete out[sl]
   }
   return out
 }
@@ -2828,24 +2896,46 @@ function syncXhsRecoveryWindowsAndAutoResolve(data, rawXhsInput, normalizedXhsMa
 
 function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelopeTargetSlot = '') {
   const merged = {}
-  const copySlot = (slotKey, src) => {
+  const copySlot = (slotKey, src, isSeedFromPrev = false) => {
     if (!slotKey || !src || typeof src !== 'object') return
     const cleanSlot = cleanIdentifier(slotKey, 40, '')
     if (!cleanSlot) return
     const prevSlot = prevMap?.[cleanSlot]
+    const effEnv = (!isSeedFromPrev && envelope && (!envelopeTargetSlot || envelopeTargetSlot === cleanSlot)) ? envelope : null
+    const incomingSlotField = src.slot !== undefined && src.slot !== '' ? cleanIdentifier(src.slot, 40, '') : ''
+    const incomingVerifiedSlotField = src.verifiedSlot !== undefined && src.verifiedSlot !== '' ? cleanIdentifier(src.verifiedSlot, 40, '') : ''
+    const slotMismatchForSlot = Boolean(
+      (incomingSlotField && incomingSlotField !== cleanSlot) ||
+      (incomingVerifiedSlotField && incomingVerifiedSlotField !== cleanSlot)
+    )
+    const incomingPlatField = src.platform !== undefined && src.platform !== '' ? normalizePlatformKey(src.platform) : ''
+    const incomingVerPlatField = src.verifiedPlatform !== undefined && src.verifiedPlatform !== '' ? normalizePlatformKey(src.verifiedPlatform) : ''
+    const platformMismatch = Boolean(
+      (src.platform !== undefined && src.platform !== '' && incomingPlatField !== 'xiaohongshu') ||
+      (src.verifiedPlatform !== undefined && src.verifiedPlatform !== '' && incomingVerPlatField !== 'xiaohongshu')
+    )
+    const incomingReqId = src.resetRequestId !== undefined && src.resetRequestId !== ''
+      ? cleanIdentifier(src.resetRequestId, 80, '__invalid_inner__')
+      : ''
+    const envelopeReqId = effEnv && effEnv.resetRequestId !== undefined && effEnv.resetRequestId !== ''
+      ? cleanIdentifier(effEnv.resetRequestId, 80, '__invalid_outer__')
+      : ''
+    const innerOuterReqConflict = Boolean(incomingReqId && envelopeReqId && incomingReqId !== envelopeReqId)
+    const effIncomingReqId = incomingReqId || envelopeReqId
+    const reqIdConflict = Boolean(
+      innerOuterReqConflict ||
+      (effIncomingReqId && prevSlot?.resetRequestId && effIncomingReqId !== prevSlot.resetRequestId)
+    )
+    if (!isSeedFromPrev && (slotMismatchForSlot || platformMismatch || innerOuterReqConflict)) {
+      return
+    }
     const rawStatus = typeof src.status === 'string' ? src.status.trim().toLowerCase() : 'idle'
     let status = rawStatus === 'blocked' || rawStatus === 'verify_required' || rawStatus === 'error'
       ? 'blocked'
       : rawStatus === 'ok' || rawStatus === 'healthy' || rawStatus === 'normal'
         ? 'ok'
         : 'idle'
-    const incomingSlotField = src.slot ? cleanIdentifier(src.slot, 40, '') : ''
-    const slotMismatchForSlot = Boolean(incomingSlotField && incomingSlotField !== cleanSlot)
-    const incomingPlatField = src.platform !== undefined ? normalizePlatformKey(src.platform) : ''
-    const platformMismatch = Boolean(src.platform !== undefined && incomingPlatField !== 'xiaohongshu')
-    const incomingReqId = cleanIdentifier(src.resetRequestId, 80, '')
-    const reqIdConflict = Boolean(incomingReqId && prevSlot?.resetRequestId && incomingReqId !== prevSlot.resetRequestId)
-    const reqIdMismatchForPending = Boolean(prevSlot?.pendingVerification && prevSlot?.resetRequestId && incomingReqId !== prevSlot.resetRequestId)
+    const reqIdMismatchForPending = Boolean(prevSlot?.pendingVerification && prevSlot?.resetRequestId && effIncomingReqId !== prevSlot.resetRequestId)
     const incomingBlockedAt = status === 'blocked'
       ? safeIsoTime(src.blockedAt || src.checkedAt, '')
       : ''
@@ -2991,6 +3081,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       status === 'ok' &&
       !platformMismatch &&
       !slotMismatchForSlot &&
+      !reqIdConflict &&
       src.autoRecovered !== true &&
       src.passiveProbe !== true &&
       explicitVerifiedIso &&
@@ -3050,7 +3141,6 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
       (nextAckedAt && (!effRecoveredAt || Date.parse(effRecoveredAt) <= Date.parse(nextAckedAt)))
     )
     const finalAutoRecovered = Boolean(rawAutoRecovered && !isRecoveryAcked)
-    const effEnv = (envelope && (!envelopeTargetSlot || envelopeTargetSlot === cleanSlot)) ? envelope : null
     const incomingNick = !reqIdConflict
       ? resolveBoundSlotNickname({
         targetPlatform: 'xiaohongshu',
@@ -3105,18 +3195,41 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}, envelope = null, envelo
   }
 
   if (prevMap && typeof prevMap === 'object' && !Array.isArray(prevMap)) {
-    for (const [k, v] of Object.entries(prevMap)) copySlot(k, v)
+    for (const [k, v] of Object.entries(prevMap)) copySlot(k, v, true)
   }
   if (Array.isArray(rawInput)) {
-    rawInput.slice(0, 6).forEach((entry, idx) => {
-      if (entry && typeof entry === 'object') {
-        copySlot(entry.slot || entry.id || entry.name || DEFAULT_XHS_SLOTS[idx] || `slot-${idx + 1}`, entry)
-      }
+    const arraySlotCounts = {}
+    const resolvedEntries = rawInput.slice(0, 6).map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+      const sl = cleanIdentifier(entry.slot || entry.id || entry.name || DEFAULT_XHS_SLOTS[idx] || `slot-${idx + 1}`, 40, '')
+      if (!sl) return null
+      arraySlotCounts[sl] = (arraySlotCounts[sl] || 0) + 1
+      return [sl, entry]
     })
+    for (const item of resolvedEntries) {
+      if (!item) continue
+      const [sl, entry] = item
+      if (arraySlotCounts[sl] > 1) continue
+      copySlot(sl, entry, false)
+    }
   } else if (rawInput && typeof rawInput === 'object') {
+    const claimedInnerCounts = {}
     for (const [k, v] of Object.entries(rawInput).slice(0, 6)) {
-      if (typeof v === 'string') copySlot(k, { status: v })
-      else copySlot(k, v)
+      const cleanKey = cleanIdentifier(k, 40, '')
+      if (!cleanKey) continue
+      const obj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
+      if (!obj) continue
+      const claimedSl = obj.slot !== undefined && obj.slot !== '' ? cleanIdentifier(obj.slot, 40, '') : cleanKey
+      if (claimedSl) claimedInnerCounts[claimedSl] = (claimedInnerCounts[claimedSl] || 0) + 1
+    }
+    for (const [k, v] of Object.entries(rawInput).slice(0, 6)) {
+      const cleanKey = cleanIdentifier(k, 40, '')
+      if (!cleanKey) continue
+      const obj = typeof v === 'string' ? { status: v } : (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
+      if (!obj) continue
+      const claimedSl = obj.slot !== undefined && obj.slot !== '' ? cleanIdentifier(obj.slot, 40, '') : cleanKey
+      if (claimedSl && claimedInnerCounts[claimedSl] > 1) continue
+      copySlot(cleanKey, obj, false)
     }
   }
   return merged
@@ -3306,7 +3419,7 @@ function extractSlotNicknamesMap(obj, expectedPlatform = '') {
   return map
 }
 
-function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatform = '') {
+function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatform = '', envelope = null) {
   if (rawInput === undefined || rawInput === null) return prevObj || null
   const src = typeof rawInput === 'string' ? { status: rawInput } : (typeof rawInput === 'object' ? rawInput : null)
   if (!src) return prevObj || null
@@ -3320,13 +3433,29 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const expectedSlot = cleanIdentifier(prevObj?.slot || 'default', 40, 'default')
   const slotMismatchForVerify = Boolean(incomingSlot && prevObj?.slot && incomingSlot !== expectedSlot)
   const platformMismatch = Boolean(
-    expectedPlatform &&
-    src.platform !== undefined &&
-    normalizePlatformKey(src.platform) !== expectedPlatform
+    expectedPlatform && (
+      (src.platform !== undefined && src.platform !== '' && normalizePlatformKey(src.platform) !== expectedPlatform) ||
+      (src.verifiedPlatform !== undefined && src.verifiedPlatform !== '' && normalizePlatformKey(src.verifiedPlatform) !== expectedPlatform)
+    )
   )
-  const incomingReqId = cleanIdentifier(src.resetRequestId, 80, '')
-  const reqIdConflict = Boolean(incomingReqId && prevObj?.resetRequestId && incomingReqId !== prevObj.resetRequestId)
-  const reqIdMismatchForPending = Boolean(prevObj?.pendingVerification && prevObj?.resetRequestId && incomingReqId !== prevObj.resetRequestId)
+  const incomingReqId = src.resetRequestId !== undefined && src.resetRequestId !== ''
+    ? cleanIdentifier(src.resetRequestId, 80, '__invalid_inner__')
+    : ''
+  const envelopeReqId = envelope && envelope.resetRequestId !== undefined && envelope.resetRequestId !== ''
+    ? cleanIdentifier(envelope.resetRequestId, 80, '__invalid_outer__')
+    : ''
+  const innerOuterReqConflict = Boolean(incomingReqId && envelopeReqId && incomingReqId !== envelopeReqId)
+  if (platformMismatch || innerOuterReqConflict) {
+    const trustedChecked = (!platformMismatch && safeIsoTime(src.checkedAt, '')) || ''
+    if (!prevObj) return null
+    return {
+      ...prevObj,
+      ...(trustedChecked ? { lastCheckedAt: maxIsoTime(prevObj.lastCheckedAt, trustedChecked) } : {}),
+    }
+  }
+  const effIncomingReqId = incomingReqId || envelopeReqId
+  const reqIdConflict = Boolean(effIncomingReqId && prevObj?.resetRequestId && effIncomingReqId !== prevObj.resetRequestId)
+  const reqIdMismatchForPending = Boolean(prevObj?.pendingVerification && prevObj?.resetRequestId && effIncomingReqId !== prevObj.resetRequestId)
   let slot = incomingSlot || expectedSlot
   // 未知/idle 状态绝不能解除已处于 blocked 的拦截态（人工重置走 manageWorkerQueue 直接写入）
   if (status === 'idle' && prevObj?.status === 'blocked') {
@@ -3481,6 +3610,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
     status === 'ok' &&
     !platformMismatch &&
     !slotRejected &&
+    !reqIdConflict &&
     src.autoRecovered !== true &&
     src.passiveProbe !== true &&
     explicitVerifiedIso &&
@@ -3558,6 +3688,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       targetPlatform: expectedPlatform || 'douyin',
       targetSlot: slot,
       obj: src,
+      envelope,
     })
   )
   if (!singleNickConflict) {
@@ -5899,9 +6030,11 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         !hasExplicitResetReqConflict &&
         (!prevTargetStateObj?.pendingVerification || !prevTargetStateObj?.resetRequestId)
       const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') ||
+        hasExplicitResetReqConflict ||
         (cmd.command === 'verify_login' && isVerifiedLogin !== true) ||
         (cmd.command === 'capture_login_qr' && !isConfirmedCaptureAutoLogin) ||
-        (cmd.command === 'open_platform' && !isConfirmedCaptureAutoLogin)
+        (cmd.command === 'open_platform' && !isConfirmedCaptureAutoLogin) ||
+        (cmd.command === 'close_login_tab')
       if (input.xhsAccounts) {
         const prevSlotObj = data.worker.xhsAccounts?.[qrSlot]
         const prevSlotWasBlockedOrPending = Boolean(prevSlotObj?.status === 'blocked' || prevSlotObj?.pendingVerification)
@@ -5926,12 +6059,22 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           }
           : input.xhsAccounts
         const nextXhs = normalizeXhsAccountsMap(patchedXhsInput, data.worker.xhsAccounts, input, qrPlat === 'xiaohongshu' ? qrSlot : '')
-        // P0-02 & P0-05 & P1-7：未通过严格核验时严禁把 blocked/pendingVerification 刷成 ok，但保留更晚的 lastCheckedAt
-        if (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && prevSlotObj && (prevSlotObj.status === 'blocked' || prevSlotObj.pendingVerification)) {
-          const refreshedCheckedAt = maxIsoTime(prevSlotObj.lastCheckedAt, nextXhs[qrSlot]?.lastCheckedAt)
-          nextXhs[qrSlot] = {
-            ...prevSlotObj,
-            ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
+        // P0-02 & P0-05 & P1-7 & Round-6 P1-1：当目标指令未通过严格核验/登录确认或存在显式请求号冲突时，禁止对目标槽位写入状态变更（含保护黄灯 autoRecovered、红灯 blocked、待核验与原状态），仅保留非冲突的可信检测时间
+        if (disallowImplicitRecovery && qrPlat === 'xiaohongshu') {
+          const rawTargetSlot = input.xhsAccounts?.[qrSlot] && typeof input.xhsAccounts[qrSlot] === 'object' && !Array.isArray(input.xhsAccounts[qrSlot])
+            ? input.xhsAccounts[qrSlot]
+            : null
+          const trustedTargetChecked = (!hasExplicitResetReqConflict && rawTargetSlot && isConsistentRawXhsSlotEntry(qrSlot, rawTargetSlot))
+            ? safeIsoTime(rawTargetSlot.checkedAt, '')
+            : ''
+          if (prevSlotObj) {
+            const refreshedCheckedAt = maxIsoTime(prevSlotObj.lastCheckedAt, trustedTargetChecked)
+            nextXhs[qrSlot] = {
+              ...prevSlotObj,
+              ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
+            }
+          } else {
+            delete nextXhs[qrSlot]
           }
         } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === 'xiaohongshu') {
           if (nextXhs[qrSlot]?.status === 'ok') {
@@ -5993,12 +6136,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         if (nextXhsEval.level !== 'error') {
           data.xhsDualBlockedAck = null
         }
-        const newlyRecoveredInCmd = (prevSlotWasBlockedOrPending && qrPlat === 'xiaohongshu' && nextXhs[qrSlot]?.status === 'ok')
+        const newlyRecoveredInCmd = (prevSlotWasBlockedOrPending && qrPlat === 'xiaohongshu' && !disallowImplicitRecovery && nextXhs[qrSlot]?.status === 'ok')
           ? { [qrSlot]: prevSlotIncidentStart }
           : {}
+        const rawXhsForSync = (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && input.xhsAccounts && typeof input.xhsAccounts === 'object' && !Array.isArray(input.xhsAccounts))
+          ? Object.fromEntries(Object.entries(input.xhsAccounts).filter(([k]) => cleanIdentifier(k, 40, '') !== qrSlot))
+          : (disallowImplicitRecovery && qrPlat === 'xiaohongshu' ? null : input.xhsAccounts)
         syncXhsRecoveryWindowsAndAutoResolve(
           data,
-          input.xhsAccounts,
+          rawXhsForSync,
           nextXhs,
           newlyRecoveredInCmd,
           nowIso,
@@ -6026,12 +6172,24 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               resetRequestId: prevAcc.resetRequestId,
             }
             : rawFieldInput
-          const nextAcc = normalizeSinglePlatformAccount(patchedFieldInput, prevAcc, pKey)
-          if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
-            const refreshedCheckedAt = maxIsoTime(prevAcc.lastCheckedAt, nextAcc?.lastCheckedAt)
-            data.worker[meta.workerField] = {
-              ...prevAcc,
-              ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
+          const nextAcc = normalizeSinglePlatformAccount(patchedFieldInput, prevAcc, pKey, qrPlat === pKey ? input : null)
+          if (disallowImplicitRecovery && qrPlat === pKey) {
+            const rawFieldObj = rawFieldInput && typeof rawFieldInput === 'object' && !Array.isArray(rawFieldInput) ? rawFieldInput : null
+            const rawPlatSlotConsistent = Boolean(
+              rawFieldObj &&
+              (!rawFieldObj.platform || normalizePlatformKey(rawFieldObj.platform) === pKey) &&
+              (!rawFieldObj.verifiedPlatform || normalizePlatformKey(rawFieldObj.verifiedPlatform) === pKey) &&
+              (!rawFieldObj.slot || cleanIdentifier(rawFieldObj.slot, 40, '') === cleanIdentifier(prevAcc?.slot || qrSlot || 'default', 40, 'default'))
+            )
+            const trustedChecked = (!hasExplicitResetReqConflict && rawPlatSlotConsistent)
+              ? safeIsoTime(rawFieldObj.checkedAt, '')
+              : ''
+            if (prevAcc) {
+              const refreshedCheckedAt = maxIsoTime(prevAcc.lastCheckedAt, trustedChecked)
+              data.worker[meta.workerField] = {
+                ...prevAcc,
+                ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
+              }
             }
           } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
             if (nextAcc?.status === 'ok') {

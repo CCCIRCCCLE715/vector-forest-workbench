@@ -860,13 +860,27 @@ async function walkLocalPrefix(baseDir, currentDir, prefix, out, maxKeys) {
   }
 }
 
+function isLegalXml10CodePoint(cp) {
+  return Number.isInteger(cp) && (
+    cp === 0x09 ||
+    cp === 0x0A ||
+    cp === 0x0D ||
+    (cp >= 0x20 && cp <= 0xD7FF) ||
+    (cp >= 0xE000 && cp <= 0xFFFD) ||
+    (cp >= 0x10000 && cp <= 0x10FFFF)
+  )
+}
+
 function decodeBasicXmlEntities(str = '') {
-  return String(str)
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&')
+  return String(str).replace(/&(?:(lt|gt|quot|apos|amp)|#(\d+)|#x([0-9a-fA-F]+));/g, (full, named, dec, hex) => {
+    if (named === 'lt') return '<'
+    if (named === 'gt') return '>'
+    if (named === 'quot') return '"'
+    if (named === 'apos') return "'"
+    if (named === 'amp') return '&'
+    const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16)
+    return isLegalXml10CodePoint(cp) ? String.fromCodePoint(cp) : full
+  })
 }
 
 function hasValidXmlEntities(str = '') {
@@ -877,8 +891,17 @@ function hasValidXmlEntities(str = '') {
     const amp = str.indexOf('&', idx)
     if (amp < 0) break
     const rest = str.slice(amp)
-    const m = rest.match(/^&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/)
+    const m = rest.match(/^&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-fA-F]+));/)
     if (!m) return false
+    if (m[2] !== undefined) {
+      if (m[2].length > 8) return false
+      const cp = Number.parseInt(m[2], 10)
+      if (!isLegalXml10CodePoint(cp)) return false
+    } else if (m[3] !== undefined) {
+      if (m[3].length > 6) return false
+      const cp = Number.parseInt(m[3], 16)
+      if (!isLegalXml10CodePoint(cp)) return false
+    }
     idx = amp + m[0].length
   }
   return true
@@ -936,7 +959,13 @@ function validateXmlAttributesSegment(attrSegment) {
 
 export function parseStrictListBucketXml(rawXml) {
   if (typeof rawXml !== 'string') return { valid: false, reason: 'not_string' }
-  let xml = rawXml.replace(/^\uFEFF/, '').trim()
+  const cleanedRaw = rawXml.replace(/^\uFEFF/, '')
+  for (const ch of cleanedRaw) {
+    if (!isLegalXml10CodePoint(ch.codePointAt(0))) {
+      return { valid: false, reason: 'illegal_xml_char' }
+    }
+  }
+  let xml = cleanedRaw.trim()
   if (xml.startsWith('<?xml')) {
     const gt = findTagCloseQuoteAware(xml, 5)
     if (gt < 6 || xml[gt - 1] !== '?') return { valid: false, reason: 'unclosed_xml_decl' }

@@ -2741,3 +2741,299 @@ test('Round-5 Astra 5 项组合边界全量回归：内外层请求号冲突拒�
     await new Promise(r => attrSrv.close(r))
   }
 })
+
+test('Round-6 Astra 4 项组合边界全量回归：冲突/拒绝回执保护自动恢复黄灯、重复同槽或跨平台伪报不消无槽告警、仅映射时内外层逐槽校验与 XML 数字字符引用解码及非法码点拦截', async () => {
+  const actor = { id: 'usr-r6-admin', name: '黄白', email: 'admin@vf-round2.test', role: 'admin' }
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const claimCmdById = async (cmdId, nowMs) => {
+    for (let i = 0; i < 16; i++) {
+      const polled = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs })
+      const cmd = polled.commands?.[0]
+      if (!cmd) break
+      if (cmd.id === cmdId) return cmd
+      await opsMod.reportWorkerCommand({ commandId: cmd.id, claimId: cmd.claimId, status: 'succeeded' }, nowMs)
+    }
+    throw new Error(`failed to claim ${cmdId}`)
+  }
+
+  // 1) P1 抖音与小红书先红后自动恢复黄灯，再收到 verify_login / capture_login_qr / open_platform 的内外层 resetRequestId 冲突回执（带更新的 verifiedAt） -> 三种回执均严禁将黄灯洗绿！
+  const t0 = Date.now() + 90_000_000
+  const blkIso = new Date(t0).toISOString()
+  const recIso = new Date(t0 + 2000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'blocked', slot: 'default', accountName: '抖音甲', blockedAt: blkIso, reason: '需验证' },
+    xhsAccounts: {
+      default: { status: 'blocked', slot: 'default', accountName: '默认甲', blockedAt: blkIso, keyword: 'AI' },
+      'xhs-backup': { status: 'ok', slot: 'xhs-backup', accountName: '备用乙', verifiedAt: blkIso, checkedAt: blkIso },
+    },
+  }, t0)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'ok', slot: 'default', autoRecovered: true, verifiedAt: recIso, recoveredAt: recIso, recoveredFromBlockedAt: blkIso, checkedAt: recIso },
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', autoRecovered: true, verifiedAt: recIso, recoveredAt: recIso, recoveredFromBlockedAt: blkIso, checkedAt: recIso },
+    },
+  }, t0 + 2000)
+
+  let monR6 = await opsMod.readOpsMonitor({ nowMs: t0 + 2100 })
+  assert.equal(monR6.douyinAccountAlert.lamp, 'yellow')
+  assert.equal(monR6.xhsAccountsAlert.slots.find(s => s.slot === 'default').lamp, 'yellow')
+
+  for (const [idx, plat] of ['douyin', 'xiaohongshu'].entries()) {
+    const baseMs = t0 + 5000 + idx * 5000
+    const newerVerIso = new Date(baseMs + 2500).toISOString()
+    const summaryField = plat === 'xiaohongshu'
+      ? { xhsAccounts: { default: { status: 'ok', slot: 'default', resetRequestId: 'req-inner', verifiedAt: newerVerIso, lastSuccessAt: newerVerIso, checkedAt: newerVerIso } } }
+      : { douyinAccount: { status: 'ok', slot: 'default', resetRequestId: 'req-inner', verifiedAt: newerVerIso, checkedAt: newerVerIso } }
+    const url = plat === 'xiaohongshu' ? 'https://www.xiaohongshu.com/explore' : 'https://www.douyin.com/'
+
+    // (a) verify_login 冲突回执
+    const capA = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: plat, slot: 'default', qrSessionId: `qrs-r6-${plat}-a` }, actor, baseMs)
+    const clmCapA = await claimCmdById(capA.command.id, baseMs + 50)
+    await opsMod.reportWorkerCommand({ commandId: clmCapA.id, claimId: clmCapA.claimId, status: 'succeeded', qrImageDataUrl: tinyPng }, baseMs + 100)
+    const verA = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: plat, slot: 'default', qrSessionId: `qrs-r6-${plat}-a`, captureCommandId: clmCapA.id }, actor, baseMs + 200)
+    const clmVerA = await claimCmdById(verA.command.id, baseMs + 250)
+    const repVerA = await opsMod.reportWorkerCommand({
+      commandId: clmVerA.id,
+      claimId: clmVerA.claimId,
+      status: 'succeeded',
+      verified: true,
+      verifiedPlatform: plat,
+      verifiedSlot: 'default',
+      captureCommandId: clmCapA.id,
+      finalUrl: url,
+      verifiedAt: newerVerIso,
+      resetRequestId: 'req-outer',
+      ...summaryField,
+    }, baseMs + 300)
+    assert.equal(repVerA.command.verified, false)
+
+    // (b) capture_login_qr 冲突回执
+    const capB = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: plat, slot: 'default', qrSessionId: `qrs-r6-${plat}-b` }, actor, baseMs + 500)
+    const clmCapB = await claimCmdById(capB.command.id, baseMs + 550)
+    const repCapB = await opsMod.reportWorkerCommand({
+      commandId: clmCapB.id,
+      claimId: clmCapB.claimId,
+      status: 'succeeded',
+      alreadyLoggedIn: true,
+      finalUrl: url,
+      verifiedAt: newerVerIso,
+      resetRequestId: 'req-outer',
+      ...summaryField,
+    }, baseMs + 600)
+    assert.equal(repCapB.command.status, 'failed')
+
+    // (c) open_platform 冲突回执
+    const opnC = await opsMod.sendWorkerCommand({ command: 'open_platform', platform: plat, slot: 'default' }, actor, baseMs + 900)
+    const clmOpnC = await claimCmdById(opnC.command.id, baseMs + 950)
+    const repOpnC = await opsMod.reportWorkerCommand({
+      commandId: clmOpnC.id,
+      claimId: clmOpnC.claimId,
+      status: 'succeeded',
+      alreadyLoggedIn: true,
+      finalUrl: url,
+      verifiedAt: newerVerIso,
+      resetRequestId: 'req-outer',
+      ...summaryField,
+    }, baseMs + 1000)
+    assert.notEqual(repOpnC.command.alreadyLoggedIn, true)
+
+    monR6 = await opsMod.readOpsMonitor({ nowMs: baseMs + 1100 })
+    if (plat === 'douyin') {
+      assert.equal(monR6.douyinAccountAlert.lamp, 'yellow', 'Douyin yellow lamp must remain yellow after all 3 conflicted receipts')
+    } else {
+      assert.equal(monR6.xhsAccountsAlert.slots.find(s => s.slot === 'default').lamp, 'yellow', 'XHS yellow lamp must remain yellow after all 3 conflicted receipts')
+    }
+  }
+
+  // 2) P1 默认槽红、备用槽 idle，登记无槽纯登录受阻记录；随后 default 恢复，但 xhs-backup 键下给 slot=default 或 platform=douyin -> 备用槽保持 idle 且无槽记录严禁消红
+  const tDup = t0 + 25_000
+  const tDupIso = new Date(tDup).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'blocked', slot: 'default', blockedAt: tDupIso, keyword: 'AI' },
+      'xhs-backup': { status: 'idle', slot: 'xhs-backup', readError: true, probeUnknown: true, checkedAt: tDupIso },
+    },
+  }, tDup)
+  await opsMod.reportJobRun({
+    runId: 'run-r6-spoofed-backup-xhs',
+    triggerSource: 'manual',
+    status: 'blocked',
+    startedAt: new Date(tDup + 100).toISOString(),
+    finishedAt: new Date(tDup + 300).toISOString(),
+    errorSummary: '小红书登录验证拦截',
+    platformResults: [{ platform: 'xiaohongshu', keyword: 'AI', status: 'blocked', error: '触发登录验证' }],
+  })
+  const tDupRecIso = new Date(tDup + 2000).toISOString()
+  // (a) xhs-backup 键下给 slot: 'default'
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', verifiedAt: tDupRecIso, checkedAt: tDupRecIso },
+      'xhs-backup': { status: 'ok', slot: 'default', verifiedAt: tDupRecIso, checkedAt: tDupRecIso },
+    },
+  }, tDup + 2000)
+  monR6 = await opsMod.readOpsMonitor({ nowMs: tDup + 2100 })
+  assert.equal(monR6.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').status, 'idle', 'xhs-backup with inner slot=default must stay idle')
+  assert.equal(Boolean(monR6.runs.find(r => r.runId === 'run-r6-spoofed-backup-xhs')?.resolvedByAccountRecovery), false)
+
+  // (b) xhs-backup 键下给 platform: 'douyin'
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    xhsAccounts: {
+      default: { status: 'ok', slot: 'default', verifiedAt: tDupRecIso, checkedAt: new Date(tDup + 3000).toISOString() },
+      'xhs-backup': { status: 'ok', slot: 'xhs-backup', platform: 'douyin', verifiedAt: new Date(tDup + 3000).toISOString(), checkedAt: new Date(tDup + 3000).toISOString() },
+    },
+  }, tDup + 3000)
+  monR6 = await opsMod.readOpsMonitor({ nowMs: tDup + 3100 })
+  assert.equal(monR6.xhsAccountsAlert.slots.find(s => s.slot === 'xhs-backup').status, 'idle', 'xhs-backup with platform=douyin must stay idle')
+  assert.equal(Boolean(monR6.runs.find(r => r.runId === 'run-r6-spoofed-backup-xhs')?.resolvedByAccountRecovery), false)
+
+  // 3) P1 仅有 accountNamesBySlot 映射（省略 accountName 与 verifiedAccountName）且内外层重叠键不一致时，整批保留写入前旧真名
+  const tMap = t0 + 40_000
+  const tMapIso = new Date(tMap).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'ok', slot: 'default', accountName: '默认甲', verifiedAt: tMapIso, checkedAt: tMapIso },
+  }, tMap)
+  const capMap = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-r6-map-only' }, actor, tMap + 1000)
+  const clmCapMap = await claimCmdById(capMap.command.id, tMap + 1050)
+  await opsMod.reportWorkerCommand({ commandId: clmCapMap.id, claimId: clmCapMap.claimId, status: 'succeeded', qrImageDataUrl: tinyPng }, tMap + 1100)
+  const verMap = await opsMod.sendWorkerCommand({ command: 'verify_login', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-r6-map-only', captureCommandId: clmCapMap.id }, actor, tMap + 1200)
+  const clmVerMap = await claimCmdById(verMap.command.id, tMap + 1250)
+  const tMapVerIso = new Date(tMap + 1500).toISOString()
+  const repMap = await opsMod.reportWorkerCommand({
+    commandId: clmVerMap.id,
+    claimId: clmVerMap.claimId,
+    status: 'succeeded',
+    verified: true,
+    verifiedPlatform: 'douyin',
+    verifiedSlot: 'default',
+    captureCommandId: clmCapMap.id,
+    finalUrl: 'https://www.douyin.com/',
+    verifiedAt: tMapVerIso,
+    accountNamesBySlot: { default: '默认甲' },
+    douyinAccount: {
+      status: 'ok',
+      slot: 'default',
+      accountNamesBySlot: { default: '备用乙' },
+      verifiedAt: tMapVerIso,
+      checkedAt: tMapVerIso,
+    },
+  }, tMap + 1500)
+  assert.equal(repMap.command.verified, true)
+  monR6 = await opsMod.readOpsMonitor({ nowMs: tMap + 1600 })
+  assert.equal(monR6.douyinAccountAlert.accountName, '默认甲', 'conflicting outer vs inner accountNamesBySlot must preserve 默认甲')
+
+  // 4) P2 XML 数字字符引用：合法 &#47; / &#x2F; 正常解码保留全部 1002 项；非法 &#0; / &#xD800; / &#x110000; 拒绝并转 unknown 保留全部 1002 项索引
+  const volcMod = await import('../volc-tos.mjs')
+  assert.equal(
+    volcMod.parseStrictListBucketXml('<ListBucketResult a="&#0;"><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>').valid,
+    false,
+    '&#0; illegal XML 1.0 character reference must be rejected',
+  )
+  assert.equal(
+    volcMod.parseStrictListBucketXml('<ListBucketResult a="&#xD800;"><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>').valid,
+    false,
+    'surrogate character reference must be rejected',
+  )
+
+  const dbMod = await import('../db.mjs')
+  const { createServer } = await import('node:http')
+  const dataDir = process.env.WORKBENCH_DATA
+  const map1002 = new Map()
+  map1002.set('backups/db/workbench-2026-12-27.sqlite.gz', { size: 100, lastModified: '2026-12-27T10:00:00.000Z' })
+  for (let i = 0; i < 1001; i++) {
+    const stamp = String(1700000000000 + i)
+    const hash = i.toString(16).padStart(64, 'd')
+    map1002.set(`backups/skills/r6sk_${i}/${stamp}-${hash}.zip`, { size: 10, lastModified: '2026-12-27T10:00:00.000Z' })
+  }
+  let xmlEntityMode = 'encoded_slash'
+  const entSrv = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    if (req.method === 'GET' && u.searchParams.get('list-type') === '2') {
+      if (xmlEntityMode === 'illegal_nul_ref') {
+        res.writeHead(200, { 'Content-Type': 'application/xml' })
+        res.end('<ListBucketResult a="&#0;"><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>')
+        return
+      }
+      const prefix = u.searchParams.get('prefix') || ''
+      const cont = u.searchParams.get('continuation-token') || ''
+      const all = [...map1002.entries()].filter(([k]) => k.startsWith(prefix)).sort((a, b) => a[0].localeCompare(b[0]))
+      const pageSize = 550
+      const start = cont ? Number(cont) : 0
+      const slice = all.slice(start, start + pageSize)
+      const next = start + slice.length
+      const isTrunc = next < all.length
+      const xml = slice.map(([k, m], idx) => {
+        const encodedKey = xmlEntityMode === 'encoded_slash'
+          ? k.replace(/\//g, idx % 2 === 0 ? '&#47;' : '&#x2F;')
+          : k
+        return `<Contents><Key>${encodedKey}</Key><Size>${m.size}</Size><LastModified>${m.lastModified}</LastModified></Contents>`
+      }).join('')
+      res.writeHead(200, { 'Content-Type': 'application/xml' })
+      res.end(
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>${isTrunc ? 'true' : 'false'}</IsTruncated><KeyCount>${slice.length}</KeyCount>` +
+        (isTrunc ? `<NextContinuationToken>${next}</NextContinuationToken>` : '') +
+        `${xml}</ListBucketResult>`
+      )
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(r => entSrv.listen(0, '127.0.0.1', r))
+  const entUrl = `http://127.0.0.1:${entSrv.address().port}`
+
+  try {
+    for (const cat of ['db-backup', 'skill-backup']) {
+      const rows = dbMod.listMediaObjects({ category: cat, status: 'active', customDir: dataDir })
+      if (rows.length) dbMod.removeMediaObjects(rows.map(r => r.object_key), { hardDelete: true, customDir: dataDir })
+    }
+    process.env.VOLC_TOS_BUCKET = 'vf-r6-entity-xml'
+    process.env.VOLC_TOS_ACCESS_KEY_ID = 'ak'
+    process.env.VOLC_TOS_SECRET_ACCESS_KEY = 'sk'
+    process.env.VOLC_TOS_PUBLIC_ENDPOINT = entUrl
+    process.env.VOLC_TOS_INTERNAL_ENDPOINT = entUrl
+    process.env.VOLC_TOS_FORCE_PATH_STYLE = '1'
+
+    // Key 中使用 &#47; 与 &#x2F; -> 正常解码并同步全部 1002 项
+    const encCal = await opsMod.calibrateTosDatabaseBackups(dataDir, { force: true })
+    assert.equal(encCal.synced, true)
+    opsMod.invalidateOpsInfraCache()
+    let st = (await opsMod.readOpsMonitor()).storageStatus
+    assert.equal(st.backupFiles, 1002, '&#47; and &#x2F; numeric character references in Key must decode to / and retain all 1002 items')
+
+    // 非法 a="&#0;" 空列表 -> 拒绝解析并保留全部 1002 项索引，标为 unknown
+    xmlEntityMode = 'illegal_nul_ref'
+    const nulCal = await opsMod.calibrateTosDatabaseBackups(dataDir, { force: true })
+    assert.equal(nulCal.synced, false)
+    opsMod.invalidateOpsInfraCache()
+    st = (await opsMod.readOpsMonitor()).storageStatus
+    assert.equal(st.backupState, 'unknown')
+    assert.equal(st.backupFiles, 1002, 'illegal &#0; XML character reference must NOT clear 1002 indexed items')
+  } finally {
+    delete process.env.VOLC_TOS_BUCKET
+    delete process.env.VOLC_TOS_ACCESS_KEY_ID
+    delete process.env.VOLC_TOS_SECRET_ACCESS_KEY
+    delete process.env.VOLC_TOS_PUBLIC_ENDPOINT
+    delete process.env.VOLC_TOS_INTERNAL_ENDPOINT
+    delete process.env.VOLC_TOS_FORCE_PATH_STYLE
+    opsMod.invalidateOpsInfraCache()
+    entSrv.closeAllConnections?.()
+    await new Promise(r => entSrv.close(r))
+  }
+})
