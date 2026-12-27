@@ -1200,6 +1200,7 @@ export async function importWeeklyHot(input = {}) {
     if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
       platformResults = input.platformLogs.map(logRow => ({
         platform: logRow?.platform,
+        ...(logRow?.slot ? { slot: logRow.slot } : {}),
         keyword: logRow?.keyword,
         status: logRow?.status || 'ok',
         found: logRow?.found ?? logRow?.kept ?? 0,

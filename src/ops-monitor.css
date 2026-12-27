@@ -1074,6 +1074,26 @@
   gap: 6px;
 }
 
+.ops-queue-history-toggle-wrap {
+  padding: 8px 12px 2px;
+  display: flex;
+  justify-content: center;
+}
+
+.ops-queue-history-toggle {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  background: transparent;
+  transition: background 0.14s, color 0.14s;
+}
+
+.ops-queue-history-toggle:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
 @media (max-width: 640px) {
   .ops-line-detail {
     padding-left: 15px;

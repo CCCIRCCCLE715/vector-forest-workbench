@@ -7,7 +7,7 @@ import {
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { useAccount, usePageState } from './Account.jsx'
-import { pageResult } from './page-data.js'
+import { mergeMonotonicWeeklyConfig, pageResult } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import WeeklyHotConfigPanel from './WeeklyHotConfigPanel.jsx'
 import './ops-monitor.css'
@@ -108,33 +108,121 @@ function lampToDotClass(lamp) {
   return 'is-idle'
 }
 
-function buildAccountHistory(acc, runs = []) {
+export function inferXhsSlotFromLegacyText(rawText) {
+  const s = String(rawText || '')
+  if (!s) return ''
+  const mentionsBackup = /xiaohongshu:xhs-backup\b|xhs-backup\b|备用槽|(?:^|[^\d])2\s*号|小号\s*2(?:\b|[^\d]|$)/i.test(s)
+  const mentionsDefault = /xiaohongshu:default\b|默认槽|(?:^|[^\d])1\s*号|小号\s*1(?:\b|[^\d]|$)/i.test(s)
+  if (mentionsDefault && !mentionsBackup) return 'default'
+  if (mentionsBackup && !mentionsDefault) return 'xhs-backup'
+  return ''
+}
+
+export function resolveXhsRowSlot(row, runErrorSummary = '') {
+  if (!row || typeof row !== 'object') return ''
+  if (row.slot === 'default' || row.slot === 'xhs-backup') return row.slot
+  return inferXhsSlotFromLegacyText(row.error || '') || inferXhsSlotFromLegacyText(runErrorSummary)
+}
+
+export function resolvePlatformRowSlotTargets(row, accountMatrix = [], runErrorSummary = '') {
+  if (!row || typeof row !== 'object') {
+    return { primary: null, candidates: [], ambiguous: false, resolvedSlot: '' }
+  }
+  if (row.platform !== 'xiaohongshu') {
+    const found = accountMatrix.find(a => a && a.platform === row.platform) || null
+    return { primary: found, candidates: found ? [found] : [], ambiguous: false, resolvedSlot: found?.slot || 'default' }
+  }
+  const slot1 = accountMatrix.find(a => a && a.id === 'xiaohongshu:default') || null
+  const slot2 = accountMatrix.find(a => a && a.id === 'xiaohongshu:xhs-backup') || null
+  const resolvedSlot = resolveXhsRowSlot(row, runErrorSummary)
+  if (resolvedSlot === 'default') {
+    return { primary: slot1, candidates: slot1 ? [slot1] : [], ambiguous: false, resolvedSlot: 'default' }
+  }
+  if (resolvedSlot === 'xhs-backup') {
+    return { primary: slot2, candidates: slot2 ? [slot2] : [], ambiguous: false, resolvedSlot: 'xhs-backup' }
+  }
+  const candidates = [slot1, slot2].filter(Boolean)
+  return { primary: null, candidates, ambiguous: true, resolvedSlot: '' }
+}
+
+export function buildAccountHistory(acc, runs = []) {
   const history = []
-  const isXhsBackup = acc.platform === 'xiaohongshu' && acc.slot === 'xhs-backup'
-  const isXhsDefault = acc.platform === 'xiaohongshu' && acc.slot === 'default'
+  const isXhs = acc?.platform === 'xiaohongshu'
 
   for (const run of runs) {
     if (!run || typeof run !== 'object') continue
-    const pRows = Array.isArray(run.platformResults)
+    const rawPlatRows = Array.isArray(run.platformResults)
       ? run.platformResults.filter(r => r && r.platform === acc.platform)
       : []
     const inPlats = Array.isArray(run.platforms) && run.platforms.includes(acc.platform)
-    if (pRows.length === 0 && !inPlats) continue
+    if (rawPlatRows.length === 0 && !inPlats) continue
 
     const time = formatMonitorTime(run.finishedAt || run.startedAt, true)
     const errSummary = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
 
-    if (acc.platform === 'xiaohongshu') {
-      const mentionsBackup = /xhs-backup|备用槽|2号|小号\s*2/.test(errSummary)
-      const mentionsDefault = /xiaohongshu:default|默认槽|1号|小号\s*1/.test(errSummary)
-      if (isXhsBackup && mentionsDefault && !mentionsBackup && run.hasError) continue
-      if (isXhsDefault && mentionsBackup && !mentionsDefault && run.hasError) continue
+    if (isXhs) {
+      if (rawPlatRows.length > 0) {
+        const matchedRows = []
+        let ambiguousErrorRow = null
+        for (const r of rawPlatRows) {
+          const rSlot = resolveXhsRowSlot(r, errSummary)
+          const rErr = r.status !== 'ok' || Boolean(r.error)
+          if (rSlot === acc.slot) {
+            matchedRows.push(r)
+          } else if (!rSlot && rErr && !ambiguousErrorRow) {
+            ambiguousErrorRow = r
+          }
+        }
+        if (matchedRows.length > 0) {
+          const sumFound = matchedRows.reduce((s, r) => s + (Number(r.found) || 0), 0)
+          const sumAbove = matchedRows.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
+          const errRow = matchedRows.find(r => r.status !== 'ok' || Boolean(r.error))
+          if (errRow) {
+            const kwPart = errRow.keyword ? `关键词「${errRow.keyword}」` : ''
+            const reasonPart = errRow.error || statusLabel(errRow.status)
+            history.push({
+              id: `${run.runId}:${acc.id}`,
+              time,
+              err: true,
+              text: `${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
+            })
+          } else {
+            history.push({
+              id: `${run.runId}:${acc.id}`,
+              time,
+              err: false,
+              text: `抓取 ${sumFound} 条 · 达标 ${sumAbove} 条`,
+            })
+          }
+        } else if (ambiguousErrorRow) {
+          const kwPart = ambiguousErrorRow.keyword ? `关键词「${ambiguousErrorRow.keyword}」` : ''
+          const reasonPart = ambiguousErrorRow.error || statusLabel(ambiguousErrorRow.status)
+          history.push({
+            id: `${run.runId}:${acc.id}:ambig`,
+            time,
+            err: true,
+            text: `[历史记录未标槽位] ${kwPart}${kwPart ? ' · ' : ''}${reasonPart}`,
+          })
+        }
+      } else if (run.hasError) {
+        const inferredRunSlot = inferXhsSlotFromLegacyText(errSummary)
+        if (inferredRunSlot && inferredRunSlot !== acc.slot) continue
+        const prefix = inferredRunSlot ? '' : '[历史记录未标槽位] '
+        history.push({
+          id: `${run.runId}:${acc.id}`,
+          time,
+          err: true,
+          text: `${prefix}${errSummary || statusLabel(run.status)}`,
+        })
+      }
+      if (history.length >= 10) break
+      continue
     }
 
-    if (pRows.length > 0) {
-      const sumFound = pRows.reduce((s, r) => s + (Number(r.found) || 0), 0)
-      const sumAbove = pRows.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
-      const errRow = pRows.find(r => r.status !== 'ok' || Boolean(r.error))
+    if (rawPlatRows.length > 0) {
+      const sumFound = rawPlatRows.reduce((s, r) => s + (Number(r.found) || 0), 0)
+      const sumAbove = rawPlatRows.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
+      const errRow = rawPlatRows.find(r => r.status !== 'ok' || Boolean(r.error))
       if (errRow) {
         const kwPart = errRow.keyword ? `关键词「${errRow.keyword}」` : ''
         const reasonPart = errRow.error || statusLabel(errRow.status)
@@ -203,6 +291,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const autoExpandedAlarmsRef = useRef(new Set())
   const [listTab, setListTab] = useState('queue')
   const [openQueueIds, setOpenQueueIds] = useState(() => new Set())
+  const [showFinishedQueueHistory, setShowFinishedQueueHistory] = useState(false)
   const [openRunIds, setOpenRunIds] = useState(() => new Set())
   const [selectedAccountId, setSelectedAccountId] = useState('')
   const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false)
@@ -234,6 +323,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
   const readVersion = useRef(0)
   const latestRevisionRef = useRef(Number(snapshot?.revision) || 0)
+  const latestConfigRef = useRef(snapshot?.config || null)
   const isVisibleRef = useRef(active)
   const fastPollTimers = useRef([])
   const qrSessionSeqRef = useRef(0)
@@ -336,6 +426,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     fastPollTimers.current = []
   }
 
+  function syncTopicsConfigStore(bestConfig) {
+    if (!bestConfig || typeof bestConfig !== 'object') return
+    try {
+      const topicsEntry = pageStore?.('topics')
+      const curTopics = topicsEntry?.read?.()
+      if (curTopics && typeof curTopics === 'object') {
+        const mergedCfg = mergeMonotonicWeeklyConfig(curTopics.weeklyHotConfig, bestConfig)
+        if (mergedCfg !== curTopics.weeklyHotConfig) {
+          topicsEntry.write({ ...curTopics, weeklyHotConfig: mergedCfg })
+        }
+      }
+    } catch {}
+  }
+
   function applySnapshot(next) {
     if (!next || typeof next !== 'object') return false
     const rawRev = Number(next.revision)
@@ -347,6 +451,16 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       latestRevisionRef.current = rawRev
     }
     const normalized = pageResult('opsMonitor', next)
+    const curTopicsCfg = pageStore?.('topics')?.read?.()?.weeklyHotConfig || null
+    const bestConfig = mergeMonotonicWeeklyConfig(
+      mergeMonotonicWeeklyConfig(latestConfigRef.current, mergeMonotonicWeeklyConfig(snapshot?.config, curTopicsCfg)),
+      normalized.config,
+    )
+    if (bestConfig) {
+      latestConfigRef.current = bestConfig
+      normalized.config = bestConfig
+      syncTopicsConfigStore(bestConfig)
+    }
     setSnapshot(normalized)
     onAlertCountChange?.(normalized.unresolvedErrorCount || 0)
     onWarningStateChange?.(normalized.warningCount || 0, normalized.warningSummary || '')
@@ -428,7 +542,40 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
   }, [])
 
-  // 独立到期硬定时器：二维码满 3 分钟有效期立即清图并禁用核验
+  function expireActiveQrSnapshot(reasonMsg, targetOverride = null) {
+    const modalNow = qrModalRef.current
+    const snapNow = qrSnapshotRef.current
+    const burnTarget = targetOverride || (modalNow ? {
+      platform: modalNow.platform,
+      slot: modalNow.slot,
+      ...(snapNow?.commandId || modalNow.commandId ? { commandId: snapNow?.commandId || modalNow.commandId } : {}),
+      ...(snapNow?.qrSessionId || modalNow.qrSessionId ? { qrSessionId: snapNow?.qrSessionId || modalNow.qrSessionId } : {}),
+    } : null)
+    qrSessionSeqRef.current++
+    abortActiveQrRequests()
+    if (qrExpiryTimerRef.current) {
+      clearTimeout(qrExpiryTimerRef.current)
+      qrExpiryTimerRef.current = null
+    }
+    setQrVerifying(false)
+    setQrSnapshot(null)
+    qrSnapshotRef.current = null
+    setQrImageDecoded(false)
+    setQrFeedback('')
+    setCmdBusyKey(cur => (cur.startsWith('qr:') || cur.startsWith('verify:') ? '' : cur))
+    qrCaptureErrorRef.current = reasonMsg
+    setQrCaptureError(reasonMsg)
+    if (modalNow) {
+      const resetModal = { ...modalNow, commandId: '' }
+      qrModalRef.current = resetModal
+      setQrModal(resetModal)
+    }
+    if (burnTarget && burnTarget.platform) {
+      void burnServerQrWithRetry(burnTarget, true)
+    }
+  }
+
+  // 独立到期硬定时器：二维码满 3 分钟有效期立即清图、取消核验轮询并同步向服务端发送销毁与关页指令
   useEffect(() => {
     if (qrExpiryTimerRef.current) {
       clearTimeout(qrExpiryTimerRef.current)
@@ -437,13 +584,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     if (!qrSnapshot?.available || !qrSnapshot?.expiresAt) return undefined
     const expMs = Date.parse(qrSnapshot.expiresAt)
     if (!Number.isFinite(expMs)) return undefined
+    const targetForExpiry = {
+      platform: qrSnapshot.platform || qrModalRef.current?.platform || '',
+      slot: qrSnapshot.slot || qrModalRef.current?.slot || 'default',
+      ...(qrSnapshot.commandId ? { commandId: qrSnapshot.commandId } : {}),
+      ...(qrSnapshot.qrSessionId || qrModalRef.current?.qrSessionId
+        ? { qrSessionId: qrSnapshot.qrSessionId || qrModalRef.current?.qrSessionId }
+        : {}),
+    }
     const delayMs = Math.max(0, expMs - Date.now())
     qrExpiryTimerRef.current = setTimeout(() => {
-      setQrSnapshot(null)
-      qrSnapshotRef.current = null
-      setQrImageDecoded(false)
-      qrCaptureErrorRef.current = '该二维码临时截图已到期自动销毁，请点击「刷新二维码」获取新码'
-      setQrCaptureError(qrCaptureErrorRef.current)
+      expireActiveQrSnapshot('该二维码临时截图已到期自动销毁，请点击「刷新二维码」获取新码', targetForExpiry)
     }, delayMs)
     return () => {
       if (qrExpiryTimerRef.current) {
@@ -629,8 +780,27 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         setCmdNotice(json.backup?.skipped ? '当前数据库为空，无需生成快照' : '已完成一次数据库在线快照备份')
       } else {
         const c = json.cleanup || {}
-        const total = (c.reviewCleaned || 0) + (c.coverCleaned || 0) + (c.studioCleaned || 0) + (c.topicThumbsCleaned || 0)
-        setCmdNotice(total > 0 ? `已清理 ${total} 项到期临时媒体文件` : '巡检完成，当前没有待清理的到期媒体')
+        const total = typeof c.totalCleaned === 'number'
+          ? c.totalCleaned
+          : ((c.reviewCleaned || 0) + (c.coverCleaned || 0) + (c.studioCleaned || 0) + (c.topicThumbsCleaned || 0))
+        const rem = Number(c.remainingExpiredFiles) || 0
+        if (c.partialFailure) {
+          const scopeText = Array.isArray(c.errors) && c.errors.length > 0
+            ? c.errors.map(e => `${e.label || e.scope}：${e.message || '执行失败'}`).join('；')
+            : `${c.failedItemsCount || 1} 项文件未能完成删除`
+          const remSuffix = rem > 0 ? `（仍剩 ${rem} 项到期文件待重试）` : ''
+          setError(total > 0
+            ? `已清理 ${total} 项到期媒体，但部分子项失败（${scopeText}）${remSuffix}`
+            : `清理到期媒体遇到失败（${scopeText}）${remSuffix}`)
+        } else if (total > 0) {
+          setCmdNotice(rem > 0
+            ? `已清理 ${total} 项到期临时媒体文件（另有 ${rem} 项因审阅或引用保护暂保留）`
+            : `已清理 ${total} 项到期临时媒体文件`)
+        } else if (rem > 0) {
+          setCmdNotice(`巡检完成，当前有 ${rem} 项到期记录处于保护状态暂不删除`)
+        } else {
+          setCmdNotice('巡检完成，当前没有待清理的到期媒体')
+        }
       }
     } catch (err) {
       setError(err.message)
@@ -932,10 +1102,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     }
     const expMs = Date.parse(currentSnap.expiresAt || '')
     if (Number.isFinite(expMs) && Date.now() >= expMs) {
-      setQrSnapshot(null)
-      qrSnapshotRef.current = null
-      setQrImageDecoded(false)
-      setQrCaptureError('该二维码临时截图已到期自动销毁，请点击「刷新二维码」获取新码')
+      expireActiveQrSnapshot('该二维码临时截图已到期自动销毁，请点击「刷新二维码」获取新码')
       return
     }
 
@@ -1091,11 +1258,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         if (currentSnap && currentSnap.commandId === commandId && currentSnap.available) {
           const expMs = Date.parse(currentSnap.expiresAt || '')
           if (Number.isFinite(expMs) && Date.now() >= expMs) {
-            setQrSnapshot(null)
-            qrSnapshotRef.current = null
-            setQrImageDecoded(false)
-            qrCaptureErrorRef.current = '该二维码临时截图已满 3 分钟自动销毁，请点击「刷新二维码」获取新码'
-            setQrCaptureError(qrCaptureErrorRef.current)
+            expireActiveQrSnapshot('该二维码临时截图已满 3 分钟自动销毁，请点击「刷新二维码」获取新码', {
+              platform,
+              slot,
+              commandId,
+              qrSessionId,
+            })
             return
           }
           await new Promise(r => setTimeout(r, 3000))
@@ -1121,11 +1289,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               return
             }
             if (chkRes.ok && chkJson && !chkJson.available) {
-              setQrSnapshot(null)
-              qrSnapshotRef.current = null
-              setQrImageDecoded(false)
-              qrCaptureErrorRef.current = '临时二维码截图已被销毁或失效，如需继续扫码请点击「刷新二维码」'
-              setQrCaptureError(qrCaptureErrorRef.current)
+              expireActiveQrSnapshot('临时二维码截图已被销毁或到期失效，如需继续扫码请点击「刷新二维码」', {
+                platform,
+                slot,
+                commandId,
+                qrSessionId,
+              })
               return
             }
           } catch {}
@@ -1372,18 +1541,22 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const dbSummaryText = useMemo(() => {
     if (!storageStatus) return '读取中'
     const parts = []
-    if (storageStatus.backedUpToday) parts.push('今日已备份')
+    if (storageStatus.backupState === 'unknown') parts.push('云端快照待校准')
+    else if (storageStatus.backedUpToday) parts.push('今日已备份')
     else if (storageStatus.latestBackupDay) parts.push(`备份 ${storageStatus.latestBackupDay}`)
+    else if (storageStatus.backupState === 'none') parts.push('暂无备份快照')
     else if (typeof storageStatus.sqliteSizeMb === 'number') parts.push(`本地库 ${storageStatus.sqliteSizeMb} MB`)
+    const storagePrefixLabel = storageStatus.tosEnabled ? '云存储' : '本地媒体'
     if (storageStatus.mediaTotalBytes > 0) {
-      parts.push(`云存储 ${formatBytesCompact(storageStatus.mediaTotalBytes)}`)
+      parts.push(`${storagePrefixLabel} ${formatBytesCompact(storageStatus.mediaTotalBytes)}`)
     }
     return parts.join(' · ') || `本地库 ${storageStatus.sqliteSizeMb ?? 0} MB`
   }, [storageStatus])
 
-  // 合并抓取队列与远程控制指令流（渐进式单行列表）
-  const unifiedQueueStream = useMemo(() => {
-    const items = []
+  // 合并抓取队列与远程控制指令流：所有在途任务与在途远控完整保留并按队列顺位排序，仅已完成历史默认折叠
+  const { activeQueueStream, finishedQueueStream } = useMemo(() => {
+    const activeItems = []
+    const finishedItems = []
     for (const task of queueTasks) {
       if (!task) continue
       const isRunning = task.status === 'running'
@@ -1391,33 +1564,36 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const isFailed = task.status === 'failed'
       const isCanceled = task.status === 'canceled'
       const dot = isRunning ? 'is-blue' : isFailed ? 'is-red' : isQueued ? 'is-idle' : isCanceled ? 'is-idle' : 'is-green'
+      const qPos = Number(task.queuePosition) || 999999
       const rightText = isRunning
         ? `${Math.max(5, Number(task.progressPercent) || 5)}%`
         : isQueued
-          ? `排第 ${task.queuePosition || 1} 位`
+          ? `排第 ${Number(task.queuePosition) || 1} 位`
           : isFailed
             ? '失败'
             : isCanceled
               ? '已取消'
               : '已完成'
-      const orderGroup = isRunning ? 0 : isQueued ? 1 : 3
-      items.push({
+      const entry = {
         uid: `task:${task.id}`,
         kind: 'task',
-        orderGroup,
-        sortTime: task.updatedAt || task.createdAt || '',
+        orderGroup: isRunning ? 0 : isQueued ? 1 : 3,
+        queuePosition: qPos,
+        createdTime: task.createdAt || '',
+        sortTime: task.finishedAt || task.updatedAt || task.createdAt || '',
         dot,
         title: task.title || '抓取任务',
         rightText,
         progressPercent: isRunning ? Math.max(5, Number(task.progressPercent) || 5) : null,
         rawTask: task,
-      })
+      }
+      if (isRunning || isQueued) activeItems.push(entry)
+      else finishedItems.push(entry)
     }
 
-    for (const cmd of controlCommands.slice(0, 6)) {
+    for (const cmd of controlCommands) {
       if (!cmd) continue
       const activeCmd = cmd.status === 'pending' || cmd.status === 'executing'
-      // 已完成超过 15 分钟的普通只读刷新指令不在外层刷屏，只保留在途指令和近期动作指令
       const finishedMs = Date.parse(cmd.finishedAt || cmd.createdAt || '')
       if (!activeCmd && cmd.command === 'refresh_metrics' && Number.isFinite(finishedMs) && (Date.now() - finishedMs > 60_000)) {
         continue
@@ -1444,34 +1620,41 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               : cmd.status === 'canceled'
                 ? '已取消'
                 : '失败'
-      items.push({
+      const entry = {
         uid: `cmd:${cmd.id}`,
         kind: 'cmd',
-        orderGroup: activeCmd ? 0.5 : 3.5,
+        orderGroup: cmd.status === 'executing' ? 0.3 : (activeCmd ? 0.5 : 3.5),
+        queuePosition: 0,
+        createdTime: cmd.createdAt || '',
         sortTime: cmd.finishedAt || cmd.createdAt || '',
         dot,
         title: cmd.title || '远程控制指令',
         rightText,
         progressPercent: null,
         rawCmd: cmd,
-      })
+      }
+      if (activeCmd) activeItems.push(entry)
+      else finishedItems.push(entry)
     }
 
-    return items.sort((a, b) => a.orderGroup - b.orderGroup || (b.sortTime || '').localeCompare(a.sortTime || '')).slice(0, 14)
+    activeItems.sort((a, b) => {
+      if (a.orderGroup !== b.orderGroup) return a.orderGroup - b.orderGroup
+      if (a.orderGroup === 1) {
+        return (a.queuePosition - b.queuePosition) || (a.createdTime || '').localeCompare(b.createdTime || '')
+      }
+      return (a.createdTime || '').localeCompare(b.createdTime || '')
+    })
+    finishedItems.sort((a, b) => (b.sortTime || '').localeCompare(a.sortTime || ''))
+    return { activeQueueStream: activeItems, finishedQueueStream: finishedItems }
   }, [queueTasks, controlCommands])
+
+  const unifiedQueueStream = useMemo(
+    () => (showFinishedQueueHistory ? [...activeQueueStream, ...finishedQueueStream] : activeQueueStream),
+    [activeQueueStream, finishedQueueStream, showFinishedQueueHistory],
+  )
 
   const activeQueueCount = (queue.runningCount || 0) + (queue.queuedCount || 0) +
     controlCommands.filter(c => c && (c.status === 'pending' || c.status === 'executing')).length
-
-  function findAccountForPlatform(platKey, errText = '') {
-    if (platKey === 'xiaohongshu') {
-      const preferBackup = /xhs-backup|备用槽|2号|小号\s*2/.test(errText)
-      if (preferBackup) return accountMatrix.find(a => a.id === 'xiaohongshu:xhs-backup') || accountMatrix.find(a => a.platform === 'xiaohongshu')
-      const blockedOne = accountMatrix.find(a => a.platform === 'xiaohongshu' && a.isBlocked)
-      return blockedOne || accountMatrix.find(a => a.id === 'xiaohongshu:default') || accountMatrix.find(a => a.platform === 'xiaohongshu')
-    }
-    return accountMatrix.find(a => a.platform === platKey) || null
-  }
 
   return (
     <section className="ops-monitor-workspace">
@@ -1774,17 +1957,22 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <span>封面与协作附件</span>
                     <strong>{formatBytesCompact((storageStatus?.coverBytes || 0) + (storageStatus?.studioBytes || 0))}</strong>
                   </div>
-                  <small>总计管理 {storageStatus?.mediaTotalFiles ?? 0} 个媒体文件</small>
+                  <small>
+                    {storageStatus?.tosEnabled ? '云端媒体' : '本地媒体'} {storageStatus?.mediaTotalFiles ?? 0} 个
+                    {(storageStatus?.backupBytes || 0) > 0 ? ` · 备份归档 ${formatBytesCompact(storageStatus.backupBytes)}` : ''}
+                  </small>
                 </div>
               </div>
 
               <div className="ops-fold-foot numeric">
                 <span>
-                  {storageStatus?.backupCount > 0
-                    ? `已保留 ${storageStatus.backupCount} 份每日快照`
-                    : '每日自动快照（保留近 14 份）'}
+                  {storageStatus?.backupState === 'unknown'
+                    ? '云端备份快照状态待与存储桶校准'
+                    : storageStatus?.backupCount > 0
+                      ? `已保留 ${storageStatus.backupCount} 份${storageStatus?.tosEnabled ? '云端' : '本地'}快照`
+                      : '暂未生成数据库快照（每日自动保留近 14 份）'}
                 </span>
-                {!storageStatus?.cloud && (
+                {!storageStatus?.cloud && storageStatus?.canManage && (
                   <div className="ops-fold-foot-btns">
                     <Button type="button" size="xs" variant="outline"
                       disabled={Boolean(infraBusyKey)}
@@ -1845,14 +2033,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           config={data.config}
           refreshAuth={refreshAuth}
           onSaved={nextConfig => {
-            setSnapshot(cur => cur ? { ...cur, config: nextConfig } : cur)
-            try {
-              const topicsEntry = pageStore?.('topics')
-              const curTopics = topicsEntry?.read?.()
-              if (curTopics && typeof curTopics === 'object') {
-                topicsEntry.write({ ...curTopics, weeklyHotConfig: nextConfig })
-              }
-            } catch {}
+            readVersion.current++
+            abortInFlightMonitorLoad()
+            const bestCfg = mergeMonotonicWeeklyConfig(latestConfigRef.current, nextConfig)
+            latestConfigRef.current = bestCfg
+            setSnapshot(cur => cur ? { ...cur, config: bestCfg } : cur)
+            syncTopicsConfigStore(bestCfg)
           }}
           onEnqueued={nextMonitor => {
             applySnapshot(nextMonitor)
@@ -1993,6 +2179,18 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </div>
               )
             })}
+            {finishedQueueStream.length > 0 && (
+              <div className="ops-queue-history-toggle-wrap">
+                <button
+                  type="button"
+                  className="ops-queue-history-toggle"
+                  onClick={() => setShowFinishedQueueHistory(v => !v)}>
+                  {showFinishedQueueHistory
+                    ? `收起已结束记录 (${finishedQueueStream.length})`
+                    : `展开已结束记录 (${finishedQueueStream.length})`}
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="ops-clean-lines">
@@ -2061,8 +2259,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         <div className="ops-plat-breakdown">
                           {pResults.map((row, idx) => {
                             const rowErr = row.status !== 'ok' || Boolean(row.error)
-                            const pLabel = PLATFORM_NAMES[row.platform] || row.platform
-                            const targetAcc = rowErr ? findAccountForPlatform(row.platform, row.error || '') : null
+                            const runErrStr = String(run.errorSummary || (Array.isArray(run.errorReasons) ? run.errorReasons.join('；') : '') || '')
+                            const slotTargets = resolvePlatformRowSlotTargets(row, accountMatrix, runErrStr)
+                            const targetAcc = slotTargets.primary
+                            const basePLabel = PLATFORM_NAMES[row.platform] || row.platform
+                            const pLabel = row.platform === 'xiaohongshu'
+                              ? (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
+                              : basePLabel
                             return (
                               <div key={idx} className={'ops-plat-breakdown-row' + (rowErr ? ' is-err' : '')}>
                                 <div className="ops-plat-breakdown-left">
@@ -2075,13 +2278,21 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                 </div>
                                 {rowErr && (
                                   <div className="ops-plat-breakdown-btns">
-                                    {targetAcc && (
+                                    {targetAcc ? (
                                       <Button type="button" size="xs"
                                         disabled={Boolean(cmdBusyKey)}
                                         onClick={e => requestQrCapture(targetAcc, e.currentTarget)}>
                                         扫码恢复
                                       </Button>
-                                    )}
+                                    ) : slotTargets.ambiguous && slotTargets.candidates.length > 0 ? (
+                                      slotTargets.candidates.map(cand => (
+                                        <Button key={cand.id} type="button" size="xs" variant="outline"
+                                          disabled={Boolean(cmdBusyKey)}
+                                          onClick={e => requestQrCapture(cand, e.currentTarget)}>
+                                          扫码 {cand.slot === 'xhs-backup' ? '2号' : '1号'}
+                                        </Button>
+                                      ))
+                                    ) : null}
                                     <Button type="button" size="xs" variant="outline"
                                       disabled={Boolean(queueBusyKey)}
                                       onClick={() => enqueueTask('single', [row.platform])}>

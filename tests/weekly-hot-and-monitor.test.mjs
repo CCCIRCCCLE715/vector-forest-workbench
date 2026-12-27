@@ -3078,7 +3078,8 @@ test('一屏渐进式运维改造：火山服务器与数据库存储监控、�
   assert.deepEqual(normalizedPage.serverStatus, mon.json.serverStatus)
   assert.deepEqual(normalizedPage.storageStatus, mon.json.storageStatus)
 
-  // 4. 手动触发数据库快照备份与到期媒体清理接口鉴权与实效
+  // 4. 手动触发数据库快照备份与到期媒体清理接口鉴权与实效（未登录 401，普通成员无名单 403，白名单为空/无效 403，可信管理员 200）
+  delete process.env.VF_OPS_ADMIN_EMAILS
   const unauthBackup = await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -3086,22 +3087,47 @@ test('一屏渐进式运维改造：火山服务器与数据库存储监控、�
   })
   assert.equal(unauthBackup.status, 401)
 
-  const backupRes = await call('/api/workbench', {
+  const memberDeniedBackup = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'ops.backupDatabase', input: {} },
   })
-  assert.equal(backupRes.status, 200)
-  assert.equal(backupRes.json.ok, true)
-  assert.equal(backupRes.json.monitor.storageStatus.backedUpToday, true)
-  assert.ok(backupRes.json.monitor.storageStatus.backupCount >= 1)
+  assert.equal(memberDeniedBackup.status, 403)
+  assert.equal(mon.json.storageStatus.canManage, false)
 
-  const cleanupRes = await call('/api/workbench', {
+  const memberDeniedCleanup = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'ops.cleanupExpiredMedia', input: {} },
   })
-  assert.equal(cleanupRes.status, 200)
-  assert.equal(cleanupRes.json.ok, true)
-  assert.ok(cleanupRes.json.cleanup && typeof cleanupRes.json.cleanup === 'object')
+  assert.equal(memberDeniedCleanup.status, 403)
+
+  process.env.VF_OPS_ADMIN_EMAILS = ' , ; '
+  assert.equal((await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.backupDatabase', input: {} },
+  })).status, 403)
+
+  process.env.VF_OPS_ADMIN_EMAILS = 'admin-monitor@example.com'
+  try {
+    const backupRes = await call('/api/workbench', {
+      method: 'POST',
+      body: { action: 'ops.backupDatabase', input: {} },
+    })
+    assert.equal(backupRes.status, 200)
+    assert.equal(backupRes.json.ok, true)
+    assert.equal(backupRes.json.monitor.storageStatus.canManage, true)
+    assert.equal(backupRes.json.monitor.storageStatus.backedUpToday, true)
+    assert.ok(backupRes.json.monitor.storageStatus.backupCount >= 1)
+
+    const cleanupRes = await call('/api/workbench', {
+      method: 'POST',
+      body: { action: 'ops.cleanupExpiredMedia', input: {} },
+    })
+    assert.equal(cleanupRes.status, 200)
+    assert.equal(cleanupRes.json.ok, true)
+    assert.ok(cleanupRes.json.cleanup && typeof cleanupRes.json.cleanup === 'object')
+  } finally {
+    delete process.env.VF_OPS_ADMIN_EMAILS
+  }
 
   // 5. Python 节点昵称持久化与低频自动补齐探测（确保关闭临时空间且单参数 evaluate）
   const pyNickCheck = execFileSync('python3', ['-c', `
@@ -3117,6 +3143,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.environ["VF_NICK_PROBE_INTERVAL_SEC"] = "60"
 
     assert mod.save_local_account_nickname("xiaohongshu", "default", "我的") == ""
+    assert mod.save_local_account_nickname("xiaohongshu", "default", "<script>alert(1)</script>") == ""
     assert mod.save_local_account_nickname("xiaohongshu", "default", "黄白小号A") == "黄白小号A"
     assert mod.load_xhs_accounts_slots()["default"]["accountName"] == "黄白小号A"
 
@@ -3130,7 +3157,7 @@ with tempfile.TemporaryDirectory() as tmp:
         nick = "小红书2号真名" if "xhs-backup" in js else "飞翔的海燕"
         class _R:
             returncode = 0
-            stdout = 'VF_NICK_RESULT:' + json.dumps({"accountName": nick}) + '\\n'
+            stdout = 'VF_NICK_RESULT:' + json.dumps({"accountName": nick, "closedSpace": True}) + '\\n'
             stderr = ""
         return _R()
     mod.subprocess.run = _mock_nick_run

@@ -2,9 +2,9 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from 'node:os'
 import { join } from 'node:path'
-import { getDb, getMediaUsageSummary, resolveDataDirectory } from './db.mjs'
+import { getFastOpsStorageLedger, invalidateStorageSummaryCache, removeMediaObjects, resolveDataDirectory, upsertMediaObject } from './db.mjs'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
-import { isTosEnabled } from './volc-tos.mjs'
+import { isTosEnabled, listObjects } from './volc-tos.mjs'
 
 const monitorPath = storagePrefix + 'ops-monitor.json'
 const configPath = storagePrefix + 'weekly-hot-config.json'
@@ -152,21 +152,109 @@ function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
   }
 }
 
-const GENERIC_NON_NICKNAME_RE = /^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages)$/i
+const GENERIC_NON_NICKNAME_RE = /^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|创作服务|小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages|More|Post)$/i
+const RAW_DISALLOWED_NICK_RE = /<[a-z!/]|<\/[a-z]|https?:\/\/|data:image\/|[\{\}\[\]]|\b(?:cookie|set-cookie|authorization|bearer|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|csrf[-_]?token|web[-_]?session|sessionid(?:_ss)?|sid_tt|uid_tt|sessdata|bili_jct|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)\b\s*[:=]/i
+const SANITIZED_PLACEHOLDER_NICK_RE = /\[已过滤页面HTML\]|\[已脱敏凭据\]|\[已脱敏参数\]/i
 
 export function sanitizeAccountNickname(raw) {
   if (typeof raw !== 'string') return ''
-  const cleaned = sanitizeOpsText(raw.replace(/[\r\n\t]+/g, ' ').trim(), 48)
-  if (!cleaned || GENERIC_NON_NICKNAME_RE.test(cleaned)) return ''
+  const collapsed = raw.replace(/[\r\n\t]+/g, ' ').trim()
+  if (!collapsed || collapsed.length > 80) return ''
+  if (/[<>]/.test(collapsed) || RAW_DISALLOWED_NICK_RE.test(collapsed) || SANITIZED_PLACEHOLDER_NICK_RE.test(collapsed)) {
+    return ''
+  }
+  const cleaned = sanitizeOpsText(collapsed, 48)
+  if (!cleaned || SANITIZED_PLACEHOLDER_NICK_RE.test(cleaned) || GENERIC_NON_NICKNAME_RE.test(cleaned)) return ''
   return cleaned
 }
 
 let lastCpuSample = null
 const infraStatusCache = new Map()
+const tosBackupCalibrationState = new Map()
 const INFRA_CACHE_TTL_MS = 4000
+const TOS_BACKUP_CALIBRATE_TTL_MS = 5 * 60 * 1000
+const DB_BACKUP_KEY_RE = /^backups\/db\/workbench-(\d{4}-\d{2}-\d{2})\.sqlite\.gz$/
 
 export function invalidateOpsInfraCache() {
   infraStatusCache.clear()
+  invalidateStorageSummaryCache()
+}
+
+export async function calibrateTosDatabaseBackups(customDir, { force = false } = {}) {
+  if (cloud || !isTosEnabled()) return { synced: false, skipped: true }
+  const dataDir = resolveDataDirectory(customDir)
+  const prev = tosBackupCalibrationState.get(dataDir)
+  const nowMs = Date.now()
+  if (!force && prev?.status === 'synced' && (nowMs - prev.lastSyncedAt) < TOS_BACKUP_CALIBRATE_TTL_MS) {
+    return { synced: true, cached: true }
+  }
+  if (prev?.inflight) return prev.inflight
+
+  const run = (async () => {
+    try {
+      const objects = await listObjects('backups/db/workbench-', { maxKeys: 200, customDir: dataDir })
+      const bucketMap = new Map()
+      for (const obj of Array.isArray(objects) ? objects : []) {
+        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
+        if (!DB_BACKUP_KEY_RE.test(key)) continue
+        bucketMap.set(key, {
+          sizeBytes: Math.max(0, Number(obj?.size) || 0),
+          lastModified: typeof obj?.lastModified === 'string' && Number.isFinite(Date.parse(obj.lastModified))
+            ? new Date(Date.parse(obj.lastModified)).toISOString()
+            : '',
+        })
+      }
+      const ledger = getFastOpsStorageLedger(new Date().toISOString(), dataDir)
+      const indexedKeys = new Set()
+      let changed = false
+      for (const row of ledger.dbBackups || []) {
+        indexedKeys.add(row.objectKey)
+        if (!bucketMap.has(row.objectKey)) {
+          removeMediaObjects([row.objectKey], { hardDelete: true, customDir: dataDir })
+          changed = true
+        }
+      }
+      for (const [key, meta] of bucketMap.entries()) {
+        if (!indexedKeys.has(key)) {
+          upsertMediaObject({
+            objectKey: key,
+            category: 'db-backup',
+            sizeBytes: meta.sizeBytes,
+            status: 'active',
+            ...(meta.lastModified ? { createdAt: meta.lastModified } : {}),
+          }, dataDir)
+          changed = true
+        }
+      }
+      if (changed) {
+        invalidateStorageSummaryCache(dataDir)
+        infraStatusCache.delete(dataDir)
+      }
+      tosBackupCalibrationState.set(dataDir, {
+        status: 'synced',
+        lastSyncedAt: Date.now(),
+        inflight: null,
+        lastError: '',
+      })
+      return { synced: true, count: bucketMap.size }
+    } catch (err) {
+      tosBackupCalibrationState.set(dataDir, {
+        status: 'error',
+        lastSyncedAt: prev?.lastSyncedAt || 0,
+        inflight: null,
+        lastError: err?.message || 'TOS 备份校准失败',
+      })
+      return { synced: false, error: err?.message || 'TOS 备份校准失败' }
+    }
+  })()
+
+  tosBackupCalibrationState.set(dataDir, {
+    status: prev?.status || 'uncalibrated',
+    lastSyncedAt: prev?.lastSyncedAt || 0,
+    inflight: run,
+    lastError: prev?.lastError || '',
+  })
+  return run
 }
 
 function sampleHostCpuPercent(load1m, coreCount) {
@@ -315,50 +403,77 @@ function collectServerAndStorageStatus(nowMs = Date.now()) {
   let topicsIndexedCount = 0
   let expiredPendingBytes = 0
   let expiredPendingFiles = 0
-  if (!cloud && sqliteBytes > 0) {
-    try {
-      const db = getDb(dataDir)
-      const tRow = db.prepare('SELECT COUNT(*) AS cnt FROM topics_index WHERE is_deleted = 0').get()
-      topicsIndexedCount = Number(tRow?.cnt) || 0
-      const expRow = db.prepare(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM media_objects WHERE status = 'active' AND expire_after_at != '' AND expire_after_at <= ?"
-      ).get(nowIso)
-      expiredPendingFiles = Number(expRow?.cnt) || 0
-      expiredPendingBytes = Number(expRow?.bytes) || 0
-    } catch {}
-  }
-
   let mediaUsage = { totalBytes: 0, totalFiles: 0, byCategory: {} }
+  let indexedDbBackups = []
   if (!cloud) {
     try {
-      mediaUsage = getMediaUsageSummary(dataDir)
+      const ledger = getFastOpsStorageLedger(nowIso, dataDir)
+      topicsIndexedCount = ledger.topicsIndexedCount
+      expiredPendingFiles = ledger.expiredPendingFiles
+      expiredPendingBytes = ledger.expiredPendingBytes
+      mediaUsage = ledger.mediaUsage
+      indexedDbBackups = ledger.dbBackups || []
     } catch {}
   }
   const byCat = mediaUsage.byCategory || {}
   const sumCatBytes = keys => keys.reduce((s, k) => s + (Number(byCat[k]?.bytes) || 0), 0)
-  const reviewBytes = sumCatBytes(['review-video', 'review-videos', 'review'])
-  const topicMediaBytes = sumCatBytes(['topic-media', 'topic-video', 'topic-thumb'])
-  const coverBytes = sumCatBytes(['cover', 'cover-final', 'cover-draft', 'covers'])
-  const studioBytes = sumCatBytes(['studio', 'studio-temp', 'studio-file'])
+  const sumCatFiles = keys => keys.reduce((s, k) => s + (Number(byCat[k]?.files) || 0), 0)
+  const reviewBytes = sumCatBytes(['review-raw', 'review-smooth', 'review-video', 'review-videos', 'review'])
+  const topicMediaBytes = sumCatBytes(['topic-video', 'topic-thumb', 'topic-media', 'topic-thumbs'])
+  const coverBytes = sumCatBytes(['cover-final', 'cover-draft', 'cover', 'covers'])
+  const studioBytes = sumCatBytes(['studio-temp', 'studio-preview', 'studio', 'studio-file', 'studio-files'])
+  const backupBytes = sumCatBytes(['db-backup', 'skill-backup'])
+  const backupFiles = sumCatFiles(['db-backup', 'skill-backup'])
+  const ledgerTotalBytes = Number(mediaUsage.totalBytes) || 0
+  const ledgerTotalFiles = Number(mediaUsage.totalFiles) || 0
+  const activeMediaBytes = Math.max(0, ledgerTotalBytes - backupBytes)
+  const activeMediaFiles = Math.max(0, ledgerTotalFiles - backupFiles)
 
+  const tosEnabled = Boolean(isTosEnabled())
   let latestBackupDay = ''
   let latestBackupAt = null
   let backupCount = 0
-  try {
-    const backupDir = join(dataDir, 'backups', 'db')
-    if (existsSync(backupDir)) {
-      const files = readdirSync(backupDir).filter(f => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(f)).sort()
-      backupCount = files.length
-      if (files.length > 0) {
-        const lastFile = files[files.length - 1]
-        const m = lastFile.match(/^workbench-(\d{4}-\d{2}-\d{2})\.sqlite\.gz$/)
-        if (m) latestBackupDay = m[1]
-        try {
-          latestBackupAt = new Date(statSync(join(backupDir, lastFile)).mtimeMs).toISOString()
-        } catch {}
-      }
+  let backupKnown = true
+  const calInfo = tosBackupCalibrationState.get(dataDir)
+  const backupSyncStatus = tosEnabled ? (calInfo?.status || 'uncalibrated') : 'local'
+
+  if (tosEnabled) {
+    const validIndexed = indexedDbBackups
+      .map(row => {
+        const m = row.objectKey.match(DB_BACKUP_KEY_RE)
+        return m ? { day: m[1], at: row.updatedAt || row.createdAt || null } : null
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.day.localeCompare(b.day))
+    backupCount = validIndexed.length
+    if (validIndexed.length > 0) {
+      const last = validIndexed[validIndexed.length - 1]
+      latestBackupDay = last.day
+      latestBackupAt = last.at && Number.isFinite(Date.parse(last.at)) ? new Date(Date.parse(last.at)).toISOString() : null
+      backupKnown = true
+    } else {
+      backupKnown = backupSyncStatus === 'synced'
     }
-  } catch {}
+    if (backupSyncStatus !== 'synced' && !calInfo?.inflight) {
+      void calibrateTosDatabaseBackups(dataDir).catch(() => {})
+    }
+  } else {
+    try {
+      const backupDir = join(dataDir, 'backups', 'db')
+      if (existsSync(backupDir)) {
+        const files = readdirSync(backupDir).filter(f => /^workbench-\d{4}-\d{2}-\d{2}\.sqlite\.gz$/.test(f)).sort()
+        backupCount = files.length
+        if (files.length > 0) {
+          const lastFile = files[files.length - 1]
+          const m = lastFile.match(/^workbench-(\d{4}-\d{2}-\d{2})\.sqlite\.gz$/)
+          if (m) latestBackupDay = m[1]
+          try {
+            latestBackupAt = new Date(statSync(join(backupDir, lastFile)).mtimeMs).toISOString()
+          } catch {}
+        }
+      }
+    } catch {}
+  }
 
   const shanghaiToday = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
@@ -366,7 +481,14 @@ function collectServerAndStorageStatus(nowMs = Date.now()) {
     month: '2-digit',
     day: '2-digit',
   }).format(new Date(nowMs))
-  const backedUpToday = Boolean(latestBackupDay && latestBackupDay >= shanghaiToday)
+  const backedUpToday = backupKnown
+    ? Boolean(latestBackupDay && latestBackupDay >= shanghaiToday)
+    : null
+  const backupState = !backupKnown
+    ? 'unknown'
+    : backupCount > 0
+      ? (backedUpToday ? 'backed_up_today' : 'stale')
+      : 'none'
 
   const storageWarnings = []
   let storageLamp = 'green'
@@ -381,23 +503,31 @@ function collectServerAndStorageStatus(nowMs = Date.now()) {
   const storageStatus = {
     name: '数据库与云存储',
     cloud: Boolean(cloud),
-    tosEnabled: Boolean(isTosEnabled()),
+    tosEnabled,
+    storageMode: tosEnabled ? 'volc-tos' : (cloud ? 'vercel-blob' : 'local-disk'),
     lamp: storageLamp,
     healthy: storageLamp !== 'red',
     sqliteSizeBytes: sqliteBytes,
     sqliteSizeMb,
     topicsIndexedCount,
-    mediaTotalBytes: Number(mediaUsage.totalBytes) || 0,
-    mediaTotalFiles: Number(mediaUsage.totalFiles) || 0,
+    mediaTotalBytes: activeMediaBytes,
+    mediaTotalFiles: activeMediaFiles,
+    ledgerTotalBytes,
+    ledgerTotalFiles,
     reviewBytes,
     topicMediaBytes,
     coverBytes,
     studioBytes,
+    backupBytes,
+    backupFiles,
     expiredPendingBytes,
     expiredPendingFiles,
     latestBackupDay: latestBackupDay || null,
     latestBackupAt,
     backupCount,
+    backupKnown,
+    backupState,
+    backupSyncStatus,
     backedUpToday,
     warnings: storageWarnings,
     collectedAt: nowIso,
@@ -698,15 +828,45 @@ export function assertSingleOpsInstance(customDir = getDataDirectory()) {
   }
 }
 
+const ADMIN_EMAIL_TOKEN_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])+)+$/i
+
+function parseConfiguredOpsAdminEmails() {
+  const configured = Object.hasOwn(process.env, 'VF_OPS_ADMIN_EMAILS') && process.env.VF_OPS_ADMIN_EMAILS !== undefined
+  if (!configured) {
+    return { configured: false, emails: new Set() }
+  }
+  const tokens = String(process.env.VF_OPS_ADMIN_EMAILS || '')
+    .split(/[,;\s]+/)
+    .map(s => s.trim().toLowerCase())
+    .filter(s => s && ADMIN_EMAIL_TOKEN_RE.test(s))
+  return { configured: true, emails: new Set(tokens) }
+}
+
 export function assertOpsControlAccess(actor) {
   if (!actor?.id) fail('请先登录账号', 401)
-  const rawAdmins = process.env.VF_OPS_ADMIN_EMAILS?.trim()
-  if (rawAdmins) {
-    const allowed = new Set(rawAdmins.split(/[,;\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean))
+  const adminCfg = parseConfiguredOpsAdminEmails()
+  if (adminCfg.configured) {
     const email = String(actor.username || '').trim().toLowerCase()
-    if (allowed.size > 0 && (!email || !allowed.has(email))) {
+    if (adminCfg.emails.size === 0 || !email || !adminCfg.emails.has(email)) {
       fail('你没有 Mac mini 运维远控操作权限', 403)
     }
+  }
+}
+
+export function canAccessOpsSystemAdmin(actor) {
+  if (!actor?.id) return false
+  const adminCfg = parseConfiguredOpsAdminEmails()
+  if (adminCfg.configured) {
+    const email = String(actor.username || '').trim().toLowerCase()
+    return adminCfg.emails.size > 0 && Boolean(email) && adminCfg.emails.has(email)
+  }
+  return actor.role === 'admin'
+}
+
+export function assertOpsSystemAdminAccess(actor) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (!canAccessOpsSystemAdmin(actor)) {
+    fail('仅系统管理员可执行数据库备份与媒体清理操作', 403)
   }
 }
 
@@ -1424,6 +1584,8 @@ function normalizePlatformResults(rawList, topLevel = {}) {
   for (const row of rows.slice(0, 120)) {
     if (!row || typeof row !== 'object') continue
     const platform = normalizePlatformKey(row.platform)
+    const rawSlot = typeof row.slot === 'string' ? cleanIdentifier(row.slot, 40, '') : ''
+    const slot = VALID_EGO_SLOTS.has(rawSlot) ? rawSlot : ''
     const keyword = sanitizeOpsText(row.keyword || '', 80)
     const found = safeNonNegInt(row.found, 0)
     const aboveThreshold = safeNonNegInt(row.aboveThreshold, 0)
@@ -1438,6 +1600,7 @@ function normalizePlatformResults(rawList, topLevel = {}) {
     }
     normalized.push({
       platform: platform || 'unknown',
+      ...(slot ? { slot } : {}),
       keyword,
       status,
       found,
@@ -1450,6 +1613,8 @@ function normalizePlatformResults(rawList, topLevel = {}) {
   if (!normalized.length && topLevel.platform) {
     const platform = normalizePlatformKey(topLevel.platform)
     if (platform) {
+      const rawTopSlot = typeof topLevel.slot === 'string' ? cleanIdentifier(topLevel.slot, 40, '') : ''
+      const slot = VALID_EGO_SLOTS.has(rawTopSlot) ? rawTopSlot : ''
       const keyword = sanitizeOpsText(topLevel.keyword || '', 80)
       const filterVerifyAttempts = safeNonNegInt(topLevel.filterVerifyAttempts, 0)
       const rawStatus = typeof topLevel.status === 'string' ? topLevel.status.trim().toLowerCase() : ''
@@ -1460,6 +1625,7 @@ function normalizePlatformResults(rawList, topLevel = {}) {
       }
       normalized.push({
         platform,
+        ...(slot ? { slot } : {}),
         keyword,
         status,
         found: safeNonNegInt(topLevel.found, 0),
@@ -1512,9 +1678,16 @@ function buildRunRecord(input = {}, extraStats = {}) {
   if (topError) reasons.push(topError)
   for (const row of platformResults) {
     if (row.status === 'ok' && !row.error) continue
-    const label = platformDisplayName(row.platform)
+    const baseLabel = platformDisplayName(row.platform)
+    const slotSuffix = row.platform === 'xiaohongshu' && row.slot
+      ? (row.slot === 'xhs-backup' ? ' 2号' : ' 1号')
+      : ''
+    const label = `${baseLabel}${slotSuffix}`
     const errText = row.error || defaultPlatformErrorText(row.platform, row.keyword, row.status, row.filterVerifyAttempts)
-    const formatted = errText.includes(label) ? errText : `${label}：${errText}`
+    const alreadyHasSlotOrLabel = slotSuffix
+      ? (errText.includes(label) || /xiaohongshu:(?:default|xhs-backup)|xhs-backup|默认槽|备用槽|[12]号/i.test(errText))
+      : errText.includes(baseLabel)
+    const formatted = alreadyHasSlotOrLabel ? errText : `${label}：${errText}`
     if (!reasons.includes(formatted)) reasons.push(formatted)
   }
   if (hasError && !reasons.length) {
@@ -1729,7 +1902,7 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
               const map = new Map()
               for (const row of [...(Array.isArray(prev.platformResults) ? prev.platformResults : []), ...(Array.isArray(record.platformResults) ? record.platformResults : [])]) {
                 if (!row || typeof row !== 'object') continue
-                const k = `${row.platform || 'unknown'}::${row.keyword || ''}`
+                const k = `${row.platform || 'unknown'}::${row.slot || ''}::${row.keyword || ''}`
                 const cur = map.get(k)
                 if (!cur) {
                   map.set(k, { ...row })
@@ -2163,7 +2336,7 @@ function formatQueueView(rawQueue) {
     queuedCount: queuedTasks.length,
     finishedCount: finishedTasks.length,
     activeTask: runningTasks[0] || null,
-    tasks: [...runningTasks, ...queuedTasks, ...finishedTasks].slice(0, MAX_STORED_QUEUE_TASKS),
+    tasks: [...runningTasks, ...queuedTasks, ...finishedTasks],
   }
 }
 
@@ -2503,6 +2676,26 @@ function evaluateXhsAccounts(rawSlotsMap, data = null) {
   }
 }
 
+function extractSlotNicknamesMap(obj) {
+  const map = {}
+  if (obj?.accountNamesBySlot && typeof obj.accountNamesBySlot === 'object' && !Array.isArray(obj.accountNamesBySlot)) {
+    for (const [slKey, val] of Object.entries(obj.accountNamesBySlot)) {
+      const cleanSl = cleanIdentifier(slKey, 40, '')
+      if (!VALID_EGO_SLOTS.has(cleanSl)) continue
+      const nick = sanitizeAccountNickname(val)
+      if (nick) map[cleanSl] = nick
+    }
+  }
+  const directNick = sanitizeAccountNickname(obj?.accountName)
+  if (directNick) {
+    const boundSlot = cleanIdentifier(obj?.accountNameSlot || obj?.slot || 'default', 40, 'default')
+    if (VALID_EGO_SLOTS.has(boundSlot) && !map[boundSlot]) {
+      map[boundSlot] = directNick
+    }
+  }
+  return map
+}
+
 function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
   if (rawInput === undefined || rawInput === null) return prevObj || null
   const src = typeof rawInput === 'string' ? { status: rawInput } : (typeof rawInput === 'object' ? rawInput : null)
@@ -2634,13 +2827,29 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null) {
     return cands.reduce((best, cur) => (Date.parse(cur) > Date.parse(best) ? cur : best))
   })()
 
+  const nextNamesBySlot = extractSlotNicknamesMap(prevObj)
+  if (!reqIdConflict && src.accountNamesBySlot && typeof src.accountNamesBySlot === 'object' && !Array.isArray(src.accountNamesBySlot)) {
+    for (const [slKey, val] of Object.entries(src.accountNamesBySlot)) {
+      const cleanSl = cleanIdentifier(slKey, 40, '')
+      if (!VALID_EGO_SLOTS.has(cleanSl)) continue
+      const nick = sanitizeAccountNickname(val)
+      if (nick) nextNamesBySlot[cleanSl] = nick
+    }
+  }
   const incomingNick = (!slotMismatchForVerify && !reqIdConflict) ? sanitizeAccountNickname(src.accountName) : ''
-  const finalAccountName = incomingNick || sanitizeAccountNickname(prevObj?.accountName)
+  const incomingNickSlot = src.accountNameSlot
+    ? cleanIdentifier(src.accountNameSlot, 40, '')
+    : (incomingSlot || slot)
+  if (incomingNick && VALID_EGO_SLOTS.has(incomingNickSlot) && incomingNickSlot === slot) {
+    nextNamesBySlot[slot] = incomingNick
+  }
+  const finalAccountName = nextNamesBySlot[slot] || ''
 
   return {
     status,
     slot,
-    ...(finalAccountName ? { accountName: finalAccountName } : {}),
+    ...(Object.keys(nextNamesBySlot).length > 0 ? { accountNamesBySlot: nextNamesBySlot } : {}),
+    ...(finalAccountName ? { accountName: finalAccountName, accountNameSlot: slot } : {}),
     ...(status === 'idle' && pendingVerification ? { pendingVerification: true } : {}),
     ...(status === 'idle' && prevObj?.originalBlockedAt ? { originalBlockedAt: prevObj.originalBlockedAt } : {}),
     ...(status === 'idle' && (prevObj?.resetRequestId || incomingReqId)
@@ -2682,10 +2891,12 @@ const SINGLE_ACCOUNT_META = {
 
 function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
   const meta = SINGLE_ACCOUNT_META[platKey] || SINGLE_ACCOUNT_META.douyin
-  const accountName = sanitizeAccountNickname(rawAcc?.accountName)
+  const activeSlot = rawAcc?.slot === 'xhs-backup' ? 'xhs-backup' : 'default'
+  const slotNickMap = extractSlotNicknamesMap(rawAcc)
+  const accountName = slotNickMap[activeSlot] || ''
   if (!rawAcc || !rawAcc.status || rawAcc.status === 'idle') {
     const isPending = Boolean(rawAcc?.pendingVerification)
-    const slot = rawAcc?.slot === 'xhs-backup' ? 'xhs-backup' : 'default'
+    const slot = activeSlot
     return {
       platform: platKey,
       label: meta.label,
@@ -3628,7 +3839,7 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     data.revision = (data.revision || 0) + 1
     await writeJson(monitorPath, data, etag)
 
-    const monitor = formatMonitorView(data, { nowMs, config })
+    const monitor = formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })
     const queuedView = monitor.queue.tasks.find(t => t.id === task.id) || task
     if (!queue.paused) {
       queueMicrotask(() => wakeCommandWaiters())
@@ -3847,7 +4058,7 @@ export async function manageWorkerQueue(input = {}, actor, nowMs = Date.now()) {
     await writeJson(monitorPath, data, etag)
     // 任意指令执行结束（含被标记取消的旧截图/旧核验结算）均立即唤醒等待队列，使排队中的下一条同槽指令或补投关页即时执行
     queueMicrotask(() => wakeCommandWaiters())
-    return formatMonitorView(data, { nowMs, config })
+    return formatMonitorView(data, { nowMs, config, actorId: actor.id, actor })
   })
   if (shouldWakeWaiters) wakeCommandWaiters()
   return result
@@ -4105,7 +4316,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
         ok: true,
         deduplicated: true,
         command: projectControlCommand(duplicate, nowMs),
-        monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id }),
+        monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
       }
     }
 
@@ -4191,7 +4402,7 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
       ok: true,
       deduplicated: false,
       command: commandRecord,
-      monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id }),
+      monitor: formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
     }
   })
 
@@ -4734,13 +4945,25 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
             data.worker[meta.workerField] = prevAcc
           } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
-            const preservedNick = sanitizeAccountNickname(nextAcc?.accountName || prevAcc?.accountName)
+            const slotNames = {
+              ...extractSlotNicknamesMap(prevAcc),
+              ...extractSlotNicknamesMap(nextAcc),
+            }
+            const directCmdNick = sanitizeAccountNickname(input[meta.workerField]?.accountName)
+            const directCmdSlot = input[meta.workerField]?.accountNameSlot
+              ? cleanIdentifier(input[meta.workerField].accountNameSlot, 40, '')
+              : (input[meta.workerField]?.slot ? cleanIdentifier(input[meta.workerField].slot, 40, '') : qrSlot)
+            if (directCmdNick && directCmdSlot === qrSlot) {
+              slotNames[qrSlot] = directCmdNick
+            }
+            const preservedNick = slotNames[qrSlot] || ''
             data.worker[meta.workerField] = {
               status: 'ok',
               slot: qrSlot,
               lastCheckedAt: nowIso,
               verifiedAt: nowIso,
-              ...(preservedNick ? { accountName: preservedNick } : {}),
+              ...(Object.keys(slotNames).length > 0 ? { accountNamesBySlot: slotNames } : {}),
+              ...(preservedNick ? { accountName: preservedNick, accountNameSlot: qrSlot } : {}),
             }
           } else {
             data.worker[meta.workerField] = nextAcc
@@ -4802,7 +5025,7 @@ function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHeal
   return set
 }
 
-function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '' } = {}) {
+function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.now(), config = null, actorId = '', actor = null } = {}) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   const overdueAlert = evaluateOverdueAlert(data, nowMs, config)
   const workerState = evaluateWorkerStatus(data, nowMs, config)
@@ -4837,7 +5060,11 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
   const warningSummary = warningParts.join(' · ')
   const latestRun = runs[0] || null
   const latestSuccess = runs.find(r => !r.hasError && r.status === 'ok') || null
-  const { serverStatus, storageStatus } = collectServerAndStorageStatus(nowMs)
+  const { serverStatus, storageStatus: baseStorageStatus } = collectServerAndStorageStatus(nowMs)
+  const storageStatus = {
+    ...baseStorageStatus,
+    canManage: canAccessOpsSystemAdmin(actor),
+  }
 
   return {
     revision: data?.revision || 0,
@@ -4861,9 +5088,9 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
     storageStatus,
     queue: workerState.queue,
     controlCommands: (Array.isArray(data?.controlCommands) ? data.controlCommands : [])
-      .slice(0, 16)
+      .slice(0, MAX_STORED_CONTROL_COMMANDS)
       .map(cmd => projectControlCommand(cmd, nowMs)),
-    activeQrSnapshots: listActiveQrSnapshotMeta(nowMs, actorId),
+    activeQrSnapshots: listActiveQrSnapshotMeta(nowMs, actorId || actor?.id || ''),
     deploymentMode: 'single-instance',
     ...(config ? { config } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
@@ -4873,6 +5100,16 @@ function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = Date.n
 }
 
 export async function readOpsMonitor(options = {}) {
+  if (!cloud && isTosEnabled()) {
+    const dataDir = resolveDataDirectory()
+    const cal = tosBackupCalibrationState.get(dataDir)
+    if (!cal || cal.status === 'uncalibrated' || (Date.now() - cal.lastSyncedAt) >= TOS_BACKUP_CALIBRATE_TTL_MS) {
+      await Promise.race([
+        calibrateTosDatabaseBackups(dataDir),
+        new Promise(r => setTimeout(r, 1500)),
+      ]).catch(() => {})
+    }
+  }
   const [{ data }, config] = await Promise.all([
     readJson(monitorPath, emptyMonitor),
     readWeeklyHotConfig(),
@@ -5014,7 +5251,7 @@ export async function acknowledgeOpsErrors(input = {}, actor, nowMs = Date.now()
       await writeJson(monitorPath, data, etag)
     }
     return {
-      ...formatMonitorView(data, { nowMs, config }),
+      ...formatMonitorView(data, { nowMs, config, actorId: actor.id, actor }),
       acknowledgedCount: changed,
     }
   })

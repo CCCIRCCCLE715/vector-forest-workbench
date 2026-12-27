@@ -110,17 +110,33 @@ function snapshotReadVersions(store, key) {
   }
 }
 
+export function mergeMonotonicWeeklyConfig(currentConfig, incomingConfig) {
+  if (!incomingConfig || typeof incomingConfig !== 'object') return currentConfig || null
+  if (!currentConfig || typeof currentConfig !== 'object') return incomingConfig
+  const curRev = Number(currentConfig.revision)
+  const nextRev = Number(incomingConfig.revision)
+  if (Number.isFinite(curRev) && Number.isFinite(nextRev) && curRev > nextRev) {
+    return currentConfig
+  }
+  return incomingConfig
+}
+
 function isStaleAgainstCurrent(store, key, raw, versions) {
   const entry = store(key)
   if (versions?.startVersion !== undefined && entry.version !== versions.startVersion) {
     return true
   }
   const cur = entry.read()
-  if (!raw?.unchanged && (key === 'topics' || key === 'deals') && Number.isFinite(cur?.revision) && Number.isFinite(raw?.revision)) {
+  if (!raw?.unchanged && (key === 'topics' || key === 'deals' || key === 'opsMonitor') && Number.isFinite(cur?.revision) && Number.isFinite(raw?.revision)) {
     if (raw.revision < cur.revision) return true
     if (key === 'topics' && raw.revision === cur.revision) {
       const curCfgRev = Number(cur.weeklyHotConfig?.revision) || 0
       const nextCfgRev = Number(raw.weeklyHotConfig?.revision) || 0
+      if (nextCfgRev < curCfgRev) return true
+    }
+    if (key === 'opsMonitor' && raw.revision === cur.revision) {
+      const curCfgRev = Number(cur.config?.revision) || 0
+      const nextCfgRev = Number(raw.config?.revision) || 0
       if (nextCfgRev < curCfgRev) return true
     }
   }
@@ -153,7 +169,22 @@ function commitPagePayload(store, key, raw, { markPrepared = true, versions } = 
     if (markPrepared) entry.prepared = true
     return true
   }
-  const result = pageResult(key, raw)
+  let result = pageResult(key, raw)
+  if (key === 'opsMonitor' && result && typeof result === 'object') {
+    const curMonCfg = entry.read()?.config || null
+    const curTopicsCfg = store('topics').read()?.weeklyHotConfig || null
+    const bestCfg = mergeMonotonicWeeklyConfig(mergeMonotonicWeeklyConfig(curMonCfg, curTopicsCfg), result.config)
+    if (bestCfg !== result.config) {
+      result = { ...result, config: bestCfg }
+    }
+  } else if (key === 'topics' && result && typeof result === 'object') {
+    const curTopicsCfg = entry.read()?.weeklyHotConfig || null
+    const curMonCfg = store('opsMonitor').read()?.config || null
+    const bestCfg = mergeMonotonicWeeklyConfig(mergeMonotonicWeeklyConfig(curTopicsCfg, curMonCfg), result.weeklyHotConfig)
+    if (bestCfg && bestCfg !== result.weeklyHotConfig) {
+      result = { ...result, weeklyHotConfig: bestCfg }
+    }
+  }
   entry.fromCache = false
   entry.preloaded = true
   entry.write(result)
