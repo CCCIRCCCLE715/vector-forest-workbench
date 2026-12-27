@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from 'node:os'
@@ -179,6 +180,8 @@ export function sanitizeAccountNickname(raw) {
 }
 
 let lastCpuSample = null
+let serverServicesUnitCache = null
+const SERVER_SERVICES_CACHE_TTL_MS = 15_000
 const infraStatusCache = new Map()
 const tosBackupCalibrationState = new Map()
 const INFRA_CACHE_TTL_MS = 4000
@@ -188,8 +191,161 @@ const DB_BACKUP_KEY_RE = /^backups\/db\/workbench-(\d{4}-\d{2}-\d{2})\.sqlite\.g
 const SKILL_BACKUP_KEY_RE = /^backups\/skills\/[a-zA-Z0-9_-]+\/(\d{13})-[a-f0-9]{64}\.zip$/
 
 export function invalidateOpsInfraCache() {
+  serverServicesUnitCache = null
   infraStatusCache.clear()
   invalidateStorageSummaryCache()
+}
+
+const SERVER_MONITORED_UNITS = [
+  'vector-forest-workbench.service',
+  'caddy.service',
+  'video-download-web.service',
+  'video-download-healthcheck.timer',
+  'live-subtitles.service',
+  'live-subtitles-cloudflared.service',
+  'huangbai-ai.service',
+  'huangbai-ai-tunnel.service',
+  'huangbai-ai-rebind.timer',
+  'huangbai-ai-login-monitor.timer',
+]
+
+export function buildServerServicesList({
+  unitStates = {},
+  hasVideoCleanupScript = false,
+  backupState = 'unknown',
+  latestBackupDay = '',
+  tosEnabled = false,
+  isLinuxSystemd = false,
+} = {}) {
+  const isActive = unit => unitStates[unit] === 'active'
+
+  const caddySvc = !isLinuxSystemd
+    ? { id: 'caddy', label: '网页入口转发', status: 'ready', detail: '线上域名与证书转发' }
+    : isActive('caddy.service')
+      ? { id: 'caddy', label: '网页入口转发', status: 'running', detail: 'work.huangbai.online / vload.huangbai.top' }
+      : { id: 'caddy', label: '网页入口转发', status: 'stopped', detail: '转发服务未运行' }
+
+  const vWeb = isActive('video-download-web.service')
+  const vTimer = isActive('video-download-healthcheck.timer')
+  const videoDownloadSvc = !isLinuxSystemd
+    ? { id: 'video-download', label: '视频下载与清理', status: 'ready', detail: '2 分钟巡检 · 每日 04:20 清理旧片' }
+    : vWeb && vTimer
+      ? {
+          id: 'video-download',
+          label: '视频下载与清理',
+          status: 'running',
+          detail: hasVideoCleanupScript ? '2 分钟巡检 · 每日 04:20 清理 14 天前旧片' : '5050 端口 · 每 2 分钟健康巡检',
+        }
+      : vWeb
+        ? { id: 'video-download', label: '视频下载与清理', status: 'warning', detail: '主服务在线 · 健康巡检未启用' }
+        : { id: 'video-download', label: '视频下载与清理', status: 'stopped', detail: '下载服务未运行' }
+
+  const subMain = isActive('live-subtitles.service')
+  const subTun = isActive('live-subtitles-cloudflared.service')
+  const liveSubSvc = !isLinuxSystemd
+    ? { id: 'live-subtitles', label: '团队实时字幕', status: 'ready', detail: '线上字幕中转与公网穿透' }
+    : subMain && subTun
+      ? { id: 'live-subtitles', label: '团队实时字幕', status: 'running', detail: '8788 端口 · 公网穿透在线' }
+      : (subMain || subTun)
+        ? {
+            id: 'live-subtitles',
+            label: '团队实时字幕',
+            status: 'warning',
+            detail: subMain ? '主服务在线 · 公网穿透未运行' : '穿透在线 · 主服务未运行',
+          }
+        : { id: 'live-subtitles', label: '团队实时字幕', status: 'stopped', detail: '未运行' }
+
+  const aiMain = isActive('huangbai-ai.service')
+  const aiTun = isActive('huangbai-ai-tunnel.service')
+  const aiRebind = isActive('huangbai-ai-rebind.timer')
+  const aiLoginMon = isActive('huangbai-ai-login-monitor.timer')
+  const wechatAiSvc = !isLinuxSystemd
+    ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'ready', detail: '线上微信回复与定时巡检' }
+    : aiMain && aiTun && aiRebind && aiLoginMon
+      ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'running', detail: '公网通道在线 · 1 分钟回调 / 3 分钟登录巡检' }
+      : (aiMain && aiTun)
+        ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'warning', detail: '主服务在线 · 部分定时巡检未开' }
+        : (aiMain || aiTun)
+          ? {
+              id: 'huangbai-ai',
+              label: '微信自动回复助手',
+              status: 'warning',
+              detail: aiMain ? '主服务在线 · 公网穿透未运行' : '穿透在线 · 主服务未运行',
+            }
+          : { id: 'huangbai-ai', label: '微信自动回复助手', status: 'stopped', detail: '未运行' }
+
+  const backupPrefix = tosEnabled ? '每日自动上云' : '本地每日快照'
+  const dbBackupSvc = backupState === 'backed_up_today'
+    ? { id: 'db-backup', label: '数据库每日快照', status: 'running', detail: `${backupPrefix}${latestBackupDay ? ` · 最新 ${latestBackupDay}` : ''}` }
+    : backupState === 'unknown'
+      ? { id: 'db-backup', label: '数据库每日快照', status: 'ready', detail: '云端快照状态校准中' }
+      : { id: 'db-backup', label: '数据库每日快照', status: 'warning', detail: latestBackupDay ? `上次快照 ${latestBackupDay}` : '暂无自动快照' }
+
+  return [
+    {
+      id: 'workbench',
+      label: '工作台主服务',
+      status: 'running',
+      detail: isLinuxSystemd && isActive('vector-forest-workbench.service') ? '4173 端口 · 常驻自启' : '当前实例运行中',
+    },
+    caddySvc,
+    videoDownloadSvc,
+    liveSubSvc,
+    wechatAiSvc,
+    dbBackupSvc,
+  ]
+}
+
+function collectServerServicesStatus({ backupState, latestBackupDay, tosEnabled, nowMs = Date.now() }) {
+  const isLinuxSystemd = !cloud &&
+    process.platform === 'linux' &&
+    (existsSync('/bin/systemctl') || existsSync('/usr/bin/systemctl'))
+  let unitStates = {}
+  let hasVideoCleanupScript = false
+  if (isLinuxSystemd) {
+    if (
+      serverServicesUnitCache &&
+      nowMs >= serverServicesUnitCache.at &&
+      (nowMs - serverServicesUnitCache.at) < SERVER_SERVICES_CACHE_TTL_MS
+    ) {
+      unitStates = serverServicesUnitCache.unitStates
+      hasVideoCleanupScript = serverServicesUnitCache.hasVideoCleanupScript
+    } else {
+      const systemctlBin = existsSync('/bin/systemctl') ? '/bin/systemctl' : '/usr/bin/systemctl'
+      let rawOut = ''
+      try {
+        rawOut = execFileSync(systemctlBin, ['is-active', ...SERVER_MONITORED_UNITS], {
+          encoding: 'utf8',
+          timeout: 1200,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+      } catch (err) {
+        rawOut = typeof err?.stdout === 'string'
+          ? err.stdout
+          : Buffer.isBuffer(err?.stdout)
+            ? err.stdout.toString('utf8')
+            : ''
+      }
+      const lines = String(rawOut || '').trim().split(/\r?\n/)
+      const parsed = {}
+      for (let i = 0; i < SERVER_MONITORED_UNITS.length; i++) {
+        parsed[SERVER_MONITORED_UNITS[i]] = (lines[i] || '').trim()
+      }
+      unitStates = parsed
+      try {
+        hasVideoCleanupScript = existsSync('/opt/video-download/scripts/cleanup_old_videos.sh')
+      } catch {}
+      serverServicesUnitCache = { at: nowMs, unitStates, hasVideoCleanupScript }
+    }
+  }
+  return buildServerServicesList({
+    unitStates,
+    hasVideoCleanupScript,
+    backupState,
+    latestBackupDay,
+    tosEnabled,
+    isLinuxSystemd,
+  })
 }
 
 export async function calibrateTosDatabaseBackups(customDir, { force = false } = {}) {
@@ -629,6 +785,13 @@ function collectServerAndStorageStatus(nowMs = Date.now()) {
     warnings: storageWarnings,
     collectedAt: nowIso,
   }
+
+  serverStatus.services = collectServerServicesStatus({
+    backupState,
+    latestBackupDay,
+    tosEnabled,
+    nowMs,
+  })
 
   if (infraStatusCache.size >= 16) infraStatusCache.clear()
   infraStatusCache.set(dataDir, { at: nowMs, serverStatus, storageStatus })
@@ -4620,6 +4783,9 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const instagramAccount = evaluateSinglePlatformAccount('instagram', rawWorker?.instagramAccount, data)
   const overseasAccounts = { x: xAccount, tiktok: tiktokAccount, instagram: instagramAccount }
   const systemMetrics = evaluateSystemMetrics(rawWorker?.systemMetrics)
+  const workerServices = Array.isArray(rawWorker?.services) && rawWorker.services.length > 0
+    ? rawWorker.services
+    : DEFAULT_PRIMARY_WORKER_SERVICES
 
   if (!rawWorker || !rawWorker.lastHeartbeatAt) {
     return {
@@ -4641,6 +4807,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
         currentStep: '',
         lastAlert: '',
         systemMetrics: null,
+        services: DEFAULT_PRIMARY_WORKER_SERVICES,
         xhsAccounts,
         douyinAccount,
         bilibiliAccount,
@@ -4732,6 +4899,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       currentStep: activeTask?.progress || rawWorker.currentStep || '',
       lastAlert: rawWorker.lastAlert || '',
       systemMetrics,
+      services: workerServices,
       xhsAccounts,
       douyinAccount,
       bilibiliAccount,
@@ -4946,6 +5114,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const tiktokAccount = normalizeSinglePlatformAccount(input.tiktokAccount, data.worker?.tiktokAccount, 'tiktok')
     const instagramAccount = normalizeSinglePlatformAccount(input.instagramAccount, data.worker?.instagramAccount, 'instagram')
     const systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker?.systemMetrics)
+    const services = normalizeStandbyServices(input.services, data.worker?.services)
 
     const defaultNextSec = Math.max(5, (config.heartbeatIntervalMinutes || 60) * 60)
     const nextSecRaw = Number(input.nextHeartbeatInSeconds)
@@ -4971,6 +5140,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       currentStep: reportedStep || (isErrorReport ? data.worker?.currentStep || '' : ''),
       lastAlert,
       ...(systemMetrics ? { systemMetrics } : {}),
+      ...(services.length > 0 ? { services } : {}),
       xhsAccounts: xhsAccountsMap,
       ...(douyinAccount ? { douyinAccount } : {}),
       ...(bilibiliAccount ? { bilibiliAccount } : {}),
@@ -5148,6 +5318,10 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       }
       if (input.systemMetrics) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
+      }
+      if (Array.isArray(input.services)) {
+        const nextSvcs = normalizeStandbyServices(input.services, data.worker.services)
+        if (nextSvcs.length > 0) data.worker.services = nextSvcs
       }
       for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
         if (pKey === 'douyin') continue
@@ -6697,6 +6871,10 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       if (input.systemMetrics) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
       }
+      if (Array.isArray(input.services)) {
+        const nextSvcs = normalizeStandbyServices(input.services, data.worker.services)
+        if (nextSvcs.length > 0) data.worker.services = nextSvcs
+      }
       const isConfirmedCaptureAutoLogin = (cmd.command === 'capture_login_qr' || cmd.command === 'open_platform') &&
         effectiveStatus === 'succeeded' &&
         cmd.alreadyLoggedIn === true &&
@@ -7159,6 +7337,16 @@ export async function findOpsRunById(rawRunId) {
   const runs = Array.isArray(data?.runs) ? data.runs : []
   return runs.find(r => r && r.runId === cleanId) || null
 }
+
+const DEFAULT_PRIMARY_WORKER_SERVICES = [
+  { id: 'vf-worker', label: '向量森林抓片机器人', status: 'ready', detail: '自动抓取与远程扫码' },
+  { id: 'cloudflared-ssh', label: '独立外网通道', status: 'ready', detail: 'macmini-ssh.huangbai.top' },
+  { id: 'keepawake', label: '防休眠守护', status: 'ready', detail: '常驻防休眠' },
+  { id: 'terminal-autoclose', label: '空闲终端清理', status: 'ready', detail: '10 分钟无操作自动关窗' },
+  { id: 'nas-backup', label: '外接盘索引备份', status: 'ready', detail: '每日 03:30 同步总索引' },
+  { id: 'tailscale', label: '异地组网直连', status: 'ready', detail: '等待节点上报' },
+  { id: 'vf-desktop', label: '向量森林桌面端', status: 'ready', detail: '桌面后台服务' },
+]
 
 const DEFAULT_STANDBY_WORKERS = [
   {

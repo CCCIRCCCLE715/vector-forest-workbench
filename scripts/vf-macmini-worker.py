@@ -1921,12 +1921,166 @@ def collect_system_metrics() -> dict:
     }
 
 
+def collect_worker_services() -> list[dict]:
+    """采集 Mac mini 主力机已配置的后台守护与定时任务实时状态。"""
+    running_labels: set[str] = set()
+    exit_by_label: dict[str, int] = {}
+    try:
+        lctl = subprocess.run(
+            ["/bin/launchctl", "list"],
+            capture_output=True,
+            text=True,
+            env=C_LOCALE_ENV,
+            timeout=2,
+        )
+        if lctl.returncode == 0:
+            for line in lctl.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] != "Label":
+                    label = parts[2]
+                    if parts[0] != "-":
+                        running_labels.add(label)
+                    try:
+                        exit_by_label[label] = int(parts[1])
+                    except ValueError:
+                        exit_by_label[label] = 0
+    except Exception:
+        pass
+
+    ps_text = ""
+    try:
+        ps_proc = subprocess.run(
+            ["/bin/ps", "-axo", "comm="],
+            capture_output=True,
+            text=True,
+            env=C_LOCALE_ENV,
+            timeout=2,
+        )
+        if ps_proc.returncode == 0:
+            ps_text = ps_proc.stdout
+    except Exception:
+        pass
+
+    cloudflared_on = ("com.huangbai.cloudflared-ssh" in running_labels) or ("cloudflared" in ps_text)
+    keepawake_on = ("com.huangbai.keepawake" in running_labels) or ("caffeinate" in ps_text)
+    autoclose_on = "com.huangbai.terminal-autoclose" in running_labels
+
+    # 每日 03:30 外接硬盘总索引同步（定时触发型 LaunchAgent，平时无常驻 PID 属正常）
+    nas_backup_loaded = ("com.huangbai.nas-backup" in exit_by_label) or (
+        Path.home() / "Library/LaunchAgents/com.huangbai.nas-backup.plist"
+    ).is_file()
+    nas_backup_exit = exit_by_label.get("com.huangbai.nas-backup", 0)
+    nas_backup_detail = "每日 03:30 同步总索引至外接盘"
+    try:
+        bkp_log = Path.home() / "nas-server/logs/backup_critical.log"
+        if bkp_log.is_file():
+            tail_bytes = bkp_log.read_bytes()[-4096:].decode("utf-8", errors="ignore")
+            dates = re.findall(r"\[(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}\]\s+OK:", tail_bytes)
+            if dates:
+                nas_backup_detail = f"每日 03:30 · 最近同步 {dates[-1][5:]}"
+    except Exception:
+        pass
+    if not nas_backup_loaded:
+        nas_backup_status = "stopped"
+        nas_backup_detail = "未配置定时同步"
+    elif nas_backup_exit not in (0, -15):
+        nas_backup_status = "warning"
+        nas_backup_detail = f"上次执行返回码 {nas_backup_exit}"
+    else:
+        nas_backup_status = "running"
+
+    # Tailscale 异地组网直连状态
+    ts_running = False
+    ts_detail = "未连接"
+    for ts_bin in (
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ):
+        if not os.path.exists(ts_bin):
+            continue
+        try:
+            ts_proc = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                env=C_LOCALE_ENV,
+                timeout=2.5,
+            )
+            if ts_proc.returncode == 0 and ts_proc.stdout.strip():
+                ts_j = json.loads(ts_proc.stdout)
+                b_state = str(ts_j.get("BackendState") or "")
+                if b_state == "Running":
+                    ts_running = True
+                    ips = ts_j.get("TailscaleIPs") or []
+                    ts_detail = f"在线 ({ips[0]})" if ips else "在线"
+                elif b_state == "Stopped":
+                    ts_detail = "未连接"
+                elif b_state:
+                    ts_detail = b_state
+            break
+        except Exception:
+            break
+
+    vf_desktop_on = ("向量森林" in ps_text) or ("Orca" in ps_text) or ("orcad" in ps_text)
+    vf_desktop_installed = os.path.exists("/Applications/向量森林.app")
+
+    return [
+        {
+            "id": "vf-worker",
+            "label": "向量森林抓片机器人",
+            "status": "running",
+            "detail": "主力运行中 · 自动抓取与远程扫码",
+        },
+        {
+            "id": "cloudflared-ssh",
+            "label": "独立外网通道",
+            "status": "running" if cloudflared_on else "stopped",
+            "detail": "macmini-ssh.huangbai.top" if cloudflared_on else "未运行",
+        },
+        {
+            "id": "keepawake",
+            "label": "防休眠守护",
+            "status": "running" if keepawake_on else "stopped",
+            "detail": "常驻防休眠" if keepawake_on else "未运行",
+        },
+        {
+            "id": "terminal-autoclose",
+            "label": "空闲终端清理",
+            "status": "running" if autoclose_on else "stopped",
+            "detail": "10 分钟无操作自动关窗" if autoclose_on else "未运行",
+        },
+        {
+            "id": "nas-backup",
+            "label": "外接盘索引备份",
+            "status": nas_backup_status,
+            "detail": nas_backup_detail,
+        },
+        {
+            "id": "tailscale",
+            "label": "异地组网直连",
+            "status": "running" if ts_running else "stopped",
+            "detail": ts_detail,
+        },
+        {
+            "id": "vf-desktop",
+            "label": "向量森林桌面端",
+            "status": "running" if vf_desktop_on else ("ready" if vf_desktop_installed else "stopped"),
+            "detail": "桌面与后台守护运行中" if vf_desktop_on else ("已安装待命" if vf_desktop_installed else "未运行"),
+        },
+    ]
+
+
 def safe_collect_metrics_and_health() -> dict:
     payload: dict = {}
     try:
         payload["systemMetrics"] = collect_system_metrics()
     except Exception as exc:
         log(f"负载采样异常（已跳过）: {exc}")
+    try:
+        payload["services"] = collect_worker_services()
+    except Exception as exc:
+        log(f"后台服务巡检异常（已跳过）: {exc}")
     try:
         payload.update(probe_all_accounts_health())
     except Exception as exc:

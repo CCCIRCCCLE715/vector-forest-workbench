@@ -1613,6 +1613,44 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     ? `系统盘剩 ${serverStatus.diskFreeGb} GB`
     : '运行中'
 
+  const renderNodeServicesGrid = (services, isNodeOnline = true, offlineLabel = '待机') => {
+    if (!Array.isArray(services) || services.length === 0) return null
+    return (
+      <div className="ops-standby-services">
+        {services.map(svc => {
+          const svcDot = !isNodeOnline
+            ? 'is-idle'
+            : svc.status === 'running'
+              ? 'is-green'
+              : svc.status === 'ready'
+                ? 'is-blue'
+                : svc.status === 'warning'
+                  ? 'is-yellow'
+                  : 'is-idle'
+          const svcStatusLabel = !isNodeOnline
+            ? offlineLabel
+            : svc.status === 'running'
+              ? '运行中'
+              : svc.status === 'ready'
+                ? '已预备'
+                : svc.status === 'warning'
+                  ? '需留意'
+                  : '未运行'
+          return (
+            <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
+              <span className="ops-standby-svc-head">
+                <i className={'ops-lamp-dot ' + svcDot} aria-hidden="true"/>
+                <strong>{svc.label}</strong>
+                <span className="ops-standby-svc-state">{svcStatusLabel}</span>
+              </span>
+              {svc.detail && <small>{svc.detail}</small>}
+            </div>
+          )
+        })}
+      </div>
+    )
+  }
+
   const dbDot = lampToDotClass(storageStatus?.lamp || 'green')
   const dbSummaryText = useMemo(() => {
     if (!storageStatus) return '读取中'
@@ -1876,6 +1914,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </div>
               </div>
 
+              {renderNodeServicesGrid(
+                worker?.services,
+                Boolean(worker?.lastHeartbeatAt && worker?.status !== 'offline' && worker?.status !== 'never_connected'),
+                worker?.status === 'offline' ? '离线' : '待上报',
+              )}
+
               <div className="ops-fold-foot numeric">
                 <span>
                   上次心跳 {formatMonitorTime(worker.lastHeartbeatAt, true)}
@@ -1997,40 +2041,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     </div>
                   </div>
 
-                  {sbServices.length > 0 && (
-                    <div className="ops-standby-services">
-                      {sbServices.map(svc => {
-                        const svcDot = !sb.online
-                          ? 'is-idle'
-                          : svc.status === 'running'
-                            ? 'is-green'
-                            : svc.status === 'ready'
-                              ? 'is-blue'
-                              : svc.status === 'warning'
-                                ? 'is-yellow'
-                                : 'is-idle'
-                        const svcStatusLabel = !sb.online
-                          ? '待机'
-                          : svc.status === 'running'
-                            ? '运行中'
-                            : svc.status === 'ready'
-                              ? '已预备'
-                              : svc.status === 'warning'
-                                ? '需留意'
-                                : '未运行'
-                        return (
-                          <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
-                            <span className="ops-standby-svc-head">
-                              <i className={'ops-lamp-dot ' + svcDot} aria-hidden="true"/>
-                              <strong>{svc.label}</strong>
-                              <span className="ops-standby-svc-state">{svcStatusLabel}</span>
-                            </span>
-                            {svc.detail && <small>{svc.detail}</small>}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
+                  {renderNodeServicesGrid(sbServices, sb.online, '待机')}
 
                   <div className="ops-fold-foot numeric">
                     <span>
@@ -2116,6 +2127,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   <small>{serverStatus?.diskTotalGb ? `总计 ${serverStatus.diskTotalGb} GB` : '服务器磁盘'}</small>
                 </div>
               </div>
+
+              {renderNodeServicesGrid(serverStatus?.services, true, '离线')}
 
               <div className="ops-fold-foot numeric">
                 <span>
