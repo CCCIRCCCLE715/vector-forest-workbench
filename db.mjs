@@ -542,63 +542,88 @@ export function kvWriteRawPayload(key, rawPayload, customDir) {
   `).run(key, String(rawPayload), randomUUID(), nowIso)
 }
 
-export function kvWrite(key, data, etag, customDir) {
-  const db = getDb(customDir)
+function applySingleKvWriteInTx(db, key, data, etag, nowIso) {
   const payload = JSON.stringify(data)
   const nextEtag = randomUUID()
-  const nowIso = new Date().toISOString()
   const explicitRevision = Number.isInteger(data?.revision) && data.revision >= 0 ? data.revision : null
+
+  if (etag === null) {
+    const existing = db.prepare('SELECT 1 FROM kv_documents WHERE key = ?').get(key)
+    if (existing) return { conflict: true }
+    db.prepare(`
+      INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(key, payload, explicitRevision ?? 1, nextEtag, nowIso)
+  } else if (typeof etag === 'string') {
+    const current = db.prepare('SELECT revision, etag FROM kv_documents WHERE key = ?').get(key)
+    if (!current || current.etag !== etag) return { conflict: true }
+    const nextRev = explicitRevision ?? ((Number(current.revision) || 0) + 1)
+    const res = db.prepare(`
+      UPDATE kv_documents
+      SET payload = ?, revision = ?, etag = ?, updated_at = ?
+      WHERE key = ? AND etag = ?
+    `).run(payload, nextRev, nextEtag, nowIso, key, etag)
+    if (!res.changes) return { conflict: true }
+  } else {
+    const current = db.prepare('SELECT revision FROM kv_documents WHERE key = ?').get(key)
+    const nextRev = explicitRevision ?? (current ? (Number(current.revision) || 0) + 1 : 1)
+    db.prepare(`
+      INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        payload = excluded.payload,
+        revision = excluded.revision,
+        etag = excluded.etag,
+        updated_at = excluded.updated_at
+    `).run(key, payload, nextRev, nextEtag, nowIso)
+  }
+
+  if (key === 'topics.json' || key.endsWith('/topics.json')) {
+    syncTopicsIndexInTx(db, data, nowIso)
+  } else if (key === 'workbench.json' || key.endsWith('/workbench.json')) {
+    syncProjectLinksToTopicsIndexInTx(db, data)
+  }
+  return { conflict: false, etag: nextEtag }
+}
+
+export function kvWrite(key, data, etag, customDir) {
+  const db = getDb(customDir)
+  const nowIso = new Date().toISOString()
 
   db.exec('BEGIN IMMEDIATE')
   try {
-    if (etag === null) {
-      const existing = db.prepare('SELECT 1 FROM kv_documents WHERE key = ?').get(key)
-      if (existing) {
-        db.exec('ROLLBACK')
-        return { conflict: true }
-      }
-      db.prepare(`
-        INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(key, payload, explicitRevision ?? 1, nextEtag, nowIso)
-    } else if (typeof etag === 'string') {
-      const current = db.prepare('SELECT revision, etag FROM kv_documents WHERE key = ?').get(key)
-      if (!current || current.etag !== etag) {
-        db.exec('ROLLBACK')
-        return { conflict: true }
-      }
-      const nextRev = explicitRevision ?? ((Number(current.revision) || 0) + 1)
-      const res = db.prepare(`
-        UPDATE kv_documents
-        SET payload = ?, revision = ?, etag = ?, updated_at = ?
-        WHERE key = ? AND etag = ?
-      `).run(payload, nextRev, nextEtag, nowIso, key, etag)
-      if (!res.changes) {
-        db.exec('ROLLBACK')
-        return { conflict: true }
-      }
-    } else {
-      const current = db.prepare('SELECT revision FROM kv_documents WHERE key = ?').get(key)
-      const nextRev = explicitRevision ?? (current ? (Number(current.revision) || 0) + 1 : 1)
-      db.prepare(`
-        INSERT INTO kv_documents (key, payload, revision, etag, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET
-          payload = excluded.payload,
-          revision = excluded.revision,
-          etag = excluded.etag,
-          updated_at = excluded.updated_at
-      `).run(key, payload, nextRev, nextEtag, nowIso)
+    const res = applySingleKvWriteInTx(db, key, data, etag, nowIso)
+    if (res.conflict) {
+      db.exec('ROLLBACK')
+      return { conflict: true }
     }
-
-    if (key === 'topics.json' || key.endsWith('/topics.json')) {
-      syncTopicsIndexInTx(db, data, nowIso)
-    } else if (key === 'workbench.json' || key.endsWith('/workbench.json')) {
-      syncProjectLinksToTopicsIndexInTx(db, data)
-    }
-
     db.exec('COMMIT')
-    return { conflict: false, etag: nextEtag }
+    return res
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch {}
+    throw error
+  }
+}
+
+export function kvWriteBatch(entries = [], customDir) {
+  const list = Array.isArray(entries) ? entries.filter(e => e && e.key) : []
+  if (list.length === 0) return { conflict: false, etags: [] }
+  const db = getDb(customDir)
+  const nowIso = new Date().toISOString()
+
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const etags = []
+    for (const entry of list) {
+      const res = applySingleKvWriteInTx(db, entry.key, entry.data, entry.etag, nowIso)
+      if (res.conflict) {
+        db.exec('ROLLBACK')
+        return { conflict: true, conflictKey: entry.key }
+      }
+      etags.push(res.etag)
+    }
+    db.exec('COMMIT')
+    return { conflict: false, etags }
   } catch (error) {
     try { db.exec('ROLLBACK') } catch {}
     throw error

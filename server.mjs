@@ -41,9 +41,10 @@ import {
   readTopics, readTopicsRevision, readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
 } from './topics.mjs'
 import {
-  acknowledgeOpsErrors, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
-  readOpsAlertSummary, readOpsMonitor, readWeeklyHotConfig, reportJobRun,
-  saveWeeklyHotConfig, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
+  acknowledgeOpsErrors, assertSingleOpsInstance, clearQrSnapshot, enqueueWorkerTask, hasAutomationHeader, manageWorkerQueue,
+  pollWorkerCommands, readControlCommand, readOpsAlertSummary, readOpsMonitor, readQrSnapshot, readWeeklyHotConfig,
+  releaseClaimedControlCommands, reportJobRun, reportWorkerCommand, saveWeeklyHotConfig, sendWorkerCommand,
+  updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
 import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
@@ -524,6 +525,20 @@ export async function api(request, response) {
         else await currentAccount(request)
         return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
       }
+      if (query.has('opsQrSnapshot')) {
+        const user = await currentAccount(request)
+        return json(response, 200, readQrSnapshot({
+          platform: query.get('platform') || '',
+          slot: query.get('slot') || 'default',
+          commandId: query.get('commandId') || '',
+          qrSessionId: query.get('qrSessionId') || '',
+          checkOnly: query.get('checkOnly') === '1',
+        }, user))
+      }
+      if (query.has('opsCommand')) {
+        const user = await currentAccount(request)
+        return json(response, 200, await readControlCommand(query.get('opsCommand') || '', user))
+      }
       actor = await currentAccount(request)
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
       if (query.has('deals')) {
@@ -549,7 +564,7 @@ export async function api(request, response) {
       if (query.has('skillDetail')) return json(response, 200, await readSkillDetail(query.get('skillDetail')))
       if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
       if (query.has('ops')) return json(response, 200, await readTeamOps())
-      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor())
+      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id }))
       if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
       if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
       if (query.has('topics')) {
@@ -779,7 +794,7 @@ export async function api(request, response) {
       }
       return json(response, 200, saved)
     }
-    const body = await bodyJson(request, hasAutomationHeader(request) ? 2 * 1024 * 1024 : 256 * 1024)
+    const body = await bodyJson(request, hasAutomationHeader(request) ? 12 * 1024 * 1024 : 256 * 1024)
     if (cloud && body?.action === 'workspace.initialize') {
       if (!equal(request.headers['x-workbench-import-key'],process.env.WORKBENCH_IMPORT_KEY)) fail('导入凭据无效',401)
       if (!body.data || !Array.isArray(body.data.projects) || !Array.isArray(body.data.stages) || !Array.isArray(body.data.members)) fail('导入数据格式无效')
@@ -791,6 +806,39 @@ export async function api(request, response) {
       if (hasAutomationHeader(request)) verifyAutomationKey(request)
       else await currentAccount(request)
       return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
+    }
+    if (body?.action === 'ops.pollWorkerCommands' || body?.action === 'ops.reportWorkerCommand') {
+      const rawContentLen = Number(request.headers['content-length'] || 0)
+      if (rawContentLen > 1.5 * 1024 * 1024 || JSON.stringify(body).length > 1.5 * 1024 * 1024) {
+        fail('远程控制指令回执数据超过安全上限', 413)
+      }
+      actor = verifyAutomationKey(request)
+      const payload = body.input && typeof body.input === 'object' ? body.input : body
+      if (body.action === 'ops.pollWorkerCommands') {
+        const ac = new AbortController()
+        if (request.socket?.destroyed || response.destroyed) {
+          ac.abort()
+        }
+        const onDisconnect = () => {
+          if (!response.writableEnded) ac.abort()
+        }
+        response.on('close', onDisconnect)
+        try {
+          const result = await pollWorkerCommands(payload, { signal: ac.signal })
+          const lostBeforeSend = ac.signal.aborted || response.writableEnded || response.destroyed || request.socket?.destroyed
+          if (lostBeforeSend) {
+            if (result?.commands?.length) {
+              await releaseClaimedControlCommands(result.commands.map(c => c.id)).catch(() => {})
+            }
+            return
+          }
+          return json(response, 200, result)
+        } finally {
+          response.off('close', onDisconnect)
+        }
+      }
+      const result = await reportWorkerCommand(payload)
+      return json(response, 200, result)
     }
     if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {
       actor = verifyAutomationKey(request)
@@ -1323,6 +1371,15 @@ export async function api(request, response) {
       activityTarget = `${body.input.operation || ''}${body.input.taskId ? ' · ' + body.input.taskId : ''}`
       return await success(await manageWorkerQueue(body.input, actor))
     }
+    if (body.action === 'ops.sendWorkerCommand') {
+      const result = await sendWorkerCommand(body.input, actor)
+      activityTarget = result.command?.title || body.input.command || ''
+      return await success(result)
+    }
+    if (body.action === 'ops.clearQrSnapshot') {
+      activityTarget = [body.input?.platform, body.input?.slot].filter(Boolean).join(':') || (body.input?.all ? 'all' : '')
+      return await success(await clearQrSnapshot(body.input, actor))
+    }
     if (body.action === 'skills.save') {
       try {
         const result = await saveSkill(body.input, actor)
@@ -1803,6 +1860,7 @@ export async function serveStaticAsset(dist, request, response) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  assertSingleOpsInstance()
   const dist = join(root, 'dist')
   createServer(async (request, response) => {
     if (request.url?.startsWith('/api/')) return api(request, response)

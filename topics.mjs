@@ -1,12 +1,12 @@
-import { canonicalPostKey, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
-import { randomUUID } from 'node:crypto'
+import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, screenFavorite } from './src/favorite-rules.js'
+import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson, writeJsonBatch } from './storage.mjs'
 import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
@@ -17,11 +17,12 @@ import {
 import { topicDecisions } from './src/model.js'
 import {
   MAX_TOPIC_VIDEO_BYTES, cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
-  favoriteCoverURL, fetchFavoriteCover, imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
+  copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
+  imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
-import { normalizePlatformKey, readWeeklyHotConfig, recordJobRun } from './ops-monitor.mjs'
+import { assertTaskAttemptActive, commitJobRunAtomic, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig } from './ops-monitor.mjs'
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
@@ -39,6 +40,50 @@ export function isTopicProjectProtected(item) {
     (Array.isArray(item?.promotedProjectIds) && item.promotedProjectIds.length > 0) ||
     (Array.isArray(item?.projectIds) && item.projectIds.length > 0)
   )
+}
+
+function collectLinkedReferenceTopicIds(items = [], excludeItemId = '') {
+  const refs = new Set()
+  for (const it of items) {
+    if (!it || it.deletedAt || it.id === excludeItemId || !Array.isArray(it.referenceTopicIds)) continue
+    for (const rid of it.referenceTopicIds) {
+      if (rid) refs.add(rid)
+    }
+  }
+  return refs
+}
+
+function isCardProtectedOrEdited(item, linkedProjectIds = new Set(), linkedRefIds = new Set()) {
+  return Boolean(
+    isTopicProjectProtected(item) ||
+    linkedProjectIds.has(item?.id) ||
+    linkedRefIds.has(item?.id) ||
+    item?.category === '选题' ||
+    item?.manuallyEditedAt ||
+    (Number(item?.itemRevision) || 0) > 1 ||
+    (item?.topicSource !== 'weekly_hot' && item?.owner?.id && item.owner.id !== 'weekly-hot') ||
+    Boolean(item?.description || item?.angle || item?.meetingDecision || item?.meetingNote) ||
+    (Array.isArray(item?.tags) && item.tags.length > 0) ||
+    (Array.isArray(item?.referenceTopicIds) && item.referenceTopicIds.length > 0) ||
+    (Array.isArray(item?.recommendations) && item.recommendations.some(r => r && r.sourceType !== 'weekly-hot' && r.accountId !== 'weekly-hot')) ||
+    (Array.isArray(item?.comments) && item.comments.length > 0) ||
+    (Array.isArray(item?.favorites) && item.favorites.length > 0) ||
+    Boolean(item?.mediaProtected || item?.mediaUploadedBy)
+  )
+}
+
+function remapTopicReferences(items = [], fromId = '', toId = '') {
+  if (!fromId || !toId || fromId === toId) return
+  for (const refOwner of items) {
+    if (!refOwner || refOwner.id === fromId || !Array.isArray(refOwner.referenceTopicIds)) continue
+    if (refOwner.referenceTopicIds.includes(fromId)) {
+      refOwner.referenceTopicIds = [...new Set(
+        refOwner.referenceTopicIds
+          .map(rid => (rid === fromId ? toId : rid))
+          .filter(rid => rid && rid !== refOwner.id)
+      )]
+    }
+  }
 }
 
 function drainVideoCacheQueue() {
@@ -115,7 +160,9 @@ function commitTopicVideo(target, { actor, expectedDir } = {}) {
       if (actor) {
         if (item.mediaType === 'image') delete item.mediaType
         item.mediaUploadedBy = { id: actor.id, name: actor.name }
-        item.itemRevision = (item.itemRevision || 1) + 1
+        item.manuallyEditedAt = new Date().toISOString()
+    if (actor?.id) item.manuallyEditedBy = { id: actor.id, name: actor.name }
+    item.itemRevision = (item.itemRevision || 1) + 1
       }
       if (stored.duration && !item.duration) item.duration = stored.duration
       if (stored.hasThumb) {
@@ -206,9 +253,10 @@ function postKey(url) {
 function excludedPost(data, url, author, authorId) {
   const key = postKey(url)
   const platform = key.split(':')[0] || ''
-  const handle = url.match(/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/([\w]+)\/status\//i)?.[1]
+  const urlHandle = extractUrlHandle(url)
   const profile = url.match(/^https?:\/\/(?:www\.)?(?:xiaohongshu|douyin)\.com\/user\/(?:profile\/)?([\w-]+)(?:[/?]|$)/i)?.[1]
-  return isOwnAuthor(handle, '', 'x') || isOwnAuthor(author, authorId || profile, platform) ||
+  return (urlHandle.handle && isOwnAuthor(urlHandle.handle, '', urlHandle.platform || platform)) ||
+    isOwnAuthor(author, authorId || profile, platform) ||
     Boolean(data.excluded?.some(item => item.url === url || (key && (item.sourcePostId === key || postKey(item.url || '') === key))))
 }
 
@@ -296,6 +344,7 @@ export function cleanupTopicMedia() {
     for (const item of data.items) {
       if (!item?.id) continue
       thumbKeepIds.add(item.id)
+      if (item.fallbackThumbOwnerId) thumbKeepIds.add(item.fallbackThumbOwnerId)
       if (!item.deletedAt || isTopicProjectProtected(item) || linked.has(item.id)) activeVideoKeepIds.add(item.id)
       // 合并后的卡片可能仍使用原卡片编号命名的视频。
       const owner = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(item.mediaKey || '')
@@ -355,23 +404,35 @@ function parseWeeklyLikes(raw) {
   }
   if (typeof raw !== 'string') return { likes: null, likesLabel: '' }
   const text = raw.trim()
-  if (!text) return { likes: null, likesLabel: '' }
+  if (!text || /^(?:likes?\s*)?hidden$|^隐藏$|^未知$|^unknown$|^n\/a$|^-+$/i.test(text)) {
+    return { likes: null, likesLabel: '' }
+  }
   const upper = text.toUpperCase().replace(/,/g, '')
-  const unitMatch = upper.match(/^(\d+(?:\.\d+)?)\s*([KMW万])$/)
+  const unitMatch = upper.match(/^(\d+(?:\.\d+)?)\s*([KMW万亿])$/)
   if (unitMatch) {
     const base = parseFloat(unitMatch[1])
     const unit = unitMatch[2]
-    const mult = unit === 'K' ? 1000 : unit === 'M' ? 1000000 : 10000
+    const mult = unit === 'K' ? 1000 : unit === 'M' ? 1000000 : unit === '亿' ? 100000000 : 10000
     return { likes: Math.round(base * mult), likesLabel: '' }
   }
   if (/^\d+$/.test(upper)) return { likes: Math.floor(Number(upper)), likesLabel: '' }
   return { likes: null, likesLabel: cleanText(text, 32) }
 }
 
+function hasValidLeadingCalendarDate(str) {
+  const m = typeof str === 'string' ? str.match(/^(\d{4})([/-])(\d{1,2})\2(\d{1,2})(?:$|[T\s])/) : null
+  if (!m) return true
+  const y = Number(m[1])
+  const mo = Number(m[3])
+  const d = Number(m[4])
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false
+  const check = new Date(Date.UTC(y, mo - 1, d))
+  return check.getUTCFullYear() === y && check.getUTCMonth() === mo - 1 && check.getUTCDate() === d
+}
+
 function isIsoCalendarDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const parsed = new Date(value + 'T00:00:00Z')
-  return Number.isFinite(+parsed) && parsed.toISOString().slice(0, 10) === value
+  return hasValidLeadingCalendarDate(value)
 }
 
 function parseWeeklyPublished(rawPublishedAt, rawPublishedLabel) {
@@ -386,6 +447,9 @@ function parseWeeklyPublished(rawPublishedAt, rawPublishedLabel) {
       return { publishedAt: trimmed, publishedLabel: explicitLabel }
     }
     if (/^\d{4}[/-]\d{1,2}[/-]\d{1,2}(?:[T\s].*)?$/.test(trimmed)) {
+      if (!hasValidLeadingCalendarDate(trimmed)) {
+        return { publishedAt: '', publishedLabel: explicitLabel }
+      }
       const ms = Date.parse(trimmed)
       if (Number.isFinite(ms)) {
         return { publishedAt: shanghaiDate(ms), publishedLabel: explicitLabel }
@@ -405,6 +469,21 @@ function stripTrackingSearchParams(urlObj) {
   urlObj.hash = ''
 }
 
+function inferPlatformFromUrlHost(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'x.com' || host === 'twitter.com') return 'x'
+    if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram'
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
+    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
+  } catch {}
+  return ''
+}
+
 function resolveWeeklyHotUrl(row, platform) {
   const rawUrl = typeof row?.url === 'string' ? row.url.trim() : ''
   if (rawUrl) {
@@ -417,7 +496,7 @@ function resolveWeeklyHotUrl(row, platform) {
     stripTrackingSearchParams(parsed)
     return parsed.href
   }
-  const key = canonicalPostKey({ platform, sourcePostId: row?.sourcePostId })
+  const key = canonicalPostKey({ platform, sourcePostId: row?.sourcePostId, postId: row?.postId || row?.post_id })
   if (!key) return ''
   const [plat, ...restParts] = key.split(':')
   const id = restParts.join(':')
@@ -474,25 +553,118 @@ function normalizeWeeklyCover(rawCover) {
   return {}
 }
 
+function parseStrictOptionalIsoTimestamp(rawVal, label = '采集时间') {
+  if (rawVal === undefined || rawVal === null) return { present: false, ms: NaN, iso: '' }
+  if (typeof rawVal !== 'string') fail(`${label}字段类型无效，必须为字符串`)
+  const trimmed = rawVal.trim()
+  if (!trimmed) return { present: false, ms: NaN, iso: '' }
+  if (/^\d{4}[/-]/.test(trimmed) && !hasValidLeadingCalendarDate(trimmed)) {
+    fail(`${label}包含不存在的日历日期`)
+  }
+  const ms = Date.parse(trimmed)
+  if (!Number.isFinite(ms)) fail(`${label}时间格式无效`)
+  return { present: true, ms, iso: new Date(ms).toISOString() }
+}
+
+function resolveEffectiveRowCapturedIso(row, inputFinishedAt, fallbackIso = '') {
+  const p1 = parseStrictOptionalIsoTimestamp(row?.capturedAt, 'capturedAt')
+  const p2 = parseStrictOptionalIsoTimestamp(row?.captured_at, 'captured_at')
+  if (p1.present && p2.present) {
+    if (p1.ms !== p2.ms) fail('单条记录的 capturedAt 与 captured_at 时间冲突')
+    return p1.iso
+  }
+  if (p1.present) return p1.iso
+  if (p2.present) return p2.iso
+  const pf = parseStrictOptionalIsoTimestamp(inputFinishedAt, 'finishedAt')
+  if (pf.present) return pf.iso
+  return fallbackIso
+}
+
 export async function importWeeklyHot(input = {}) {
   const runId = cleanText(input?.runId || input?.taskId, 120)
   if (!runId) fail('请提供有效的 runId 或 taskId')
+  if (isReservedOpsRunId(runId)) fail('该 runId 为系统保留标识')
+  await assertTaskAttemptActive(runId, input?.attemptId)
   if (input.items !== undefined && !Array.isArray(input.items)) fail('items 必须为数组')
   const rows = Array.isArray(input.items) ? input.items : []
   if (rows.length > 500) fail('单次最多导入 500 条每周高赞记录')
 
+  const cleanAttemptId = cleanText(input?.attemptId, 120)
+  const rawBatchTag = cleanText(input?.batchId, 100) || (input?.accumulateBatch ? 'acc' : 'b0')
+  const effectiveBatchId = cleanAttemptId
+    ? (rawBatchTag.startsWith(`${cleanAttemptId}:`) ? rawBatchTag : `${cleanAttemptId}:${rawBatchTag}`)
+    : (rawBatchTag.startsWith(`${runId}:`) ? rawBatchTag : `${runId}:${rawBatchTag}`)
+  const batchDigest = createHash('sha256')
+    .update(JSON.stringify({
+      items: rows.map(r => {
+        if (!r || typeof r !== 'object') return null
+        const rawCover = String(r.cover || r.thumbnail || r.coverUrl || r.cover_url || '')
+        const coverSig = rawCover.length > 96
+          ? createHash('sha256').update(rawCover).digest('hex').slice(0, 16)
+          : rawCover
+        return [
+          r.platform || '',
+          r.url || '',
+          r.sourcePostId || '',
+          r.postId || r.post_id || '',
+          r.title || '',
+          r.author || r.sourceAuthor || '',
+          r.authorId || '',
+          r.likes ?? r.likesLabel ?? null,
+          r.publishedAt || '',
+          r.publishedLabel || '',
+          resolveEffectiveRowCapturedIso(r, input?.finishedAt, ''),
+          r.keyword || '',
+          r.sourceDescription || r.description || '',
+          r.longDescription || r.long_description || '',
+          Array.isArray(r.typeTags || r.type_tags) ? (r.typeTags || r.type_tags) : [],
+          Boolean(parseStrictBoolean(r.bookmarked, false, false, '')),
+          Boolean(parseStrictBoolean(r.alreadyBookmarked ?? r.already_bookmarked, false, false, '')),
+          Boolean(parseStrictBoolean(r.newlyBookmarked ?? r.newly_bookmarked, false, false, '')),
+          r.captureMode || r.capture_mode || '',
+          r.appDeeplink || r.app_deeplink || '',
+          r.permanentSearchUrl || r.permanent_search_url || '',
+          r.filterVerifyAttempts ?? null,
+          coverSig,
+        ]
+      }),
+      finishedAt: input?.finishedAt || '',
+      logs: Array.isArray(input?.platformLogs) ? input.platformLogs : (Array.isArray(input?.platformResults) ? input.platformResults : []),
+    }))
+    .digest('hex')
+    .slice(0, 24)
+
   const hotConfig = await readWeeklyHotConfig()
   const enforceMinLikes = Boolean(hotConfig?.thresholds?.enforceMinLikes)
   const minLikesByPlatform = hotConfig?.thresholds?.minLikes || {}
+  const publishWindowDays = Number(hotConfig?.thresholds?.publishWindowDays) || 0
   const maxItemsPerRun = Number(hotConfig?.thresholds?.maxItemsPerRun) || 500
 
   const pendingBase64Covers = []
   const pendingUrlCovers = []
+  const pendingThumbCopies = []
   const pendingEnrichIds = []
   const addedVideoIds = []
+  const acceptedRowsForAutoStats = []
 
-  const counts = await runWrite(async () => {
+  const txResult = await runWrite(async () => {
+    // P0 #5：在同一串行写锁内完成任务活跃校验、批次幂等/冲突查重、选题写盘与批次凭据登记，彻底阻断并发同批号竞态双写
+    await assertTaskAttemptActive(runId, input?.attemptId)
+    const preBatchCheck = await inspectBatchBeforeWrite(runId, cleanAttemptId, effectiveBatchId, batchDigest)
+    if (preBatchCheck.duplicate) {
+      return {
+        duplicateBatch: true,
+        added: 0,
+        duplicates: 0,
+        skipped: 0,
+        runRecord: preBatchCheck.prevRun,
+      }
+    }
+
+    const linkedProjectTopicIds = await projectSourceIds()
     const { data, etag } = await readJson(path, empty, true)
+    const linkedReferenceTopicIds = collectLinkedReferenceTopicIds(data.items)
+    const isProtectedOrManualCard = item => isCardProtectedOrEdited(item, linkedProjectTopicIds, linkedReferenceTopicIds)
     const knownByKey = new Map()
     const knownByUrl = new Map()
     for (const item of data.items) {
@@ -501,6 +673,9 @@ export async function importWeeklyHot(input = {}) {
       if (k) knownByKey.set(k, item)
       if (item.url) knownByUrl.set(item.url, item)
       if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+      if (Array.isArray(item.aliasUrls)) {
+        for (const au of item.aliasUrls) if (au) knownByUrl.set(au, item)
+      }
     }
     for (const item of data.items) {
       if (!item || item.deletedAt) continue
@@ -508,6 +683,33 @@ export async function importWeeklyHot(input = {}) {
       if (k) knownByKey.set(k, item)
       if (item.url) knownByUrl.set(item.url, item)
       if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+      if (Array.isArray(item.aliasUrls)) {
+        for (const au of item.aliasUrls) if (au) knownByUrl.set(au, item)
+      }
+    }
+
+    // 预建同批短链 -> 规范作品主键映射，确保「无号短链 -> 长链 -> 短链补号」等任意顺序均合并为单卡
+    const batchUrlToKey = new Map()
+    for (const preRow of rows) {
+      if (!preRow || typeof preRow !== 'object') continue
+      const preDeclPlat = normalizePlatformKey(preRow.platform)
+      const preUrl = resolveWeeklyHotUrl(preRow, preDeclPlat)
+      if (!preUrl) continue
+      const preHostPlat = inferPlatformFromUrlHost(preUrl)
+      const preKey = canonicalPostKey({
+        platform: preHostPlat || preDeclPlat,
+        sourcePostId: preRow.sourcePostId,
+        postId: preRow.postId || preRow.post_id,
+        url: preUrl,
+      })
+      if (preKey) batchUrlToKey.set(preUrl, preKey)
+    }
+    for (const [mappedUrl, mappedKey] of batchUrlToKey.entries()) {
+      if (!mappedKey || knownByKey.has(mappedKey)) continue
+      const existingUrlCard = knownByUrl.get(mappedUrl)
+      if (existingUrlCard && !existingUrlCard.deletedAt) {
+        knownByKey.set(mappedKey, existingUrlCard)
+      }
     }
 
     const now = new Date().toISOString()
@@ -515,21 +717,33 @@ export async function importWeeklyHot(input = {}) {
     const weekStart = topicWeekStart(collectedOn)
     const weekEnd = topicWeekEnd(weekStart)
     const addedItems = []
+    const addedItemSourceIndex = new WeakMap()
     let duplicates = 0
     let skipped = 0
     let mutatedExisting = false
 
-    for (const row of rows) {
+    for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+      const row = rows[rowIdx]
       if (!row || typeof row !== 'object') { skipped++; continue }
-      const rawPlatform = normalizePlatformKey(row.platform)
-      const url = resolveWeeklyHotUrl(row, rawPlatform)
+      const declaredPlat = normalizePlatformKey(row.platform)
+      const url = resolveWeeklyHotUrl(row, declaredPlat)
       if (!url) { skipped++; continue }
 
-      const key = canonicalPostKey({ platform: rawPlatform, sourcePostId: row.sourcePostId, url })
-      const platform = rawPlatform || (key ? key.split(':')[0] : '')
+      const hostPlat = inferPlatformFromUrlHost(url)
+      const effectivePlatHint = hostPlat || declaredPlat
+      const directKey = canonicalPostKey({
+        platform: effectivePlatHint,
+        sourcePostId: row.sourcePostId,
+        postId: row.postId || row.post_id,
+        url,
+      })
+      const key = directKey || batchUrlToKey.get(url) || ''
+      const keyPlat = key ? key.split(':')[0] : ''
+      const platform = hostPlat || keyPlat || declaredPlat
       const rawTitle = cleanText(row.title, 300)
       const title = rawTitle && !isPlaceholderShareTitle(rawTitle) ? rawTitle : ''
-      const author = cleanText(row.author || row.sourceAuthor, 120)
+      const urlHandleInfo = extractUrlHandle(url)
+      const author = cleanText(row.author || row.sourceAuthor || urlHandleInfo.handle, 120)
 
       if (isOwnAuthor(author, row.authorId, platform) || excludedPost(data, url, author, row.authorId)) {
         skipped++
@@ -539,7 +753,10 @@ export async function importWeeklyHot(input = {}) {
       const { likes, likesLabel } = parseWeeklyLikes(row.likes ?? row.likesLabel)
       const { publishedAt, publishedLabel } = parseWeeklyPublished(row.publishedAt, row.publishedLabel)
       const keyword = cleanText(row.keyword, 80)
-      const postId = cleanText(row.postId || row.post_id || (key ? key.split(':').slice(1).join(':') : ''), 120)
+      const postId = cleanText(
+        (key ? key.split(':').slice(1).join(':') : '') || row.postId || row.post_id,
+        120,
+      )
       const appDeeplink = cleanText(row.appDeeplink || row.app_deeplink, 500)
       const rawPermUrl = cleanText(row.permanentSearchUrl || row.permanent_search_url, 1500)
       const permanentSearchUrl = rawPermUrl && isSafePublicUrl(rawPermUrl) ? rawPermUrl : ''
@@ -547,33 +764,219 @@ export async function importWeeklyHot(input = {}) {
       const sourceDescription = rawDesc && rawDesc !== title ? rawDesc : ''
       const typeTags = normalizeTopicTypeTags(row.typeTags || row.type_tags)
       const longDescription = cleanText(row.longDescription || row.long_description, 3000)
-      const capturedAt = (() => {
-        if (typeof row.capturedAt === 'string' && Number.isFinite(Date.parse(row.capturedAt))) {
-          return new Date(Date.parse(row.capturedAt)).toISOString()
-        }
-        if (typeof input.finishedAt === 'string' && Number.isFinite(Date.parse(input.finishedAt))) {
-          return new Date(Date.parse(input.finishedAt)).toISOString()
-        }
-        return now
-      })()
+      const bookmarkedOnSource = parseStrictBoolean(row.bookmarked, false, false, '')
+      const alreadyBookmarkedOnSource = parseStrictBoolean(row.alreadyBookmarked ?? row.already_bookmarked, false, false, '')
+      const newlyBookmarkedOnSource = parseStrictBoolean(row.newlyBookmarked ?? row.newly_bookmarked, false, false, '')
+      const sourceBookmarkType = newlyBookmarkedOnSource
+        ? 'new'
+        : alreadyBookmarkedOnSource
+          ? 'existing'
+          : ''
+      const rawCapMode = cleanText(row.captureMode || row.capture_mode, 32)
+      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
+      const captureMode = rawCapMode || (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
+      const capturedAt = resolveEffectiveRowCapturedIso(row, input?.finishedAt, now)
       const attemptsNum = Number(row.filterVerifyAttempts)
       const filterVerifyAttempts = Number.isFinite(attemptsNum) && attemptsNum >= 0 ? Math.floor(attemptsNum) : null
       const coverInfo = normalizeWeeklyCover(row.cover || row.thumbnail || row.coverUrl || row.cover_url)
       const embedUrl = deriveBilibiliEmbedUrl(key)
 
-      const existing = (key && knownByKey.get(key)) || knownByUrl.get(url)
+      const requiredMinLikes = platform && Number.isFinite(minLikesByPlatform[platform]) ? minLikesByPlatform[platform] : 0
+      const passesLikesThreshold = !enforceMinLikes || requiredMinLikes <= 0 || (likes !== null && likes >= requiredMinLikes)
+      let passesPublishWindow = true
+      if (publishWindowDays > 0 && publishedAt) {
+        const refDateStr = shanghaiDate(Date.parse(capturedAt) || Date.now())
+        const cutoffDateStr = new Date(Date.parse(refDateStr + 'T00:00:00Z') - publishWindowDays * 86400 * 1000).toISOString().slice(0, 10)
+        if (publishedAt < cutoffDateStr) {
+          passesPublishWindow = false
+        }
+      }
+      const rowQualifiesThreshold = passesLikesThreshold && passesPublishWindow
+
+      const byKey = key ? knownByKey.get(key) : null
+      const byUrl = knownByUrl.get(url) || null
+      let existing = byKey || byUrl
+      if (byKey && byUrl && byKey !== byUrl && !byKey.deletedAt && !byUrl.deletedAt) {
+        const keyProtected = isProtectedOrManualCard(byKey)
+        const urlProtected = isProtectedOrManualCard(byUrl)
+        if (keyProtected && urlProtected) {
+          // 两张卡均含立项关联或人工内容时绝不自动删除任一卡片，保留两条并各自补齐基础别名
+          existing = byUrl
+          if (key && !byUrl.sourcePostId) byUrl.sourcePostId = key
+          mutatedExisting = true
+        } else {
+          // 严格保留已立项/人工选题卡片及其原始 ID；同等保护下优先保留库内既有旧卡片 ID，被合并的新增候选补记重复
+          const chooseWinner = () => {
+            if (urlProtected && !keyProtected) return byUrl
+            if (keyProtected && !urlProtected) return byKey
+            const urlIsNew = addedItemSourceIndex.has(byUrl)
+            const keyIsNew = addedItemSourceIndex.has(byKey)
+            if (!urlIsNew && keyIsNew) return byUrl
+            if (!keyIsNew && urlIsNew) return byKey
+            const urlIdx = data.items.indexOf(byUrl)
+            const keyIdx = data.items.indexOf(byKey)
+            if (urlIdx >= 0 && keyIdx >= 0 && urlIdx !== keyIdx) {
+              return urlIdx > keyIdx ? byUrl : byKey
+            }
+            return byKey
+          }
+          const winner = chooseWinner()
+          const donor = winner === byUrl ? byKey : byUrl
+          const prevWinnerUrl = winner.url
+          if (!winner.sourcePostId && (donor.sourcePostId || key)) winner.sourcePostId = donor.sourcePostId || key
+          if (!winner.postId && donor.postId) winner.postId = donor.postId
+          if (!winner.sourcePlatform && donor.sourcePlatform) winner.sourcePlatform = donor.sourcePlatform
+          if (!winner.appDeeplink && donor.appDeeplink) winner.appDeeplink = donor.appDeeplink
+          if (!winner.permanentSearchUrl && donor.permanentSearchUrl) winner.permanentSearchUrl = donor.permanentSearchUrl
+          if (
+            platform === 'tiktok' &&
+            winner.url &&
+            donor.url &&
+            (!/\/@[\w.-]+\/video\//.test(winner.url)) &&
+            /\/@[\w.-]+\/video\//.test(donor.url)
+          ) {
+            winner.url = donor.url
+          }
+          const mergedAliases = [...new Set([
+            ...(winner.aliasUrls || []),
+            ...(donor.aliasUrls || []),
+            prevWinnerUrl,
+            donor.url,
+            donor.resolvedUrl,
+            url,
+          ].filter(u => u && u !== winner.url))].slice(0, 12)
+          if (mergedAliases.length > 0) winner.aliasUrls = mergedAliases
+          if (donor.sourceBookmarked && !winner.sourceBookmarked) winner.sourceBookmarked = true
+          if (donor.sourceBookmarkType && !winner.sourceBookmarkType) winner.sourceBookmarkType = donor.sourceBookmarkType
+          if ((winner.likes === null || winner.likes === undefined) && donor.likes != null) winner.likes = donor.likes
+          if (!winner.publishedAt && donor.publishedAt) winner.publishedAt = donor.publishedAt
+          if (!winner.sourceAuthor && donor.sourceAuthor) winner.sourceAuthor = donor.sourceAuthor
+          if (!winner.description && donor.description) winner.description = donor.description
+          if (!winner.longDescription && donor.longDescription) winner.longDescription = donor.longDescription
+          if (!winner.sourceDescription && donor.sourceDescription) winner.sourceDescription = donor.sourceDescription
+          if (!winner.angle && donor.angle) winner.angle = donor.angle
+          if (!winner.meetingDecision && donor.meetingDecision) winner.meetingDecision = donor.meetingDecision
+          if (!winner.meetingNote && donor.meetingNote) winner.meetingNote = donor.meetingNote
+          if ((!winner.mediaKey || winner.mediaStatus !== 'ready') && donor.mediaKey) {
+            winner.mediaKey = donor.mediaKey
+            winner.mediaStatus = donor.mediaStatus || 'ready'
+            if (donor.mediaSize !== undefined) winner.mediaSize = donor.mediaSize
+            if (donor.mediaCachedAt) winner.mediaCachedAt = donor.mediaCachedAt
+            if (donor.mediaProtected) winner.mediaProtected = true
+            if (!winner.mediaUploadedBy && donor.mediaUploadedBy) winner.mediaUploadedBy = donor.mediaUploadedBy
+          }
+          if (!winner.hasThumb && (donor.hasThumb || donor.fallbackThumbOwnerId)) {
+            const srcThumbId = donor.fallbackThumbOwnerId || donor.id
+            winner.fallbackThumbOwnerId = srcThumbId
+            pendingThumbCopies.push({ fromId: srcThumbId, toId: winner.id })
+          }
+          if (!winner.thumbnail && donor.thumbnail) {
+            winner.thumbnail = donor.thumbnail
+          }
+          if (Array.isArray(donor.tags) && donor.tags.length > 0) {
+            winner.tags = [...new Set([...(winner.tags || []), ...donor.tags])].slice(0, 12)
+          }
+          if (Array.isArray(donor.typeTags) && donor.typeTags.length > 0) {
+            winner.typeTags = normalizeTopicTypeTags([...(winner.typeTags || []), ...donor.typeTags])
+          }
+          if (Array.isArray(donor.referenceTopicIds) && donor.referenceTopicIds.length > 0) {
+            winner.referenceTopicIds = [...new Set([...(winner.referenceTopicIds || []), ...donor.referenceTopicIds].filter(id => id && id !== winner.id))].slice(0, 20)
+          }
+          if (Array.isArray(donor.recommendations) && donor.recommendations.length > 0) {
+            const winRecs = Array.isArray(winner.recommendations) ? [...winner.recommendations] : []
+            for (const dRec of donor.recommendations) {
+              if (!dRec) continue
+              if (!winRecs.some(r => r && (r.id === dRec.id || (r.sourceType === dRec.sourceType && r.text === dRec.text)))) {
+                winRecs.push(dRec)
+              }
+            }
+            winner.recommendations = winRecs
+          }
+          if (Array.isArray(donor.comments) && donor.comments.length > 0) {
+            const winComments = Array.isArray(winner.comments) ? [...winner.comments] : []
+            for (const dc of donor.comments) {
+              if (dc && !winComments.some(c => c && c.id === dc.id)) winComments.push(dc)
+            }
+            winner.comments = winComments
+          }
+          const mergedKws = [...new Set([
+            ...(winner.weeklyHotKeywords || []),
+            winner.weeklyHotKeyword,
+            ...(donor.weeklyHotKeywords || []),
+            donor.weeklyHotKeyword,
+          ].filter(Boolean))].slice(0, 12)
+          if (mergedKws.length > 0) winner.weeklyHotKeywords = mergedKws
+          for (const refOwner of data.items) {
+            if (!refOwner || refOwner === donor || !Array.isArray(refOwner.referenceTopicIds)) continue
+            if (refOwner.referenceTopicIds.includes(donor.id)) {
+              refOwner.referenceTopicIds = [...new Set(
+                refOwner.referenceTopicIds
+                  .map(rid => (rid === donor.id ? winner.id : rid))
+                  .filter(rid => rid && rid !== refOwner.id)
+              )]
+            }
+          }
+          const idxInData = data.items.indexOf(donor)
+          if (idxInData >= 0) data.items.splice(idxInData, 1)
+          const idxInAdded = addedItems.indexOf(donor)
+          if (idxInAdded >= 0) {
+            addedItems.splice(idxInAdded, 1)
+            duplicates++
+          }
+          for (const pc of pendingBase64Covers) {
+            if (pc.id === donor.id) pc.id = winner.id
+          }
+          for (const pu of pendingUrlCovers) {
+            if (pu.id === donor.id) pu.id = winner.id
+          }
+          if (key) knownByKey.set(key, winner)
+          for (const [uKey, target] of knownByUrl.entries()) {
+            if (target === donor) knownByUrl.set(uKey, winner)
+          }
+          if (winner.url) knownByUrl.set(winner.url, winner)
+          for (const au of (winner.aliasUrls || [])) knownByUrl.set(au, winner)
+          mutatedExisting = true
+          existing = winner
+        }
+      }
       if (existing) {
         duplicates++
+        acceptedRowsForAutoStats.push({ platform, keyword, passed: rowQualifiesThreshold })
         if (!existing.deletedAt) {
-          if (key && !existing.sourcePostId) {
-            existing.sourcePostId = key
-            mutatedExisting = true
+          const prevPrimaryUrl = existing.url
+          if (key) {
+            if (!existing.sourcePostId) {
+              existing.sourcePostId = key
+              mutatedExisting = true
+            }
+            knownByKey.set(key, existing)
           }
           if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && hasValidXsecToken(url)) {
             const parsedUrl = new URL(url)
             existing.resolvedUrl = redNoteUrl(key.split(':')[1], parsedUrl.searchParams.get('xsec_token'), parsedUrl.searchParams.get('xsec_source') || '')
+            knownByUrl.set(existing.resolvedUrl, existing)
             mutatedExisting = true
           }
+          if (
+            platform === 'tiktok' &&
+            existing.url &&
+            (!/\/@[\w.-]+\/video\//.test(existing.url)) &&
+            /\/@[\w.-]+\/video\//.test(url)
+          ) {
+            existing.url = url
+            mutatedExisting = true
+          }
+          const nextAliases = [...new Set([
+            ...(existing.aliasUrls || []),
+            prevPrimaryUrl,
+            url,
+          ].filter(u => u && u !== existing.url))].slice(0, 12)
+          if (nextAliases.length !== (existing.aliasUrls?.length || 0)) {
+            existing.aliasUrls = nextAliases
+            mutatedExisting = true
+          }
+          for (const au of nextAliases) knownByUrl.set(au, existing)
+          if (existing.url) knownByUrl.set(existing.url, existing)
           if (title && (!existing.title || isPlaceholderShareTitle(existing.title))) {
             existing.title = title
             mutatedExisting = true
@@ -626,13 +1029,44 @@ export async function importWeeklyHot(input = {}) {
             existing.longDescription = longDescription
             mutatedExisting = true
           }
-          if (!existing.hasThumb && !existing.thumbnail) {
-            if (coverInfo.bytes) {
-              if (cloud) existing.thumbnail = coverInfo.dataUrl
-              else pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
-              existing.hasThumb = true
-              if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
+          if (bookmarkedOnSource && !existing.sourceBookmarked) {
+            existing.sourceBookmarked = true
+            const autoRec = (existing.recommendations || []).find(r => r && r.sourceType === 'weekly-hot')
+            if (autoRec && typeof autoRec.text === 'string' && !autoRec.text.includes('已同步原站收藏')) {
+              autoRec.text = autoRec.text.replace(/(海外(?:低频刷流|每周高赞)收录)/, '$1（已同步原站收藏）')
+            }
+            mutatedExisting = true
+          }
+          if (sourceBookmarkType && !existing.sourceBookmarkType) {
+            existing.sourceBookmarkType = sourceBookmarkType
+            mutatedExisting = true
+          }
+          if (captureMode && !existing.captureMode) {
+            existing.captureMode = captureMode
+            mutatedExisting = true
+          }
+          // 若历史卡片尚未真正持久化出可读的本地/桶内封面，允许用新传入的内嵌或外链封面刷新重试（写盘成功后再标 hasThumb 与 done）
+          const hasReadableExistingThumb = cloud
+            ? Boolean(existing.hasThumb)
+            : (Boolean(existing.hasThumb) && await hasPersistedTopicThumb(existing.id))
+          if (!hasReadableExistingThumb) {
+            if (existing.hasThumb && !cloud) {
+              existing.hasThumb = false
+              delete existing.thumbKey
               mutatedExisting = true
+            }
+            if (coverInfo.bytes) {
+              if (cloud) {
+                existing.thumbnail = coverInfo.dataUrl
+                existing.hasThumb = true
+                delete existing.fallbackThumbOwnerId
+                if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
+                const hasCoreExisting = Boolean(existing.title && existing.sourceAuthor && (existing.likes != null || existing.publishedAt || existing.publishedLabel))
+                if (hasCoreExisting && existing.parseStatus === 'partial') existing.parseStatus = 'done'
+                mutatedExisting = true
+              } else {
+                pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
+              }
             } else if (coverInfo.coverUrl) {
               existing.thumbnail = coverInfo.coverUrl
               pendingUrlCovers.push({ id: existing.id, coverUrl: coverInfo.coverUrl })
@@ -651,26 +1085,23 @@ export async function importWeeklyHot(input = {}) {
         continue
       }
 
-      if (addedItems.length >= maxItemsPerRun) {
+      if (addedItems.length >= maxItemsPerRun || !rowQualifiesThreshold) {
         skipped++
-        continue
-      }
-      if (enforceMinLikes && likes !== null && platform && Number.isFinite(minLikesByPlatform[platform]) && likes < minLikesByPlatform[platform]) {
-        skipped++
+        acceptedRowsForAutoStats.push({ platform, keyword, passed: false })
         continue
       }
 
+      acceptedRowsForAutoStats.push({ platform, keyword, passed: true })
       const id = randomUUID()
       let shouldAutoParse = false
       try {
         shouldAutoParse = videoPlatformHost.test(new URL(url).hostname)
       } catch {}
-      const hasCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
+      const hasPersistedCoverNow = Boolean(cloud && coverInfo.bytes)
+      const hasAnyCover = Boolean(coverInfo.bytes || coverInfo.coverUrl)
       const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
 
-      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
-      const isFeedMode = row.captureMode === 'feed_scroll' || row.captureMode === 'overseas_feed' || (isOverseasPlatform && /^刷流/.test(keyword))
-      const bookmarkedOnSource = Boolean(row.bookmarked)
+      const isFeedMode = captureMode === 'feed_scroll' || captureMode === 'overseas_feed'
       const recBadge = isOverseasPlatform
         ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
         : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')
@@ -685,7 +1116,9 @@ export async function importWeeklyHot(input = {}) {
         category: '参考',
         topicSource: 'weekly_hot',
         ...(isOverseasPlatform ? { isOverseasHot: true } : {}),
+        ...(captureMode ? { captureMode } : {}),
         ...(bookmarkedOnSource ? { sourceBookmarked: true } : {}),
+        ...(sourceBookmarkType ? { sourceBookmarkType } : {}),
         ...(platform ? { sourcePlatform: platform } : {}),
         ...(title ? { title } : {}),
         ...(author ? { sourceAuthor: author } : {}),
@@ -701,7 +1134,7 @@ export async function importWeeklyHot(input = {}) {
         weeklyHotRunId: runId,
         ...(filterVerifyAttempts !== null ? { filterVerifyAttempts } : {}),
         ...(embedUrl ? { embedUrl } : {}),
-        parseStatus: hasCoreFields && hasCover ? 'done' : 'partial',
+        parseStatus: hasCoreFields && hasPersistedCoverNow ? 'done' : 'partial',
         mediaStatus: embedUrl ? 'link_only' : 'pending',
         owner: { id: 'weekly-hot', name: isOverseasPlatform ? '海外高赞' : '每周高赞' },
         collectedOn,
@@ -723,44 +1156,47 @@ export async function importWeeklyHot(input = {}) {
       }
 
       if (coverInfo.bytes) {
-        if (cloud) item.thumbnail = coverInfo.dataUrl
-        else pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
-        item.hasThumb = true
-        if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
+        if (cloud) {
+          item.thumbnail = coverInfo.dataUrl
+          item.hasThumb = true
+          if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
+        } else {
+          pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
+        }
       } else if (coverInfo.coverUrl) {
         item.thumbnail = coverInfo.coverUrl
         pendingUrlCovers.push({ id, coverUrl: coverInfo.coverUrl })
       }
 
-      if (shouldAutoParse && (!hasCoreFields || !hasCover)) {
+      if (shouldAutoParse && (!hasCoreFields || !hasAnyCover)) {
         pendingEnrichIds.push(id)
       }
       addedVideoIds.push(id)
 
       if (key) knownByKey.set(key, item)
       knownByUrl.set(url, item)
+      addedItemSourceIndex.set(item, rowIdx)
       addedItems.push(item)
     }
 
-    if (addedItems.length > 0 || mutatedExisting) {
+    const topicsChanged = addedItems.length > 0 || mutatedExisting
+    if (topicsChanged) {
       if (addedItems.length > 0) data.items = [...addedItems, ...data.items]
       data.revision++
-      await writeJson(path, data, etag)
     }
-    return { added: addedItems.length, duplicates, skipped }
-  })
 
-  if (!cloud && pendingBase64Covers.length > 0) {
-    await Promise.all(pendingBase64Covers.map(({ id, bytes }) => saveFavoriteCover(id, bytes).catch(() => {})))
-  }
-
-  const normalizedRunInput = (() => {
     const derivedTrigger = input?.triggerSource === 'manual'
       ? 'manual'
       : input?.triggerSource === 'schedule'
         ? 'schedule'
         : (runId.startsWith('sched-') ? 'schedule' : (input?.source === 'macmini_worker' ? 'manual' : 'schedule'))
-    let platformResults = Array.isArray(input?.platformResults) ? input.platformResults : null
+    let platformResults = Array.isArray(input?.platformResults) && input.platformResults.length > 0
+      ? input.platformResults
+      : null
+    const hasCallerPlatformLogs = Boolean(
+      platformResults ||
+      (Array.isArray(input?.platformLogs) && input.platformLogs.length > 0)
+    )
     if (!platformResults && Array.isArray(input?.platformLogs) && input.platformLogs.length > 0) {
       platformResults = input.platformLogs.map(logRow => ({
         platform: logRow?.platform,
@@ -774,36 +1210,136 @@ export async function importWeeklyHot(input = {}) {
     }
     if (!platformResults && rows.length > 0) {
       const grouped = new Map()
-      for (const row of rows) {
-        if (!row || typeof row !== 'object') continue
-        const p = normalizePlatformKey(row.platform) || 'unknown'
-        const kw = cleanText(row.keyword, 80)
+      for (const stRow of acceptedRowsForAutoStats) {
+        const p = stRow.platform || 'unknown'
+        const kw = stRow.keyword || ''
         const gKey = `${p}::${kw}`
         const cur = grouped.get(gKey) || { platform: p, keyword: kw, status: 'ok', found: 0, aboveThreshold: 0, filterVerifyAttempts: 1 }
         cur.found += 1
-        cur.aboveThreshold += 1
+        if (stRow.passed) cur.aboveThreshold += 1
         grouped.set(gKey, cur)
       }
       platformResults = [...grouped.values()]
     }
-    return {
+    const normalizedRunInput = {
       ...input,
       runId,
+      attemptId: cleanAttemptId,
+      batchId: effectiveBatchId,
+      batchDigest,
+      hasCallerPlatformLogs,
       triggerSource: derivedTrigger,
       ...(platformResults ? { platformResults } : {}),
     }
-  })()
+    const counts = { added: addedItems.length, duplicates, skipped }
+    const addedIndices = addedItems.map(it => addedItemSourceIndex.get(it)).filter(Number.isInteger)
+    const addedKeys = addedItems.map(it => it.sourcePostId || it.url || it.id).filter(Boolean)
+    const runRecord = await commitJobRunAtomic(
+      normalizedRunInput,
+      counts,
+      async ({ monitorPath, monitorData, monitorEtag }) => {
+        if (topicsChanged) {
+          await writeJsonBatch([
+            { path, data, etag },
+            { path: monitorPath, data: monitorData, etag: monitorEtag },
+          ])
+        } else {
+          await writeJson(monitorPath, monitorData, monitorEtag)
+        }
+      },
+    )
+    return { duplicateBatch: false, ...counts, addedIndices, addedKeys, runRecord }
+  })
 
-  const runRecord = await recordJobRun(normalizedRunInput, counts)
+  const wantAddedKeys = Boolean(input?.includeAddedKeys)
+  if (txResult.duplicateBatch) {
+    return {
+      ok: true,
+      runId,
+      duplicateBatch: true,
+      added: 0,
+      duplicates: 0,
+      skipped: 0,
+      ...(wantAddedKeys ? { addedIndices: [], addedKeys: [] } : {}),
+      hasError: Boolean(txResult.runRecord?.hasError),
+    }
+  }
 
-  if (!cloud && (pendingUrlCovers.length > 0 || pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')) {
+  const counts = { added: txResult.added, duplicates: txResult.duplicates, skipped: txResult.skipped }
+  const runRecord = txResult.runRecord
+
+  if (!cloud && (pendingBase64Covers.length > 0 || pendingThumbCopies.length > 0)) {
+    const savedCoverIds = []
+    await Promise.all([
+      ...pendingBase64Covers.map(async ({ id, bytes }) => {
+        try {
+          await saveFavoriteCover(id, bytes)
+          if (await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+        } catch {}
+      }),
+      ...pendingThumbCopies.map(async ({ fromId, toId }) => {
+        try {
+          if (await hasPersistedTopicThumb(toId)) {
+            savedCoverIds.push(toId)
+            return
+          }
+          if (await copyPersistedTopicThumb(fromId, toId)) {
+            savedCoverIds.push(toId)
+          }
+        } catch {}
+      }),
+    ])
+    if (savedCoverIds.length > 0) {
+      const uniqueSavedIds = [...new Set(savedCoverIds)]
+      await runWrite(async () => {
+        const latest = await readJson(path, empty, true)
+        let changed = false
+        for (const id of uniqueSavedIds) {
+          const target = latest.data.items.find(row => row.id === id)
+          if (target) {
+            if (!target.hasThumb) {
+              target.hasThumb = true
+              if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+              changed = true
+            }
+            if (target.fallbackThumbOwnerId) {
+              delete target.fallbackThumbOwnerId
+              changed = true
+            }
+            if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
+              delete target.thumbnail
+              changed = true
+            }
+            const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
+            if (hasCoreNow && target.parseStatus === 'partial') {
+              target.parseStatus = 'done'
+              changed = true
+            }
+          }
+        }
+        if (changed) {
+          latest.data.revision++
+          await writeJson(path, latest.data, latest.etag)
+        }
+      })
+    }
+  }
+
+  const allowAsyncCoverFetch =
+    process.env.VF_DISABLE_ASYNC_ENRICH !== '1' ||
+    process.env.VF_ALLOW_TEST_COVER_FETCH === '1' ||
+    hasCustomCoverFetcher()
+
+  if (!cloud && ((allowAsyncCoverFetch && pendingUrlCovers.length > 0) || (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && (pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')))) {
     void (async () => {
       const downloadedIds = []
-      for (let i = 0; i < pendingUrlCovers.length; i += 4) {
-        await Promise.all(pendingUrlCovers.slice(i, i + 4).map(async ({ id, coverUrl }) => {
-          const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' }).catch(() => false)
-          if (ok) downloadedIds.push(id)
-        }))
+      if (allowAsyncCoverFetch) {
+        for (let i = 0; i < pendingUrlCovers.length; i += 4) {
+          await Promise.all(pendingUrlCovers.slice(i, i + 4).map(async ({ id, coverUrl }) => {
+            const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' }).catch(() => false)
+            if (ok) downloadedIds.push(id)
+          }))
+        }
       }
       if (downloadedIds.length > 0) {
         await runWrite(async () => {
@@ -811,10 +1347,17 @@ export async function importWeeklyHot(input = {}) {
           let changed = false
           for (const id of downloadedIds) {
             const target = latest.data.items.find(row => row.id === id)
-            if (target && !target.hasThumb) {
-              target.hasThumb = true
-              if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
-              changed = true
+            if (target) {
+              if (!target.hasThumb) {
+                target.hasThumb = true
+                if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+                changed = true
+              }
+              const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
+              if (hasCoreNow && target.parseStatus === 'partial') {
+                target.parseStatus = 'done'
+                changed = true
+              }
             }
           }
           if (changed) {
@@ -842,6 +1385,7 @@ export async function importWeeklyHot(input = {}) {
     added: counts.added,
     duplicates: counts.duplicates,
     skipped: counts.skipped,
+    ...(wantAddedKeys ? { addedIndices: txResult.addedIndices || [], addedKeys: txResult.addedKeys || [] } : {}),
     hasError: runRecord.hasError,
   }
 }
@@ -1027,6 +1571,27 @@ function mergeDuplicateItems(primary, secondary) {
   if (secondary.favoriteIds?.length) {
     primary.favoriteIds = [...new Set([...(primary.favoriteIds || []), ...secondary.favoriteIds])]
   }
+  if (!primary.sourcePostId && secondary.sourcePostId) primary.sourcePostId = secondary.sourcePostId
+  if (!primary.sourcePlatform && secondary.sourcePlatform) primary.sourcePlatform = secondary.sourcePlatform
+  if (secondary.sourceBookmarked && !primary.sourceBookmarked) primary.sourceBookmarked = true
+  if (secondary.sourceBookmarkType && !primary.sourceBookmarkType) primary.sourceBookmarkType = secondary.sourceBookmarkType
+  const mergedAliases = [...new Set([
+    ...(primary.aliasUrls || []),
+    ...(secondary.aliasUrls || []),
+    secondary.url,
+    secondary.resolvedUrl,
+  ].filter(u => u && u !== primary.url))].slice(0, 12)
+  if (mergedAliases.length > 0) primary.aliasUrls = mergedAliases
+  const mergedHotKws = [...new Set([
+    ...(primary.weeklyHotKeywords || []),
+    primary.weeklyHotKeyword,
+    ...(secondary.weeklyHotKeywords || []),
+    secondary.weeklyHotKeyword,
+  ].filter(Boolean))].slice(0, 12)
+  if (mergedHotKws.length > 0) {
+    primary.weeklyHotKeywords = mergedHotKws
+    if (!primary.weeklyHotKeyword) primary.weeklyHotKeyword = mergedHotKws[0]
+  }
   if (!primary.description && secondary.description) primary.description = secondary.description
   if (!primary.angle && secondary.angle) primary.angle = secondary.angle
   if (!primary.meetingDecision && secondary.meetingDecision) primary.meetingDecision = secondary.meetingDecision
@@ -1036,6 +1601,8 @@ function mergeDuplicateItems(primary, secondary) {
     primary.mediaStatus = secondary.mediaStatus || 'ready'
     primary.mediaSize = secondary.mediaSize
     primary.mediaCachedAt = secondary.mediaCachedAt
+    if (secondary.mediaProtected) primary.mediaProtected = true
+    if (!primary.mediaUploadedBy && secondary.mediaUploadedBy) primary.mediaUploadedBy = secondary.mediaUploadedBy
   }
 }
 
@@ -1172,7 +1739,11 @@ export function addTopic(input, actor) {
     const weekEnd = topicWeekEnd(weekStart)
     if (isOwnAuthor(shareAuthor) || excludedPost(data, url.href, sourceAuthor)) fail(ownMessage)
     const key = canonicalPostKey({ url: url.href })
-    const matchesTarget = item => item.url === url.href || item.resolvedUrl === url.href || (key && canonicalPostKey(item) === key)
+    const matchesTarget = item =>
+      item.url === url.href ||
+      item.resolvedUrl === url.href ||
+      (Array.isArray(item.aliasUrls) && item.aliasUrls.includes(url.href)) ||
+      (key && canonicalPostKey(item) === key)
     const existing = data.items.find(item => !item.deletedAt && matchesTarget(item))
       || data.items.find(item => Boolean(item.deletedAt) && matchesTarget(item))
     const wasDeleted = Boolean(existing?.deletedAt)
@@ -1187,6 +1758,9 @@ export function addTopic(input, actor) {
     let targetId = existing?.id
     if (existing) {
       if (wasDeleted) delete existing.deletedAt
+      if (url.href && url.href !== existing.url) {
+        existing.aliasUrls = [...new Set([...(existing.aliasUrls || []), url.href].filter(u => u && u !== existing.url))].slice(0, 12)
+      }
       if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && url.searchParams.has('xsec_token')) {
         existing.resolvedUrl = redNoteUrl(key.split(':')[1], url.searchParams.get('xsec_token'), url.searchParams.get('xsec_source') || '')
       }
@@ -1234,7 +1808,7 @@ export function addTopic(input, actor) {
     }
     data.revision++
     await writeJson(path, data, etag)
-    if (shouldAutoParse && targetId && (!existing || !existing.videoUrl || existing.mediaStatus !== 'ready')) {
+    if (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && shouldAutoParse && targetId && (!existing || !existing.videoUrl || existing.mediaStatus !== 'ready')) {
       void enrichTopic({ id: targetId }).catch(() => {})
     }
     return {
@@ -1284,7 +1858,8 @@ export async function enrichTopic(input) {
     const item = data.items.find(row => row.id === id)
     if (!item || item.deletedAt) return libraryView(data)
     const linked = await projectSourceIds()
-    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
+    const linkedRefs = collectLinkedReferenceTopicIds(data.items)
+    const protectedTopic = isCardProtectedOrEdited(item, linked, linkedRefs)
     delete item.parsingStartedAt
     if (excluded && !protectedTopic) {
       cleanupArtifactsForId = id
@@ -1299,24 +1874,47 @@ export async function enrichTopic(input) {
       return { ...libraryView(data), excludedOwn: true, excludedId: id }
     }
     const resolvedKey = canonicalPostKey({ url: resolved })
-    // 短链解开后若发现库内已有同一原帖卡片，自动合并推荐理由与评论，消除短链重复卡
+    // 短链解开后若发现库内已有同一原帖卡片：两卡均受保护/人工编辑/被引用时保留两卡；仅单卡受保护时保留受保护卡并迁移引用
     if (resolvedKey) {
       const existingSame = data.items.find(row => row.id !== id && !row.deletedAt && canonicalPostKey(row) === resolvedKey)
-      if (existingSame && !protectedTopic) {
-        const adoptedMedia = !existingSame.mediaKey && Boolean(item.mediaKey)
-        mergeDuplicateItems(existingSame, item)
-        if (!existingSame.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(existingSame.url || '')) {
-          existingSame.resolvedUrl = resolved
+      if (existingSame) {
+        const existingProtected = isCardProtectedOrEdited(existingSame, linked, linkedRefs)
+        if (!(protectedTopic && existingProtected)) {
+          const winner = protectedTopic && !existingProtected ? item : existingSame
+          const donor = winner === item ? existingSame : item
+          const adoptedMedia = !winner.mediaKey && Boolean(donor.mediaKey)
+          const needCopyThumb = !cloud && (!winner.hasThumb || !(await hasPersistedTopicThumb(winner.id))) && Boolean(donor.hasThumb || donor.fallbackThumbOwnerId)
+          mergeDuplicateItems(winner, donor)
+          if (needCopyThumb) {
+            const srcThumbId = donor.fallbackThumbOwnerId || donor.id
+            if (await copyPersistedTopicThumb(srcThumbId, winner.id)) {
+              winner.hasThumb = true
+              delete winner.fallbackThumbOwnerId
+              if (isTosEnabled()) winner.thumbKey = topicThumbObjectKey(winner.id)
+            } else {
+              winner.hasThumb = false
+              winner.fallbackThumbOwnerId = srcThumbId
+            }
+          }
+          if (!winner.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(winner.url || '')) {
+            winner.resolvedUrl = resolved
+          }
+          remapTopicReferences(data.items, donor.id, winner.id)
+          const unresolvedRefsRemain = collectLinkedReferenceTopicIds(data.items, donor.id).has(donor.id)
+          if (!unresolvedRefsRemain) {
+            if (!adoptedMedia) {
+              cleanupArtifactsForId = donor.id
+              cleanupMediaKey = donor.mediaKey || ''
+            }
+            data.items = data.items.filter(row => row.id !== donor.id)
+            if (winner === existingSame) {
+              data.revision++
+              const protectMerged = isTopicProjectProtected(winner) || linked.has(winner.id)
+              await saveWithProtection(data, etag, protectMerged ? [winner] : [])
+              return { ...libraryView(data), mergedIntoId: winner.id }
+            }
+          }
         }
-        if (!adoptedMedia) {
-          cleanupArtifactsForId = id
-          cleanupMediaKey = item.mediaKey || ''
-        }
-        data.items = data.items.filter(row => row.id !== id)
-        data.revision++
-        const protectMerged = isTopicProjectProtected(existingSame) || linked.has(existingSame.id)
-        await saveWithProtection(data, etag, protectMerged ? [existingSame] : [])
-        return { ...libraryView(data), mergedIntoId: existingSame.id }
       }
     }
     if (meta.title && (!item.title || isPlaceholderShareTitle(item.title))) item.title = meta.title.slice(0, 300)
@@ -1515,6 +2113,8 @@ export function updateTopic(input, actor) {
       const cid = cleanText(input.deleteCommentId, 80)
       item.comments = (item.comments || []).filter(c => c.id !== cid)
     }
+    item.manuallyEditedAt = new Date().toISOString()
+    if (actor?.id) item.manuallyEditedBy = { id: actor.id, name: actor.name }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await saveWithProtection(data, etag, isTopicProjectProtected(item) ? [item] : [])
@@ -1550,6 +2150,8 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
     }
     item.decidedAt = new Date().toISOString()
     if (actor) item.decidedBy = { id: actor.id, name: actor.name }
+    item.manuallyEditedAt = new Date().toISOString()
+    if (actor?.id) item.manuallyEditedBy = { id: actor.id, name: actor.name }
     item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await saveWithProtection(data, etag, [item])
@@ -1656,7 +2258,9 @@ export function setTopicDeleted(input, actor) {
     const item = data.items.find(row => row.id === id)
     if (!item) fail('找不到这条记录', 404)
     const linked = await projectSourceIds()
-    const protectedTopic = isTopicProjectProtected(item) || linked.has(id)
+    const linkedRefs = collectLinkedReferenceTopicIds(data.items)
+    const projectLinked = isTopicProjectProtected(item) || linked.has(id)
+    const protectedTopic = isCardProtectedOrEdited(item, linked, linkedRefs)
     let mediaToClean = null
     const toProtect = []
     if (restore) {
@@ -1666,25 +2270,54 @@ export function setTopicDeleted(input, actor) {
       const duplicateActive = data.items.find(other =>
         other.id !== id && !other.deletedAt && (
           (!item.url && !other.url && item.title && other.title === item.title) ||
-          (item.url && (other.url === item.url || (key && canonicalPostKey(other) === key)))
+          (item.url && (
+            other.url === item.url ||
+            (Array.isArray(other.aliasUrls) && other.aliasUrls.includes(item.url)) ||
+            (Array.isArray(item.aliasUrls) && item.aliasUrls.includes(other.url)) ||
+            (key && canonicalPostKey(other) === key)
+          ))
         )
       )
-      if (duplicateActive && !protectedTopic) {
-        const adoptedMedia = !duplicateActive.mediaKey && Boolean(item.mediaKey)
-        mergeDuplicateItems(duplicateActive, item)
-        if (isTopicProjectProtected(duplicateActive) || linked.has(duplicateActive.id)) toProtect.push(duplicateActive)
-        if (!adoptedMedia) mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
-        data.items = data.items.filter(other => other.id !== id)
+      if (duplicateActive) {
+        const dupProtected = isCardProtectedOrEdited(duplicateActive, linked, linkedRefs)
+        // 两卡均受立项/人工编辑/选题反向引用保护时，完整保留两卡；仅单卡受保护时保留受保护卡并迁移引用
+        if (!(protectedTopic && dupProtected)) {
+          const winner = protectedTopic && !dupProtected ? item : duplicateActive
+          const donor = winner === item ? duplicateActive : item
+          const adoptedMedia = !winner.mediaKey && Boolean(donor.mediaKey)
+          const needCopyThumb = !cloud && (!winner.hasThumb || !(await hasPersistedTopicThumb(winner.id))) && Boolean(donor.hasThumb || donor.fallbackThumbOwnerId)
+          let keepDonorThumbOnFail = false
+          mergeDuplicateItems(winner, donor)
+          if (needCopyThumb) {
+            const srcThumbId = donor.fallbackThumbOwnerId || donor.id
+            if (await copyPersistedTopicThumb(srcThumbId, winner.id)) {
+              winner.hasThumb = true
+              delete winner.fallbackThumbOwnerId
+              if (isTosEnabled()) winner.thumbKey = topicThumbObjectKey(winner.id)
+            } else {
+              winner.hasThumb = false
+              winner.fallbackThumbOwnerId = srcThumbId
+              keepDonorThumbOnFail = true
+            }
+          }
+          remapTopicReferences(data.items, donor.id, winner.id)
+          const unresolvedRefsRemain = collectLinkedReferenceTopicIds(data.items, donor.id).has(donor.id)
+          if (!unresolvedRefsRemain) {
+            if (isTopicProjectProtected(winner) || linked.has(winner.id)) toProtect.push(winner)
+            if (!adoptedMedia) mediaToClean = { id: donor.id, keepThumb: keepDonorThumbOnFail, mediaKey: donor.mediaKey || '' }
+            data.items = data.items.filter(other => other.id !== donor.id)
+          }
+        }
       }
     } else if (purge) {
-      if (protectedTopic) fail('该记录仍关联项目，请先解除关联再彻底删除', 409)
+      if (projectLinked) fail('该记录仍关联项目，请先解除关联再彻底删除', 409)
       if (!item.deletedAt) fail('请先将记录移入回收站', 409)
       mediaToClean = { id, keepThumb: false, mediaKey: item.mediaKey || '' }
       data.items = data.items.filter(other => other.id !== id)
     } else {
       item.deletedAt = new Date().toISOString()
       if (actor) item.deletedBy = { id: actor.id, name: actor.name }
-      if (!protectedTopic && item.mediaKey) {
+      if (!projectLinked && item.mediaKey) {
         mediaToClean = { id, keepThumb: true, mediaKey: item.mediaKey }
         delete item.mediaKey
         delete item.mediaSize

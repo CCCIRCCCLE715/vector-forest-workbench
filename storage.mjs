@@ -1,7 +1,7 @@
 import { resolve, join } from 'node:path'
 import { BlobNotFoundError, BlobPreconditionFailedError, del, get, head, put } from '@vercel/blob'
 import { fileURLToPath } from 'node:url'
-import { kvDelete, kvListKeys, kvRead, kvWrite, resolveDataDirectory } from './db.mjs'
+import { kvDelete, kvListKeys, kvRead, kvWrite, kvWriteBatch, resolveDataDirectory } from './db.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 export const cloud = process.env.VERCEL === '1'
@@ -9,8 +9,8 @@ export const directory = process.env.WORKBENCH_DATA ? resolve(process.env.WORKBE
 export const getDataDirectory = () => resolveDataDirectory()
 export const storagePrefix = cloud && process.env.VERCEL_ENV === 'preview' ? 'preview-review/' : ''
 
-export function fail(message, status = 400) {
-  throw Object.assign(new Error(message), { status })
+export function fail(message, status = 400, code = '') {
+  throw Object.assign(new Error(message), { status, ...(code ? { code } : {}) })
 }
 
 export async function readJson(path, empty = () => null, forWrite = false) {
@@ -60,6 +60,21 @@ export async function writeJson(path, data, etag) {
     return
   }
   const res = kvWrite(path, data, etag)
+  if (res.conflict) {
+    fail('数据已更新，请刷新后再保存', 409)
+  }
+}
+
+export async function writeJsonBatch(entries = []) {
+  const list = Array.isArray(entries) ? entries.filter(e => e && e.path) : []
+  if (!list.length) return
+  if (cloud) {
+    for (const entry of list) {
+      await writeJson(entry.path, entry.data, entry.etag)
+    }
+    return
+  }
+  const res = kvWriteBatch(list.map(e => ({ key: e.path, data: e.data, etag: e.etag })))
   if (res.conflict) {
     fail('数据已更新，请刷新后再保存', 409)
   }

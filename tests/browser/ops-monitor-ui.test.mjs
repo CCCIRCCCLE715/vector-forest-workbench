@@ -17,10 +17,14 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
   process.env.WORKBENCH_DATA = join(dir, 'data')
   process.env.VF_AUTOMATION_API_KEY = 'vf-ui-e2e-secret'
   process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+  process.env.WORKBENCH_DISABLE_BUILTIN_SKILLS = '1'
+  process.env.WORKBENCH_SKIP_AI_CLI = '1'
   let server
   t.after(async () => {
     delete process.env.VF_AUTOMATION_API_KEY
     delete process.env.VF_DISABLE_ASYNC_ENRICH
+    delete process.env.WORKBENCH_DISABLE_BUILTIN_SKILLS
+    delete process.env.WORKBENCH_SKIP_AI_CLI
     if (server) {
       server.closeAllConnections?.()
       await new Promise(resolve => server.close(resolve))
@@ -153,7 +157,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
 
     // 触发焦点同步（模拟全局轮询在不进入运维页的情况下感知红点）
     window.dispatchEvent(new Event('focus'))
-    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot'), 'red dot appears on sidebar')
+    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot')?.title.includes('2 条未处理报错'), 'red dot appears on sidebar')
 
     const dot = find('.navitem[href="#monitor"] .nav-alert-dot')
     const dotStyle = getComputedStyle(dot)
@@ -243,6 +247,19 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       if (find('.weekly-hot-advanced-body')) {
         issues.push('advanced options should stay collapsed by default (progressive disclosure)')
       }
+      // 核验渐进式展开后逐键输入 1 -> 2 不会因即时下限钳制变成 32 (QA #4)
+      find('.weekly-hot-advanced-toggle')?.click()
+      await until(() => find('input[aria-label="海外单平台滚动步数"]'), 'advanced options expanded')
+      const stepsInput = find('input[aria-label="海外单平台滚动步数"]')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(stepsInput, '1')
+      stepsInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await frame()
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(stepsInput, stepsInput.value + '2')
+      stepsInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await frame()
+      if (stepsInput.value !== '12') {
+        issues.push('expected keystroke 1->2 to stay 12, got ' + stepsInput.value)
+      }
       const closeBtn = find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')
       closeBtn?.click()
       await until(() => !find('.weekly-hot-dialog'), 'weekly hot config dialog closed')
@@ -271,15 +288,22 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     quickQueueBtn?.click()
     await until(() => find('.weekly-hot-config-bar')?.innerText.includes('已加入 Mac mini 队列'), 'quick queue feedback')
 
-    // 4. 进入运维监控页面，核验 Mac mini 在线卡片、排队列表、三平台状态灯与消红点操作
+    // 4. 进入运维监控页面，核验 Mac mini 在线卡片、排队列表、六平台状态灯与消红点操作
     find('.navitem[href="#monitor"]').click()
-    await until(() => find('.ops-monitor-workspace') && find('.ops-worker-panel'), 'ops monitor workspace')
+    await until(() =>
+      find('.ops-monitor-workspace') &&
+      find('.ops-worker-panel') &&
+      find('.ops-monitor-workspace').innerText.includes('在线空闲') &&
+      find('.ops-monitor-workspace').innerText.includes('#1 排队中'),
+    'ops monitor workspace hydrated')
     const monitorText = find('.ops-monitor-workspace').innerText
-    if (!monitorText.includes('在线空闲') || !monitorText.includes('#1 排队中')) {
-      issues.push('worker online status or queued item missing: ' + monitorText.slice(0, 400))
-    }
     if (!monitorText.includes('小红书筛选校验失败（已重试 10 次）') || !monitorText.includes('抖音触发登录/验证码已停机') || !monitorText.includes('10/10')) {
       issues.push('ops monitor error text missing')
+    }
+    for (const pill of document.querySelectorAll('.ops-platform-pill')) {
+      if (pill.scrollWidth > pill.clientWidth + 1) {
+        issues.push('platform pill text overflow at 1240: ' + pill.innerText.replace(/\\s+/g, ' ') + ' (' + pill.scrollWidth + '>' + pill.clientWidth + ')')
+      }
     }
     if (document.querySelectorAll('.ops-monitor-lamps .ops-lamp-dot.is-red').length !== 2 || document.querySelectorAll('.ops-monitor-lamps .ops-lamp-dot.is-green').length !== 1) {
       issues.push('platform lamps mismatch')
@@ -316,13 +340,13 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }),
     })
     window.dispatchEvent(new Event('focus'))
-    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot.is-warning'), 'yellow warning dot appears for 1-of-2 XHS blocked')
+    await until(() =>
+      find('.navitem[href="#monitor"] .nav-alert-dot.is-warning') &&
+      find('.ops-monitor-workspace')?.innerText.includes('1号正常 / 2号需验证'),
+    'yellow warning dot & body synced for 1-of-2 XHS blocked')
     const yellowDot = find('.navitem[href="#monitor"] .nav-alert-dot.is-warning')
     if (getComputedStyle(yellowDot).backgroundColor !== 'rgb(245, 158, 11)') {
       issues.push('unexpected yellow dot color: ' + getComputedStyle(yellowDot).backgroundColor)
-    }
-    if (!find('.ops-monitor-workspace').innerText.includes('1号正常 / 2号需验证')) {
-      issues.push('missing 1号正常 / 2号需验证 text in OpsMonitor')
     }
 
     await fetch('/api/workbench', {
@@ -340,13 +364,231 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
             default: { status: 'blocked', blockedAt: '2026-12-24T10:03:00Z', keyword: 'AI短片' },
             'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:01:00Z', keyword: 'Seedance' },
           },
+          tiktokAccount: { status: 'blocked', slot: 'default', checkedAt: '2026-12-24T10:03:00Z', reason: 'TikTok 滑块验证' },
+          instagramAccount: { status: 'blocked', slot: 'default', checkedAt: '2026-12-24T10:03:00Z', reason: 'Instagram 身份验证' },
         },
       }),
     })
     window.dispatchEvent(new Event('focus'))
-    await until(() => find('.navitem[href="#monitor"] .nav-alert-dot:not(.is-warning)'), 'red error dot appears when both XHS blocked')
-    if (!find('.ops-monitor-workspace').innerText.includes('双号均需验证')) {
-      issues.push('missing 双号均需验证 text in OpsMonitor')
+    await until(() =>
+      find('.navitem[href="#monitor"] .nav-alert-dot:not(.is-warning)') &&
+      find('.ops-monitor-workspace')?.innerText.includes('双号均需验证'),
+    'red error dot & body synced when both XHS blocked')
+    for (const pill of document.querySelectorAll('.ops-platform-pill')) {
+      if (pill.scrollWidth > pill.clientWidth + 1) {
+        issues.push('blocked platform pill overflow at 1240: ' + pill.innerText.replace(/\\s+/g, ' ') + ' (' + pill.scrollWidth + '>' + pill.clientWidth + ')')
+      }
+    }
+
+    // 6. 切换到新 Tab「Mac mini 负载与账号控制」，验证机器负载四宫格、7 槽位账号矩阵与远程一键打开登录窗口
+    await fetch('/api/workbench', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VF-Automation-Key': 'vf-ui-e2e-secret',
+      },
+      body: JSON.stringify({
+        action: 'ops.workerHeartbeat',
+        input: {
+          workerId: 'macmini',
+          host: 'huangbaideMac-mini.local',
+          state: 'idle',
+          claimNext: false,
+          systemMetrics: {
+            cpuPercent: 21.4,
+            loadAvg1m: 1.62,
+            loadAvg5m: 1.35,
+            cpuCores: 10,
+            memUsedGb: 10.4,
+            memTotalGb: 16.0,
+            diskFreeGb: 215.8,
+            diskTotalGb: 460.4,
+            nasMounted: true,
+            nasName: 'SANDISK ELE',
+            nasFreeGb: 1858.2,
+            nasTotalGb: 1862.8,
+            uptimeSeconds: 264000,
+            egoProcessCount: 16,
+            egoMemMb: 2350,
+          },
+          xhsAccounts: {
+            default: { status: 'ok', lastSuccessAt: '2026-12-24T10:10:00Z' },
+            'xhs-backup': { status: 'blocked', blockedAt: '2026-12-24T10:01:00Z', keyword: 'Seedance' },
+          },
+          douyinAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+          bilibiliAccount: { status: 'ok', checkedAt: '2026-12-24T10:10:00Z' },
+          xAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+          tiktokAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+          instagramAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T10:10:00Z' },
+        },
+      }),
+    })
+    window.dispatchEvent(new Event('focus'))
+    await until(() => find('.ops-quick-load-chip')?.innerText.includes('CPU 21%'), 'heartbeat systemMetrics synced to UI')
+    const nodeTabBtn = find('.ops-node-tab-btn')
+    if (!nodeTabBtn) issues.push('missing Mac mini 负载与账号控制 tab button')
+    else {
+      nodeTabBtn.click()
+      await until(() => find('.ops-node-control-view') && find('.ops-metrics-grid'), 'node control tab rendered')
+      const nodeText = find('.ops-node-control-view').innerText
+      if (!nodeText.includes('21.4%') || !nodeText.includes('Ego Lite 16 进程') || !nodeText.includes('已挂载')) {
+        issues.push('system metrics card text mismatch: ' + nodeText.slice(0, 500))
+      }
+      if (document.querySelectorAll('.ops-account-control-card').length !== 7) {
+        issues.push('expected 7 account control cards, got ' + document.querySelectorAll('.ops-account-control-card').length)
+      }
+      if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+        issues.push('node control tab horizontal overflow: ' + document.documentElement.scrollWidth)
+      }
+      const openLoginBtn = Array.from(document.querySelectorAll('.ops-account-control-card button'))
+        .find(b => b.textContent.includes('在 Mac mini 打开登录'))
+      if (!openLoginBtn) issues.push('missing 在 Mac mini 打开登录 button for blocked xhs-backup slot')
+      else {
+        openLoginBtn.click()
+        await until(() => find('.ops-cmd-notice')?.innerText.includes('在 Mac mini 打开小红书（小号2 · 备用槽）'), 'remote open command dispatched')
+        if (!find('.ops-commands-log-panel')?.innerText.includes('等待 Mac mini 响应')) {
+          issues.push('command log item missing after dispatch')
+        }
+        // 模拟节点领取并完成该打开窗口指令，解除登录流程占用后再测「释放空闲浏览器内存」(P0-04)
+        const openPoll = await fetch('/api/workbench', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+          body: JSON.stringify({ action: 'ops.pollWorkerCommands', input: { waitMs: 0 } }),
+        }).then(r => r.json())
+        for (const c of (openPoll.commands || [])) {
+          await fetch('/api/workbench', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+            body: JSON.stringify({ action: 'ops.reportWorkerCommand', input: { commandId: c.id, status: 'succeeded', resultSummary: '已打开窗口' } }),
+          })
+        }
+      }
+
+      // 6.2 验证「释放空闲浏览器内存」按钮派发
+      const recycleBtn = Array.from(document.querySelectorAll('.ops-node-hero-actions button'))
+        .find(b => b.textContent.includes('释放空闲浏览器内存'))
+      if (!recycleBtn) issues.push('missing 释放空闲浏览器内存 button')
+      else {
+        recycleBtn.click()
+        await until(() => find('.ops-cmd-notice')?.innerText.includes('温和重启空闲 Ego Lite 浏览器释放内存'), 'recycle browsers command dispatched')
+      }
+
+      // 6.3 验证「隔空扫码」弹窗：等待派发完成后再逐条领指令、出图前禁用核验、刷新清旧图、verified===false 不误关弹窗、关闭立即销毁截图
+      async function drainPendingExcept(targetType) {
+        for (let i = 0; i < 8; i++) {
+          const r = await fetch('/api/workbench', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+            body: JSON.stringify({ action: 'ops.pollWorkerCommands', input: { waitMs: 0 } }),
+          }).then(res => res.json())
+          const cmd = (r.commands || [])[0]
+          if (!cmd) return null
+          if (cmd.command === targetType) return cmd
+          await fetch('/api/workbench', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+            body: JSON.stringify({ action: 'ops.reportWorkerCommand', input: { commandId: cmd.id, status: 'succeeded' } }),
+          })
+        }
+        return null
+      }
+
+      const blockedCard = Array.from(document.querySelectorAll('.ops-account-control-card'))
+        .find(el => el.innerText.includes('小红书 · 小号 2'))
+      const qrBtn = blockedCard && Array.from(blockedCard.querySelectorAll('button')).find(b => b.textContent.includes('隔空扫码'))
+      if (!qrBtn) issues.push('missing 隔空扫码 button on xhs-backup card')
+      else {
+        qrBtn.click()
+        await until(() => find('.ops-qr-dialog'), 'QR modal opened')
+        const verifyBtnBeforeImg = Array.from(document.querySelectorAll('.ops-qr-dialog button'))
+          .find(b => b.textContent.includes('我已扫码，立即核验'))
+        if (!verifyBtnBeforeImg?.disabled) {
+          issues.push('verify button must be disabled before current QR screenshot arrives')
+        }
+
+        // 等派发落库后再领 capture_login_qr 指令
+        let qrCmdObj = null
+        await until(() => !qrBtn.textContent.includes('截图中'), 'QR capture POST settled')
+        qrCmdObj = await drainPendingExcept('capture_login_qr')
+        if (!qrCmdObj) issues.push('missing capture_login_qr command in poll')
+        else {
+          await fetch('/api/workbench', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+            body: JSON.stringify({
+              action: 'ops.reportWorkerCommand',
+              input: {
+                commandId: qrCmdObj.id,
+                status: 'succeeded',
+                resultSummary: '已截取实时二维码画面',
+                qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+              },
+            }),
+          })
+          await until(() => find('.ops-qr-dialog .ops-qr-image'), 'QR screenshot rendered in modal')
+
+          // 校验弹窗内部无横向溢出且核验按钮完全在弹窗可视边界内 (P1-17)
+          const dlg = find('.ops-qr-dialog')
+          if (dlg.scrollWidth > dlg.clientWidth + 2) {
+            issues.push('QR dialog horizontal overflow: ' + dlg.scrollWidth + ' > ' + dlg.clientWidth)
+          }
+
+          // 点击「刷新二维码截图」时必须立即隐藏旧图，不允许继续显示旧二维码 (P0-01)
+          const refreshQrBtn = Array.from(document.querySelectorAll('.ops-qr-dialog button'))
+            .find(b => b.textContent.includes('刷新二维码截图'))
+          refreshQrBtn?.click()
+          await frame()
+          if (find('.ops-qr-dialog .ops-qr-image')) {
+            issues.push('old QR image must be cleared immediately on refresh')
+          }
+
+          // P1-06 真实侧边栏 pushState 切走再切回回归：先为刷新会话回传第二张二维码使其可见，再点击真实侧边栏「总览」->「运维监控」
+          await until(() => !refreshQrBtn.textContent.includes('截图中'), 'second QR capture POST settled')
+          const qrCmdObj2 = await drainPendingExcept('capture_login_qr')
+          if (qrCmdObj2) {
+            await fetch('/api/workbench', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+              body: JSON.stringify({
+                action: 'ops.reportWorkerCommand',
+                input: {
+                  commandId: qrCmdObj2.id,
+                  claimId: qrCmdObj2.claimId,
+                  status: 'succeeded',
+                  resultSummary: '已截取第 2 张实时二维码',
+                  qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv8WvAAAADklEQVR42mNk+M/AQAIAAfsB/ch269YAAAAASUVORK5CYII=',
+                },
+              }),
+            })
+            await until(() => find('.ops-qr-dialog .ops-qr-image'), 'second QR image visible before sidebar switch')
+          }
+          const sidebarOverviewLink = find('a.navitem[href="#overview"]')
+          const sidebarMonitorLink = find('a.navitem[href="#monitor"]')
+          if (!sidebarOverviewLink || !sidebarMonitorLink) {
+            issues.push('missing real sidebar links for #overview or #monitor')
+          } else {
+            sidebarOverviewLink.click()
+            await frame()
+            await new Promise(r => setTimeout(r, 120))
+            const burnedOnLeave = await fetch('/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup').then(r => r.json())
+            if (burnedOnLeave.available !== false) {
+              issues.push('QR snapshot must be burned immediately when leaving monitor via real sidebar pushState')
+            }
+            sidebarMonitorLink.click()
+            if (find('.ops-qr-dialog') || find('.ops-qr-image')) {
+              issues.push('stale QR dialog/image flashed at 0ms on sidebar return to #monitor')
+            }
+            await frame()
+            if (find('.ops-qr-dialog') || find('.ops-qr-image')) {
+              issues.push('stale QR dialog/image remained visible after 1 frame on sidebar return')
+            }
+            await new Promise(r => setTimeout(r, 400))
+            if (find('.ops-qr-dialog') || find('.ops-qr-image')) {
+              issues.push('stale QR dialog/image visible at 400ms on sidebar return')
+            }
+          }
+        }
+      }
     }
 
     window.navigationIssues = issues
@@ -354,4 +596,71 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
   await writeFile(scriptFile, browserScript, 'utf8')
   const { stdout } = await run(runner, [base + '/', scriptFile, '1240'])
   assert.deepEqual(JSON.parse(stdout), [], 'UI issues: ' + stdout)
+
+  // P1-17 多尺寸视口（320 / 390 / 768 / 1175）真机 WebKit 布局验收：负载卡片、7 槽位账号矩阵与隔空扫码弹窗零横向溢出
+  const responsiveScriptFile = join(dir, 'verify-responsive.js')
+  const responsiveScript = `
+    const issues = []
+    const find = sel => document.querySelector(sel)
+    const frame = () => new Promise(requestAnimationFrame)
+    async function until(ready, label = '') {
+      const end = performance.now() + 5000
+      while (!ready()) {
+        if (performance.now() > end) throw new Error('Timeout waiting for ' + label)
+        await frame()
+      }
+    }
+    location.hash = '#monitor'
+    await until(() => find('.ops-monitor-workspace') && find('.ops-node-tab-btn'), 'monitor loaded')
+    find('.ops-node-tab-btn').click()
+    await until(() => find('.ops-node-control-view') && document.querySelectorAll('.ops-account-control-card').length === 7, 'node control loaded')
+
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+      issues.push('page overflow at ' + window.innerWidth + ': ' + document.documentElement.scrollWidth)
+    }
+    for (const card of document.querySelectorAll('.ops-metric-card')) {
+      if (card.scrollWidth > card.clientWidth + 1) {
+        issues.push('metric card overflow at ' + window.innerWidth + ': ' + card.scrollWidth + ' > ' + card.clientWidth)
+      }
+    }
+
+    const qrBtn = Array.from(document.querySelectorAll('.ops-account-control-card button')).find(b => b.textContent.includes('隔空扫码'))
+    qrBtn?.click()
+    await until(() => find('.ops-qr-dialog'), 'QR modal opened')
+    const dlg = find('.ops-qr-dialog')
+    const dlgRect = dlg.getBoundingClientRect()
+    if (dlg.scrollWidth > dlg.clientWidth + 1) {
+      issues.push('dialog scroll overflow at ' + window.innerWidth + ': ' + dlg.scrollWidth + ' > ' + dlg.clientWidth)
+    }
+    for (const btn of dlg.querySelectorAll('.ops-qr-foot button')) {
+      const br = btn.getBoundingClientRect()
+      if (br.right > dlgRect.right + 1 || br.left < dlgRect.left - 1) {
+        issues.push('dialog button outside bounds at ' + window.innerWidth + ': btn=' + Math.round(br.left) + '..' + Math.round(br.right) + ' dlg=' + Math.round(dlgRect.left) + '..' + Math.round(dlgRect.right))
+      }
+    }
+    const closeBtn = find('.ops-qr-close-btn')
+    closeBtn?.click()
+    await until(() => !find('.ops-qr-dialog'), 'QR modal closed')
+
+    // 同时核验选题中台「配置抓取规则」弹窗在 320px 等窄屏下无横向溢出 (QA #17)
+    location.hash = '#topics'
+    await until(() => find('.weekly-hot-config-bar'), 'topics config bar loaded')
+    const cfgBtn = Array.from(document.querySelectorAll('.weekly-hot-config-bar button')).find(b => b.textContent.includes('配置抓取规则'))
+    cfgBtn?.click()
+    await until(() => find('.weekly-hot-dialog .weekly-hot-config-form'), 'weekly hot dialog open')
+    const hotDlg = find('.weekly-hot-dialog')
+    const hotForm = find('.weekly-hot-config-form')
+    if (hotDlg.scrollWidth > hotDlg.clientWidth + 1 || hotForm.scrollWidth > hotForm.clientWidth + 1) {
+      issues.push('weekly-hot-dialog overflow at ' + window.innerWidth + ': dlg=' + hotDlg.scrollWidth + '/' + hotDlg.clientWidth + ' form=' + hotForm.scrollWidth + '/' + hotForm.clientWidth)
+    }
+    find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')?.click()
+    await until(() => !find('.weekly-hot-dialog'), 'weekly hot dialog closed')
+
+    window.navigationIssues = issues
+  `
+  await writeFile(responsiveScriptFile, responsiveScript, 'utf8')
+  for (const width of ['320', '390', '768', '1175', '1240']) {
+    const res = await run(runner, [base + '/#monitor', responsiveScriptFile, width])
+    assert.deepEqual(JSON.parse(res.stdout), [], `Responsive UI issues at ${width}px: ${res.stdout}`)
+  }
 })

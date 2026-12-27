@@ -49,6 +49,7 @@ export function pageResult(key, data) {
   if (key === 'ops') return { expenses: data.expenses || [], attendance: data.attendance || [] }
   if (key === 'opsMonitor') {
     return {
+      revision: Number(data?.revision) || 0,
       unresolvedErrorCount: Number(data?.unresolvedErrorCount) || 0,
       hasUnresolvedError: Boolean(data?.unresolvedErrorCount > 0),
       warningCount: Number(data?.warningCount) || 0,
@@ -60,11 +61,14 @@ export function pageResult(key, data) {
       workerOfflineAlert: data?.workerOfflineAlert || null,
       xhsAccountsAlert: data?.xhsAccountsAlert || null,
       douyinAccountAlert: data?.douyinAccountAlert || null,
+      bilibiliAccountAlert: data?.bilibiliAccountAlert || null,
       xAccountAlert: data?.xAccountAlert || null,
       tiktokAccountAlert: data?.tiktokAccountAlert || null,
       instagramAccountAlert: data?.instagramAccountAlert || null,
       worker: data?.worker || null,
       queue: data?.queue || { paused: false, runningCount: 0, queuedCount: 0, finishedCount: 0, activeTask: null, tasks: [] },
+      controlCommands: Array.isArray(data?.controlCommands) ? data.controlCommands : [],
+      activeQrSnapshots: Array.isArray(data?.activeQrSnapshots) ? data.activeQrSnapshots : [],
       config: data?.config || null,
       platforms: Array.isArray(data?.platforms) ? data.platforms : [],
       jobs: Array.isArray(data?.jobs) ? data.jobs : [],

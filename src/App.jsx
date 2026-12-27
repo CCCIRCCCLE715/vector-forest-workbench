@@ -71,7 +71,7 @@ const pages = [
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
-  ['monitor', '运维监控', MonitorIcon, '查看定时抓取与同步任务运行记录、三平台健康灯与异常告警。'],
+  ['monitor', '运维监控', MonitorIcon, '查看抓取任务运行记录、国内外六平台健康灯、Mac mini 负载与远程账号控制。'],
 ]
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
 const projectScopedPages = new Set(['studio', 'review', 'cover', 'analytics'])
@@ -151,9 +151,9 @@ function isRunningStandalone() {
 }
 
 function WorkspacePage({ active, children }) {
-  const [content, setContent] = useState(null)
-  if (active && content !== children) setContent(children)
-  return content && <Activity mode={active ? 'visible' : 'hidden'}>{content}</Activity>
+  const [mounted, setMounted] = useState(active)
+  if (active && !mounted) setMounted(true)
+  return mounted ? <Activity mode={active ? 'visible' : 'hidden'}>{children}</Activity> : null
 }
 
 function App() {
@@ -1016,8 +1016,9 @@ function App() {
           <WorkspacePage active={page === 'attendance'}>
             <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
           </WorkspacePage>
-          <WorkspacePage active={page === 'monitor'}>
+          {page === 'monitor' && (
             <OpsMonitorWorkspace
+              active={true}
               refreshAuth={refresh}
               onAlertCountChange={setOpsAlertCount}
               onWarningStateChange={(count, summary) => {
@@ -1025,7 +1026,7 @@ function App() {
                 setOpsWarningSummary(summary || '')
               }}
             />
-          </WorkspacePage>
+          )}
           {['overview', 'timeline', 'tasks'].includes(page) && (
             <CollabToolbar
               month={month}
