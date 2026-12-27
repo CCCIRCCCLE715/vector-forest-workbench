@@ -3,7 +3,7 @@ import { fail, readJson, writeJson } from './storage.mjs'
 import { categories, dateRange, projectStates, release, stageEnd, stagePeriod, stageStart, stageStates, todayDate } from './src/model.js'
 import { readTopics, addTopic } from './topics.mjs'
 import { listTrafficTags } from './traffic-tags.mjs'
-import { sourceLabel, topicCategoryLabel } from './src/topic-week.js'
+import { normalizeTopicTypeTag, normalizeTopicTypeTags, sourceLabel, topicCategoryLabel } from './src/topic-week.js'
 import { readComments } from './review.mjs'
 import { annotateCommentConflicts } from './orca-review.mjs'
 import { onSessionRevoked } from './accounts.mjs'
@@ -147,7 +147,7 @@ export const workbenchToolSpecs = [
       properties: {
         limit: { type: 'number', description: '返回条数上限，默认 20' },
         category: { type: 'string', description: '可选分库过滤：选题 或 参考' },
-        typeTag: { type: 'string', description: '可选类型标签过滤：AIGC教程、设计教程、VibeCoding教程、AI办公教程、AI内容（非教程）、其他灵感' },
+        typeTag: { type: 'string', description: '可选类型标签过滤：AIGC教程、设计教程、VibeCoding教程、AI办公教程、AI内容、其他灵感' },
         keyword: { type: 'string', description: '可选关键词过滤（匹配标题、深度拆解、工具名、标签等）' },
       },
     },
@@ -622,17 +622,18 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
       ? context.topicPartition
       : ''
     const filterCategory = explicitCategory || contextCategory
-    const typeTag = typeof args.typeTag === 'string' ? args.typeTag.trim() : ''
+    const typeTag = typeof args.typeTag === 'string' ? normalizeTopicTypeTag(args.typeTag) : ''
     const kw = typeof args.keyword === 'string' ? args.keyword.trim().toLowerCase() : ''
     const items = result.items.filter(item => {
       if (item.deletedAt) return false
       if (filterCategory && item.category !== filterCategory) return false
-      if (typeTag && !(Array.isArray(item.typeTags) && item.typeTags.includes(typeTag))) return false
+      const normalizedItemTypeTags = normalizeTopicTypeTags(item.typeTags)
+      if (typeTag && !normalizedItemTypeTags.includes(typeTag)) return false
       if (kw) {
         const hay = [
           item.title, item.description, item.longDescription, item.whyItsGood,
           item.whatItDoes, item.whatItTeaches, item.sourceAuthor, item.sourceDescription,
-          ...(item.typeTags || []), ...(item.toolsMentioned || []), ...(item.tags || []), ...(item.hashtags || []),
+          ...normalizedItemTypeTags, ...(item.toolsMentioned || []), ...(item.tags || []), ...(item.hashtags || []),
         ].filter(Boolean).join(' ').toLowerCase()
         if (!hay.includes(kw)) return false
       }

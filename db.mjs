@@ -7,6 +7,17 @@ import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { backupSkillPackages } from './skill-backup.mjs'
+import { normalizeTopicTypeTag } from './src/topic-week.js'
+
+function normalizeIndexedTypeTagsList(list) {
+  if (!Array.isArray(list)) return []
+  const out = []
+  for (const raw of list) {
+    const clean = typeof raw === 'string' ? normalizeTopicTypeTag(raw) : ''
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  return out
+}
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const backupWorkerUrl = new URL('./db-backup-worker.mjs', import.meta.url)
@@ -148,7 +159,7 @@ function syncTopicsIndexInTx(db, topicsData, nowIso = new Date().toISOString(), 
           .join('\n')
       : ''
     const tags = Array.isArray(item.tags) ? item.tags : []
-    const typeTags = Array.isArray(item.typeTags) ? item.typeTags : []
+    const typeTags = normalizeIndexedTypeTagsList(item.typeTags)
     const toolsMentioned = Array.isArray(item.toolsMentioned) ? item.toolsMentioned : []
     const hashtags = Array.isArray(item.hashtags) ? item.hashtags : []
     const contributors = Array.isArray(item.contributors) ? item.contributors : []
@@ -716,8 +727,14 @@ export function queryTopicsIndex({
     params.push(platform.toLowerCase())
   }
   if (typeTag) {
-    clauses.push('type_tags_json LIKE ?')
-    params.push(`%"${typeTag}"%`)
+    const normalizedTypeTag = normalizeTopicTypeTag(typeTag)
+    if (normalizedTypeTag === 'AI内容') {
+      clauses.push('(type_tags_json LIKE ? OR type_tags_json LIKE ? OR type_tags_json LIKE ?)')
+      params.push('%"AI内容"%', '%"AI内容（非教程）"%', '%"AI内容(非教程)"%')
+    } else {
+      clauses.push('type_tags_json LIKE ?')
+      params.push(`%"${normalizedTypeTag}"%`)
+    }
   }
   if (analysisStatus && analysisStatus !== 'all') {
     if (analysisStatus === 'available') {
@@ -778,7 +795,7 @@ export function queryTopicsIndex({
 
   const items = rows.map(row => {
     const tags = parseJsonList(row.tags_json)
-    const typeTags = parseJsonList(row.type_tags_json)
+    const typeTags = normalizeIndexedTypeTagsList(parseJsonList(row.type_tags_json))
     const toolsMentioned = parseJsonList(row.tools_mentioned_json)
     const hashtags = parseJsonList(row.hashtags_json)
     const contributors = parseJsonList(row.contributors_json)

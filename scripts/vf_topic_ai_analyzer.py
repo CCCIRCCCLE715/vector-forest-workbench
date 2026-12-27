@@ -45,9 +45,14 @@ ALLOWED_TYPE_TAGS = (
     "设计教程",
     "VibeCoding教程",
     "AI办公教程",
-    "AI内容（非教程）",
+    "AI内容",
     "其他灵感",
 )
+
+LEGACY_TYPE_TAG_ALIASES = {
+    "AI内容（非教程）": "AI内容",
+    "AI内容(非教程)": "AI内容",
+}
 
 OVERSEAS_PLATFORMS = {"x", "tiktok", "instagram", "youtube"}
 HASHTAG_RE = re.compile(r"#([^\s#\[\]，。！？、；：\"'<>]{1,40})(?:\[话题\])?#?")
@@ -653,7 +658,7 @@ def call_gemini_topic_analysis(
             "3. \"whatItDoes\": 画面与开头钩子（45～100 字）。\n"
             "4. \"whatItTeaches\": 核心方法与信息（45～100 字）。\n"
             "5. \"whyItsGood\": 为什么好·可借鉴点（45～100 字）。\n"
-            "6. \"typeTags\": 数组，严格从 [\"AIGC教程\", \"设计教程\", \"VibeCoding教程\", \"AI办公教程\", \"AI内容（非教程）\", \"其他灵感\"] 中选 1～2 个。\n"
+            "6. \"typeTags\": 数组，严格从 [\"AIGC教程\", \"设计教程\", \"VibeCoding教程\", \"AI办公教程\", \"AI内容\", \"其他灵感\"] 中选 1～2 个。\n"
             "7. \"toolsMentioned\": 数组，视频明确展示或提到的具体 AI 模型/软件/工具名（如 [\"Seedance\", \"Claude Code\", \"Blender\"]，不确定或无则填 []）。\n"
             "用词要求：口语自然直白，客观依据实际画面与原帖信息，严禁编造画面里没有的细节，绝对禁止出现“接得住”“不会串”等生硬说法。"
         )
@@ -814,7 +819,12 @@ def analyze_single_topic_item(
                 raw_tags = ai_res.get("typeTags") or ai_res.get("type_tags") or []
                 if isinstance(raw_tags, str):
                     raw_tags = [x.strip() for x in raw_tags.split(",") if x.strip()]
-                valid_tags = [t for t in raw_tags if t in ALLOWED_TYPE_TAGS]
+                valid_tags: list[str] = []
+                for raw_t in (raw_tags if isinstance(raw_tags, list) else []):
+                    clean_t = str(raw_t or "").strip()
+                    mapped_t = LEGACY_TYPE_TAG_ALIASES.get(clean_t, clean_t)
+                    if mapped_t in ALLOWED_TYPE_TAGS and mapped_t not in valid_tags:
+                        valid_tags.append(mapped_t)
                 if not valid_tags and long_d:
                     valid_tags = ["其他灵感"]
                 raw_tools = ai_res.get("toolsMentioned") or ai_res.get("tools_mentioned") or []

@@ -48,7 +48,34 @@ export function isWeeklyHotTopic(item) {
   return Boolean(item?.topicSource === 'weekly_hot')
 }
 
-const LEGACY_AI_MEMBER_NAMES = new Set(['AI', '每周高赞', '海外高赞'])
+const LEGACY_AI_MEMBER_NAMES = new Set(['AI', '每周高赞', '海外高赞', '系统', '未知成员', '未知'])
+
+export function humanTopicRecommenders(item) {
+  if (!item) return []
+  const out = []
+  const pushName = raw => {
+    const clean = typeof raw === 'string' ? raw.trim() : ''
+    if (!clean || LEGACY_AI_MEMBER_NAMES.has(clean)) return
+    if (!out.includes(clean)) out.push(clean)
+  }
+  if (Array.isArray(item.contributors)) {
+    for (const c of item.contributors) pushName(c)
+  }
+  if (item.owner?.id !== 'weekly-hot') {
+    pushName(item.owner?.name)
+  }
+  if (Array.isArray(item.recommendations)) {
+    for (const rec of item.recommendations) {
+      if (!rec || isSystemTopicSourceType(rec.sourceType)) continue
+      pushName(rec.author)
+    }
+  }
+  return out
+}
+
+export function meaningfulWeeklyKeywords(item) {
+  return topicWeeklyKeywords(item).filter(kw => !/刷流/.test(String(kw || '')))
+}
 
 export function isAiProposedTopic(item) {
   if (!item) return false
@@ -126,9 +153,20 @@ export const TOPIC_TYPE_TAGS = [
   '设计教程',
   'VibeCoding教程',
   'AI办公教程',
-  'AI内容（非教程）',
+  'AI内容',
   '其他灵感',
 ]
+
+const LEGACY_TOPIC_TYPE_TAG_ALIASES = {
+  'AI内容（非教程）': 'AI内容',
+  'AI内容(非教程)': 'AI内容',
+}
+
+export function normalizeTopicTypeTag(rawTag) {
+  const clean = typeof rawTag === 'string' ? rawTag.trim() : ''
+  if (!clean) return ''
+  return LEGACY_TOPIC_TYPE_TAG_ALIASES[clean] || clean
+}
 
 export function normalizeTopicTypeTags(raw) {
   const list = Array.isArray(raw)
@@ -139,10 +177,19 @@ export function normalizeTopicTypeTags(raw) {
   const allowed = new Set(TOPIC_TYPE_TAGS)
   const out = []
   for (const entry of list) {
-    const clean = typeof entry === 'string' ? entry.trim() : ''
+    const clean = normalizeTopicTypeTag(entry)
     if (clean && allowed.has(clean) && !out.includes(clean)) out.push(clean)
   }
   return out
+}
+
+export function displayCardTypeTags(raw, activeFilterTag = '') {
+  const tags = normalizeTopicTypeTags(raw)
+  if (tags.length <= 1) return tags
+  const normalizedActive = normalizeTopicTypeTag(activeFilterTag)
+  if (normalizedActive === '其他灵感') return tags.slice(0, 2)
+  const specific = tags.filter(t => t !== '其他灵感')
+  return (specific.length ? specific : tags).slice(0, 2)
 }
 
 export function itemActiveMonths(item) {

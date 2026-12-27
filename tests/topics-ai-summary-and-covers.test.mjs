@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import {
   cleanScrapedTitleNoise,
@@ -642,10 +643,34 @@ finally:
     az.extract_media_cover_and_frames = orig_extract_media
     az.call_gemini_topic_analysis = orig_call_gemini
 
+# 7. 类型标签“AI内容（非教程）”自动归并为“AI内容”，提示词与白名单不再出现“（非教程）”
+assert "AI内容" in az.ALLOWED_TYPE_TAGS
+assert "AI内容（非教程）" not in az.ALLOWED_TYPE_TAGS
+orig_call_g_tag = az.call_gemini_topic_analysis
+orig_extract_tag = az.extract_media_cover_and_frames
+try:
+    az.extract_media_cover_and_frames = lambda **kw: {"coverDataUrl": fake_clip, "framesBase64": [], "duration": 12.0, "fetchedTitle": "", "fetchedDescription": "", "fetchedAuthor": ""}
+    az.call_gemini_topic_analysis = lambda *a, **kw: {
+        "title": "测试AI内容标签自动归一化",
+        "longDescription": "这是一段用于测试类型标签自动去掉非教程后缀的完整中文看片总结。",
+        "typeTags": ["AI内容（非教程）", "AI内容(非教程)"],
+        "toolsMentioned": ["Seedance"],
+    }
+    tag_out = az.analyze_single_topic_item(
+        {"id": "tag-legacy-1", "platform": "instagram", "url": "https://www.instagram.com/reel/TagTest1/", "title": "English title"},
+        api_key="DUMMY_KEY",
+    )
+    assert tag_out is not None
+    assert tag_out.get("typeTags") == ["AI内容"], tag_out
+finally:
+    az.call_gemini_topic_analysis = orig_call_g_tag
+    az.extract_media_cover_and_frames = orig_extract_tag
+
 print("PY_AI_ANALYZER_OK")
 `
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url))
     const { stdout } = await execFileAsync('python3', ['-c', pyScript], {
-      cwd: '/Users/a1/Library/Application Support/orca/chat-scratch/23b3eef6f2d6681ecde7aec8c02f6987/vf-topics-ai-fix',
+      cwd: repoRoot,
       timeout: 20000,
     })
     assert.match(stdout, /PY_AI_ANALYZER_OK/)

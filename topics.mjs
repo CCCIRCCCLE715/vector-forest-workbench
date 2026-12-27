@@ -11,9 +11,9 @@ import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
   cleanScrapedTitleNoise, extractVideoShare, hasMeaningfulChineseTitle, isPlaceholderShareTitle,
-  matchesAccount, normalizeTopicTags, normalizeTopicTypeTags, resolveDisplayTopicTitle,
-  sanitizeTopicWording, shanghaiDate, topicDescriptionIssue, topicReasonIssue,
-  topicWeekEnd, topicWeekStart,
+  matchesAccount, normalizeTopicTags, normalizeTopicTypeTag, normalizeTopicTypeTags,
+  resolveDisplayTopicTitle, sanitizeTopicWording, shanghaiDate, topicDescriptionIssue,
+  topicReasonIssue, topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
@@ -203,12 +203,21 @@ function sanitizeStaleParsing(items = []) {
   const now = Date.now()
   let healed = false
   const next = items.map(item => {
-    if (item?.parseStatus !== 'parsing') return item
-    const started = Date.parse(item.parsingStartedAt || item.createdAt || '')
-    if (Number.isFinite(started) && now - started <= PARSING_TIMEOUT_MS) return item
-    healed = true
-    const copy = { ...item, parseStatus: 'partial' }
-    delete copy.parsingStartedAt
+    if (!item) return item
+    let copy = item
+    if (item.parseStatus === 'parsing') {
+      const started = Date.parse(item.parsingStartedAt || item.createdAt || '')
+      if (!Number.isFinite(started) || now - started > PARSING_TIMEOUT_MS) {
+        healed = true
+        copy = { ...copy, parseStatus: 'partial' }
+        delete copy.parsingStartedAt
+      }
+    }
+    if (Array.isArray(copy.typeTags) && copy.typeTags.some(t => typeof t === 'string' && normalizeTopicTypeTag(t) !== t)) {
+      healed = true
+      const mapped = [...new Set(copy.typeTags.map(t => (typeof t === 'string' ? normalizeTopicTypeTag(t) : t)).filter(Boolean))]
+      copy = copy === item ? { ...item, typeTags: mapped } : { ...copy, typeTags: mapped }
+    }
     return copy
   })
   return { items: healed ? next : items, healed }
@@ -2702,7 +2711,9 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
       contributors: Array.isArray(item.contributors) ? item.contributors : [],
       duration: item.duration ?? null,
       mediaType: item.mediaType || (item.url ? 'video' : 'original'),
-      typeTags: Array.isArray(item.typeTags) ? item.typeTags : [],
+      typeTags: Array.isArray(item.typeTags)
+        ? [...new Set(item.typeTags.map(t => normalizeTopicTypeTag(t)).filter(Boolean))]
+        : [],
       longDescription: sanitizeTopicWording(item.longDescription || ''),
       whatItDoes: sanitizeTopicWording(item.whatItDoes || ''),
       whatItTeaches: sanitizeTopicWording(item.whatItTeaches || ''),
