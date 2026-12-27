@@ -15,7 +15,9 @@ rsync -az --no-owner --no-group \
   --exclude '/data' \
   --exclude '/.env' \
   --exclude '/.env.*' \
+  --exclude '/node_modules' \
   --exclude '/node_modules/' \
+  --exclude '/.git' \
   --exclude '/.git/' \
   --exclude '/scripts/__pycache__/' \
   --exclude '*.sqlite*' \
