@@ -17,7 +17,8 @@ import {
 import { topicDecisions } from './src/model.js'
 import {
   MAX_TOPIC_VIDEO_BYTES, cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
-  favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
+  copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
+  imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
   parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
@@ -329,6 +330,7 @@ export function cleanupTopicMedia() {
     for (const item of data.items) {
       if (!item?.id) continue
       thumbKeepIds.add(item.id)
+      if (item.fallbackThumbOwnerId) thumbKeepIds.add(item.fallbackThumbOwnerId)
       if (!item.deletedAt || isTopicProjectProtected(item) || linked.has(item.id)) activeVideoKeepIds.add(item.id)
       // 合并后的卡片可能仍使用原卡片编号命名的视频。
       const owner = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(item.mediaKey || '')
@@ -379,10 +381,20 @@ function parseWeeklyLikes(raw) {
   return { likes: null, likesLabel: cleanText(text, 32) }
 }
 
+function hasValidLeadingCalendarDate(str) {
+  const m = typeof str === 'string' ? str.match(/^(\d{4})([/-])(\d{1,2})\2(\d{1,2})(?:$|[T\s])/) : null
+  if (!m) return true
+  const y = Number(m[1])
+  const mo = Number(m[3])
+  const d = Number(m[4])
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false
+  const check = new Date(Date.UTC(y, mo - 1, d))
+  return check.getUTCFullYear() === y && check.getUTCMonth() === mo - 1 && check.getUTCDate() === d
+}
+
 function isIsoCalendarDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const parsed = new Date(value + 'T00:00:00Z')
-  return Number.isFinite(+parsed) && parsed.toISOString().slice(0, 10) === value
+  return hasValidLeadingCalendarDate(value)
 }
 
 function parseWeeklyPublished(rawPublishedAt, rawPublishedLabel) {
@@ -397,6 +409,9 @@ function parseWeeklyPublished(rawPublishedAt, rawPublishedLabel) {
       return { publishedAt: trimmed, publishedLabel: explicitLabel }
     }
     if (/^\d{4}[/-]\d{1,2}[/-]\d{1,2}(?:[T\s].*)?$/.test(trimmed)) {
+      if (!hasValidLeadingCalendarDate(trimmed)) {
+        return { publishedAt: '', publishedLabel: explicitLabel }
+      }
       const ms = Date.parse(trimmed)
       if (Number.isFinite(ms)) {
         return { publishedAt: shanghaiDate(ms), publishedLabel: explicitLabel }
@@ -500,26 +515,30 @@ function normalizeWeeklyCover(rawCover) {
   return {}
 }
 
+function parseStrictOptionalIsoTimestamp(rawVal, label = '采集时间') {
+  if (rawVal === undefined || rawVal === null) return { present: false, ms: NaN, iso: '' }
+  if (typeof rawVal !== 'string') fail(`${label}字段类型无效，必须为字符串`)
+  const trimmed = rawVal.trim()
+  if (!trimmed) return { present: false, ms: NaN, iso: '' }
+  if (/^\d{4}[/-]/.test(trimmed) && !hasValidLeadingCalendarDate(trimmed)) {
+    fail(`${label}包含不存在的日历日期`)
+  }
+  const ms = Date.parse(trimmed)
+  if (!Number.isFinite(ms)) fail(`${label}时间格式无效`)
+  return { present: true, ms, iso: new Date(ms).toISOString() }
+}
+
 function resolveEffectiveRowCapturedIso(row, inputFinishedAt, fallbackIso = '') {
-  const c1 = typeof row?.capturedAt === 'string' ? row.capturedAt.trim() : ''
-  const c2 = typeof row?.captured_at === 'string' ? row.captured_at.trim() : ''
-  if (c1 && c2) {
-    const t1 = Date.parse(c1)
-    const t2 = Date.parse(c2)
-    if (!Number.isFinite(t1) || !Number.isFinite(t2)) fail('采集时间格式无效')
-    if (t1 !== t2) fail('单条记录的 capturedAt 与 captured_at 时间冲突')
-    return new Date(t1).toISOString()
+  const p1 = parseStrictOptionalIsoTimestamp(row?.capturedAt, 'capturedAt')
+  const p2 = parseStrictOptionalIsoTimestamp(row?.captured_at, 'captured_at')
+  if (p1.present && p2.present) {
+    if (p1.ms !== p2.ms) fail('单条记录的 capturedAt 与 captured_at 时间冲突')
+    return p1.iso
   }
-  const rawRowCap = c1 || c2
-  if (rawRowCap) {
-    const ts = Date.parse(rawRowCap)
-    if (!Number.isFinite(ts)) fail('采集时间格式无效')
-    return new Date(ts).toISOString()
-  }
-  if (typeof inputFinishedAt === 'string' && inputFinishedAt.trim()) {
-    const fts = Date.parse(inputFinishedAt.trim())
-    if (Number.isFinite(fts)) return new Date(fts).toISOString()
-  }
+  if (p1.present) return p1.iso
+  if (p2.present) return p2.iso
+  const pf = parseStrictOptionalIsoTimestamp(inputFinishedAt, 'finishedAt')
+  if (pf.present) return pf.iso
   return fallbackIso
 }
 
@@ -585,6 +604,7 @@ export async function importWeeklyHot(input = {}) {
 
   const pendingBase64Covers = []
   const pendingUrlCovers = []
+  const pendingThumbCopies = []
   const pendingEnrichIds = []
   const addedVideoIds = []
   const acceptedRowsForAutoStats = []
@@ -645,6 +665,13 @@ export async function importWeeklyHot(input = {}) {
         url: preUrl,
       })
       if (preKey) batchUrlToKey.set(preUrl, preKey)
+    }
+    for (const [mappedUrl, mappedKey] of batchUrlToKey.entries()) {
+      if (!mappedKey || knownByKey.has(mappedKey)) continue
+      const existingUrlCard = knownByUrl.get(mappedUrl)
+      if (existingUrlCard && !existingUrlCard.deletedAt) {
+        knownByKey.set(mappedKey, existingUrlCard)
+      }
     }
 
     const now = new Date().toISOString()
@@ -740,8 +767,22 @@ export async function importWeeklyHot(input = {}) {
           if (key && !byUrl.sourcePostId) byUrl.sourcePostId = key
           mutatedExisting = true
         } else {
-          // 严格保留已立项/人工选题卡片及其原始 ID，仅将未受保护的自动参考卡无损并入受保护卡
-          const winner = urlProtected && !keyProtected ? byUrl : byKey
+          // 严格保留已立项/人工选题卡片及其原始 ID；同等保护下优先保留库内既有旧卡片 ID，被合并的新增候选补记重复
+          const chooseWinner = () => {
+            if (urlProtected && !keyProtected) return byUrl
+            if (keyProtected && !urlProtected) return byKey
+            const urlIsNew = addedItemSourceIndex.has(byUrl)
+            const keyIsNew = addedItemSourceIndex.has(byKey)
+            if (!urlIsNew && keyIsNew) return byUrl
+            if (!keyIsNew && urlIsNew) return byKey
+            const urlIdx = data.items.indexOf(byUrl)
+            const keyIdx = data.items.indexOf(byKey)
+            if (urlIdx >= 0 && keyIdx >= 0 && urlIdx !== keyIdx) {
+              return urlIdx > keyIdx ? byUrl : byKey
+            }
+            return byKey
+          }
+          const winner = chooseWinner()
           const donor = winner === byUrl ? byKey : byUrl
           const prevWinnerUrl = winner.url
           if (!winner.sourcePostId && (donor.sourcePostId || key)) winner.sourcePostId = donor.sourcePostId || key
@@ -786,9 +827,13 @@ export async function importWeeklyHot(input = {}) {
             if (donor.mediaProtected) winner.mediaProtected = true
             if (!winner.mediaUploadedBy && donor.mediaUploadedBy) winner.mediaUploadedBy = donor.mediaUploadedBy
           }
-          if (!winner.hasThumb && donor.hasThumb) {
-            winner.hasThumb = true
-            if (!winner.thumbKey && donor.thumbKey) winner.thumbKey = donor.thumbKey
+          if (!winner.hasThumb && (donor.hasThumb || donor.fallbackThumbOwnerId)) {
+            const srcThumbId = donor.fallbackThumbOwnerId || donor.id
+            winner.fallbackThumbOwnerId = srcThumbId
+            pendingThumbCopies.push({ fromId: srcThumbId, toId: winner.id })
+          }
+          if (!winner.thumbnail && donor.thumbnail) {
+            winner.thumbnail = donor.thumbnail
           }
           if (Array.isArray(donor.tags) && donor.tags.length > 0) {
             winner.tags = [...new Set([...(winner.tags || []), ...donor.tags])].slice(0, 12)
@@ -836,7 +881,16 @@ export async function importWeeklyHot(input = {}) {
           const idxInData = data.items.indexOf(donor)
           if (idxInData >= 0) data.items.splice(idxInData, 1)
           const idxInAdded = addedItems.indexOf(donor)
-          if (idxInAdded >= 0) addedItems.splice(idxInAdded, 1)
+          if (idxInAdded >= 0) {
+            addedItems.splice(idxInAdded, 1)
+            duplicates++
+          }
+          for (const pc of pendingBase64Covers) {
+            if (pc.id === donor.id) pc.id = winner.id
+          }
+          for (const pu of pendingUrlCovers) {
+            if (pu.id === donor.id) pu.id = winner.id
+          }
           if (key) knownByKey.set(key, winner)
           for (const [uKey, target] of knownByUrl.entries()) {
             if (target === donor) knownByUrl.set(uKey, winner)
@@ -953,12 +1007,21 @@ export async function importWeeklyHot(input = {}) {
             existing.captureMode = captureMode
             mutatedExisting = true
           }
-          // 若历史卡片尚未真正持久化出本地/桶内封面（!existing.hasThumb），允许用新传入的内嵌或外链封面刷新重试（写盘成功后再标 hasThumb 与 done）
-          if (!existing.hasThumb) {
+          // 若历史卡片尚未真正持久化出可读的本地/桶内封面，允许用新传入的内嵌或外链封面刷新重试（写盘成功后再标 hasThumb 与 done）
+          const hasReadableExistingThumb = cloud
+            ? Boolean(existing.hasThumb)
+            : (Boolean(existing.hasThumb) && await hasPersistedTopicThumb(existing.id))
+          if (!hasReadableExistingThumb) {
+            if (existing.hasThumb && !cloud) {
+              existing.hasThumb = false
+              delete existing.thumbKey
+              mutatedExisting = true
+            }
             if (coverInfo.bytes) {
               if (cloud) {
                 existing.thumbnail = coverInfo.dataUrl
                 existing.hasThumb = true
+                delete existing.fallbackThumbOwnerId
                 if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
                 const hasCoreExisting = Boolean(existing.title && existing.sourceAuthor && (existing.likes != null || existing.publishedAt || existing.publishedLabel))
                 if (hasCoreExisting && existing.parseStatus === 'partial') existing.parseStatus = 'done'
@@ -1167,24 +1230,42 @@ export async function importWeeklyHot(input = {}) {
   const counts = { added: txResult.added, duplicates: txResult.duplicates, skipped: txResult.skipped }
   const runRecord = txResult.runRecord
 
-  if (!cloud && pendingBase64Covers.length > 0) {
+  if (!cloud && (pendingBase64Covers.length > 0 || pendingThumbCopies.length > 0)) {
     const savedCoverIds = []
-    await Promise.all(pendingBase64Covers.map(async ({ id, bytes }) => {
-      try {
-        await saveFavoriteCover(id, bytes)
-        savedCoverIds.push(id)
-      } catch {}
-    }))
+    await Promise.all([
+      ...pendingBase64Covers.map(async ({ id, bytes }) => {
+        try {
+          await saveFavoriteCover(id, bytes)
+          if (await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+        } catch {}
+      }),
+      ...pendingThumbCopies.map(async ({ fromId, toId }) => {
+        try {
+          if (await hasPersistedTopicThumb(toId)) {
+            savedCoverIds.push(toId)
+            return
+          }
+          if (await copyPersistedTopicThumb(fromId, toId)) {
+            savedCoverIds.push(toId)
+          }
+        } catch {}
+      }),
+    ])
     if (savedCoverIds.length > 0) {
+      const uniqueSavedIds = [...new Set(savedCoverIds)]
       await runWrite(async () => {
         const latest = await readJson(path, empty, true)
         let changed = false
-        for (const id of savedCoverIds) {
+        for (const id of uniqueSavedIds) {
           const target = latest.data.items.find(row => row.id === id)
           if (target) {
             if (!target.hasThumb) {
               target.hasThumb = true
               if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+              changed = true
+            }
+            if (target.fallbackThumbOwnerId) {
+              delete target.fallbackThumbOwnerId
               changed = true
             }
             if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
@@ -1764,7 +1845,19 @@ export async function enrichTopic(input) {
           const winner = protectedTopic && !existingProtected ? item : existingSame
           const donor = winner === item ? existingSame : item
           const adoptedMedia = !winner.mediaKey && Boolean(donor.mediaKey)
+          const needCopyThumb = !cloud && (!winner.hasThumb || !(await hasPersistedTopicThumb(winner.id))) && Boolean(donor.hasThumb || donor.fallbackThumbOwnerId)
           mergeDuplicateItems(winner, donor)
+          if (needCopyThumb) {
+            const srcThumbId = donor.fallbackThumbOwnerId || donor.id
+            if (await copyPersistedTopicThumb(srcThumbId, winner.id)) {
+              winner.hasThumb = true
+              delete winner.fallbackThumbOwnerId
+              if (isTosEnabled()) winner.thumbKey = topicThumbObjectKey(winner.id)
+            } else {
+              winner.hasThumb = false
+              winner.fallbackThumbOwnerId = srcThumbId
+            }
+          }
           if (!winner.resolvedUrl && /^https?:\/\/(?:xhslink\.com|v\.douyin\.com|b23\.tv)\//i.test(winner.url || '')) {
             winner.resolvedUrl = resolved
           }
@@ -2154,12 +2247,26 @@ export function setTopicDeleted(input, actor) {
           const winner = protectedTopic && !dupProtected ? item : duplicateActive
           const donor = winner === item ? duplicateActive : item
           const adoptedMedia = !winner.mediaKey && Boolean(donor.mediaKey)
+          const needCopyThumb = !cloud && (!winner.hasThumb || !(await hasPersistedTopicThumb(winner.id))) && Boolean(donor.hasThumb || donor.fallbackThumbOwnerId)
+          let keepDonorThumbOnFail = false
           mergeDuplicateItems(winner, donor)
+          if (needCopyThumb) {
+            const srcThumbId = donor.fallbackThumbOwnerId || donor.id
+            if (await copyPersistedTopicThumb(srcThumbId, winner.id)) {
+              winner.hasThumb = true
+              delete winner.fallbackThumbOwnerId
+              if (isTosEnabled()) winner.thumbKey = topicThumbObjectKey(winner.id)
+            } else {
+              winner.hasThumb = false
+              winner.fallbackThumbOwnerId = srcThumbId
+              keepDonorThumbOnFail = true
+            }
+          }
           remapTopicReferences(data.items, donor.id, winner.id)
           const unresolvedRefsRemain = collectLinkedReferenceTopicIds(data.items, donor.id).has(donor.id)
           if (!unresolvedRefsRemain) {
             if (isTopicProjectProtected(winner) || linked.has(winner.id)) toProtect.push(winner)
-            if (!adoptedMedia) mediaToClean = { id: donor.id, keepThumb: false, mediaKey: donor.mediaKey || '' }
+            if (!adoptedMedia) mediaToClean = { id: donor.id, keepThumb: keepDonorThumbOnFail, mediaKey: donor.mediaKey || '' }
             data.items = data.items.filter(other => other.id !== donor.id)
           }
         }

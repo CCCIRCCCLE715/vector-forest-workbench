@@ -403,6 +403,50 @@ export async function saveFavoriteCover(id, bytes) {
   return `topic-thumbs/${id}.jpg`
 }
 
+export async function hasPersistedTopicThumb(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return false
+  if (isTosEnabled()) {
+    const key = topicThumbObjectKey(id)
+    const indexedKey = getIndexedTopicThumbKey(id)
+    return indexedKey === key || Boolean(await headObject(key).catch(() => null))
+  }
+  try {
+    const info = await stat(thumbFile(id))
+    return info.isFile() && info.size >= 32
+  } catch {
+    return false
+  }
+}
+
+export async function copyPersistedTopicThumb(fromId, toId) {
+  if (cloud || !fromId || !toId || fromId === toId) return false
+  if (!/^[\w-]{1,80}$/.test(fromId) || !/^[\w-]{1,80}$/.test(toId)) return false
+  try {
+    if (isTosEnabled()) {
+      const srcKey = topicThumbObjectKey(fromId)
+      const dstKey = topicThumbObjectKey(toId)
+      const srcMeta = await headObject(srcKey).catch(() => null)
+      if (!srcMeta) return false
+      await copyObject(srcKey, dstKey)
+      const dstMeta = await headObject(dstKey).catch(() => null)
+      if (!dstMeta) return false
+      upsertMediaObject({
+        objectKey: dstKey,
+        category: 'topic-thumb',
+        ownerId: toId,
+        sizeBytes: Number(dstMeta.contentLength) || 0,
+      })
+      return true
+    }
+    const bytes = await readFile(thumbFile(fromId))
+    if (!bytes || bytes.length < 32 || !imageType(bytes)) return false
+    await saveFavoriteCover(toId, bytes)
+    return await hasPersistedTopicThumb(toId)
+  } catch {
+    return false
+  }
+}
+
 let customCoverFetcher = null
 
 export function setCoverFetchImplForTests(fn) {
@@ -509,6 +553,7 @@ export async function sendCachedTopicThumbById(id, response, method = 'GET') {
 export async function sendTopicThumb(item, response) {
   if (!cloud && item?.id) {
     if (await sendCachedTopicThumbById(item.id, response, 'GET')) return
+    if (item?.fallbackThumbOwnerId && await sendCachedTopicThumbById(item.fallbackThumbOwnerId, response, 'GET')) return
   }
   if (typeof item?.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')) {
     const match = item.thumbnail.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i)

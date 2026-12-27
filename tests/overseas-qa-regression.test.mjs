@@ -796,18 +796,32 @@ for bad_upd in [
 ]:
     rc_bad, _, b_bad, _, _, _ = run_isolated(["instagram"], ok, upd_resp=bad_upd)
     assert rc_bad == 1 and len(b_bad) == 0
-# Round 7 P1 #2: 入库 HTTP 200 空响应 {} 或 {"ok": False} 必须立即按入库失败退出 (rc=3) 并补报 failed
-for bad_ing in [{}, {"ok": False}, {"ok": True, "runId": "wrong-id", "added": 1, "duplicates": 0, "skipped": 0}]:
+# Round 7 P1 #2 & Round 8 P1 #4: 入库空响应、ok=False、超报/少报计数、重复批非零增量、越界/重复下标均立即退出 (rc=3) 并补报 failed
+for bad_ing in [
+    {},
+    {"ok": False},
+    {"ok": True, "runId": "wrong-id", "added": 1, "duplicates": 0, "skipped": 0},
+    {"ok": True, "runId": "qtask-qa-1", "added": 2, "duplicates": 0, "skipped": 0},
+    {"ok": True, "runId": "qtask-qa-1", "added": 0, "duplicates": 0, "skipped": 0},
+    {"ok": True, "runId": "qtask-qa-1", "duplicateBatch": True, "added": 1, "duplicates": 0, "skipped": 0},
+    {"ok": True, "runId": "qtask-qa-1", "added": 1, "duplicates": 0, "skipped": 0, "addedIndices": [5]},
+    {"ok": True, "runId": "qtask-qa-1", "added": 1, "duplicates": 0, "skipped": 0, "addedIndices": [0, 0]},
+]:
     rc_bi, api_bi, _, _, _, log_bi = run_isolated(["instagram"], ok, ingest_resp=bad_ing)
     assert rc_bi == 3 and log_bi["ingestedCount"] == 0
     assert any(a == "ops.reportJobRun" and d.get("status") == "failed" for a, d in api_bi)
-# Round 7 P2 #6: 已知终态 failed/succeeded/queued 优雅停步时 canceled 必须为 False，仅明确取消时 canceled 为 True
+# Round 7 P2 #6 & Round 8 P2 #5: 已知终态与任务清理后的互斥/混合标志均记录真实终态与停步原因，仅明确取消时 canceled 为 True
 for term_st, expect_canceled in [("canceled", True), ("failed", False), ("succeeded", False), ("queued", False)]:
     rc_ts, _, b_ts, _, _, log_ts = run_isolated(
         ["instagram"], ok,
-        upd_resp={"ok": True, "ignoredTerminalUpdate": True, "canceled": term_st == "canceled", "task": {"id": "qtask-qa-1", "status": term_st, "attemptId": ""}},
+        upd_resp={"ok": True, "ignoredTerminalUpdate": True, "canceled": True, "staleAttempt": True, "notFound": True, "task": {"id": "qtask-qa-1", "status": term_st, "attemptId": ""}},
     )
     assert rc_ts == 0 and len(b_ts) == 0 and log_ts["canceled"] is expect_canceled and log_ts["terminalStatus"] == term_st
+rc_nf, _, b_nf, _, _, log_nf = run_isolated(
+    ["instagram"], ok,
+    upd_resp={"ok": True, "ignoredTerminalUpdate": True, "canceled": True, "staleAttempt": True, "notFound": True, "task": None},
+)
+assert rc_nf == 0 and len(b_nf) == 0 and log_nf["canceled"] is False and log_nf["stopReason"] == "task_not_found"
 print("PY_SANDBOX_OK")
 `
   const { stdout } = await execFileAsync('python3', ['-c', pyCheck], {
@@ -1019,4 +1033,59 @@ test('海外巡航 Round 6 离线回归：刷新/回收站恢复保护人工编�
   assert.equal(postAdoptItems[0].mediaKey, adoptMediaKey)
   assert.equal(postAdoptItems[0].mediaStatus, 'ready')
   assert.equal(existsSync(adoptFile), true)
+
+  // 7. Round 8 P1 #2: 合卡后本地封面图安全复制到保留卡 ID 并经 cleanupTopicMedia 后仍 200 可读
+  const { sendTopicThumb } = await import('../topic-parser.mjs')
+  const sampleJpg = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from('ffd8ff', 'hex'), Buffer.alloc(580)]).toString('base64')
+  const r8ThumbPid = '7377777777777777701'
+  const r8ThumbShort = 'https://vm.tiktok.com/R8ThumbS/'
+  const r8ThumbLong = `https://www.tiktok.com/@creator/video/${r8ThumbPid}`
+  await req('topics.importWeeklyHot', { runId: 'r8-th-s', items: [{ platform: 'tiktok', url: r8ThumbShort, likes: 8900, title: '带图短链', author: 'creator', thumbnail: sampleJpg }] }, true)
+  const r8ProtectedLong = await addTopic({ url: r8ThumbLong, category: '选题', title: '受保护长链选题', description: '合卡后必须继承短链已落盘封面图' }, actor)
+  await req('topics.importWeeklyHot', { runId: 'r8-th-j', items: [{ platform: 'tiktok', url: r8ThumbShort, postId: r8ThumbPid, likes: 8900, title: '带图短链', author: 'creator' }] }, true)
+  await cleanupTopicMedia()
+  const mergedLongCard = (await readTopics()).items.find(it => it.id === r8ProtectedLong.collectedId)
+  assert.ok(mergedLongCard?.hasThumb)
+  let thumbStatus = 0
+  await sendTopicThumb(mergedLongCard, { writeHead(code) { thumbStatus = code }, end() {} })
+  assert.equal(thumbStatus, 200)
+
+  // 8. Round 8 P1 #3: 库内已有短链卡时，「长链在前、补号短链在后」与「补号短链在前、长链在后」统计严格一致且保留旧 ID
+  const r8OrdPid = '7377777777777777702'
+  const r8OrdShort = 'https://vm.tiktok.com/R8OrdS/'
+  const r8OrdLong = `https://www.tiktok.com/@creator/video/${r8OrdPid}`
+  await req('topics.importWeeklyHot', { runId: 'r8-ord-seed', items: [{ platform: 'tiktok', url: r8OrdShort, likes: 8600, title: '已有短链', author: 'creator' }] }, true)
+  const oldShortId = (await readTopics()).items.find(it => it.url === r8OrdShort)?.id
+  const ordRes = await req('topics.importWeeklyHot', {
+    runId: 'r8-ord-long-first',
+    includeAddedKeys: true,
+    items: [
+      { platform: 'tiktok', url: r8OrdLong, likes: 8600, title: '同帖长链', author: 'creator' },
+      { platform: 'x', url: 'https://x.com/creator/status/1666666666666666601', likes: 6800, title: '独立新帖', author: 'creator' },
+      { platform: 'tiktok', url: r8OrdShort, postId: r8OrdPid, likes: 8600, title: '同帖补号', author: 'creator' },
+    ],
+  }, true)
+  assert.equal(ordRes.status, 200)
+  assert.equal(ordRes.body.added, 1)
+  assert.equal(ordRes.body.duplicates, 2)
+  assert.equal(ordRes.body.skipped, 0)
+  assert.deepEqual(ordRes.body.addedIndices, [1])
+  assert.ok((await readTopics()).items.some(it => it.id === oldShortId))
+
+  // 9. Round 8 P2 #5 & #6: 清理后任务互斥标志与非法类型/不存在日历日期 400 拦截
+  const absentUpd = await req('ops.updateWorkerTask', { taskId: 'qtask-never-existed', status: 'running', attemptId: 'att-1' }, true)
+  assert.equal(absentUpd.body.notFound, true)
+  assert.equal(absentUpd.body.canceled, false)
+  assert.equal(absentUpd.body.staleAttempt, false)
+  for (const badExtra of [
+    { captured_at: { wrong: 1 }, capturedAt: '2026-12-11' },
+    { captured_at: 1798070400000, capturedAt: '2026-12-11' },
+    { capturedAt: '2026-11-31' },
+  ]) {
+    const badTimeRes = await req('topics.importWeeklyHot', {
+      runId: 'r8-bad-time',
+      items: [{ platform: 'x', url: 'https://x.com/creator/status/1666666666666666602', title: 'AI bad date', publishedAt: '2026-12-10', likes: 5800, ...badExtra }],
+    }, true)
+    assert.equal(badTimeRes.status, 400)
+  }
 })

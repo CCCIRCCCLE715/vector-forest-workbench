@@ -1089,6 +1089,8 @@ if (cfg.platform === "x") {
     const cur = await page.evaluate(() => {
       const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
       const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+      const isPostLinkEl = el =>
+        Boolean(el && el.tagName === "A" && /\/(?:reels?|p)\/[\w-]{5,24}/.test(el.getAttribute("href") || ""));
       const isAvatarOrIconImg = img => {
         if (!img || img.tagName !== "IMG") return false;
         const attrW = Number(img.getAttribute("width") || 0);
@@ -1100,8 +1102,25 @@ if (cfg.platform === "x") {
         if (/(?:^|[^a-z])(avatar|profile[_-]?pic|user[_-]?pic|icon)(?:$|[^a-z])|头像/i.test(hint)) return true;
         return false;
       };
-      const getPrimaryMedia = root =>
-        [...(root?.querySelectorAll("video, img") || [])].filter(m => m.tagName === "VIDEO" || !isAvatarOrIconImg(m));
+      const isPrimaryMediaNode = m => Boolean(m && (m.tagName === "VIDEO" || (m.tagName === "IMG" && !isAvatarOrIconImg(m))));
+      const getPrimaryMedia = root => {
+        if (!root) return [];
+        const list = [...(root.querySelectorAll ? root.querySelectorAll("video, img") : [])].filter(isPrimaryMediaNode);
+        if (isPrimaryMediaNode(root) && !list.includes(root)) list.unshift(root);
+        return list;
+      };
+      const queryPostLinks = root => {
+        if (!root) return [];
+        const list = [...(root.querySelectorAll ? root.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]') : [])].filter(isPostLinkEl);
+        if (isPostLinkEl(root) && !list.includes(root)) list.unshift(root);
+        return list;
+      };
+      const queryLikeSvgs = root => {
+        if (!root) return [];
+        const list = [...(root.querySelectorAll ? root.querySelectorAll("svg[aria-label]") : [])].filter(isLikeSvg);
+        if (root.tagName?.toUpperCase() === "SVG" && isLikeSvg(root) && !list.includes(root)) list.unshift(root);
+        return list;
+      };
       const isInside = (ancestor, node) => {
         let p = node;
         while (p) {
@@ -1117,12 +1136,16 @@ if (cfg.platform === "x") {
         }
         return (p && p.parentElement === ancestor) ? p : null;
       };
+      const isPendingMarkerNode = el => {
+        if (!el || !el.getAttribute) return false;
+        if (el.getAttribute("aria-busy") === "true") return true;
+        const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
+        return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig);
+      };
       const hasPendingMediaPlaceholder = root => {
         if (!root || getPrimaryMedia(root).length > 0) return false;
-        return [...(root.querySelectorAll("[id], [class], [aria-busy]") || [])].some(el => {
-          const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
-          return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig) || el.getAttribute("aria-busy") === "true";
-        });
+        const nodes = [root, ...(root.querySelectorAll ? root.querySelectorAll("[id], [class], [aria-busy]") : [])];
+        return nodes.some(isPendingMarkerNode);
       };
       const findControlId = saveEl => {
         let p = saveEl;
@@ -1133,12 +1156,14 @@ if (cfg.platform === "x") {
         }
         return "";
       };
-      const hasMultiPostsInside = el => {
+      const hasMultiPostsInside = (el, saveEl) => {
         if (!el) return true;
         if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
         if (getPrimaryMedia(el).length > 1) return true;
-        if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-        if ([...el.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0).length > 1) return true;
+        if (queryLikeSvgs(el).length > 1) return true;
+        const innerArticles = [...el.querySelectorAll("article")];
+        if (innerArticles.length > 1) return true;
+        if (saveEl && innerArticles.some(art => !isInside(art, saveEl))) return true;
         if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => getPrimaryMedia(c).length > 0 && !c.querySelector("section")).length > 1) return true;
         return false;
       };
@@ -1149,16 +1174,15 @@ if (cfg.platform === "x") {
         if (ctrlId) {
           ctrlTarget = [...document.querySelectorAll("[id]")].find(e => (e.id || e.getAttribute("id")) === ctrlId) || null;
           if (!ctrlTarget) return null;
-          const ctrlIsMedia = ctrlTarget.tagName === "VIDEO" || (ctrlTarget.tagName === "IMG" && !isAvatarOrIconImg(ctrlTarget)) || getPrimaryMedia(ctrlTarget).length > 0;
-          if (!ctrlIsMedia) return null;
+          if (getPrimaryMedia(ctrlTarget).length !== 1) return null;
         }
         let curEl = saveEl.parentElement;
         let bestCard = null;
         let bestMediaCount = 0;
         for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
-          if (curEl.tagName === "MAIN" || curEl.getAttribute("role") === "main") break;
-          if (hasMultiPostsInside(curEl)) break;
+          if (hasMultiPostsInside(curEl, saveEl)) break;
           if (ctrlTarget && !isInside(curEl, ctrlTarget)) {
+            if (curEl.tagName === "ARTICLE") return null;
             curEl = curEl.parentElement;
             continue;
           }
@@ -1173,25 +1197,47 @@ if (cfg.platform === "x") {
               const ctrlBranch = ctrlTarget === curEl ? curEl : childBranchOf(curEl, ctrlTarget);
               if (mediaBranch !== ctrlBranch) break;
             }
+            const explicitlyLinkedToMediaBranch = Boolean(ctrlTarget && mediaBranch && isInside(mediaBranch, ctrlTarget));
             if (mediaBranch && saveBranch && mediaBranch !== saveBranch) {
               if (hasPendingMediaPlaceholder(saveBranch)) break;
-              if (mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
-                const mediaBranchHasOwnLink = Boolean(mediaBranch.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
-                const mediaBranchHasOwnLike = [...mediaBranch.querySelectorAll("svg[aria-label]")].some(isLikeSvg);
-                if (mediaBranchHasOwnLink || mediaBranchHasOwnLike) break;
+              if (!explicitlyLinkedToMediaBranch && mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
+                if (queryPostLinks(mediaBranch).length > 0 || queryLikeSvgs(mediaBranch).length > 0) break;
               }
             }
+            const allLinks = queryPostLinks(curEl);
+            const hasForeignBranchLink = allLinks.some(lnk => {
+              const lb = childBranchOf(curEl, lnk);
+              if (!lb || lb === mediaBranch || lb === saveBranch) return false;
+              return lnk.parentElement !== curEl || getPrimaryMedia(lnk).length > 0 || hasPendingMediaPlaceholder(lnk);
+            });
+            if (hasForeignBranchLink) break;
+            const hasForeignPendingBranch = [...curEl.querySelectorAll("[id], [class], [aria-busy]")].some(nd => {
+              if (!isPendingMarkerNode(nd)) return false;
+              const nb = childBranchOf(curEl, nd);
+              return Boolean(nb && nb !== mediaBranch && nb !== saveBranch && getPrimaryMedia(nb).length === 0);
+            });
+            if (hasForeignPendingBranch) break;
+            const hasForeignAvatarCard = [...curEl.querySelectorAll("img")].some(img => {
+              if (!isAvatarOrIconImg(img)) return false;
+              const ab = childBranchOf(curEl, img);
+              if (!ab || ab === mediaBranch || ab === saveBranch || img.parentElement === curEl) return false;
+              return queryPostLinks(ab).length > 0 || queryLikeSvgs(ab).length > 0;
+            });
+            if (hasForeignAvatarCard) break;
+
             bestCard = curEl;
             bestMediaCount = mediaCount;
-            const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+            const hasOwnPostLink = allLinks.length > 0;
             if (hasOwnPostLink || curEl.tagName === "ARTICLE") {
               break;
             }
             if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
               break;
             }
-          } else if (hasPendingMediaPlaceholder(curEl)) {
-            break;
+          } else {
+            if (hasPendingMediaPlaceholder(curEl) || curEl.tagName === "ARTICLE") {
+              break;
+            }
           }
           curEl = curEl.parentElement;
         }
@@ -1221,7 +1267,7 @@ if (cfg.platform === "x") {
 
       let cardCode = "";
       const cardCodes = new Set();
-      for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+      for (const a of queryPostLinks(card)) {
         const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
         if (m) cardCodes.add(m[1]);
       }
@@ -1231,17 +1277,22 @@ if (cfg.platform === "x") {
         return { code: "", misaligned: true };
       }
       // 多作品/多媒体页面（含相邻占位图+视频分块或独立操作栏）严禁使用全页 URL 短码兜底
-      const allArticles = [...document.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0);
+      const allArticles = [...document.querySelectorAll("article")];
       const docPrimaryMedia = getPrimaryMedia(document);
+      const anyOutsidePending = [...document.querySelectorAll("[id], [class], [aria-busy]")].some(
+        nd => !isInside(card, nd) && isPendingMarkerNode(nd)
+      );
       const isTrueSinglePostPage =
         !findControlId(bestSave) &&
+        !anyOutsidePending &&
+        queryPostLinks(document).length === 0 &&
         cardPrimaryMedia.length === 1 &&
         docPrimaryMedia.length === 1 &&
         saveSvgs.length === 1 &&
         document.querySelectorAll("video").length <= 1 &&
-        [...document.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length <= 1 &&
+        queryLikeSvgs(document).length <= 1 &&
         (allArticles.length === 1
-          ? !hasMultiPostsInside(allArticles[0])
+          ? (isInside(allArticles[0], bestSave) && !hasMultiPostsInside(allArticles[0], bestSave))
           : allArticles.length === 0);
       const code = cardCode || (isTrueSinglePostPage ? urlCode : "");
       if (!code) return { code: "", noCard: true };
@@ -1323,6 +1374,8 @@ if (cfg.platform === "x") {
             const clickRes = await page.evaluate(expectedCode => {
               const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
               const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+              const isPostLinkEl = el =>
+                Boolean(el && el.tagName === "A" && /\/(?:reels?|p)\/[\w-]{5,24}/.test(el.getAttribute("href") || ""));
               const isAvatarOrIconImg = img => {
                 if (!img || img.tagName !== "IMG") return false;
                 const attrW = Number(img.getAttribute("width") || 0);
@@ -1334,8 +1387,25 @@ if (cfg.platform === "x") {
                 if (/(?:^|[^a-z])(avatar|profile[_-]?pic|user[_-]?pic|icon)(?:$|[^a-z])|头像/i.test(hint)) return true;
                 return false;
               };
-              const getPrimaryMedia = root =>
-                [...(root?.querySelectorAll("video, img") || [])].filter(m => m.tagName === "VIDEO" || !isAvatarOrIconImg(m));
+              const isPrimaryMediaNode = m => Boolean(m && (m.tagName === "VIDEO" || (m.tagName === "IMG" && !isAvatarOrIconImg(m))));
+              const getPrimaryMedia = root => {
+                if (!root) return [];
+                const list = [...(root.querySelectorAll ? root.querySelectorAll("video, img") : [])].filter(isPrimaryMediaNode);
+                if (isPrimaryMediaNode(root) && !list.includes(root)) list.unshift(root);
+                return list;
+              };
+              const queryPostLinks = root => {
+                if (!root) return [];
+                const list = [...(root.querySelectorAll ? root.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]') : [])].filter(isPostLinkEl);
+                if (isPostLinkEl(root) && !list.includes(root)) list.unshift(root);
+                return list;
+              };
+              const queryLikeSvgs = root => {
+                if (!root) return [];
+                const list = [...(root.querySelectorAll ? root.querySelectorAll("svg[aria-label]") : [])].filter(isLikeSvg);
+                if (root.tagName?.toUpperCase() === "SVG" && isLikeSvg(root) && !list.includes(root)) list.unshift(root);
+                return list;
+              };
               const isInside = (ancestor, node) => {
                 let p = node;
                 while (p) {
@@ -1351,12 +1421,16 @@ if (cfg.platform === "x") {
                 }
                 return (p && p.parentElement === ancestor) ? p : null;
               };
+              const isPendingMarkerNode = el => {
+                if (!el || !el.getAttribute) return false;
+                if (el.getAttribute("aria-busy") === "true") return true;
+                const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
+                return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig);
+              };
               const hasPendingMediaPlaceholder = root => {
                 if (!root || getPrimaryMedia(root).length > 0) return false;
-                return [...(root.querySelectorAll("[id], [class], [aria-busy]") || [])].some(el => {
-                  const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
-                  return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig) || el.getAttribute("aria-busy") === "true";
-                });
+                const nodes = [root, ...(root.querySelectorAll ? root.querySelectorAll("[id], [class], [aria-busy]") : [])];
+                return nodes.some(isPendingMarkerNode);
               };
               const findControlId = saveEl => {
                 let p = saveEl;
@@ -1367,12 +1441,14 @@ if (cfg.platform === "x") {
                 }
                 return "";
               };
-              const hasMultiPostsInside = el => {
+              const hasMultiPostsInside = (el, saveEl) => {
                 if (!el) return true;
                 if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
                 if (getPrimaryMedia(el).length > 1) return true;
-                if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-                if ([...el.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0).length > 1) return true;
+                if (queryLikeSvgs(el).length > 1) return true;
+                const innerArticles = [...el.querySelectorAll("article")];
+                if (innerArticles.length > 1) return true;
+                if (saveEl && innerArticles.some(art => !isInside(art, saveEl))) return true;
                 if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => getPrimaryMedia(c).length > 0 && !c.querySelector("section")).length > 1) return true;
                 return false;
               };
@@ -1383,16 +1459,15 @@ if (cfg.platform === "x") {
                 if (ctrlId) {
                   ctrlTarget = [...document.querySelectorAll("[id]")].find(e => (e.id || e.getAttribute("id")) === ctrlId) || null;
                   if (!ctrlTarget) return null;
-                  const ctrlIsMedia = ctrlTarget.tagName === "VIDEO" || (ctrlTarget.tagName === "IMG" && !isAvatarOrIconImg(ctrlTarget)) || getPrimaryMedia(ctrlTarget).length > 0;
-                  if (!ctrlIsMedia) return null;
+                  if (getPrimaryMedia(ctrlTarget).length !== 1) return null;
                 }
                 let curEl = saveEl.parentElement;
                 let bestCard = null;
                 let bestMediaCount = 0;
                 for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
-                  if (curEl.tagName === "MAIN" || curEl.getAttribute("role") === "main") break;
-                  if (hasMultiPostsInside(curEl)) break;
+                  if (hasMultiPostsInside(curEl, saveEl)) break;
                   if (ctrlTarget && !isInside(curEl, ctrlTarget)) {
+                    if (curEl.tagName === "ARTICLE") return null;
                     curEl = curEl.parentElement;
                     continue;
                   }
@@ -1407,25 +1482,47 @@ if (cfg.platform === "x") {
                       const ctrlBranch = ctrlTarget === curEl ? curEl : childBranchOf(curEl, ctrlTarget);
                       if (mediaBranch !== ctrlBranch) break;
                     }
+                    const explicitlyLinkedToMediaBranch = Boolean(ctrlTarget && mediaBranch && isInside(mediaBranch, ctrlTarget));
                     if (mediaBranch && saveBranch && mediaBranch !== saveBranch) {
                       if (hasPendingMediaPlaceholder(saveBranch)) break;
-                      if (mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
-                        const mediaBranchHasOwnLink = Boolean(mediaBranch.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
-                        const mediaBranchHasOwnLike = [...mediaBranch.querySelectorAll("svg[aria-label]")].some(isLikeSvg);
-                        if (mediaBranchHasOwnLink || mediaBranchHasOwnLike) break;
+                      if (!explicitlyLinkedToMediaBranch && mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
+                        if (queryPostLinks(mediaBranch).length > 0 || queryLikeSvgs(mediaBranch).length > 0) break;
                       }
                     }
+                    const allLinks = queryPostLinks(curEl);
+                    const hasForeignBranchLink = allLinks.some(lnk => {
+                      const lb = childBranchOf(curEl, lnk);
+                      if (!lb || lb === mediaBranch || lb === saveBranch) return false;
+                      return lnk.parentElement !== curEl || getPrimaryMedia(lnk).length > 0 || hasPendingMediaPlaceholder(lnk);
+                    });
+                    if (hasForeignBranchLink) break;
+                    const hasForeignPendingBranch = [...curEl.querySelectorAll("[id], [class], [aria-busy]")].some(nd => {
+                      if (!isPendingMarkerNode(nd)) return false;
+                      const nb = childBranchOf(curEl, nd);
+                      return Boolean(nb && nb !== mediaBranch && nb !== saveBranch && getPrimaryMedia(nb).length === 0);
+                    });
+                    if (hasForeignPendingBranch) break;
+                    const hasForeignAvatarCard = [...curEl.querySelectorAll("img")].some(img => {
+                      if (!isAvatarOrIconImg(img)) return false;
+                      const ab = childBranchOf(curEl, img);
+                      if (!ab || ab === mediaBranch || ab === saveBranch || img.parentElement === curEl) return false;
+                      return queryPostLinks(ab).length > 0 || queryLikeSvgs(ab).length > 0;
+                    });
+                    if (hasForeignAvatarCard) break;
+
                     bestCard = curEl;
                     bestMediaCount = mediaCount;
-                    const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                    const hasOwnPostLink = allLinks.length > 0;
                     if (hasOwnPostLink || curEl.tagName === "ARTICLE") {
                       break;
                     }
                     if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
                       break;
                     }
-                  } else if (hasPendingMediaPlaceholder(curEl)) {
-                    break;
+                  } else {
+                    if (hasPendingMediaPlaceholder(curEl) || curEl.tagName === "ARTICLE") {
+                      break;
+                    }
                   }
                   curEl = curEl.parentElement;
                 }
@@ -1449,7 +1546,7 @@ if (cfg.platform === "x") {
               if (!bestSave || !card || getPrimaryMedia(card).length === 0) return { ok: false, reason: "card_missing" };
 
               const cardCodes = new Set();
-              for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+              for (const a of queryPostLinks(card)) {
                 const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
                 if (m) cardCodes.add(m[1]);
               }
@@ -1487,6 +1584,8 @@ if (cfg.platform === "x") {
               const verified = await page.evaluate(expectedCode => {
                 const isSaveSvg = s => /^(收藏|已收藏|Save|Remove)$/i.test(s.getAttribute("aria-label") || "");
                 const isLikeSvg = s => /^(赞|取消赞|Like|Unlike)$/i.test(s.getAttribute("aria-label") || "");
+                const isPostLinkEl = el =>
+                  Boolean(el && el.tagName === "A" && /\/(?:reels?|p)\/[\w-]{5,24}/.test(el.getAttribute("href") || ""));
                 const isAvatarOrIconImg = img => {
                   if (!img || img.tagName !== "IMG") return false;
                   const attrW = Number(img.getAttribute("width") || 0);
@@ -1498,8 +1597,25 @@ if (cfg.platform === "x") {
                   if (/(?:^|[^a-z])(avatar|profile[_-]?pic|user[_-]?pic|icon)(?:$|[^a-z])|头像/i.test(hint)) return true;
                   return false;
                 };
-                const getPrimaryMedia = root =>
-                  [...(root?.querySelectorAll("video, img") || [])].filter(m => m.tagName === "VIDEO" || !isAvatarOrIconImg(m));
+                const isPrimaryMediaNode = m => Boolean(m && (m.tagName === "VIDEO" || (m.tagName === "IMG" && !isAvatarOrIconImg(m))));
+                const getPrimaryMedia = root => {
+                  if (!root) return [];
+                  const list = [...(root.querySelectorAll ? root.querySelectorAll("video, img") : [])].filter(isPrimaryMediaNode);
+                  if (isPrimaryMediaNode(root) && !list.includes(root)) list.unshift(root);
+                  return list;
+                };
+                const queryPostLinks = root => {
+                  if (!root) return [];
+                  const list = [...(root.querySelectorAll ? root.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]') : [])].filter(isPostLinkEl);
+                  if (isPostLinkEl(root) && !list.includes(root)) list.unshift(root);
+                  return list;
+                };
+                const queryLikeSvgs = root => {
+                  if (!root) return [];
+                  const list = [...(root.querySelectorAll ? root.querySelectorAll("svg[aria-label]") : [])].filter(isLikeSvg);
+                  if (root.tagName?.toUpperCase() === "SVG" && isLikeSvg(root) && !list.includes(root)) list.unshift(root);
+                  return list;
+                };
                 const isInside = (ancestor, node) => {
                   let p = node;
                   while (p) {
@@ -1515,12 +1631,16 @@ if (cfg.platform === "x") {
                   }
                   return (p && p.parentElement === ancestor) ? p : null;
                 };
+                const isPendingMarkerNode = el => {
+                  if (!el || !el.getAttribute) return false;
+                  if (el.getAttribute("aria-busy") === "true") return true;
+                  const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
+                  return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig);
+                };
                 const hasPendingMediaPlaceholder = root => {
                   if (!root || getPrimaryMedia(root).length > 0) return false;
-                  return [...(root.querySelectorAll("[id], [class], [aria-busy]") || [])].some(el => {
-                    const sig = `${el.getAttribute("id") || ""} ${el.getAttribute("class") || ""}`;
-                    return /(?:^|[^a-z])(video|player|loading|placeholder)(?:$|[^a-z0-9])|video[-_]|player[-_]/i.test(sig) || el.getAttribute("aria-busy") === "true";
-                  });
+                  const nodes = [root, ...(root.querySelectorAll ? root.querySelectorAll("[id], [class], [aria-busy]") : [])];
+                  return nodes.some(isPendingMarkerNode);
                 };
                 const findControlId = saveEl => {
                   let p = saveEl;
@@ -1531,12 +1651,14 @@ if (cfg.platform === "x") {
                   }
                   return "";
                 };
-                const hasMultiPostsInside = el => {
+                const hasMultiPostsInside = (el, saveEl) => {
                   if (!el) return true;
                   if ([...el.querySelectorAll("svg[aria-label]")].filter(isSaveSvg).length > 1) return true;
                   if (getPrimaryMedia(el).length > 1) return true;
-                  if ([...el.querySelectorAll("svg[aria-label]")].filter(isLikeSvg).length > 1) return true;
-                  if ([...el.querySelectorAll("article")].filter(c => getPrimaryMedia(c).length > 0).length > 1) return true;
+                  if (queryLikeSvgs(el).length > 1) return true;
+                  const innerArticles = [...el.querySelectorAll("article")];
+                  if (innerArticles.length > 1) return true;
+                  if (saveEl && innerArticles.some(art => !isInside(art, saveEl))) return true;
                   if (!el.closest("article") && [...el.querySelectorAll("section")].filter(c => getPrimaryMedia(c).length > 0 && !c.querySelector("section")).length > 1) return true;
                   return false;
                 };
@@ -1547,16 +1669,15 @@ if (cfg.platform === "x") {
                   if (ctrlId) {
                     ctrlTarget = [...document.querySelectorAll("[id]")].find(e => (e.id || e.getAttribute("id")) === ctrlId) || null;
                     if (!ctrlTarget) return null;
-                    const ctrlIsMedia = ctrlTarget.tagName === "VIDEO" || (ctrlTarget.tagName === "IMG" && !isAvatarOrIconImg(ctrlTarget)) || getPrimaryMedia(ctrlTarget).length > 0;
-                    if (!ctrlIsMedia) return null;
+                    if (getPrimaryMedia(ctrlTarget).length !== 1) return null;
                   }
                   let curEl = saveEl.parentElement;
                   let bestCard = null;
                   let bestMediaCount = 0;
                   for (let k = 0; k < 10 && curEl && curEl !== document.body && curEl !== document.documentElement; k++) {
-                    if (curEl.tagName === "MAIN" || curEl.getAttribute("role") === "main") break;
-                    if (hasMultiPostsInside(curEl)) break;
+                    if (hasMultiPostsInside(curEl, saveEl)) break;
                     if (ctrlTarget && !isInside(curEl, ctrlTarget)) {
+                      if (curEl.tagName === "ARTICLE") return null;
                       curEl = curEl.parentElement;
                       continue;
                     }
@@ -1571,25 +1692,47 @@ if (cfg.platform === "x") {
                         const ctrlBranch = ctrlTarget === curEl ? curEl : childBranchOf(curEl, ctrlTarget);
                         if (mediaBranch !== ctrlBranch) break;
                       }
+                      const explicitlyLinkedToMediaBranch = Boolean(ctrlTarget && mediaBranch && isInside(mediaBranch, ctrlTarget));
                       if (mediaBranch && saveBranch && mediaBranch !== saveBranch) {
                         if (hasPendingMediaPlaceholder(saveBranch)) break;
-                        if (mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
-                          const mediaBranchHasOwnLink = Boolean(mediaBranch.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
-                          const mediaBranchHasOwnLike = [...mediaBranch.querySelectorAll("svg[aria-label]")].some(isLikeSvg);
-                          if (mediaBranchHasOwnLink || mediaBranchHasOwnLike) break;
+                        if (!explicitlyLinkedToMediaBranch && mediaBranch.tagName !== "VIDEO" && mediaBranch.tagName !== "IMG") {
+                          if (queryPostLinks(mediaBranch).length > 0 || queryLikeSvgs(mediaBranch).length > 0) break;
                         }
                       }
+                      const allLinks = queryPostLinks(curEl);
+                      const hasForeignBranchLink = allLinks.some(lnk => {
+                        const lb = childBranchOf(curEl, lnk);
+                        if (!lb || lb === mediaBranch || lb === saveBranch) return false;
+                        return lnk.parentElement !== curEl || getPrimaryMedia(lnk).length > 0 || hasPendingMediaPlaceholder(lnk);
+                      });
+                      if (hasForeignBranchLink) break;
+                      const hasForeignPendingBranch = [...curEl.querySelectorAll("[id], [class], [aria-busy]")].some(nd => {
+                        if (!isPendingMarkerNode(nd)) return false;
+                        const nb = childBranchOf(curEl, nd);
+                        return Boolean(nb && nb !== mediaBranch && nb !== saveBranch && getPrimaryMedia(nb).length === 0);
+                      });
+                      if (hasForeignPendingBranch) break;
+                      const hasForeignAvatarCard = [...curEl.querySelectorAll("img")].some(img => {
+                        if (!isAvatarOrIconImg(img)) return false;
+                        const ab = childBranchOf(curEl, img);
+                        if (!ab || ab === mediaBranch || ab === saveBranch || img.parentElement === curEl) return false;
+                        return queryPostLinks(ab).length > 0 || queryLikeSvgs(ab).length > 0;
+                      });
+                      if (hasForeignAvatarCard) break;
+
                       bestCard = curEl;
                       bestMediaCount = mediaCount;
-                      const hasOwnPostLink = Boolean(curEl.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
+                      const hasOwnPostLink = allLinks.length > 0;
                       if (hasOwnPostLink || curEl.tagName === "ARTICLE") {
                         break;
                       }
                       if (!curEl.closest("article") && (curEl.tagName === "SECTION" || (curEl.innerText || "").length > 25)) {
                         break;
                       }
-                    } else if (hasPendingMediaPlaceholder(curEl)) {
-                      break;
+                    } else {
+                      if (hasPendingMediaPlaceholder(curEl) || curEl.tagName === "ARTICLE") {
+                        break;
+                      }
                     }
                     curEl = curEl.parentElement;
                   }
@@ -1611,7 +1754,7 @@ if (cfg.platform === "x") {
                 const card = resolveBoundedCard(bestSave);
                 if (!bestSave || !card || getPrimaryMedia(card).length === 0) return false;
                 const cardCodes = new Set();
-                for (const a of card.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+                for (const a of queryPostLinks(card)) {
                   const m = (a.getAttribute("href") || "").match(/\/(?:reels?|p)\/([\w-]{5,24})/);
                   if (m) cardCodes.add(m[1]);
                 }

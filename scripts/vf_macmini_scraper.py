@@ -604,26 +604,30 @@ def main() -> int:
         graceful_stopped = True
         task_stopped = True
         r = resp_obj if isinstance(resp_obj, dict) else {}
-        if t_status == "canceled" or (r.get("canceled") is True and t_status in ("", "canceled")) or ("已取消" in err_msg or "已被取消" in err_msg):
-            canceled_by_user = True
-            stop_terminal_status = "canceled"
-            stop_reason = "user_canceled"
-        elif r.get("staleAttempt") is True:
-            canceled_by_user = False
-            stop_terminal_status = t_status or "superseded"
-            stop_reason = "stale_attempt"
-        elif r.get("notFound") is True or "不存在" in err_msg or "HTTP 404" in err_msg:
-            canceled_by_user = False
-            stop_terminal_status = "not_found"
-            stop_reason = "task_not_found"
-        elif t_status in ("succeeded", "failed"):
+        if t_status in ("succeeded", "failed"):
             canceled_by_user = False
             stop_terminal_status = t_status
             stop_reason = f"task_already_{t_status}"
+        elif t_status == "canceled":
+            canceled_by_user = True
+            stop_terminal_status = "canceled"
+            stop_reason = "user_canceled"
         elif t_status == "queued" or "待领单" in err_msg:
             canceled_by_user = False
             stop_terminal_status = "queued"
             stop_reason = "task_requeued"
+        elif r.get("notFound") is True or "不存在" in err_msg or "HTTP 404" in err_msg:
+            canceled_by_user = False
+            stop_terminal_status = "not_found"
+            stop_reason = "task_not_found"
+        elif r.get("staleAttempt") is True:
+            canceled_by_user = False
+            stop_terminal_status = t_status or "superseded"
+            stop_reason = "stale_attempt"
+        elif r.get("canceled") is True or ("已取消" in err_msg or "已被取消" in err_msg):
+            canceled_by_user = True
+            stop_terminal_status = "canceled"
+            stop_reason = "user_canceled"
         else:
             canceled_by_user = False
             stop_terminal_status = t_status or "terminated"
@@ -1435,6 +1439,67 @@ def main() -> int:
         def _is_nonneg_int(val: Any) -> bool:
             return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
+        def _batch_item_matches_returned_key(item_obj: Any, ret_key: str) -> bool:
+            if not isinstance(item_obj, dict) or not ret_key:
+                return False
+            cand_fields = [
+                str(item_obj.get("sourcePostId") or "").strip(),
+                str(item_obj.get("postId") or item_obj.get("post_id") or "").strip(),
+                str(item_obj.get("url") or "").strip(),
+            ]
+            if ret_key in cand_fields:
+                return True
+            key_tail = ret_key.split(":", 1)[-1].strip()
+            if key_tail and any(f and (f == key_tail or key_tail in f) for f in cand_fields):
+                return True
+            return False
+
+        def _validate_batch_ingest_response(res_obj: Any, expected_batch: list[dict[str, Any]]) -> tuple[bool, str]:
+            if not isinstance(res_obj, dict):
+                return False, "响应非对象"
+            if res_obj.get("ok") is not True:
+                return False, f"ok 非 true ({res_obj.get('ok')!r})"
+            if str(res_obj.get("runId") or "") != task_id:
+                return False, f"runId 不匹配 ({res_obj.get('runId')!r} != {task_id!r})"
+            raw_dup_flag = res_obj.get("duplicateBatch", False)
+            if not isinstance(raw_dup_flag, bool):
+                return False, f"duplicateBatch 类型非法 ({raw_dup_flag!r})"
+            if not (_is_nonneg_int(res_obj.get("added")) and _is_nonneg_int(res_obj.get("duplicates")) and _is_nonneg_int(res_obj.get("skipped"))):
+                return False, "计数缺失或非整数"
+            c_add = int(res_obj["added"])
+            c_dup = int(res_obj["duplicates"])
+            c_skp = int(res_obj["skipped"])
+            n_batch = len(expected_batch)
+            if raw_dup_flag:
+                if c_add != 0 or c_dup != 0 or c_skp != 0:
+                    return False, f"重复批携带非零增量 ({c_add}/{c_dup}/{c_skp})"
+            else:
+                if c_add + c_dup + c_skp != n_batch:
+                    return False, f"计数合计 ({c_add}+{c_dup}+{c_skp}) 与提交批量 ({n_batch}) 不一致"
+            has_idx = "addedIndices" in res_obj
+            has_keys = "addedKeys" in res_obj
+            if has_idx:
+                idx_list = res_obj.get("addedIndices")
+                if not isinstance(idx_list, list) or len(idx_list) != c_add:
+                    return False, "addedIndices 数量与 added 不一致"
+                if any(not _is_nonneg_int(ix) or ix >= n_batch for ix in idx_list):
+                    return False, "addedIndices 存在越界或非法下标"
+                if len(set(idx_list)) != len(idx_list):
+                    return False, "addedIndices 存在重复下标"
+            if has_keys:
+                key_list = res_obj.get("addedKeys")
+                if not isinstance(key_list, list) or len(key_list) != c_add:
+                    return False, "addedKeys 数量与 added 不一致"
+                if any(not isinstance(kv, str) or not kv.strip() for kv in key_list):
+                    return False, "addedKeys 含空键"
+                if len(set(key_list)) != len(key_list):
+                    return False, "addedKeys 存在重复键"
+            if has_idx and has_keys:
+                for ix, kv in zip(res_obj["addedIndices"], res_obj["addedKeys"]):
+                    if not _batch_item_matches_returned_key(expected_batch[ix], kv):
+                        return False, f"addedIndices[{ix}] 与 addedKeys ({kv}) 不对应"
+            return True, ""
+
         batch_prefix = attempt_id or task_id
         total_ingested_added = 0
         try:
@@ -1458,24 +1523,12 @@ def main() -> int:
                         "source": "macmini_worker",
                     },
                 )
-                is_dup_batch = isinstance(ing_res, dict) and ing_res.get("duplicateBatch") is True
-                valid_ing_res = (
-                    isinstance(ing_res, dict)
-                    and ing_res.get("ok") is True
-                    and str(ing_res.get("runId") or "") == task_id
-                    and _is_nonneg_int(ing_res.get("added"))
-                    and _is_nonneg_int(ing_res.get("duplicates"))
-                    and _is_nonneg_int(ing_res.get("skipped"))
-                    and (
-                        is_dup_batch
-                        or len(batch_items) == 0
-                        or (int(ing_res["added"]) + int(ing_res["duplicates"]) + int(ing_res["skipped"]) > 0)
-                    )
-                )
+                valid_ing_res, invalid_reason = _validate_batch_ingest_response(ing_res, batch_items)
                 if not valid_ing_res:
                     raise RuntimeError(
-                        f"入库回执缺少有效 ok=true/runId/计数确认 (batch={b_idx}): {json.dumps(ing_res, ensure_ascii=False)[:140]}"
+                        f"入库回执校验未通过 (batch={b_idx}, {invalid_reason}): {json.dumps(ing_res, ensure_ascii=False)[:140]}"
                     )
+                is_dup_batch = ing_res.get("duplicateBatch") is True
                 b_added = int(ing_res["added"])
                 b_dups = int(ing_res["duplicates"])
                 b_skips = int(ing_res["skipped"])
@@ -1484,16 +1537,19 @@ def main() -> int:
                 total_ingested_skipped += b_skips
                 if not is_dup_batch:
                     acknowledged_items.extend(batch_items)
-                if isinstance(ing_res.get("addedIndices"), list):
+                if "addedIndices" in ing_res:
                     for raw_idx in ing_res["addedIndices"]:
-                        if _is_nonneg_int(raw_idx) and raw_idx < len(batch_items):
-                            confirmed_added_items.append(batch_items[raw_idx])
-                elif isinstance(ing_res.get("addedKeys"), list):
+                        confirmed_added_items.append(batch_items[raw_idx])
+                elif "addedKeys" in ing_res:
                     key_set = {str(k) for k in ing_res["addedKeys"] if k}
-                    for bit in batch_items:
-                        b_key = str(bit.get("sourcePostId") or bit.get("url") or "")
-                        if b_key and b_key in key_set:
-                            confirmed_added_items.append(bit)
+                    matched_batch = [
+                        bit for bit in batch_items
+                        if any(_batch_item_matches_returned_key(bit, kv) for kv in key_set)
+                    ]
+                    if len(matched_batch) == b_added:
+                        confirmed_added_items.extend(matched_batch)
+                    else:
+                        added_items_exact = False
                 elif b_added == 0:
                     pass
                 elif b_added == len(batch_items):

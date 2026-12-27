@@ -2890,13 +2890,26 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     const task = queue.tasks.find(t => t && t.id === taskId)
     if (!task) {
       const tombstone = (Array.isArray(queue.terminatedTasks) ? queue.terminatedTasks : []).find(x => x && x.id === taskId)
+      if (tombstone) {
+        return {
+          ok: true,
+          ignoredTerminalUpdate: true,
+          canceled: tombstone.status === 'canceled',
+          staleAttempt: false,
+          notFound: false,
+          cleanedTerminal: true,
+          task: { id: tombstone.id, status: tombstone.status },
+          nextTask: null,
+          queuePaused: queue.paused,
+        }
+      }
       return {
         ok: true,
         ignoredTerminalUpdate: true,
-        canceled: true,
-        staleAttempt: true,
+        canceled: false,
+        staleAttempt: false,
         notFound: true,
-        task: tombstone ? { id: tombstone.id, status: tombstone.status } : null,
+        task: null,
         nextTask: null,
         queuePaused: queue.paused,
       }
