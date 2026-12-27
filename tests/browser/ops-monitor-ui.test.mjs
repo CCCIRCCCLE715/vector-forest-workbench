@@ -530,21 +530,40 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     if (!macBodyText.includes('21.4%') || !macBodyText.includes('浏览器驻留 2350 MB')) {
       issues.push('system metrics fold body text mismatch: ' + macBodyText.slice(0, 400))
     }
-    if (!macBodyText.includes('向量森林抓片机器人')) {
-      issues.push('expected Mac mini background services grid in fold body')
+    if (!macBodyText.includes('后台程序')) {
+      issues.push('expected collapsed Mac mini background services bar in fold body')
+    } else {
+      const macSvcBar = find('.ops-fold-row.is-open .ops-svc-summary-bar')
+      if (find('.ops-fold-row.is-open .ops-svc-compact-list')) {
+        issues.push('healthy Mac mini background services should be collapsed by default')
+      }
+      macSvcBar?.click()
+      await until(() => (find('.ops-fold-row.is-open')?.innerText || '').includes('向量森林抓片机器人'), 'mac mini compact service list expanded')
+      macSvcBar?.click()
     }
     const standbyFoldTrigger = Array.from(document.querySelectorAll('.ops-fold-trigger')).find(b => b.innerText.includes('MacBook Pro 备用机'))
     if (!standbyFoldTrigger) {
       issues.push('missing MacBook Pro 备用机 fold row in OpsMonitor UI (check pageResult normalization)')
     } else {
       standbyFoldTrigger.click()
-      await until(() => (find('.ops-fold-card')?.innerText || '').includes('独立外网通道'), 'standby worker services expanded')
+      await until(() => (find('.ops-fold-card')?.innerText || '').includes('后台程序'), 'standby worker fold expanded')
+      const sbOpenRow = Array.from(document.querySelectorAll('.ops-fold-row.is-open')).find(el => el.innerText.includes('MacBook Pro 备用机'))
+      sbOpenRow?.querySelector('.ops-svc-summary-bar')?.click()
+      await until(() => (find('.ops-fold-card')?.innerText || '').includes('独立外网通道'), 'standby worker compact service list expanded')
       standbyFoldTrigger.click()
     }
     const volcFoldTrigger = Array.from(document.querySelectorAll('.ops-fold-trigger')).find(b => b.innerText.includes('火山云服务器'))
     if (volcFoldTrigger) {
       volcFoldTrigger.click()
-      await until(() => (find('.ops-fold-card')?.innerText || '').includes('工作台主服务'), 'cloud server services expanded')
+      await until(() => {
+        const vRow = Array.from(document.querySelectorAll('.ops-fold-row.is-open')).find(el => el.innerText.includes('火山云服务器'))
+        return Boolean(vRow && vRow.innerText.includes('后台程序'))
+      }, 'cloud server fold expanded')
+      const vRow = Array.from(document.querySelectorAll('.ops-fold-row.is-open')).find(el => el.innerText.includes('火山云服务器'))
+      if (!vRow?.querySelector('.ops-svc-compact-list')) {
+        vRow?.querySelector('.ops-svc-summary-bar')?.click()
+      }
+      await until(() => (find('.ops-fold-card')?.innerText || '').includes('工作台主服务'), 'cloud server compact service list expanded')
       volcFoldTrigger.click()
     }
     if (document.querySelectorAll('.ops-clean-acc-tile').length !== 7) {

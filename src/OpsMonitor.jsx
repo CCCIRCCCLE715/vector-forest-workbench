@@ -265,8 +265,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     runs: [],
   }
 
-  // 渐进式露出视图状态：设备列表默认全部收起，队列/运行记录默认单行收起
+  // 渐进式露出视图状态：设备列表默认全部收起，设备内后台程序默认单行收起（仅异常时自动展开）
   const [openInfraKeys, setOpenInfraKeys] = useState(() => new Set())
+  const [svcGroupOverrides, setSvcGroupOverrides] = useState({})
   const autoExpandedAlarmsRef = useRef(new Set())
   const [listTab, setListTab] = useState('queue')
   const [openQueueIds, setOpenQueueIds] = useState(() => new Set())
@@ -1615,44 +1616,87 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     ? `系统盘剩 ${serverStatus.diskFreeGb} GB`
     : '运行中'
 
-  const renderNodeServicesGrid = (services, isNodeOnline = true, offlineLabel = '待机') => {
+  const renderNodeServicesGrid = (groupKey, services, isNodeOnline = true, offlineLabel = '待机') => {
     if (!Array.isArray(services) || services.length === 0) return null
+    let runningCount = 0
+    let readyCount = 0
+    let stoppedCount = 0
+    const alertItems = []
+    for (const svc of services) {
+      if (!svc) continue
+      if (svc.status === 'running') runningCount++
+      else if (svc.status === 'ready') readyCount++
+      else if (svc.status === 'error' || svc.status === 'warning') {
+        if (isNodeOnline) alertItems.push(svc)
+        else stoppedCount++
+      } else {
+        stoppedCount++
+      }
+    }
+    const autoOpen = isNodeOnline && alertItems.length > 0
+    const isOpen = svcGroupOverrides[groupKey] !== undefined ? svcGroupOverrides[groupKey] : autoOpen
+
+    let summaryText = ''
+    if (!isNodeOnline) {
+      summaryText = `共 ${services.length} 项 · ${offlineLabel}`
+    } else if (alertItems.length > 0) {
+      summaryText = `${alertItems.length} 项需关注（${alertItems.slice(0, 2).map(s => s.label).join('、')}${alertItems.length > 2 ? '等' : ''}）`
+    } else {
+      const parts = []
+      if (runningCount > 0) parts.push(`${runningCount} 项运行中`)
+      if (readyCount > 0) parts.push(`${readyCount} 项待命`)
+      if (stoppedCount > 0) parts.push(`${stoppedCount} 项未启用`)
+      summaryText = parts.join(' · ') || `共 ${services.length} 项`
+    }
+
+    const resolveDotAndLabel = svc => {
+      if (!isNodeOnline) return { dot: 'is-idle', text: offlineLabel }
+      if (svc.status === 'running') return { dot: 'is-green', text: '运行中' }
+      if (svc.status === 'ready') return { dot: 'is-blue', text: '已预备' }
+      if (svc.status === 'error') return { dot: 'is-red', text: '已停止' }
+      if (svc.status === 'warning') return { dot: 'is-yellow', text: '需留意' }
+      return { dot: 'is-idle', text: '未运行' }
+    }
+
     return (
-      <div className="ops-standby-services">
-        {services.map(svc => {
-          const svcDot = !isNodeOnline
-            ? 'is-idle'
-            : svc.status === 'running'
-              ? 'is-green'
-              : svc.status === 'ready'
-                ? 'is-blue'
-                : svc.status === 'error'
-                  ? 'is-red'
-                  : svc.status === 'warning'
-                    ? 'is-yellow'
-                    : 'is-idle'
-          const svcStatusLabel = !isNodeOnline
-            ? offlineLabel
-            : svc.status === 'running'
-              ? '运行中'
-              : svc.status === 'ready'
-                ? '已预备'
-                : svc.status === 'error'
-                  ? '已停止'
-                  : svc.status === 'warning'
-                    ? '需留意'
-                    : '未运行'
-          return (
-            <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
-              <span className="ops-standby-svc-head">
-                <i className={'ops-lamp-dot ' + svcDot} aria-hidden="true"/>
-                <strong>{svc.label}</strong>
-                <span className="ops-standby-svc-state">{svcStatusLabel}</span>
-              </span>
-              {svc.detail && <small>{svc.detail}</small>}
-            </div>
-          )
-        })}
+      <div className={'ops-svc-collapse' + (isOpen ? ' is-open' : '')}>
+        <button
+          type="button"
+          className="ops-svc-summary-bar"
+          aria-expanded={isOpen}
+          onClick={() => setSvcGroupOverrides(prev => ({ ...prev, [groupKey]: !isOpen }))}
+        >
+          <span className="ops-svc-summary-left">
+            <span className="ops-svc-summary-title">后台程序</span>
+            <span className="ops-svc-dots" aria-hidden="true">
+              {services.map(svc => {
+                const { dot } = resolveDotAndLabel(svc)
+                return <i key={svc.id} className={'ops-lamp-dot is-mini ' + dot}/>
+              })}
+            </span>
+            <span className="ops-svc-summary-text numeric">{summaryText}</span>
+          </span>
+          <span className="ops-svc-summary-right numeric">
+            <span>{isOpen ? '收起' : `明细 (${services.length})`}</span>
+            <ChevronRight size={13} className="ops-fold-arrow"/>
+          </span>
+        </button>
+
+        {isOpen && (
+          <div className="ops-svc-compact-list">
+            {services.map(svc => {
+              const { dot, text } = resolveDotAndLabel(svc)
+              return (
+                <div key={svc.id} className="ops-svc-compact-row" title={svc.detail ? `${svc.label}：${svc.detail}` : svc.label}>
+                  <i className={'ops-lamp-dot ' + dot} aria-hidden="true"/>
+                  <span className="ops-svc-compact-name">{svc.label}</span>
+                  {svc.detail && <span className="ops-svc-compact-detail">{svc.detail}</span>}
+                  <span className={'ops-svc-compact-state is-' + (isNodeOnline ? svc.status : 'offline')}>{text}</span>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
     )
   }
@@ -1927,6 +1971,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               </div>
 
               {renderNodeServicesGrid(
+                'mac',
                 worker?.services,
                 Boolean(worker?.lastHeartbeatAt && worker?.status !== 'offline' && worker?.status !== 'never_connected'),
                 worker?.status === 'offline' ? '离线' : '待上报',
@@ -2061,7 +2106,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     </div>
                   </div>
 
-                  {renderNodeServicesGrid(sbServices, sb.online, '待机')}
+                  {renderNodeServicesGrid(foldKey, sbServices, sb.online, '待机')}
 
                   <div className="ops-fold-foot numeric">
                     <span>
@@ -2148,7 +2193,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </div>
               </div>
 
-              {renderNodeServicesGrid(serverStatus?.services, true, '离线')}
+              {renderNodeServicesGrid('volc', serverStatus?.services, true, '离线')}
 
               <div className="ops-fold-foot numeric">
                 <span>
