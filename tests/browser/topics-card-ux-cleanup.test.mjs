@@ -124,6 +124,7 @@ test('WebKit 真机渲染校验：卡片移除 AI AI / 海外刷流·已藏 / �
       title: '主播玩恐怖游戏被吓到变形，这反应太真实了',
       longDescription: '视频展示了一位主播在直播游玩恐怖游戏时的真实反应，上下分屏极具张力。',
       owner: { id: 'weekly-hot', name: 'AI' },
+      contributors: ['AI', '海外高赞'],
       topicSource: 'weekly_hot',
       isOverseasHot: true,
       captureMode: 'overseas_feed',
@@ -223,6 +224,16 @@ if (!aiCard) {
   if (side?.querySelector('.topic-kind-badge')) issues.push('card still renders dead .topic-kind-badge')
   const nonButtons = Array.from(side?.children || []).filter(el => el.tagName !== 'BUTTON')
   if (nonButtons.length > 0) issues.push('non-button element in .topic-row-side: ' + nonButtons.map(e => e.outerHTML).join(','))
+
+  // 点开 AI 抓取卡片详情，校验拆解面板徽章不出现“推荐人：AI、海外高赞”
+  aiCard.click()
+  await sleep(50)
+  const detailBadgesText = document.querySelector('.topic-detail .topic-breakdown-badges')?.innerText || ''
+  if (detailBadgesText.includes('推荐人：') || detailBadgesText.includes('海外高赞') || detailBadgesText.includes('非教程')) {
+    issues.push('AI card detail breakdown badges still contain system contributor or legacy tag: ' + detailBadgesText)
+  }
+  document.querySelector('.topic-detail .dialog-close')?.click()
+  await sleep(40)
 }
 
 // 3. 人工提报卡片（3 字姓名）只清晰展示一次成员名，不出现“少帅 黄少帅”重复头像文字

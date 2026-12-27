@@ -100,6 +100,7 @@ function TopicPermanentLinks({ item, compact = false }) {
 function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
   if (!item) return null
   const normalizedBreakdownTypeTags = normalizeTopicTypeTags(item.typeTags)
+  const breakdownRecommenders = humanTopicRecommenders(item)
   const hasBreakdown = Boolean(
     item.longDescription || item.whatItDoes || item.whatItTeaches || item.whyItsGood ||
     item.spokenAndVisualNotes || item.toolsMentioned?.length || normalizedBreakdownTypeTags.length ||
@@ -117,7 +118,7 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
       <TopicPermanentLinks item={item}/>
     </div>
 
-    {(normalizedBreakdownTypeTags.length > 0 || item.toolsMentioned?.length > 0 || likesText || commentsText || viewsText || item.contributors?.length > 0) && (
+    {(normalizedBreakdownTypeTags.length > 0 || item.toolsMentioned?.length > 0 || likesText || commentsText || viewsText || breakdownRecommenders.length > 0) && (
       <div className="topic-breakdown-badges">
         {normalizedBreakdownTypeTags.map(t => (
           <button key={t} type="button" className="topic-type-chip is-clickable"
@@ -130,7 +131,7 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
         {likesText && <span className="topic-stat-chip"><Heart size={11}/>{likesText} 赞</span>}
         {commentsText && <span className="topic-stat-chip"><MessageCircle size={11}/>{commentsText} 评</span>}
         {viewsText && <span className="topic-stat-chip"><Eye size={11}/>{viewsText} 播</span>}
-        {item.contributors?.length > 0 && <span className="topic-stat-chip">推荐人：{item.contributors.join('、')}</span>}
+        {breakdownRecommenders.length > 0 && <span className="topic-stat-chip">推荐人：{breakdownRecommenders.join('、')}</span>}
       </div>
     )}
 
@@ -401,8 +402,9 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
       {recs.length === 0 ? <p className="topic-comments-empty">暂无推荐理由，点击右上角补充你的看法。</p>
         : recs.map(entry => {
           const isMine = !isSystemTopicSourceType(entry.sourceType) && matchesAccount(entry.accountId, entry.author, user)
-          const isAiRec = entry.sourceType === 'weekly-hot' || ['AI', '每周高赞', '海外高赞'].includes(entry.author)
-          const authorDisplay = isAiRec ? 'AI 自动收录' : (entry.author || '未知')
+          const rawAuthor = typeof entry.author === 'string' ? entry.author.trim() : ''
+          const isAiRec = entry.sourceType === 'weekly-hot' || ['AI', '每周高赞', '海外高赞', '系统'].includes(rawAuthor)
+          const authorDisplay = isAiRec ? 'AI 自动收录' : (rawAuthor || '未知')
           return <article className="topic-recommendation" key={entry.id}>
             <div>
               <span className="topic-avatar" title={authorDisplay}>{isAiRec ? <Sparkles size={12}/> : authorDisplay.slice(-2)}</span>
