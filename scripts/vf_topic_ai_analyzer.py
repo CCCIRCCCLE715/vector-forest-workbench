@@ -188,7 +188,7 @@ def resolve_ytdlp_bin() -> str:
     return _resolve_bin(
         "yt-dlp",
         [
-            "/Users/huangbai/orca/projects/Home/topic-reference-kb/.venv/bin/yt-dlp",
+            str(Path.home() / "orca/projects/Home/topic-reference-kb/.venv/bin/yt-dlp"),
             str(Path.home() / ".local/bin/yt-dlp"),
             "/opt/homebrew/bin/yt-dlp",
             "/usr/local/bin/yt-dlp",
@@ -1082,7 +1082,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=60, help="单轮最多处理条数")
     parser.add_argument(
         "--kb-results-dir",
-        default="/Users/huangbai/orca/projects/Home/topic-reference-kb/batches/results",
+        default=str(Path.home() / "orca/projects/Home/topic-reference-kb/batches/results"),
         help="历史 AI 拆解结果目录（可选，用于直接恢复被英文覆盖的历史中文标题）",
     )
     parser.add_argument("--loop", action="store_true", help="循环处理直至待补全队列清空")

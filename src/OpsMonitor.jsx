@@ -1626,18 +1626,22 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               ? 'is-green'
               : svc.status === 'ready'
                 ? 'is-blue'
-                : svc.status === 'warning'
-                  ? 'is-yellow'
-                  : 'is-idle'
+                : svc.status === 'error'
+                  ? 'is-red'
+                  : svc.status === 'warning'
+                    ? 'is-yellow'
+                    : 'is-idle'
           const svcStatusLabel = !isNodeOnline
             ? offlineLabel
             : svc.status === 'running'
               ? '运行中'
               : svc.status === 'ready'
                 ? '已预备'
-                : svc.status === 'warning'
-                  ? '需留意'
-                  : '未运行'
+                : svc.status === 'error'
+                  ? '已停止'
+                  : svc.status === 'warning'
+                    ? '需留意'
+                    : '未运行'
           return (
             <div key={svc.id} className="ops-standby-svc" title={svc.detail || ''}>
               <span className="ops-standby-svc-head">
@@ -1819,7 +1823,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             onClick={() => toggleInfra('mac')}>
             <span className="ops-fold-left">
               <i className={'ops-lamp-dot ' + macDot} aria-hidden="true"/>
-              <strong>Mac mini</strong>
+              <strong>
+                {worker?.name && !/^Mac\s*mini/i.test(worker.name)
+                  ? `Mac mini（${worker.name}）`
+                  : 'Mac mini'}
+              </strong>
             </span>
             <span className="ops-fold-right numeric">
               <span>{macSummaryText}</span>
@@ -1899,9 +1907,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         ? `剩 ${formatStorageGbOrTb(metrics.nasFreeGb)}`
                         : metrics?.nasStatus === 'timeout'
                           ? '访问超时'
-                          : metrics?.nasMounted === false
-                            ? '未挂载'
-                            : '--'}
+                          : metrics?.nasStatus === 'optional'
+                            ? '本机暂存'
+                            : metrics?.nasMounted === false
+                              ? '未挂载'
+                              : '--'}
                     </strong>
                   </div>
                   <div className="ops-metric-bar-track">
@@ -1981,6 +1991,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
               {sbOpen && (
                 <div className="ops-fold-body">
+                  {sb.online && sbMetrics?.warnings?.length > 0 && (
+                    <div className="ops-fold-inline-alert" role="status">
+                      <span>{sbMetrics.warnings.join('；')}</span>
+                    </div>
+                  )}
+
                   <div className="ops-mini-stats-grid numeric">
                     <div className="ops-mini-stat">
                       <div className="ops-mini-stat-top">
@@ -2036,9 +2052,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                           style={{ width: `${sb.online && typeof sbMetrics?.batteryPercent === 'number' ? Math.max(4, Math.min(100, sbMetrics.batteryPercent)) : 0}%` }}/>
                       </div>
                       <small>
-                        {typeof sbMetrics?.chargeLimitPercent === 'number'
-                          ? `锁电上限 ${Math.round(sbMetrics.chargeLimitPercent)}%${sbMetrics?.batteryCharging ? ' · 外接供电' : ''}`
-                          : (sbMetrics?.batteryCharging ? '外接电源供电' : '笔记本电池护航')}
+                        {!sb.online
+                          ? '节点当前离线'
+                          : typeof sbMetrics?.chargeLimitPercent === 'number'
+                            ? `锁电上限 ${Math.round(sbMetrics.chargeLimitPercent)}%${sbMetrics?.batteryCharging ? ' · 外接供电' : ''}`
+                            : (sbMetrics?.batteryCharging ? '外接电源供电' : '笔记本电池护航')}
                       </small>
                     </div>
                   </div>

@@ -19,9 +19,10 @@ RUNNER_SH="${CONF_DIR}/run_worker.sh"
 LOG_OUT="$HOME/Library/Logs/vf-macmini-worker.log"
 LOG_ERR="$HOME/Library/Logs/vf-macmini-worker.err.log"
 
-PY_BIN="/Users/huangbai/orca/projects/Home/topic-reference-kb/.venv/bin/python"
-WORKER_PY="/Users/huangbai/orca/projects/Home/topic-reference-kb/scripts/vf_macmini_worker.py"
-SCRAPER_PY="/Users/huangbai/orca/projects/Home/topic-reference-kb/scripts/vf_macmini_scraper.py"
+KB_DIR="${VF_KB_ROOT:-${HOME}/orca/projects/Home/topic-reference-kb}"
+PY_BIN="${KB_DIR}/.venv/bin/python"
+WORKER_PY="${KB_DIR}/scripts/vf-macmini-worker.py"
+SCRAPER_PY="${KB_DIR}/scripts/vf_macmini_scraper.py"
 
 URL_ARG=""
 KEY_ARG=""
@@ -111,7 +112,7 @@ cat > "$PLIST_PATH" <<EOF
     <string>${RUNNER_SH}</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/huangbai/orca/projects/Home/topic-reference-kb</string>
+  <string>${KB_DIR}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

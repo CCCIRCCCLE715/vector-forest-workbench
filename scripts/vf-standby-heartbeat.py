@@ -7,9 +7,12 @@ import json
 import os
 import re
 import shutil
+import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +28,37 @@ def run_cmd(cmd, timeout=4):
         return e.returncode, (e.output or "").strip()
     except Exception as e:
         return -1, str(e)
+
+
+def detect_tunnel_host(default_host="huangremote-ssh.huangbai.top"):
+    env_host = os.environ.get("VF_TUNNEL_HOST", "").strip()
+    if env_host:
+        return env_host
+    cf_dir = Path.home() / ".cloudflared"
+    try:
+        if cf_dir.is_dir():
+            for yml in sorted(cf_dir.glob("*.yml")):
+                txt = yml.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r"hostname:\s*([a-zA-Z0-9._-]+\.[a-zA-Z]{2,})", txt)
+                if m and "ssh" in txt.lower():
+                    return m.group(1).strip()
+    except Exception:
+        pass
+    return default_host
+
+
+def detect_hardware_model():
+    env_model = os.environ.get("VF_STANDBY_MODEL", "").strip()
+    if env_model:
+        return env_model
+    rc, hw_model = run_cmd(["/usr/sbin/sysctl", "-n", "hw.model"], timeout=2)
+    rc_m, mem_b = run_cmd(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=2)
+    mem_gb = f"{round(int(mem_b) / (1024 ** 3))}GB" if (rc_m == 0 and mem_b.isdigit()) else "16GB"
+    if rc == 0 and hw_model:
+        if "MacBookPro16,1" in hw_model:
+            return f"2019 16 寸 MacBook Pro (i7 / {mem_gb})"
+        return f"{hw_model} ({mem_gb})"
+    return f"MacBook Pro 备用机 ({mem_gb})"
 
 
 def collect_uptime_seconds():
@@ -120,7 +154,63 @@ def collect_battery():
     return res
 
 
-def collect_services():
+def probe_local_ego_login_readiness():
+    """轻量只读统计备用机本机 Ego Lite 默认槽与备用槽 Cookie 就绪度（绝不写库或弹窗）。"""
+    citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
+    default_db = citro_base / "Ego" / "Default" / "Cookies"
+    backup_db = citro_base / "ego-lite-backup" / "Default" / "Cookies"
+
+    def check_db_cookies(db_path, checks):
+        if not db_path.is_file():
+            return {k: False for k in checks}
+        tmp_dir = tempfile.mkdtemp(prefix="vf-sb-ck-")
+        try:
+            dst = Path(tmp_dir) / "Cookies"
+            shutil.copy2(db_path, dst)
+            for ext in ("-wal", "-shm"):
+                src_ext = Path(str(db_path) + ext)
+                if src_ext.is_file():
+                    shutil.copy2(src_ext, Path(str(dst) + ext))
+            conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True, timeout=1.5)
+            try:
+                out = {}
+                for key, (host_like, names) in checks.items():
+                    q_marks = ",".join("?" for _ in names)
+                    cur = conn.execute(
+                        f"SELECT COUNT(1) FROM cookies WHERE host_key LIKE ? AND name IN ({q_marks})",
+                        (host_like, *names),
+                    )
+                    row = cur.fetchone()
+                    out[key] = bool(row and row[0] > 0)
+                return out
+            finally:
+                conn.close()
+        except Exception:
+            return {k: False for k in checks}
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def_checks = {
+        "小红书1号": ("%xiaohongshu.com%", ("web_session",)),
+        "抖音": ("%douyin.com%", ("sessionid", "sessionid_ss", "sid_tt")),
+        "B站": ("%bilibili.com%", ("SESSDATA",)),
+        "X": ("%.x.com%", ("auth_token",)),
+        "TikTok": ("%tiktok.com%", ("sessionid", "sessionid_ss", "sid_tt")),
+        "Instagram": ("%instagram.com%", ("sessionid",)),
+    }
+    res_def = check_db_cookies(default_db, def_checks)
+    if not res_def.get("X"):
+        res_tw = check_db_cookies(default_db, {"X": ("%.twitter.com%", ("auth_token",))})
+        res_def["X"] = bool(res_tw.get("X"))
+    res_bkp = check_db_cookies(backup_db, {"小红书2号": ("%xiaohongshu.com%", ("web_session",))})
+
+    all_slots = {**res_def, **res_bkp}
+    missing = [label for label, ok in all_slots.items() if not ok]
+    ready_cnt = len(all_slots) - len(missing)
+    return ready_cnt, len(all_slots), missing
+
+
+def collect_services_and_ts_ip():
     rc_lctl, lctl_out = run_cmd(["/bin/launchctl", "list"])
     running_labels = set()
     if rc_lctl == 0:
@@ -133,34 +223,64 @@ def collect_services():
     ps_text = ps_out if rc_ps == 0 else ""
 
     ts_running = False
+    ts_ip = ""
     ts_detail = "未连接"
-    rc_ts, ts_out = run_cmd(["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status", "--json"], timeout=4)
-    if rc_ts == 0:
-        try:
-            ts_j = json.loads(ts_out)
-            if ts_j.get("BackendState") == "Running":
-                ts_running = True
-                ips = ts_j.get("TailscaleIPs") or []
-                ts_detail = f"在线 ({ips[0]})" if ips else "在线"
-            elif ts_j.get("BackendState") == "Stopped":
-                ts_detail = "未连接"
-            else:
-                ts_detail = ts_j.get("BackendState") or "已停止"
-        except Exception:
-            pass
+    for ts_bin in (
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ):
+        if not os.path.exists(ts_bin):
+            continue
+        rc_ts, ts_out = run_cmd([ts_bin, "status", "--json"], timeout=4)
+        if rc_ts == 0:
+            try:
+                ts_j = json.loads(ts_out)
+                if ts_j.get("BackendState") == "Running":
+                    ts_running = True
+                    ips = ts_j.get("TailscaleIPs") or []
+                    ts_ip = ips[0] if ips else ""
+                    ts_detail = f"在线 ({ts_ip})" if ts_ip else "在线"
+                elif ts_j.get("BackendState") == "Stopped":
+                    ts_detail = "未连接"
+                else:
+                    ts_detail = ts_j.get("BackendState") or "已停止"
+            except Exception:
+                pass
+        break
 
     worker_running = "com.huangbai.vf-macmini-worker" in running_labels
-    venv_py = Path.home() / "orca/projects/Home/topic-reference-kb/.venv/bin/python"
-    worker_py = Path.home() / "orca/projects/Home/topic-reference-kb/scripts/vf_macmini_worker.py"
-    worker_ready = venv_py.is_file() and worker_py.is_file()
+    kb_root = Path.home() / "orca/projects/Home/topic-reference-kb"
+    venv_py = kb_root / ".venv/bin/python"
+    worker_py = kb_root / "scripts/vf-macmini-worker.py"
+    eks_py = kb_root / "scripts/egolite_keyword_search.py"
+    bili_py = Path.home() / "orca/projects/Home/topic-assistant-public/backend/.venv/bin/python"
+    worker_ready = venv_py.is_file() and worker_py.is_file() and eks_py.is_file() and bili_py.is_file()
+
+    if worker_running:
+        worker_status = "running"
+        worker_detail = "已顶班运行中"
+    elif worker_ready:
+        ready_cnt, total_cnt, missing_slots = probe_local_ego_login_readiness()
+        worker_status = "ready"
+        if not missing_slots:
+            worker_detail = f"已预备待命 · {ready_cnt}/{total_cnt} 槽位已就绪"
+        else:
+            short_miss = "、".join(missing_slots[:2]) + ("等" if len(missing_slots) > 2 else "")
+            worker_detail = f"已预备待命 · {ready_cnt}/{total_cnt} 槽已登（待登：{short_miss}）"
+    else:
+        worker_status = "stopped"
+        worker_detail = "部分抓片依赖未就绪"
 
     aldente_running = "AlDente" in ps_text
     rc_lim, lim_out = run_cmd(["/usr/bin/defaults", "read", "com.apphousekitchen.aldente-pro", "chargeVal"])
     lim_text = f"锁电 {lim_out}%" if (rc_lim == 0 and lim_out.isdigit()) else "运行中"
 
     vf_desktop_running = ("向量森林" in ps_text) or ("Orca" in ps_text)
+    vf_desktop_installed = os.path.exists("/Applications/向量森林.app")
+    tunnel_host = detect_tunnel_host()
 
-    return [
+    services = [
         {
             "id": "tailscale",
             "label": "异地组网直连",
@@ -171,7 +291,7 @@ def collect_services():
             "id": "cloudflared-ssh",
             "label": "独立外网通道",
             "status": "running" if "com.huangbai.cloudflared-ssh" in running_labels else "stopped",
-            "detail": "huangremote-ssh.huangbai.top" if "com.huangbai.cloudflared-ssh" in running_labels else "未运行",
+            "detail": tunnel_host if "com.huangbai.cloudflared-ssh" in running_labels else "未运行",
         },
         {
             "id": "keepawake",
@@ -188,8 +308,8 @@ def collect_services():
         {
             "id": "vf-worker",
             "label": "向量森林抓取程序",
-            "status": "running" if worker_running else ("ready" if worker_ready else "stopped"),
-            "detail": "已顶班运行中" if worker_running else ("已预备待命（不抢主队列）" if worker_ready else "未部署"),
+            "status": worker_status,
+            "detail": worker_detail,
         },
         {
             "id": "aldente",
@@ -200,10 +320,11 @@ def collect_services():
         {
             "id": "vf-desktop",
             "label": "向量森林桌面端",
-            "status": "running" if vf_desktop_running else "ready",
-            "detail": "运行中" if vf_desktop_running else "已安装待命",
+            "status": "running" if vf_desktop_running else ("ready" if vf_desktop_installed else "stopped"),
+            "detail": "运行中" if vf_desktop_running else ("已安装待命" if vf_desktop_installed else "未安装"),
         },
     ]
+    return services, ts_ip
 
 
 def build_opener(base_url, ca_file):
@@ -231,19 +352,29 @@ def send_heartbeat(base_url, api_key, ca_file, worker_id, worker_name, interval_
     metrics.update(collect_disk())
     metrics.update(collect_battery())
 
+    services, ts_ip = collect_services_and_ts_ip()
+    ssh_alias = os.environ.get("VF_STANDBY_SSH_ALIAS", f"ssh {worker_id}").strip()
+    explicit_host = os.environ.get("VF_STANDBY_HOST", "").strip()
+    if explicit_host:
+        host_display = explicit_host
+    elif ts_ip:
+        host_display = f"{worker_id} · {ts_ip}"
+    else:
+        host_display = f"{worker_id} · {socket.gethostname()}"
+
     payload = {
         "action": "ops.standbyHeartbeat",
         "input": {
             "workerId": worker_id,
             "name": worker_name,
-            "host": "huangremote · 100.101.80.100",
-            "model": "2019 16 寸 MacBook Pro (i7 / 16GB)",
+            "host": host_display,
+            "model": detect_hardware_model(),
             "role": "standby",
             "optionalOnline": True,
-            "sshAlias": "ssh huangremote",
+            "sshAlias": ssh_alias,
             "nextHeartbeatInSeconds": interval_sec,
             "systemMetrics": metrics,
-            "services": collect_services(),
+            "services": services,
         },
     }
 

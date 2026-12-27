@@ -150,7 +150,10 @@ XHS_ACCOUNT_SLOTS = [
 XHS_SLOT_STATE_FILE = Path.home() / ".vf-xhs-accounts-state.json"
 PLATFORM_STATE_FILE = Path.home() / ".vf-platform-accounts-state.json"
 SPACE_NAME = "vf-workbench-hot-search"
-TOPIC_ASSISTANT_BACKEND = Path("/Users/huangbai/orca/projects/Home/topic-assistant-public/backend")
+TOPIC_ASSISTANT_BACKEND = Path(
+    os.environ.get("VF_TOPIC_ASSISTANT_BACKEND", "").strip()
+    or str(Path.home() / "orca" / "projects" / "Home" / "topic-assistant-public" / "backend")
+)
 TOPIC_ASSISTANT_PYTHON = TOPIC_ASSISTANT_BACKEND / ".venv" / "bin" / "python"
 RUNS_DIR = Path.home() / ".vf-scraper-runs"
 
@@ -473,7 +476,22 @@ def resolve_douyin_ego_slot(fallback_slot: str = "default") -> str:
     return fallback_slot
 
 
-EGO_SEARCH_JS_PATH = Path("/Users/huangbai/.gemini/skills/video-collect/scripts/egolite_keyword_search.py")
+def _resolve_ego_search_js_path() -> Path:
+    env_override = os.environ.get("VF_EGO_SEARCH_JS_PATH", "").strip()
+    candidates = [
+        Path(env_override) if env_override else None,
+        Path(__file__).resolve().parent / "egolite_keyword_search.py",
+        KB_ROOT / "scripts" / "egolite_keyword_search.py",
+        Path.home() / ".gemini" / "skills" / "video-collect" / "scripts" / "egolite_keyword_search.py",
+        Path.home() / ".codex" / "skills" / "video-collect" / "scripts" / "egolite_keyword_search.py",
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            return cand
+    return Path(__file__).resolve().parent / "egolite_keyword_search.py"
+
+
+EGO_SEARCH_JS_PATH = _resolve_ego_search_js_path()
 
 
 def _enforce_structural_search_risk_guards(js_code: str) -> str:
@@ -498,7 +516,10 @@ def _enforce_structural_search_risk_guards(js_code: str) -> str:
 
 
 def _load_ego_step_js() -> str:
-    sys.path.insert(0, str(EGO_SEARCH_JS_PATH.parent))
+    target_path = _resolve_ego_search_js_path()
+    search_dir = str(target_path.parent)
+    if search_dir not in sys.path:
+        sys.path.insert(0, search_dir)
     import egolite_keyword_search as eks  # type: ignore
 
     return _enforce_structural_search_risk_guards(eks.EGO_STEP_JS)

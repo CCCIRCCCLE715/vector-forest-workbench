@@ -1746,6 +1746,22 @@ def _probe_nas_disk_with_timeout(timeout_s: float = 2.5) -> dict:
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
             if isinstance(parsed, dict):
+                if (
+                    not parsed.get("nasMounted")
+                    and parsed.get("nasStatus") == "unmounted"
+                    and not explicit_env_path
+                    and (
+                        os.environ.get("VF_NAS_OPTIONAL", "").strip() == "1"
+                        or not (Path.home() / "Library" / "LaunchAgents" / "com.huangbai.nas-backup.plist").is_file()
+                    )
+                ):
+                    return {
+                        "nasMounted": None,
+                        "nasStatus": "optional",
+                        "nasName": "无外接盘（本机暂存）",
+                        "nasFreeGb": None,
+                        "nasTotalGb": None,
+                    }
                 return parsed
     except subprocess.TimeoutExpired:
         return {
@@ -1757,6 +1773,17 @@ def _probe_nas_disk_with_timeout(timeout_s: float = 2.5) -> dict:
         }
     except Exception:
         pass
+    nas_optional = os.environ.get("VF_NAS_OPTIONAL", "").strip() == "1" or not (
+        Path.home() / "Library" / "LaunchAgents" / "com.huangbai.nas-backup.plist"
+    ).is_file()
+    if nas_optional and not explicit_env_path:
+        return {
+            "nasMounted": None,
+            "nasStatus": "optional",
+            "nasName": "无外接盘（本机暂存）",
+            "nasFreeGb": None,
+            "nasTotalGb": None,
+        }
     return {
         "nasMounted": False,
         "nasStatus": "unmounted",
@@ -1921,8 +1948,25 @@ def collect_system_metrics() -> dict:
     }
 
 
+def _detect_local_ssh_tunnel_host() -> str:
+    env_host = os.environ.get("VF_TUNNEL_HOST", "").strip()
+    if env_host:
+        return env_host
+    cf_dir = Path.home() / ".cloudflared"
+    try:
+        if cf_dir.is_dir():
+            for yml in sorted(cf_dir.glob("*.yml")):
+                txt = yml.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r"hostname:\s*([a-zA-Z0-9._-]+\.[a-zA-Z]{2,})", txt)
+                if m and "ssh" in txt.lower():
+                    return m.group(1).strip()
+    except Exception:
+        pass
+    return "macmini-ssh.huangbai.top"
+
+
 def collect_worker_services() -> list[dict]:
-    """采集 Mac mini 主力机已配置的后台守护与定时任务实时状态。"""
+    """采集当前主力/顶班抓取机已配置的后台守护与定时任务实时状态（自适应 Mac mini 与备用顶班机）。"""
     running_labels: set[str] = set()
     exit_by_label: dict[str, int] = {}
     try:
@@ -1961,33 +2005,69 @@ def collect_worker_services() -> list[dict]:
     except Exception:
         pass
 
+    tunnel_host = _detect_local_ssh_tunnel_host()
     cloudflared_on = ("com.huangbai.cloudflared-ssh" in running_labels) or ("cloudflared" in ps_text)
     keepawake_on = ("com.huangbai.keepawake" in running_labels) or ("caffeinate" in ps_text)
     autoclose_on = "com.huangbai.terminal-autoclose" in running_labels
 
-    # 每日 03:30 外接硬盘总索引同步（定时触发型 LaunchAgent，平时无常驻 PID 属正常）
+    # 每日 03:30 外接硬盘总索引同步（Mac mini 配置项；若在笔记本备用机顶班且无此任务，自适应切换为展示电池锁电保护）
     nas_backup_loaded = ("com.huangbai.nas-backup" in exit_by_label) or (
         Path.home() / "Library/LaunchAgents/com.huangbai.nas-backup.plist"
     ).is_file()
-    nas_backup_exit = exit_by_label.get("com.huangbai.nas-backup", 0)
-    nas_backup_detail = "每日 03:30 同步总索引至外接盘"
-    try:
-        bkp_log = Path.home() / "nas-server/logs/backup_critical.log"
-        if bkp_log.is_file():
-            tail_bytes = bkp_log.read_bytes()[-4096:].decode("utf-8", errors="ignore")
-            dates = re.findall(r"\[(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}\]\s+OK:", tail_bytes)
-            if dates:
-                nas_backup_detail = f"每日 03:30 · 最近同步 {dates[-1][5:]}"
-    except Exception:
-        pass
-    if not nas_backup_loaded:
-        nas_backup_status = "stopped"
-        nas_backup_detail = "未配置定时同步"
-    elif nas_backup_exit not in (0, -15):
-        nas_backup_status = "warning"
-        nas_backup_detail = f"上次执行返回码 {nas_backup_exit}"
+    aldente_on = "AlDente" in ps_text
+    if nas_backup_loaded:
+        nas_backup_exit = exit_by_label.get("com.huangbai.nas-backup", 0)
+        nas_backup_detail = "每日 03:30 同步总索引至外接盘"
+        try:
+            bkp_log = Path.home() / "nas-server/logs/backup_critical.log"
+            if bkp_log.is_file():
+                tail_bytes = bkp_log.read_bytes()[-4096:].decode("utf-8", errors="ignore")
+                dates = re.findall(r"\[(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}\]\s+OK:", tail_bytes)
+                if dates:
+                    nas_backup_detail = f"每日 03:30 · 最近同步 {dates[-1][5:]}"
+        except Exception:
+            pass
+        if nas_backup_exit not in (0, -15):
+            storage_or_power_svc = {
+                "id": "nas-backup",
+                "label": "外接盘索引备份",
+                "status": "warning",
+                "detail": f"上次执行返回码 {nas_backup_exit}",
+            }
+        else:
+            storage_or_power_svc = {
+                "id": "nas-backup",
+                "label": "外接盘索引备份",
+                "status": "running",
+                "detail": nas_backup_detail,
+            }
+    elif aldente_on or os.path.exists("/Applications/AlDente.app"):
+        lim_detail = "运行中"
+        try:
+            lim_proc = subprocess.run(
+                ["/usr/bin/defaults", "read", "com.apphousekitchen.aldente-pro", "chargeVal"],
+                capture_output=True,
+                text=True,
+                env=C_LOCALE_ENV,
+                timeout=1.5,
+            )
+            if lim_proc.returncode == 0 and lim_proc.stdout.strip().isdigit():
+                lim_detail = f"锁电 {lim_proc.stdout.strip()}%"
+        except Exception:
+            pass
+        storage_or_power_svc = {
+            "id": "aldente",
+            "label": "电池锁电保护",
+            "status": "running" if aldente_on else "stopped",
+            "detail": lim_detail if aldente_on else "未运行",
+        }
     else:
-        nas_backup_status = "running"
+        storage_or_power_svc = {
+            "id": "nas-backup",
+            "label": "外接盘索引备份",
+            "status": "stopped",
+            "detail": "未配置定时同步",
+        }
 
     # Tailscale 异地组网直连状态
     ts_running = False
@@ -2036,7 +2116,7 @@ def collect_worker_services() -> list[dict]:
             "id": "cloudflared-ssh",
             "label": "独立外网通道",
             "status": "running" if cloudflared_on else "stopped",
-            "detail": "macmini-ssh.huangbai.top" if cloudflared_on else "未运行",
+            "detail": tunnel_host if cloudflared_on else "未运行",
         },
         {
             "id": "keepawake",
@@ -2050,12 +2130,7 @@ def collect_worker_services() -> list[dict]:
             "status": "running" if autoclose_on else "stopped",
             "detail": "10 分钟无操作自动关窗" if autoclose_on else "未运行",
         },
-        {
-            "id": "nas-backup",
-            "label": "外接盘索引备份",
-            "status": nas_backup_status,
-            "detail": nas_backup_detail,
-        },
+        storage_or_power_svc,
         {
             "id": "tailscale",
             "label": "异地组网直连",
@@ -2187,7 +2262,12 @@ def resolve_ego_browser_bin() -> str:
 def _prepare_ego_slot_cmd(clean_slot: str) -> list[str]:
     ego_bin = resolve_ego_browser_bin()
     if clean_slot == "xhs-backup":
-        backup_launcher = Path("/Users/huangbai/orca/projects/Home/topic-reference-kb/scripts/open_backup_egolite.sh")
+        local_launcher = Path(__file__).resolve().parent / "open_backup_egolite.sh"
+        backup_launcher = (
+            local_launcher
+            if local_launcher.is_file()
+            else (Path.home() / "orca/projects/Home/topic-reference-kb/scripts/open_backup_egolite.sh")
+        )
         if backup_launcher.is_file():
             proc = subprocess.run(["/bin/bash", str(backup_launcher)], capture_output=True, text=True, timeout=15)
             if proc.returncode != 0:

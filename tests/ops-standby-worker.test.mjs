@@ -13,6 +13,7 @@ test('standby worker heartbeats track huangremote without overwriting primary wo
     standbyWorkerHeartbeat,
     workerHeartbeat,
     buildServerServicesList,
+    applyServerServicesAlerts,
   } = await import(`../ops-monitor.mjs?standby=${Date.now()}`)
 
   try {
@@ -62,11 +63,20 @@ test('standby worker heartbeats track huangremote without overwriting primary wo
         'huangbai-ai-tunnel.service': 'inactive',
       },
     })
-    assert.equal(linuxPartialDown.find(s => s.id === 'caddy')?.status, 'stopped')
+    assert.equal(linuxPartialDown.find(s => s.id === 'caddy')?.status, 'error')
     assert.equal(linuxPartialDown.find(s => s.id === 'video-download')?.status, 'warning')
     assert.equal(linuxPartialDown.find(s => s.id === 'live-subtitles')?.status, 'warning')
-    assert.equal(linuxPartialDown.find(s => s.id === 'huangbai-ai')?.status, 'stopped')
+    assert.equal(linuxPartialDown.find(s => s.id === 'huangbai-ai')?.status, 'error')
     assert.equal(linuxPartialDown.find(s => s.id === 'db-backup')?.status, 'warning')
+
+    // 校验 probeFailed 超时不误报停机 & 云端服务停机联动外层告警灯
+    const linuxTimedOut = buildServerServicesList({ isLinuxSystemd: true, probeFailed: true, backupState: 'backed_up_today' })
+    assert.equal(linuxTimedOut.find(s => s.id === 'caddy')?.status, 'ready')
+    const mockServer = { lamp: 'green', healthy: true, warnings: [] }
+    applyServerServicesAlerts(mockServer, linuxPartialDown, true)
+    assert.equal(mockServer.lamp, 'red')
+    assert.equal(mockServer.healthy, false)
+    assert.ok(mockServer.warnings.some(w => w.includes('网页入口转发')))
 
     const preset = initial.standbyWorkers.find(w => w.workerId === 'huangremote')
     assert.ok(preset, 'should include preset huangremote standby worker')
@@ -126,6 +136,26 @@ test('standby worker heartbeats track huangremote without overwriting primary wo
     assert.equal(liveView.worker.name, 'Mac mini 抓取机')
     assert.equal(liveView.worker.services.length, 3)
     assert.equal(liveView.worker.services[2].id, 'nas-backup')
+
+    // P1-1 & P1-3 回归：空 services: [] 不得清空已有真实服务列表；备用机顶班上报 nasStatus: 'optional' 不误报未挂载黄灯
+    await workerHeartbeat({
+      workerId: 'macmini',
+      workerName: 'MacBook Pro 顶班机',
+      state: 'idle',
+      systemMetrics: { cpuPercent: 16, memPercent: 48, diskFreeGb: 110, diskTotalGb: 465, nasMounted: null, nasStatus: 'optional', nasName: '无外接盘（本机暂存）' },
+      services: [],
+    }, t0 + 90_000)
+    const afterEmptySvcHb = await readOpsMonitor({ nowMs: t0 + 95_000 })
+    assert.equal(afterEmptySvcHb.worker.services.length, 3, 'empty services array must preserve previous non-empty services')
+    assert.equal(afterEmptySvcHb.worker.systemMetrics.nasStatus, 'optional')
+    assert.equal(afterEmptySvcHb.worker.systemMetrics.nasMounted, null)
+    assert.equal(afterEmptySvcHb.worker.systemMetrics.lamp, 'green', 'optional NAS on laptop worker must not raise unmounted warning')
+
+    const sbEmptyRes = await standbyWorkerHeartbeat({
+      workerId: 'huangremote',
+      services: [],
+    }, t0 + 96_000)
+    assert.equal(sbEmptyRes.standbyWorker.services.length, 2, 'empty standby services array must preserve previous services')
     const liveSb = liveView.standbyWorkers.find(w => w.workerId === 'huangremote')
     assert.equal(liveSb.online, true)
     assert.equal(liveSb.services.length, 2)

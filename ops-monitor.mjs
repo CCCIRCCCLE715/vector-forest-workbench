@@ -216,44 +216,51 @@ export function buildServerServicesList({
   latestBackupDay = '',
   tosEnabled = false,
   isLinuxSystemd = false,
+  probeFailed = false,
 } = {}) {
   const isActive = unit => unitStates[unit] === 'active'
 
   const caddySvc = !isLinuxSystemd
     ? { id: 'caddy', label: '网页入口转发', status: 'ready', detail: '线上域名与证书转发' }
-    : isActive('caddy.service')
-      ? { id: 'caddy', label: '网页入口转发', status: 'running', detail: 'work.huangbai.online / vload.huangbai.top' }
-      : { id: 'caddy', label: '网页入口转发', status: 'stopped', detail: '转发服务未运行' }
+    : probeFailed
+      ? { id: 'caddy', label: '网页入口转发', status: 'ready', detail: '状态采样繁忙，稍后重试' }
+      : isActive('caddy.service')
+        ? { id: 'caddy', label: '网页入口转发', status: 'running', detail: 'work.huangbai.online / vload.huangbai.top' }
+        : { id: 'caddy', label: '网页入口转发', status: 'error', detail: '转发服务未运行' }
 
   const vWeb = isActive('video-download-web.service')
   const vTimer = isActive('video-download-healthcheck.timer')
   const videoDownloadSvc = !isLinuxSystemd
     ? { id: 'video-download', label: '视频下载与清理', status: 'ready', detail: '2 分钟巡检 · 每日 04:20 清理旧片' }
-    : vWeb && vTimer
-      ? {
-          id: 'video-download',
-          label: '视频下载与清理',
-          status: 'running',
-          detail: hasVideoCleanupScript ? '2 分钟巡检 · 每日 04:20 清理 14 天前旧片' : '5050 端口 · 每 2 分钟健康巡检',
-        }
-      : vWeb
-        ? { id: 'video-download', label: '视频下载与清理', status: 'warning', detail: '主服务在线 · 健康巡检未启用' }
-        : { id: 'video-download', label: '视频下载与清理', status: 'stopped', detail: '下载服务未运行' }
+    : probeFailed
+      ? { id: 'video-download', label: '视频下载与清理', status: 'ready', detail: '状态采样繁忙，稍后重试' }
+      : vWeb && vTimer
+        ? {
+            id: 'video-download',
+            label: '视频下载与清理',
+            status: 'running',
+            detail: hasVideoCleanupScript ? '2 分钟巡检 · 每日 04:20 清理 14 天前旧片' : '5050 端口 · 每 2 分钟健康巡检',
+          }
+        : vWeb
+          ? { id: 'video-download', label: '视频下载与清理', status: 'warning', detail: '主服务在线 · 健康巡检未启用' }
+          : { id: 'video-download', label: '视频下载与清理', status: 'error', detail: '下载服务未运行' }
 
   const subMain = isActive('live-subtitles.service')
   const subTun = isActive('live-subtitles-cloudflared.service')
   const liveSubSvc = !isLinuxSystemd
     ? { id: 'live-subtitles', label: '团队实时字幕', status: 'ready', detail: '线上字幕中转与公网穿透' }
-    : subMain && subTun
-      ? { id: 'live-subtitles', label: '团队实时字幕', status: 'running', detail: '8788 端口 · 公网穿透在线' }
-      : (subMain || subTun)
-        ? {
-            id: 'live-subtitles',
-            label: '团队实时字幕',
-            status: 'warning',
-            detail: subMain ? '主服务在线 · 公网穿透未运行' : '穿透在线 · 主服务未运行',
-          }
-        : { id: 'live-subtitles', label: '团队实时字幕', status: 'stopped', detail: '未运行' }
+    : probeFailed
+      ? { id: 'live-subtitles', label: '团队实时字幕', status: 'ready', detail: '状态采样繁忙，稍后重试' }
+      : subMain && subTun
+        ? { id: 'live-subtitles', label: '团队实时字幕', status: 'running', detail: '8788 端口 · 公网穿透在线' }
+        : (subMain || subTun)
+          ? {
+              id: 'live-subtitles',
+              label: '团队实时字幕',
+              status: 'warning',
+              detail: subMain ? '主服务在线 · 公网穿透未运行' : '穿透在线 · 主服务未运行',
+            }
+          : { id: 'live-subtitles', label: '团队实时字幕', status: 'error', detail: '未运行' }
 
   const aiMain = isActive('huangbai-ai.service')
   const aiTun = isActive('huangbai-ai-tunnel.service')
@@ -261,18 +268,20 @@ export function buildServerServicesList({
   const aiLoginMon = isActive('huangbai-ai-login-monitor.timer')
   const wechatAiSvc = !isLinuxSystemd
     ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'ready', detail: '线上微信回复与定时巡检' }
-    : aiMain && aiTun && aiRebind && aiLoginMon
-      ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'running', detail: '公网通道在线 · 1 分钟回调 / 3 分钟登录巡检' }
-      : (aiMain && aiTun)
-        ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'warning', detail: '主服务在线 · 部分定时巡检未开' }
-        : (aiMain || aiTun)
-          ? {
-              id: 'huangbai-ai',
-              label: '微信自动回复助手',
-              status: 'warning',
-              detail: aiMain ? '主服务在线 · 公网穿透未运行' : '穿透在线 · 主服务未运行',
-            }
-          : { id: 'huangbai-ai', label: '微信自动回复助手', status: 'stopped', detail: '未运行' }
+    : probeFailed
+      ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'ready', detail: '状态采样繁忙，稍后重试' }
+      : aiMain && aiTun && aiRebind && aiLoginMon
+        ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'running', detail: '公网通道在线 · 1 分钟回调 / 3 分钟登录巡检' }
+        : (aiMain && aiTun)
+          ? { id: 'huangbai-ai', label: '微信自动回复助手', status: 'warning', detail: '主服务在线 · 部分定时巡检未开' }
+          : (aiMain || aiTun)
+            ? {
+                id: 'huangbai-ai',
+                label: '微信自动回复助手',
+                status: 'warning',
+                detail: aiMain ? '主服务在线 · 公网穿透未运行' : '穿透在线 · 主服务未运行',
+              }
+            : { id: 'huangbai-ai', label: '微信自动回复助手', status: 'error', detail: '未运行' }
 
   const backupPrefix = tosEnabled ? '每日自动上云' : '本地每日快照'
   const dbBackupSvc = backupState === 'backed_up_today'
@@ -296,12 +305,33 @@ export function buildServerServicesList({
   ]
 }
 
+export function applyServerServicesAlerts(serverStatus, services = [], isLinuxSystemd = false) {
+  if (!serverStatus || !isLinuxSystemd || !Array.isArray(services)) return serverStatus
+  for (const svc of services) {
+    if (!svc || svc.id === 'db-backup' || svc.id === 'workbench') continue
+    if (svc.status === 'error' || svc.status === 'stopped') {
+      if (svc.id === 'caddy') {
+        serverStatus.lamp = 'red'
+      } else if (serverStatus.lamp === 'green') {
+        serverStatus.lamp = 'yellow'
+      }
+      serverStatus.warnings.push(`后台服务未运行：${svc.label}`)
+    } else if (svc.status === 'warning') {
+      if (serverStatus.lamp === 'green') serverStatus.lamp = 'yellow'
+      serverStatus.warnings.push(`后台服务需留意：${svc.label}（${svc.detail || '部分子项未运行'}）`)
+    }
+  }
+  serverStatus.healthy = serverStatus.lamp !== 'red'
+  return serverStatus
+}
+
 function collectServerServicesStatus({ backupState, latestBackupDay, tosEnabled, nowMs = Date.now() }) {
   const isLinuxSystemd = !cloud &&
     process.platform === 'linux' &&
     (existsSync('/bin/systemctl') || existsSync('/usr/bin/systemctl'))
   let unitStates = {}
   let hasVideoCleanupScript = false
+  let probeFailed = false
   if (isLinuxSystemd) {
     if (
       serverServicesUnitCache &&
@@ -313,39 +343,52 @@ function collectServerServicesStatus({ backupState, latestBackupDay, tosEnabled,
     } else {
       const systemctlBin = existsSync('/bin/systemctl') ? '/bin/systemctl' : '/usr/bin/systemctl'
       let rawOut = ''
+      let timedOut = false
       try {
         rawOut = execFileSync(systemctlBin, ['is-active', ...SERVER_MONITORED_UNITS], {
           encoding: 'utf8',
-          timeout: 1200,
+          timeout: 1500,
           stdio: ['ignore', 'pipe', 'ignore'],
         })
       } catch (err) {
+        timedOut = Boolean(err?.killed || err?.code === 'ETIMEDOUT' || err?.signal === 'SIGTERM')
         rawOut = typeof err?.stdout === 'string'
           ? err.stdout
           : Buffer.isBuffer(err?.stdout)
             ? err.stdout.toString('utf8')
             : ''
       }
-      const lines = String(rawOut || '').trim().split(/\r?\n/)
-      const parsed = {}
-      for (let i = 0; i < SERVER_MONITORED_UNITS.length; i++) {
-        parsed[SERVER_MONITORED_UNITS[i]] = (lines[i] || '').trim()
+      const trimmed = String(rawOut || '').trim()
+      const lines = trimmed ? trimmed.split(/\r?\n/).map(s => s.trim()).filter(Boolean) : []
+      if (!timedOut && lines.length >= SERVER_MONITORED_UNITS.length) {
+        const parsed = {}
+        for (let i = 0; i < SERVER_MONITORED_UNITS.length; i++) {
+          parsed[SERVER_MONITORED_UNITS[i]] = lines[i]
+        }
+        unitStates = parsed
+        try {
+          hasVideoCleanupScript = existsSync('/opt/video-download/scripts/cleanup_old_videos.sh')
+        } catch {}
+        serverServicesUnitCache = { at: nowMs, unitStates, hasVideoCleanupScript }
+      } else if (serverServicesUnitCache) {
+        // 瞬时采样超时不污染缓存，优先沿用上次有效采样结果
+        unitStates = serverServicesUnitCache.unitStates
+        hasVideoCleanupScript = serverServicesUnitCache.hasVideoCleanupScript
+      } else {
+        probeFailed = true
       }
-      unitStates = parsed
-      try {
-        hasVideoCleanupScript = existsSync('/opt/video-download/scripts/cleanup_old_videos.sh')
-      } catch {}
-      serverServicesUnitCache = { at: nowMs, unitStates, hasVideoCleanupScript }
     }
   }
-  return buildServerServicesList({
+  const services = buildServerServicesList({
     unitStates,
     hasVideoCleanupScript,
     backupState,
     latestBackupDay,
     tosEnabled,
     isLinuxSystemd,
+    probeFailed,
   })
+  return { services, isLinuxSystemd, probeFailed }
 }
 
 export async function calibrateTosDatabaseBackups(customDir, { force = false } = {}) {
@@ -786,12 +829,16 @@ function collectServerAndStorageStatus(nowMs = Date.now()) {
     collectedAt: nowIso,
   }
 
-  serverStatus.services = collectServerServicesStatus({
+  const svcProbe = collectServerServicesStatus({
     backupState,
     latestBackupDay,
     tosEnabled,
     nowMs,
   })
+  serverStatus.services = svcProbe.services
+  if (!svcProbe.probeFailed) {
+    applyServerServicesAlerts(serverStatus, svcProbe.services, svcProbe.isLinuxSystemd)
+  }
 
   if (infraStatusCache.size >= 16) infraStatusCache.clear()
   infraStatusCache.set(dataDir, { at: nowMs, serverStatus, storageStatus })
@@ -4640,15 +4687,17 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
   const diskUsedPercent = (derivedDiskPct !== null && (explicitDiskPct === null || Math.abs(explicitDiskPct - derivedDiskPct) > 2.5))
     ? derivedDiskPct
     : explicitDiskPct
-  const nasMounted = typeof rawInput.nasMounted === 'boolean'
-    ? rawInput.nasMounted
-    : rawInput.nasMounted === 1
-      ? true
-      : rawInput.nasMounted === 0
-        ? false
-        : (prevObj?.nasMounted ?? null)
   const rawNasStatus = typeof rawInput.nasStatus === 'string' ? rawInput.nasStatus.trim().toLowerCase() : ''
-  const nasStatus = ['mounted', 'unmounted', 'timeout', 'access_error'].includes(rawNasStatus)
+  const nasMounted = rawNasStatus === 'optional' || rawInput.nasMounted === null
+    ? null
+    : typeof rawInput.nasMounted === 'boolean'
+      ? rawInput.nasMounted
+      : rawInput.nasMounted === 1
+        ? true
+        : rawInput.nasMounted === 0
+          ? false
+          : (prevObj?.nasMounted ?? null)
+  const nasStatus = ['mounted', 'unmounted', 'timeout', 'access_error', 'optional'].includes(rawNasStatus)
     ? rawNasStatus
     : (nasMounted === true ? 'mounted' : nasMounted === false ? 'unmounted' : (prevObj?.nasStatus || 'unknown'))
   const nasName = sanitizeOpsText(String(rawInput.nasName || prevObj?.nasName || 'SANDISK ELE'), 60) || 'SANDISK ELE'
@@ -7370,8 +7419,9 @@ const DEFAULT_STANDBY_WORKERS = [
 const STANDBY_OFFLINE_THRESHOLD_MINUTES = 10
 
 function normalizeStandbyServices(rawList, prevList = []) {
-  if (!Array.isArray(rawList)) return Array.isArray(prevList) ? prevList : []
-  const allowedStatus = new Set(['running', 'ready', 'stopped', 'warning'])
+  const fallback = Array.isArray(prevList) ? prevList : []
+  if (!Array.isArray(rawList)) return fallback
+  const allowedStatus = new Set(['running', 'ready', 'stopped', 'warning', 'error'])
   const out = []
   const seen = new Set()
   for (const item of rawList.slice(0, 16)) {
@@ -7385,7 +7435,7 @@ function normalizeStandbyServices(rawList, prevList = []) {
     const detail = sanitizeOpsText(item.detail || '', 120)
     out.push({ id, label, status, detail })
   }
-  return out
+  return out.length > 0 ? out : fallback
 }
 
 function evaluateStandbyWorkers(data, nowMs = Date.now()) {
