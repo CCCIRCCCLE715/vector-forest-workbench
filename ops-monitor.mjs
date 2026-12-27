@@ -1937,9 +1937,11 @@ function sameIsoInstant(a, b) {
   return Date.parse(ia) === Date.parse(ib)
 }
 
-function autoResolveCoveredAccountBlockedRuns(data, platform, resolvedIso, operatorName = '账号恢复自动消红') {
+function autoResolveCoveredAccountBlockedRuns(data, platform, resolvedIso, operatorName = '账号恢复自动消红', incidentStartIso = '') {
   if (!data || !Array.isArray(data.runs) || !platform) return 0
   const resolvedMs = Date.parse(resolvedIso || '')
+  const startMs = Date.parse(incidentStartIso || '')
+  const MIXED_NON_AUTH_ERR_RE = /入库失败|执行异常|写入失败|数据库|磁盘|网络超时|异常退出/i
   let changed = 0
   for (const run of data.runs) {
     if (!run || !run.hasError || run.acknowledgedAt) continue
@@ -1948,10 +1950,16 @@ function autoResolveCoveredAccountBlockedRuns(data, platform, resolvedIso, opera
     if (Number.isFinite(resolvedMs) && Number.isFinite(runTimeMs) && runTimeMs > resolvedMs + 60_000) {
       continue
     }
+    if (Number.isFinite(startMs) && Number.isFinite(runTimeMs) && runTimeMs < startMs - 60_000) {
+      continue
+    }
+    if (MIXED_NON_AUTH_ERR_RE.test(String(run.errorSummary || run.error || ''))) {
+      continue
+    }
     const pResults = Array.isArray(run.platformResults) ? run.platformResults : []
     const errRows = pResults.filter(pr => pr && (pr.status !== 'ok' || pr.error))
     const purePlatformBlocked = errRows.length > 0
-      ? errRows.every(pr => pr.platform === platform && pr.status === 'blocked')
+      ? errRows.every(pr => pr.platform === platform && pr.status === 'blocked' && !MIXED_NON_AUTH_ERR_RE.test(String(pr.error || '')))
       : (Array.isArray(run.platforms) && run.platforms.length > 0 && run.platforms.every(p => p === platform))
     if (!purePlatformBlocked) continue
     run.acknowledgedAt = resolvedIso || new Date().toISOString()
@@ -1981,6 +1989,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     const platformMismatch = Boolean(src.platform !== undefined && incomingPlatField !== 'xiaohongshu')
     const incomingReqId = cleanIdentifier(src.resetRequestId, 80, '')
     const reqIdConflict = Boolean(incomingReqId && prevSlot?.resetRequestId && incomingReqId !== prevSlot.resetRequestId)
+    const reqIdMismatchForPending = Boolean(prevSlot?.pendingVerification && prevSlot?.resetRequestId && incomingReqId !== prevSlot.resetRequestId)
     const incomingBlockedAt = status === 'blocked'
       ? safeIsoTime(src.blockedAt || src.checkedAt, '')
       : ''
@@ -1990,6 +1999,24 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     }
     // 若管理员刚点击过恢复（status=idle 且带 pendingVerification + resetRequestedAt），核验失败回执也必须绑定本槽位与本次 requestId
     const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
+    // P1-3：当前已处于自动恢复黄灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/确认墙的迟到旧红灯重放
+    if (status === 'blocked' && prevSlot?.status === 'ok') {
+      const okWallIso = maxIsoTime(prevSlot?.recoveredAt, prevSlot?.recoveredAckedAt)
+      const incomingBlockWallIso = maxIsoTime(incomingBlockedAt, verifyFailedIso)
+      const sameRecoveredBlock = Boolean(prevSlot?.recoveredFromBlockedAt && incomingBlockedAt && sameIsoInstant(incomingBlockedAt, prevSlot.recoveredFromBlockedAt))
+      if (
+        (okWallIso || sameRecoveredBlock) &&
+        (
+          slotMismatchForSlot ||
+          platformMismatch ||
+          sameRecoveredBlock ||
+          !incomingBlockWallIso ||
+          (okWallIso && Date.parse(incomingBlockWallIso) <= Date.parse(okWallIso))
+        )
+      ) {
+        status = 'ok'
+      }
+    }
     const isFreshVerifyFailure = Boolean(
       verifyFailedIso &&
       !slotMismatchForSlot &&
@@ -2015,7 +2042,6 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     const explicitVerifiedIso = safeIsoTime(src.verifiedAt, '')
     const incomingRecAt = safeIsoTime(src.recoveredAt, '')
     const incomingFromBlockedAt = safeIsoTime(src.recoveredFromBlockedAt, '')
-    const okIso = safeIsoTime(src.verifiedAt || src.lastSuccessAt || src.checkedAt, '')
     if (
       status === 'ok' &&
       prevSlot?.pendingVerification &&
@@ -2025,13 +2051,14 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
         slotMismatchForSlot ||
         platformMismatch ||
         reqIdConflict ||
+        reqIdMismatchForPending ||
         !explicitVerifiedIso ||
         (prevSlot?.resetRequestedAt && Date.parse(explicitVerifiedIso) <= Date.parse(prevSlot.resetRequestedAt))
       )
     ) {
       status = 'idle'
     }
-    const latestSlotBlockWallIso = prevSlot?.statusUpdatedAt || prevSlot?.verifyFailedAt || prevSlot?.blockedAt || ''
+    const latestSlotBlockWallIso = maxIsoTime(prevSlot?.statusUpdatedAt, prevSlot?.verifyFailedAt, prevSlot?.blockedAt)
     const autoRecSourceMismatch = Boolean(
       src.autoRecovered === true &&
       prevSlot?.status === 'blocked' &&
@@ -2054,8 +2081,8 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
         slotMismatchForSlot ||
         platformMismatch ||
         autoRecSourceMismatch ||
-        !okIso ||
-        (latestSlotBlockWallIso && Date.parse(okIso) <= Date.parse(latestSlotBlockWallIso))
+        !explicitVerifiedIso ||
+        (latestSlotBlockWallIso && Date.parse(explicitVerifiedIso) <= Date.parse(latestSlotBlockWallIso))
       )
     ) {
       status = 'blocked'
@@ -2069,17 +2096,13 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
       ? prevSlot.blockedAt
       : ((isFreshVerifyFailure && prevSlot?.originalBlockedAt) || incomingBlockedAt || new Date().toISOString())
     const nextSlotUpdatedAt = status === 'blocked'
-      ? (() => {
-        const candidates = [
-          prevSlot?.status === 'blocked' ? prevSlot?.statusUpdatedAt : '',
-          prevSlot?.status === 'blocked' ? prevSlot?.verifyFailedAt : '',
-          isFreshVerifyFailure ? verifyFailedIso : '',
-          !slotMismatchForSlot && !platformMismatch && !reqIdConflict ? incomingBlockedAt : '',
-          preservedSlotBlockedAt,
-        ].filter(iso => iso && Number.isFinite(Date.parse(iso)))
-        if (!candidates.length) return preservedSlotBlockedAt
-        return candidates.reduce((best, cur) => (Date.parse(cur) > Date.parse(best) ? cur : best))
-      })()
+      ? (maxIsoTime(
+        prevSlot?.status === 'blocked' ? prevSlot?.statusUpdatedAt : '',
+        prevSlot?.status === 'blocked' ? prevSlot?.verifyFailedAt : '',
+        !slotMismatchForSlot && !platformMismatch && !reqIdConflict ? verifyFailedIso : '',
+        !slotMismatchForSlot && !platformMismatch && !reqIdConflict ? incomingBlockedAt : '',
+        preservedSlotBlockedAt,
+      ) || preservedSlotBlockedAt)
       : ''
     const nextCheckedAt = maxIsoTime(
       !platformMismatch && !slotMismatchForSlot ? src.checkedAt : '',
@@ -2107,7 +2130,7 @@ function normalizeXhsAccountsMap(rawInput, prevMap = {}) {
     const nextLastVerifiedOkAt = explicitManualOk
       ? maxIsoTime(prevLastVerifiedOkAt, explicitVerifiedIso)
       : prevLastVerifiedOkAt
-    const nextAckedAt = explicitManualOk
+    const nextAckedAt = (explicitManualOk && (prevRecAt || prevAckedAt))
       ? maxIsoTime(prevAckedAt, prevRecAt, explicitVerifiedIso)
       : prevAckedAt
 
@@ -2378,6 +2401,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   )
   const incomingReqId = cleanIdentifier(src.resetRequestId, 80, '')
   const reqIdConflict = Boolean(incomingReqId && prevObj?.resetRequestId && incomingReqId !== prevObj.resetRequestId)
+  const reqIdMismatchForPending = Boolean(prevObj?.pendingVerification && prevObj?.resetRequestId && incomingReqId !== prevObj.resetRequestId)
   let slot = incomingSlot || expectedSlot
   // 未知/idle 状态绝不能解除已处于 blocked 的拦截态（人工重置走 manageWorkerQueue 直接写入）
   if (status === 'idle' && prevObj?.status === 'blocked') {
@@ -2386,6 +2410,25 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   }
   const explicitBlockedIso = safeIsoTime(src.blockedAt || src.checkedAt, '')
   const verifyFailedIso = safeIsoTime(src.verifyFailedAt, '')
+  // P1-3：当前已处于自动恢复黄灯或已确认恢复绿灯状态时，拒绝时间戳早于或等于恢复/确认墙的迟到旧红灯重放
+  if (status === 'blocked' && prevObj?.status === 'ok') {
+    const okWallIso = maxIsoTime(prevObj?.recoveredAt, prevObj?.recoveredAckedAt)
+    const incomingBlockWallIso = maxIsoTime(explicitBlockedIso, verifyFailedIso)
+    const sameRecoveredBlock = Boolean(prevObj?.recoveredFromBlockedAt && explicitBlockedIso && sameIsoInstant(explicitBlockedIso, prevObj.recoveredFromBlockedAt))
+    if (
+      (okWallIso || sameRecoveredBlock) &&
+      (
+        slotMismatchForVerify ||
+        platformMismatch ||
+        sameRecoveredBlock ||
+        !incomingBlockWallIso ||
+        (okWallIso && Date.parse(incomingBlockWallIso) <= Date.parse(okWallIso))
+      )
+    ) {
+      status = 'ok'
+      slot = expectedSlot
+    }
+  }
   const isFreshVerifyFailure = Boolean(
     verifyFailedIso &&
     !slotMismatchForVerify &&
@@ -2411,7 +2454,6 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const explicitVerifiedIso = safeIsoTime(src.verifiedAt, '')
   const incomingRecAt = safeIsoTime(src.recoveredAt, '')
   const incomingFromBlockedAt = safeIsoTime(src.recoveredFromBlockedAt, '')
-  const okIso = safeIsoTime(src.verifiedAt || src.checkedAt || src.lastSuccessAt, '')
   if (
     status === 'ok' &&
     prevObj?.pendingVerification &&
@@ -2421,6 +2463,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       slotMismatchForVerify ||
       platformMismatch ||
       reqIdConflict ||
+      reqIdMismatchForPending ||
       !explicitVerifiedIso ||
       (prevObj?.resetRequestedAt && Date.parse(explicitVerifiedIso) <= Date.parse(prevObj.resetRequestedAt))
     )
@@ -2428,7 +2471,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
     status = 'idle'
     slot = expectedSlot
   }
-  const latestBlockWallIso = prevObj?.statusUpdatedAt || prevObj?.verifyFailedAt || prevObj?.blockedAt || ''
+  const latestBlockWallIso = maxIsoTime(prevObj?.statusUpdatedAt, prevObj?.verifyFailedAt, prevObj?.blockedAt)
   const autoRecSourceMismatch = Boolean(
     src.autoRecovered === true &&
     prevObj?.status === 'blocked' &&
@@ -2451,8 +2494,8 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       slotMismatchForVerify ||
       platformMismatch ||
       autoRecSourceMismatch ||
-      !okIso ||
-      (latestBlockWallIso && Date.parse(okIso) <= Date.parse(latestBlockWallIso))
+      !explicitVerifiedIso ||
+      (latestBlockWallIso && Date.parse(explicitVerifiedIso) <= Date.parse(latestBlockWallIso))
     )
   ) {
     status = 'blocked'
@@ -2465,17 +2508,13 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
       : (isFreshVerifyFailure ? prevObj?.originalBlockedAt : '')
   )) || explicitBlockedIso || new Date().toISOString()
   const nextStatusUpdatedAt = status === 'blocked'
-    ? (() => {
-      const candidates = [
-        prevObj?.status === 'blocked' ? prevObj?.statusUpdatedAt : '',
-        prevObj?.status === 'blocked' ? prevObj?.verifyFailedAt : '',
-        isFreshVerifyFailure ? verifyFailedIso : '',
-        !slotMismatchForVerify && !platformMismatch && !reqIdConflict ? explicitBlockedIso : '',
-        preservedBlockedAt,
-      ].filter(iso => iso && Number.isFinite(Date.parse(iso)))
-      if (!candidates.length) return preservedBlockedAt
-      return candidates.reduce((best, cur) => (Date.parse(cur) > Date.parse(best) ? cur : best))
-    })()
+    ? (maxIsoTime(
+      prevObj?.status === 'blocked' ? prevObj?.statusUpdatedAt : '',
+      prevObj?.status === 'blocked' ? prevObj?.verifyFailedAt : '',
+      !slotMismatchForVerify && !platformMismatch && !reqIdConflict ? verifyFailedIso : '',
+      !slotMismatchForVerify && !platformMismatch && !reqIdConflict ? explicitBlockedIso : '',
+      preservedBlockedAt,
+    ) || preservedBlockedAt)
     : ''
   // 服务端权威持有 pendingVerification，绝不采信客户端传入 pendingVerification=false 绕过核验
   let pendingVerification = Boolean(prevObj?.pendingVerification || src.pendingVerification === true)
@@ -2502,7 +2541,7 @@ function normalizeSinglePlatformAccount(rawInput, prevObj = null, expectedPlatfo
   const nextLastVerifiedOkAt = explicitManualOk
     ? maxIsoTime(prevLastVerifiedOkAt, explicitVerifiedIso)
     : prevLastVerifiedOkAt
-  const nextAckedAt = explicitManualOk
+  const nextAckedAt = (explicitManualOk && (prevRecAt || prevAckedAt))
     ? maxIsoTime(prevAckedAt, prevRecAt, explicitVerifiedIso)
     : prevAckedAt
 
@@ -3166,13 +3205,35 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const lastAlert = isErrorReport
       ? sanitizeOpsText(input.alert || input.lastError || '', 300)
       : (input.alert || input.lastError ? sanitizeOpsText(input.alert || input.lastError, 300) : '')
-    const prevXhsEval = evaluateXhsAccounts(data.worker?.xhsAccounts, data)
-    const prevSingleBlocked = {
-      douyin: data.worker?.douyinAccount?.status === 'blocked',
-      bilibili: data.worker?.bilibiliAccount?.status === 'blocked',
-      x: data.worker?.xAccount?.status === 'blocked',
-      tiktok: data.worker?.tiktokAccount?.status === 'blocked',
-      instagram: data.worker?.instagramAccount?.status === 'blocked',
+    const prevXhsRaw = data.worker?.xhsAccounts && typeof data.worker.xhsAccounts === 'object' ? data.worker.xhsAccounts : {}
+    const prevXhsEval = evaluateXhsAccounts(prevXhsRaw, data)
+    const prevXhsPendingStart = Object.values(prevXhsRaw)
+      .filter(s => s && (s.status === 'blocked' || s.pendingVerification))
+      .map(s => safeIsoTime(s.originalBlockedAt || s.blockedAt, ''))
+      .filter(Boolean)
+      .sort()[0] || ''
+    const prevXhsHadBlockedOrPending = prevXhsEval.level === 'error' || Object.values(prevXhsRaw).some(s => s && s.pendingVerification && (s.originalBlockedAt || s.blockedAt))
+    const prevSingleRecoverInfo = {
+      douyin: {
+        active: data.worker?.douyinAccount?.status === 'blocked' || Boolean(data.worker?.douyinAccount?.pendingVerification),
+        startIso: safeIsoTime(data.worker?.douyinAccount?.originalBlockedAt || data.worker?.douyinAccount?.blockedAt, ''),
+      },
+      bilibili: {
+        active: data.worker?.bilibiliAccount?.status === 'blocked' || Boolean(data.worker?.bilibiliAccount?.pendingVerification),
+        startIso: safeIsoTime(data.worker?.bilibiliAccount?.originalBlockedAt || data.worker?.bilibiliAccount?.blockedAt, ''),
+      },
+      x: {
+        active: data.worker?.xAccount?.status === 'blocked' || Boolean(data.worker?.xAccount?.pendingVerification),
+        startIso: safeIsoTime(data.worker?.xAccount?.originalBlockedAt || data.worker?.xAccount?.blockedAt, ''),
+      },
+      tiktok: {
+        active: data.worker?.tiktokAccount?.status === 'blocked' || Boolean(data.worker?.tiktokAccount?.pendingVerification),
+        startIso: safeIsoTime(data.worker?.tiktokAccount?.originalBlockedAt || data.worker?.tiktokAccount?.blockedAt, ''),
+      },
+      instagram: {
+        active: data.worker?.instagramAccount?.status === 'blocked' || Boolean(data.worker?.instagramAccount?.pendingVerification),
+        startIso: safeIsoTime(data.worker?.instagramAccount?.originalBlockedAt || data.worker?.instagramAccount?.blockedAt, ''),
+      },
     }
     const xhsAccountsMap = normalizeXhsAccountsMap(input.xhsAccounts, data.worker?.xhsAccounts)
     const douyinAccount = normalizeSinglePlatformAccount(input.douyinAccount, data.worker?.douyinAccount, 'douyin')
@@ -3216,8 +3277,8 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     // 收到新心跳后自动清除旧的掉线确认状态；若双小号或任意平台账号已恢复，自动清除对应确认状态及该拦截周期内的纯登录拦截 run
     data.workerOfflineAck = null
     const xhsEval = evaluateXhsAccounts(xhsAccountsMap, data)
-    if (prevXhsEval.level === 'error' && xhsEval.level !== 'error') {
-      autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书账号恢复自动消红')
+    if (prevXhsHadBlockedOrPending && xhsEval.level !== 'error' && xhsEval.okCount > 0) {
+      autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书账号恢复自动消红', prevXhsPendingStart)
     }
     for (const [pKey, accObj] of [
       ['douyin', douyinAccount],
@@ -3226,8 +3287,8 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ['tiktok', tiktokAccount],
       ['instagram', instagramAccount],
     ]) {
-      if (prevSingleBlocked[pKey] && accObj?.status === 'ok') {
-        autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${SINGLE_ACCOUNT_META[pKey]?.label || pKey}恢复自动消红`)
+      if (prevSingleRecoverInfo[pKey]?.active && accObj?.status === 'ok') {
+        autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${SINGLE_ACCOUNT_META[pKey]?.label || pKey}恢复自动消红`, prevSingleRecoverInfo[pKey].startIso)
       }
     }
     if (xhsEval.level !== 'error') {
@@ -3384,10 +3445,18 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     const errorText = sanitizeOpsText(input.error || '', 300)
     const linkedRunId = cleanIdentifier(input.linkedRunId || input.runId, 120, '')
 
-    // 判断是否为「纯单小红书小号遇验证但已成功切另一健康小号兜底」（必须确有一号 blocked + 另一号 ok，严禁 autoRecoveredOnly 或超时/执行异常误转为成功）
+    // 判断是否为「纯单小红书小号遇验证但已成功切另一健康小号兜底」（必须确有一号 blocked + 另一号 ok，且文本明确指向风控/验证切号，严禁入库失败/执行异常/超时误转为成功）
     const xhsEvalNow = evaluateXhsAccounts(data.worker?.xhsAccounts, data)
+    const linkedRunObj = linkedRunId ? data.runs.find(r => r && r.runId === linkedRunId) : null
+    const linkedRunHasNonAuthFail = Boolean(
+      linkedRunObj && (
+        linkedRunObj.status === 'failed' ||
+        /入库失败|执行异常|写入失败|超时|timeout/i.test(String(linkedRunObj.errorSummary || linkedRunObj.error || ''))
+      )
+    )
     const otherPlatformMentioned = /\[(?:douyin|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:抖音|B站|TikTok|Instagram|X\s*账号)/i.test(errorText)
-    const isRealExecFailure = /超时|timeout|异常退出|守护进程调用异常|进程响应异常|连接.*失败|网络异常|HTTP\s*[45]\d\d/i.test(errorText)
+    const isRealExecFailure = /超时|timeout|异常退出|执行异常|入库失败|写入失败|守护进程调用异常|进程响应异常|连接.*失败|网络异常|HTTP\s*[45]\d\d|数据库|磁盘/i.test(errorText)
+    const isXhsAuthRiskText = /验证|风控|登录|滑块|安全|blocked|验证码/i.test(errorText)
     const isSingleXhsFailover =
       rawStatus === 'failed' &&
       xhsEvalNow.level === 'warning' &&
@@ -3395,8 +3464,10 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       xhsEvalNow.blockedCount > 0 &&
       xhsEvalNow.okCount > 0 &&
       /\[xiaohongshu:[^\]]+\]/.test(errorText) &&
+      isXhsAuthRiskText &&
       !otherPlatformMentioned &&
       !isRealExecFailure &&
+      !linkedRunHasNonAuthFail &&
       !errorText.includes('均处于需验证')
 
     const effectiveStatus = isSingleXhsFailover ? 'succeeded' : rawStatus
@@ -4539,6 +4610,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       prevTargetStateObj?.verifyFailedAt,
       prevTargetStateObj?.blockedAt,
       prevTargetStateObj?.resetRequestedAt,
+      prevTargetStateObj?.recoveredAt,
     )
     const summaryFreshAgainstPrev = !prevTargetWallIso || (
       Boolean(targetSummaryVerifiedIso) && Date.parse(targetSummaryVerifiedIso) > Date.parse(prevTargetWallIso)
@@ -4591,13 +4663,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         errorText = '扫码窗口已关闭或已刷新，迟到截图已直接丢弃'
       } else if (effectiveStatus === 'succeeded') {
         if (!rawQr) {
-          // P0-05 & P0-02 & P0-3：截图阶段自报 alreadyLoggedIn=true 必须显式携带受信任同平台 HTTPS 非验证页 finalUrl、无矛盾权威 ok 账号摘要且严格新于服务端现有红灯/待核验
+          // P0-05 & P0-02 & P0-3：截图阶段自报 alreadyLoggedIn=true 必须显式携带受信任同平台 HTTPS 非验证页 finalUrl、有效 verifiedAt、无矛盾权威 ok 账号摘要且严格新于服务端现有红灯/待核验/恢复记录
           if (
             input.alreadyLoggedIn === true &&
             trustedNonGateFinalUrl &&
             !finalUrlIsGateOrCaptcha &&
             targetSummaryExplicitOk &&
-            summaryFreshAgainstPrev
+            Boolean(targetSummaryVerifiedIso) &&
+            summaryFreshAgainstPrev &&
+            (!prevTargetStateObj?.pendingVerification || !prevTargetStateObj?.resetRequestId)
           ) {
             cmd.alreadyLoggedIn = true
           } else {
@@ -4710,7 +4784,9 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         trustedNonGateFinalUrl &&
         !finalUrlIsGateOrCaptcha &&
         targetSummaryExplicitOk &&
-        summaryFreshAgainstPrev
+        Boolean(targetSummaryVerifiedIso) &&
+        summaryFreshAgainstPrev &&
+        (!prevTargetStateObj?.pendingVerification || !prevTargetStateObj?.resetRequestId)
       const disallowImplicitRecovery = (effectiveStatus !== 'succeeded') ||
         (cmd.command === 'verify_login' && isVerifiedLogin !== true) ||
         (cmd.command === 'capture_login_qr' && !isConfirmedCaptureAutoLogin) ||
@@ -4718,6 +4794,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       if (input.xhsAccounts) {
         const prevSlotObj = data.worker.xhsAccounts?.[qrSlot]
         const prevXhsLevel = evaluateXhsAccounts(data.worker.xhsAccounts, data).level
+        const prevSlotIncidentStart = safeIsoTime(prevSlotObj?.originalBlockedAt || prevSlotObj?.blockedAt, '')
         const nextXhs = normalizeXhsAccountsMap(input.xhsAccounts, data.worker.xhsAccounts)
         // P0-02 & P0-05 & P1-7：未通过严格核验时严禁把 blocked/pendingVerification 刷成 ok，但保留更晚的 lastCheckedAt
         if (disallowImplicitRecovery && qrPlat === 'xiaohongshu' && prevSlotObj && (prevSlotObj.status === 'blocked' || prevSlotObj.pendingVerification)) {
@@ -4727,7 +4804,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
             ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
           }
         } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === 'xiaohongshu') {
-          if (nextXhs[qrSlot]?.status === 'ok') {
+          if (nextXhs[qrSlot]?.status === 'ok' || (cmd.command === 'verify_login' && isVerifiedLogin === true && targetSummaryExplicitOk)) {
             const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevSlotObj?.recoveredAt, prevSlotObj?.recoveredAckedAt)
             nextXhs[qrSlot] = {
               status: 'ok',
@@ -4747,14 +4824,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
         const nextXhsLevel = evaluateXhsAccounts(data.worker.xhsAccounts, data).level
         if (nextXhsLevel !== 'error') {
           data.xhsDualBlockedAck = null
-          if (prevXhsLevel === 'error') {
-            autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书核验恢复自动消红')
+          if ((prevXhsLevel === 'error' || prevSlotObj?.pendingVerification) && nextXhs[qrSlot]?.status === 'ok') {
+            autoResolveCoveredAccountBlockedRuns(data, 'xiaohongshu', nowIso, '小红书核验恢复自动消红', prevSlotIncidentStart)
           }
         }
       }
       for (const [pKey, meta] of Object.entries(SINGLE_ACCOUNT_META)) {
         if (input[meta.workerField]) {
           const prevAcc = data.worker[meta.workerField]
+          const prevAccIncidentStart = safeIsoTime(prevAcc?.originalBlockedAt || prevAcc?.blockedAt, '')
           const nextAcc = normalizeSinglePlatformAccount(input[meta.workerField], prevAcc, pKey)
           if (disallowImplicitRecovery && qrPlat === pKey && prevAcc && (prevAcc.status === 'blocked' || prevAcc.pendingVerification)) {
             const refreshedCheckedAt = maxIsoTime(prevAcc.lastCheckedAt, nextAcc?.lastCheckedAt)
@@ -4763,7 +4841,7 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
               ...(refreshedCheckedAt ? { lastCheckedAt: refreshedCheckedAt } : {}),
             }
           } else if ((cmd.command === 'verify_login' && isVerifiedLogin === true || isConfirmedCaptureAutoLogin) && qrPlat === pKey) {
-            if (nextAcc?.status === 'ok') {
+            if (nextAcc?.status === 'ok' || (cmd.command === 'verify_login' && isVerifiedLogin === true && targetSummaryExplicitOk)) {
               const verAt = maxIsoTime(nowIso, targetSummaryVerifiedIso, prevAcc?.recoveredAt, prevAcc?.recoveredAckedAt)
               data.worker[meta.workerField] = {
                 status: 'ok',
@@ -4786,8 +4864,8 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
           }
           if (evaluateSinglePlatformAccount(pKey, data.worker[meta.workerField], data).level !== 'error') {
             data[meta.ackField] = null
-            if (prevAcc?.status === 'blocked' && data.worker[meta.workerField]?.status === 'ok') {
-              autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${meta.label}核验恢复自动消红`)
+            if ((prevAcc?.status === 'blocked' || prevAcc?.pendingVerification) && data.worker[meta.workerField]?.status === 'ok') {
+              autoResolveCoveredAccountBlockedRuns(data, pKey, nowIso, `${meta.label}核验恢复自动消红`, prevAccIncidentStart)
             }
           }
         }

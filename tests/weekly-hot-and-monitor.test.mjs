@@ -1106,7 +1106,7 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
   assert.equal(dyOffView.json.platforms.find(p => p.platform === 'douyin').lamp, 'red')
   assert.equal(dyOffView.json.unresolvedErrorCount, 1)
 
-  // 重新检测到抖音在线心跳后自动恢复绿灯并灭红点
+  // 重新检测到抖音核验在线心跳后自动恢复绿灯并灭红点
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -1117,7 +1117,7 @@ test('Mac mini 抓取脚本字段直通（taskId/thumbnail/永久ID）与小红�
         workerId: 'macmini',
         state: 'idle',
         claimNext: false,
-        douyinAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T12:35:00Z' },
+        douyinAccount: { status: 'ok', slot: 'default', checkedAt: '2026-12-24T12:35:00Z', verifiedAt: '2026-12-24T12:35:00Z' },
       },
     },
   })
@@ -2898,13 +2898,15 @@ test('防复发：单号异常误点全量重置不伤及健康绿灯槽，且 o
   const t0 = Date.now() + 3_600_000
   const okTs = new Date(t0 - 10_000).toISOString()
 
-  // 1. 仅 2 号 blocked、1 号正常 ok（带权威 verifiedAt，覆盖前序用例遗留状态）
+  // 1. 仅 2 号 blocked、1 号正常 ok（先读取前序用例遗留的 resetRequestId 以便规范解锁 default）
+  const preHb = await opsMod.workerHeartbeat({ workerId: 'macmini', state: 'idle', claimNext: false }, t0 - 5000)
+  const preDefaultReqId = (preHb.accountResets || []).find(r => r.platform === 'xiaohongshu' && r.slot === 'default')?.requestId
   await opsMod.workerHeartbeat({
     workerId: 'macmini',
     state: 'idle',
     claimNext: false,
     xhsAccounts: {
-      default: { status: 'ok', slot: 'default', lastSuccessAt: okTs, verifiedAt: okTs },
+      default: { status: 'ok', slot: 'default', lastSuccessAt: okTs, verifiedAt: okTs, ...(preDefaultReqId ? { resetRequestId: preDefaultReqId } : {}) },
       'xhs-backup': { status: 'blocked', blockedAt: okTs, verifyFailedAt: okTs, keyword: 'Seedance' },
     },
   }, t0)
@@ -3114,11 +3116,13 @@ test('防复发：单号异常误点全量重置不伤及健康绿灯槽，且 o
   await opsMod.reportJobRun({
     runId: 'run-dy-blk-p1-2',
     triggerSource: 'schedule',
+    startedAt: new Date(t0 + 414_000).toISOString(),
+    finishedAt: new Date(t0 + 415_000).toISOString(),
     platforms: ['douyin'],
     status: 'blocked',
     error: '抖音登录拦截',
     platformResults: [{ platform: 'douyin', status: 'blocked', error: '需验证' }],
-  }, t0 + 415_000)
+  })
   const dyRec1 = new Date(t0 + 450_000).toISOString()
   await opsMod.workerHeartbeat({
     workerId: 'macmini',
@@ -3164,4 +3168,109 @@ test('防复发：单号异常误点全量重置不伤及健康绿灯槽，且 o
   }, t0 + 461_000)
   const dyMonGreen = await opsMod.readOpsMonitor({ nowMs: t0 + 462_000 })
   assert.equal(dyMonGreen.douyinAccountAlert.lamp, 'green')
+
+  // 8. Round-2 QA 回归验证：
+  // (a) 重放早于最新恢复时间的旧 blocked 心跳不得把黄/绿灯重新打红
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: blk3Ts, checkedAt: blk3Ts, reason: '迟到旧红灯' },
+  }, t0 + 470_000)
+  const dyStillGreen = await opsMod.readOpsMonitor({ nowMs: t0 + 471_000 })
+  assert.equal(dyStillGreen.douyinAccountAlert.lamp, 'green', 'stale blocked replay must not revert recovered/acked green')
+
+  // (b) 首次拦截在 +500s，最新核验失败在 +509s，夹在中间的 +507s 恢复记录和缺 verifiedAt 心跳均不得解锁红灯
+  const blk4Ts = new Date(t0 + 500_000).toISOString()
+  const vf4Ts = new Date(t0 + 509_000).toISOString()
+  const midRecTs = new Date(t0 + 507_000).toISOString()
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: blk4Ts, checkedAt: blk4Ts, reason: '新一轮验证' },
+  }, t0 + 501_000)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'blocked', slot: 'default', blockedAt: blk4Ts, verifyFailedAt: vf4Ts, checkedAt: vf4Ts, reason: '核验失败' },
+  }, t0 + 509_500)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: { status: 'ok', slot: 'default', checkedAt: new Date(t0 + 512_000).toISOString() },
+  }, t0 + 512_000)
+  assert.equal((await opsMod.readOpsMonitor({ nowMs: t0 + 512_500 })).douyinAccountAlert.status, 'blocked', 'plain checkedAt without verifiedAt must not unlock blocked')
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: {
+      status: 'ok',
+      slot: 'default',
+      checkedAt: new Date(t0 + 513_000).toISOString(),
+      verifiedAt: midRecTs,
+      autoRecovered: true,
+      recoveredAt: midRecTs,
+      recoveredFromBlockedAt: blk4Ts,
+    },
+  }, t0 + 513_000)
+  assert.equal((await opsMod.readOpsMonitor({ nowMs: t0 + 513_500 })).douyinAccountAlert.status, 'blocked', 'recovery older than verifyFailedAt must not unlock blocked')
+
+  // (c) 缺 verifiedAt 的 capture_login_qr 回执不得把黄灯洗绿；混合入库失败和前一天旧拦截不被自动消红
+  const dyRec2 = new Date(t0 + 520_000).toISOString()
+  await opsMod.reportJobRun({
+    runId: 'run-dy-old-prevday',
+    triggerSource: 'schedule',
+    startedAt: new Date(t0 - 86_400_000).toISOString(),
+    finishedAt: new Date(t0 - 86_390_000).toISOString(),
+    platforms: ['douyin'],
+    status: 'blocked',
+    error: '前一天旧拦截',
+    platformResults: [{ platform: 'douyin', status: 'blocked', error: '需验证' }],
+  }, t0 + 514_000)
+  await opsMod.reportJobRun({
+    runId: 'run-dy-mixed-ingest',
+    triggerSource: 'schedule',
+    startedAt: new Date(t0 + 502_000).toISOString(),
+    finishedAt: new Date(t0 + 503_000).toISOString(),
+    platforms: ['douyin'],
+    status: 'blocked',
+    error: '抖音登录拦截，且中台入库失败',
+    platformResults: [{ platform: 'douyin', status: 'blocked', error: '中台入库失败' }],
+  }, t0 + 514_500)
+  await opsMod.workerHeartbeat({
+    workerId: 'macmini',
+    state: 'idle',
+    claimNext: false,
+    douyinAccount: {
+      status: 'ok',
+      slot: 'default',
+      checkedAt: dyRec2,
+      verifiedAt: dyRec2,
+      autoRecovered: true,
+      recoveredAt: dyRec2,
+      recoveredFromBlockedAt: blk4Ts,
+    },
+  }, t0 + 521_000)
+  const monMixCheck = await opsMod.readOpsMonitor({ nowMs: t0 + 522_000 })
+  assert.equal(monMixCheck.douyinAccountAlert.lamp, 'yellow')
+  assert.notEqual(monMixCheck.runs.find(r => r.runId === 'run-dy-old-prevday')?.resolvedByAccountRecovery, true, 'previous day blocked run must not be auto-resolved')
+  assert.notEqual(monMixCheck.runs.find(r => r.runId === 'run-dy-mixed-ingest')?.resolvedByAccountRecovery, true, 'mixed ingest error run must not be auto-resolved')
+
+  const capSent = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'douyin', slot: 'default', qrSessionId: 'qrs-dy-r2-1' }, actor, t0 + 525_000)
+  const capPoll = await opsMod.pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: t0 + 526_000 })
+  const capClaim = capPoll.commands.find(c => c.id === capSent.command.id)
+  const capRep = await opsMod.reportWorkerCommand({
+    commandId: capClaim.id,
+    claimId: capClaim.claimId,
+    status: 'succeeded',
+    alreadyLoggedIn: true,
+    finalUrl: 'https://www.douyin.com/',
+    douyinAccount: { status: 'ok', slot: 'default', checkedAt: new Date(t0 + 527_000).toISOString() },
+  }, t0 + 528_000)
+  assert.equal(capRep.command.status, 'failed', 'capture_login_qr without verifiedAt must not clear yellow lamp')
+  assert.equal((await opsMod.readOpsMonitor({ nowMs: t0 + 529_000 })).douyinAccountAlert.lamp, 'yellow')
 })

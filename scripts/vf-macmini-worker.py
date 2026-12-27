@@ -391,8 +391,59 @@ def _persist_passive_blocked_state(platform: str, slot: str, blocked_at: str, re
     _locked_update_json_file(p_file, _write_plat)
 
 
+def _reconcile_server_blocked_at(platform: str, slot: str, server_blocked_at: str) -> None:
+    """当本机与服务端同处 blocked 但服务端记录了更早的首次 blockedAt 时，对齐首次时间并保留本机较新时间作为 verifyFailedAt（冷却仍以较新时间为准）。"""
+    srv_ts = _parse_iso_ts(server_blocked_at)
+    if srv_ts is None:
+        return
+    clean_slot = "xhs-backup" if slot == "xhs-backup" else "default"
+    if platform == "xiaohongshu":
+        slot_file = Path(os.environ.get("VF_XHS_SLOT_STATE_FILE", str(Path.home() / ".vf-xhs-accounts-state.json")))
+
+        def _reconcile_xhs(cur: dict) -> dict:
+            slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+            prev = slots.get(clean_slot) if isinstance(slots.get(clean_slot), dict) else {}
+            if prev.get("status") != "blocked":
+                return cur
+            loc_blk = str(prev.get("blockedAt") or "")
+            loc_ts = _parse_iso_ts(loc_blk)
+            if loc_ts is not None and srv_ts >= loc_ts:
+                return cur
+            next_obj = {**prev, "blockedAt": server_blocked_at}
+            if loc_blk and loc_ts is not None:
+                prev_vf_ts = _parse_iso_ts(prev.get("verifyFailedAt"))
+                if prev_vf_ts is None or loc_ts > prev_vf_ts:
+                    next_obj["verifyFailedAt"] = loc_blk
+            slots[clean_slot] = next_obj
+            cur["slots"] = slots
+            return cur
+
+        _locked_update_json_file(slot_file, _reconcile_xhs)
+        return
+
+    p_file = Path(os.environ.get("VF_PLATFORM_STATE_FILE", str(Path.home() / ".vf-platform-accounts-state.json")))
+
+    def _reconcile_plat(cur: dict) -> dict:
+        prev = cur.get(platform) if isinstance(cur.get(platform), dict) else {}
+        if prev.get("status") != "blocked":
+            return cur
+        loc_blk = str(prev.get("blockedAt") or "")
+        loc_ts = _parse_iso_ts(loc_blk)
+        if loc_ts is not None and srv_ts >= loc_ts:
+            return cur
+        next_obj = {**prev, "blockedAt": server_blocked_at}
+        if loc_blk and loc_ts is not None:
+            prev_vf_ts = _parse_iso_ts(prev.get("verifyFailedAt"))
+            if prev_vf_ts is None or loc_ts > prev_vf_ts:
+                next_obj["verifyFailedAt"] = loc_blk
+        cur[platform] = next_obj
+        return cur
+
+    _locked_update_json_file(p_file, _reconcile_plat)
+
+
 def sync_server_blocked_for_reprobe(server_worker: dict | None) -> None:
-    """将服务端仍处于 blocked 但本机未落盘记录的槽位同步为待自动复检目标，避免历史被动红灯永久挂起。"""
+    """将服务端仍处于 blocked 但本机未落盘记录或 blockedAt 晚于服务端的槽位同步为同一自动复检事件，避免历史被动红灯永久挂起或恢复回执时间失配。"""
     if not isinstance(server_worker, dict):
         return
     srv_xhs = server_worker.get("xhsAccounts")
@@ -403,13 +454,16 @@ def sync_server_blocked_for_reprobe(server_worker: dict | None) -> None:
                 continue
             sl = "xhs-backup" if ent.get("slot") == "xhs-backup" else "default"
             cur_local = local_xhs.get(sl) if isinstance(local_xhs.get(sl), dict) else {}
+            srv_blk_iso = str(ent.get("blockedAt") or "")
             if cur_local.get("status") not in ("blocked", "pending_verify"):
                 _persist_passive_blocked_state(
                     "xiaohongshu",
                     sl,
-                    str(ent.get("blockedAt") or datetime.now(SH_TZ).isoformat()),
+                    srv_blk_iso or datetime.now(SH_TZ).isoformat(),
                     str(ent.get("keyword") or "服务端待复检红灯"),
                 )
+            elif cur_local.get("status") == "blocked" and srv_blk_iso:
+                _reconcile_server_blocked_at("xiaohongshu", sl, srv_blk_iso)
     local_plats = load_platform_accounts_state()
     for p_key, field in (
         ("douyin", "douyinAccount"),
@@ -422,14 +476,17 @@ def sync_server_blocked_for_reprobe(server_worker: dict | None) -> None:
         if not isinstance(ent, dict) or ent.get("status") != "blocked":
             continue
         cur_local = local_plats.get(p_key) if isinstance(local_plats.get(p_key), dict) else {}
+        sl = "xhs-backup" if ent.get("slot") == "xhs-backup" else "default"
+        srv_blk_iso = str(ent.get("blockedAt") or ent.get("lastCheckedAt") or "")
         if cur_local.get("status") not in ("blocked", "pending_verify"):
-            sl = "xhs-backup" if ent.get("slot") == "xhs-backup" else "default"
             _persist_passive_blocked_state(
                 p_key,
                 sl,
-                str(ent.get("blockedAt") or ent.get("lastCheckedAt") or datetime.now(SH_TZ).isoformat()),
+                srv_blk_iso or datetime.now(SH_TZ).isoformat(),
                 str(ent.get("reason") or "服务端待复检红灯"),
             )
+        elif cur_local.get("status") == "blocked" and srv_blk_iso:
+            _reconcile_server_blocked_at(p_key, sl, srv_blk_iso)
 
 
 def mark_local_auto_recovered_account_state(
@@ -451,9 +508,11 @@ def mark_local_auto_recovered_account_state(
             prev = slots.get(clean_slot) if isinstance(slots.get(clean_slot), dict) else {}
             if prev.get("status") == "pending_verify":
                 return cur
-            if expected_blocked_at and prev.get("status") == "blocked":
+            if expected_blocked_at:
+                if prev.get("status") != "blocked":
+                    return cur
                 cur_blk = str(prev.get("blockedAt") or "")
-                if cur_blk and cur_blk != expected_blocked_at:
+                if cur_blk != expected_blocked_at:
                     return cur
             eff_blocked_at = prev_blocked_at or str(prev.get("blockedAt") or prev.get("recoveredFromBlockedAt") or "")
             eff_kw = prev_reason or str(prev.get("keyword") or prev.get("recoveredKeyword") or "")
@@ -482,9 +541,11 @@ def mark_local_auto_recovered_account_state(
         prev = cur.get(platform) if isinstance(cur.get(platform), dict) else {}
         if prev.get("status") == "pending_verify":
             return cur
-        if expected_blocked_at and prev.get("status") == "blocked":
+        if expected_blocked_at:
+            if prev.get("status") != "blocked":
+                return cur
             cur_blk = str(prev.get("blockedAt") or "")
-            if cur_blk and cur_blk != expected_blocked_at:
+            if cur_blk != expected_blocked_at:
                 return cur
         eff_blocked_at = prev_blocked_at or str(prev.get("blockedAt") or prev.get("recoveredFromBlockedAt") or "")
         eff_reason = prev_reason or str(prev.get("reason") or prev.get("recoveredReason") or "")
@@ -584,50 +645,57 @@ def auto_reprobe_blocked_accounts(only_if_cookie_present: bool = True, time_budg
     presence_cache: dict[str, dict] = {}
     results: list[dict] = []
     for plat, sl, prev_st in candidates:
-        if time.monotonic() >= deadline_mono:
+        rem_budget = deadline_mono - time.monotonic()
+        if rem_budget < 6.0:
             log(f"自动复检达到时间预算上限（{int(time_budget_s)}s），剩余槽位顺延至下次心跳")
             break
-        # 取 blockedAt / verifyFailedAt / statusUpdatedAt 中最新的有效失败时间作为冷却起点
-        fail_ts_cands = [
-            ts for ts in (
-                _parse_iso_ts(prev_st.get("blockedAt")),
-                _parse_iso_ts(prev_st.get("verifyFailedAt")),
-                _parse_iso_ts(prev_st.get("statusUpdatedAt")),
-            )
-            if ts is not None
-        ]
-        if not fail_ts_cands:
-            if cooldown_sec > 0:
-                _record_local_auto_reprobe_attempt(plat, sl, now_iso, ensure_blocked_at=now_iso)
-                continue
-        else:
-            latest_fail_ts = max(fail_ts_cands)
-            if (now_ts - latest_fail_ts) < cooldown_sec:
-                continue
-
-        last_probe_ts = _parse_iso_ts(prev_st.get("lastAutoReprobeAt"))
-        if last_probe_ts is not None and (now_ts - last_probe_ts) < interval_sec:
-            continue
-        if only_if_cookie_present:
-            if sl not in presence_cache:
-                presence_cache[sl] = _check_slot_cookie_presence(sl)
-            if not presence_cache[sl].get(plat):
-                continue
-
         try:
+            # 取 blockedAt / verifyFailedAt / statusUpdatedAt 中最新的有效失败时间作为冷却起点
+            fail_ts_cands = [
+                ts for ts in (
+                    _parse_iso_ts(prev_st.get("blockedAt")),
+                    _parse_iso_ts(prev_st.get("verifyFailedAt")),
+                    _parse_iso_ts(prev_st.get("statusUpdatedAt")),
+                )
+                if ts is not None
+            ]
+            if not fail_ts_cands:
+                if cooldown_sec > 0:
+                    _record_local_auto_reprobe_attempt(plat, sl, now_iso, ensure_blocked_at=now_iso)
+                    continue
+            else:
+                latest_fail_ts = max(fail_ts_cands)
+                if (now_ts - latest_fail_ts) < cooldown_sec:
+                    continue
+
+            last_probe_ts = _parse_iso_ts(prev_st.get("lastAutoReprobeAt"))
+            if last_probe_ts is not None and (now_ts - last_probe_ts) < interval_sec:
+                continue
+            if only_if_cookie_present:
+                if sl not in presence_cache:
+                    presence_cache[sl] = _check_slot_cookie_presence(sl)
+                if not presence_cache[sl].get(plat):
+                    continue
+
+            rem_before_verify = deadline_mono - time.monotonic()
+            if rem_before_verify < 6.0:
+                log(f"自动复检剩余预算不足（{rem_before_verify:.1f}s），停止后续槽位复检")
+                break
+
             with browser_operation_lock(blocking=False) as locked:
                 if not locked:
                     log(f"自动复检跳过 ({plat}:{sl})：当前浏览器锁被占用")
                     break
                 orig_blocked_at = str(prev_st.get("blockedAt") or prev_st.get("verifyFailedAt") or now_iso)
                 _record_local_auto_reprobe_attempt(plat, sl, now_iso, ensure_blocked_at=orig_blocked_at)
+                verify_timeout = min(25.0, max(5.0, deadline_mono - time.monotonic()))
                 msg, ok_verified = verify_platform_login(
-                    plat, sl, allow_probe_open=True, _already_locked=True, write_state=False
+                    plat, sl, allow_probe_open=True, _already_locked=True, write_state=False, timeout_s=verify_timeout
                 )
                 if ok_verified:
                     prev_reason = str(prev_st.get("keyword") or prev_st.get("reason") or "")
                     wrote = mark_local_auto_recovered_account_state(
-                        plat, sl, orig_blocked_at, prev_reason, expected_blocked_at=str(prev_st.get("blockedAt") or "")
+                        plat, sl, orig_blocked_at, prev_reason, expected_blocked_at=orig_blocked_at
                     )
                     if wrote:
                         log(f"自动复检恢复 ({plat}:{sl}) -> 已恢复正常登录，将亮黄灯提示人工确认")
@@ -906,15 +974,23 @@ def probe_all_accounts_health() -> dict:
                     "checkedAt": now_iso,
                     "keyword": reason_kw,
                 }
-            else:
-                reason_kw = "尚未生成浏览器登录库" if int(pres.get("db_count") or 0) == 0 else "读取浏览器会话库失败"
+            elif int(pres.get("db_count") or 0) == 0:
                 xhs_out[slot] = {
                     "status": "blocked",
                     "slot": slot,
                     "platform": "xiaohongshu",
                     "blockedAt": prev.get("blockedAt") or now_iso,
                     "checkedAt": now_iso,
-                    "keyword": reason_kw,
+                    "keyword": "尚未生成浏览器登录库",
+                }
+            else:
+                # 会话库文件存在但本次读取失败（如浏览器锁库/IO异常），绝不误报红灯，也不解锁已有红灯
+                xhs_out[slot] = {
+                    "status": "idle",
+                    "slot": slot,
+                    "platform": "xiaohongshu",
+                    "checkedAt": now_iso,
+                    "probeUnknown": True,
                     "readError": True,
                 }
         else:
@@ -962,7 +1038,8 @@ def probe_all_accounts_health() -> dict:
                 return {"status": "ok", "slot": "default", "platform": plat_key, "checkedAt": now_iso, **ver_extra}
             if backup_presence.get(plat_key):
                 return {"status": "ok", "slot": "xhs-backup", "platform": plat_key, "checkedAt": now_iso, "passiveProbe": True}
-        if any_read_ok:
+        preferred_pres = backup_presence if preferred_slot == "xhs-backup" else default_presence
+        if preferred_pres.get("read_ok"):
             prev_blocked_at = (
                 prev.get("blockedAt")
                 if prev.get("status") in ("offline", "blocked") and prev.get("blockedAt")
@@ -978,7 +1055,14 @@ def probe_all_accounts_health() -> dict:
                 "checkedAt": now_iso,
                 "reason": reason_txt,
             }
-        return {"status": "idle", "slot": preferred_slot, "platform": plat_key, "checkedAt": now_iso, "probeUnknown": True}
+        return {
+            "status": "idle",
+            "slot": preferred_slot,
+            "platform": plat_key,
+            "checkedAt": now_iso,
+            "probeUnknown": True,
+            **({"readError": True} if preferred_pres.get("read_error") else {}),
+        }
 
     douyin_account = _eval_single("douyin", "抖音")
     x_account = _eval_single("x", "X")
@@ -1966,6 +2050,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
   const preInitHref = String((gateCheck && gateCheck.href) || initialUrl);
   let cookieLoggedIn = false;
   let cdpCookieDenied = false;
+  let postGateVerified = false;
   let initUntrustedAbort = !isAllowedHttpsUrl(preInitHref);
   let initFinalUrl = preInitHref;
 
@@ -1982,7 +2067,7 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
         cdpCookieDenied = true;
       }}
       const postCkUrl = await page.url();
-      let postGate = {{ href: postCkUrl, same: false, onGate: true, domVerifiedContent: false }};
+      let postGate = {{ href: postCkUrl, same: false, onGate: true, evalError: true, domVerifiedContent: false }};
       if (isAllowedHttpsUrl(postCkUrl)) {{
         try {{
           postGate = await page.evaluate(({{ tok, plat }}) => {{
@@ -1993,42 +2078,47 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
               href: String(location.href || ""),
               same: window.__vfInitGuardToken === tok,
               onGate,
+              evalError: false,
               domVerifiedContent: !onGate && Boolean(checkDomVerifiedContent(plat)),
             }};
           }}, {{ tok: initToken, plat: PLAT }});
         }} catch {{
-          postGate = {{ href: await page.url(), same: false, onGate: true, domVerifiedContent: false }};
+          postGate = {{ href: await page.url(), same: false, onGate: true, evalError: true, domVerifiedContent: false }};
         }}
       }}
       const postHref = String((postGate && postGate.href) || postCkUrl);
       initFinalUrl = postHref;
+      const postGateOk = !postGate.evalError && postCkUrl === initialUrl && postHref === preInitHref && postGate.same && !postGate.onGate && postGate.domVerifiedContent;
       if (!isAllowedHttpsUrl(postCkUrl) || !isAllowedHttpsUrl(postHref)) {{
         initUntrustedAbort = true;
-      }} else if (!cdpCookieDenied && postCkUrl === initialUrl && postHref === preInitHref && postGate.same && !postGate.onGate && postGate.domVerifiedContent) {{
-        const nowSec = Date.now() / 1000;
-        const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
-          .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
-        const hostMatches = (rawDom, target) => {{
-          const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
-          return clean === target || clean.endsWith("." + target);
-        }};
-        const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
-        if (PLAT === "xiaohongshu") cookieLoggedIn = namesFor("xiaohongshu.com").has("web_session");
-        else if (PLAT === "douyin") {{
-          const s = namesFor("douyin.com");
-          cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
-        }} else if (PLAT === "bilibili") {{
-          const s = namesFor("bilibili.com");
-          cookieLoggedIn = s.has("SESSDATA") || s.has("DedeUserID");
-        }} else if (PLAT === "x") {{
-          const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
-          cookieLoggedIn = s.has("auth_token") && s.has("ct0");
-        }} else if (PLAT === "tiktok") {{
-          const s = namesFor("tiktok.com");
-          cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
-        }} else if (PLAT === "instagram") {{
-          const s = namesFor("instagram.com");
-          cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+      }} else if (postGateOk) {{
+        postGateVerified = true;
+        if (!cdpCookieDenied) {{
+          const nowSec = Date.now() / 1000;
+          const activeCookies = (ckRes && Array.isArray(ckRes.cookies) ? ckRes.cookies : [])
+            .filter((c) => !c.expires || c.expires <= 0 || c.expires > nowSec);
+          const hostMatches = (rawDom, target) => {{
+            const clean = String(rawDom || "").trim().toLowerCase().replace(/^\\.+/, "");
+            return clean === target || clean.endsWith("." + target);
+          }};
+          const namesFor = (domainSub) => new Set(activeCookies.filter((c) => hostMatches(c.domain, domainSub)).map((c) => c.name));
+          if (PLAT === "xiaohongshu") cookieLoggedIn = namesFor("xiaohongshu.com").has("web_session");
+          else if (PLAT === "douyin") {{
+            const s = namesFor("douyin.com");
+            cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt") || s.has("uid_tt");
+          }} else if (PLAT === "bilibili") {{
+            const s = namesFor("bilibili.com");
+            cookieLoggedIn = s.has("SESSDATA") || s.has("DedeUserID");
+          }} else if (PLAT === "x") {{
+            const s = new Set([...namesFor("x.com"), ...namesFor("twitter.com")]);
+            cookieLoggedIn = s.has("auth_token") && s.has("ct0");
+          }} else if (PLAT === "tiktok") {{
+            const s = namesFor("tiktok.com");
+            cookieLoggedIn = s.has("sessionid") || s.has("sessionid_ss") || s.has("sid_tt");
+          }} else if (PLAT === "instagram") {{
+            const s = namesFor("instagram.com");
+            cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+          }}
         }}
       }}
     }}
@@ -2038,10 +2128,10 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
   if (initUntrustedAbort || !isAllowedHttpsUrl(preBranchUrl)) {{
     await task.finish({{ keep: [] }});
     console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: preBranchUrl, untrustedUrl: true, alreadyLoggedIn: false, hasQrCandidate: false }}));
-  }} else if (cookieLoggedIn && preBranchUrl === initialUrl) {{
+  }} else if (cookieLoggedIn && postGateVerified && preBranchUrl === initialUrl) {{
     await task.finish({{ keep: [] }});
     console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initFinalUrl, alreadyLoggedIn: true }}));
-  }} else if (cdpCookieDenied && !gateCheck.onGate && gateCheck.domVerifiedContent && preBranchUrl === initialUrl) {{
+  }} else if (cdpCookieDenied && postGateVerified && preBranchUrl === initialUrl) {{
     console.log("VF_QR_RESULT:" + JSON.stringify({{ finalUrl: initFinalUrl, alreadyLoggedIn: false, cdpCookieDenied: true, domVerifiedContent: true, hasQrCandidate: false }}));
     await task.finish({{ keep: keepListForUser }});
   }} else {{
@@ -2538,6 +2628,7 @@ def verify_platform_login(
     capture_cmd_id: str = "",
     _already_locked: bool = False,
     write_state: bool = True,
+    timeout_s: float = 25.0,
 ) -> tuple[str, bool]:
     """
     严格实时核验目标槽位（P0-01 / P0-02 / P0-05）：
@@ -2805,7 +2896,7 @@ if (!entry && !ALLOW_OPEN) {{
 }}
 """
         try:
-            proc = subprocess.run(cmd, input=verify_js, capture_output=True, text=True, timeout=25)
+            proc = subprocess.run(cmd, input=verify_js, capture_output=True, text=True, timeout=max(5.0, float(timeout_s)))
             if proc.returncode != 0:
                 return f"浏览器实时核验进程响应异常，请确认节点浏览器在线后重试", False
             v_res = _extract_marker_json(_proc_ego_output(proc), "VF_VERIFY_RESULT:")
@@ -3823,6 +3914,7 @@ def run_scheduled_scrape_job(
             "workerId": "macmini",
             "host": host,
             "state": "idle",
+            **safe_collect_metrics_and_health(),
             "claimNext": False,
         })
     except Exception as exc:
@@ -3866,6 +3958,7 @@ def run_scheduled_scrape_job(
             "state": "busy",
             "currentTaskId": run_id,
             "progress": f"正在执行定时高赞抓取 ({slot_key})",
+            **safe_collect_metrics_and_health(),
             "claimNext": False,
         })
     except Exception as exc:
@@ -4095,6 +4188,7 @@ def main() -> int:
                     "state": "idle",
                     "nextHeartbeatInSeconds": final_sleep_sec,
                     "nextScheduledRunAt": final_sched_iso,
+                    **safe_collect_metrics_and_health(),
                     "claimNext": False,
                 })
             except Exception:
