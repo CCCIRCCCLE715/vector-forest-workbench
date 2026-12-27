@@ -1,8 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '..')
 
 test('standby worker heartbeats track huangremote without overwriting primary worker or raising offline alerts', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vf-ops-standby-'))
@@ -171,4 +176,133 @@ test('standby worker heartbeats track huangremote without overwriting primary wo
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('probe_tailscale_status in both primary and standby scripts handles dual-daemon coexistence, LocalAPI, and utun fallback without false-offline', () => {
+  const pyScript = `
+import base64
+import importlib.util
+import json
+import os
+import tempfile
+from pathlib import Path
+
+repo = Path(${JSON.stringify(REPO_ROOT)})
+mods = []
+for rel in ("scripts/vf-macmini-worker.py", "scripts/vf-standby-heartbeat.py"):
+    spec = importlib.util.spec_from_file_location(rel.replace("/", "_").replace("-", "_").replace(".py", ""), repo / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mods.append((rel, mod))
+
+with tempfile.TemporaryDirectory() as td:
+    td_path = Path(td)
+    fake_sock = td_path / "tailscaled.socket"
+    fake_sock.write_text("", encoding="utf-8")
+    fake_bin1 = td_path / "ts1"
+    fake_bin2 = td_path / "ts2"
+    fake_bin1.write_text("", encoding="utf-8")
+    fake_bin2.write_text("", encoding="utf-8")
+    ipn_dir = td_path / "ts_lib"
+    ipn_dir.mkdir()
+    os.symlink("53833", ipn_dir / "ipnport")
+    (ipn_dir / "sameuserproof-ro-53833").write_text("secretproof", encoding="utf-8")
+
+    for name, mod in mods:
+        probe = mod.probe_tailscale_status
+
+        # 1) Mac mini 真实双装场景：默认 CLI / ipnport 返回 Stopped，但 /var/run/tailscaled.socket 为 Running
+        def exec_macmini(cmd, timeout=2.5):
+            if any(a.startswith("--socket=") for a in cmd):
+                return 0, json.dumps({"BackendState": "Running", "TailscaleIPs": ["100.112.129.18", "fd7a:115c:a1e0::8e2d:ee60"]})
+            return 0, json.dumps({"BackendState": "Stopped", "TailscaleIPs": ["100.112.129.18"]})
+
+        ok, ip, detail = probe(
+            socket_path=str(fake_sock),
+            ipnport_dir=str(ipn_dir),
+            cli_bins=(str(fake_bin1),),
+            exec_cmd_fn=exec_macmini,
+            http_get_fn=lambda url, hdrs, t=2.0: (200, json.dumps({"BackendState": "Stopped"})),
+            ifconfig_fn=lambda: "",
+        )
+        assert (ok, ip, detail) == (True, "100.112.129.18", "在线 (100.112.129.18)"), f"{name} case1 failed: {(ok, ip, detail)}"
+
+        # 2) 反向双装场景：tailscaled.socket 为 Stopped，但桌面系统扩展 ipnport LocalAPI 为 Running
+        seen_auth = {}
+        def http_macsys_running(url, hdrs, t=2.0):
+            seen_auth["hdr"] = hdrs.get("Authorization", "")
+            return 200, json.dumps({"BackendState": "Running", "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.101.80.100"]})
+
+        ok, ip, detail = probe(
+            socket_path=str(fake_sock),
+            ipnport_dir=str(ipn_dir),
+            cli_bins=(str(fake_bin1),),
+            exec_cmd_fn=lambda cmd, t=2.5: (0, json.dumps({"BackendState": "Stopped"})),
+            http_get_fn=http_macsys_running,
+            ifconfig_fn=lambda: "",
+        )
+        expected_auth = "Basic " + base64.b64encode(b":secretproof").decode("ascii")
+        assert seen_auth.get("hdr") == expected_auth, f"{name} auth header mismatch: {seen_auth}"
+        assert (ok, ip, detail) == (True, "100.101.80.100", "在线 (100.101.80.100)"), f"{name} case2 failed: {(ok, ip, detail)}"
+
+        # 3) 多 CLI 二进制并存：第一个 CLI 返回 Stopped，第二个 CLI（带告警前缀）返回 Running
+        def exec_multi_cli(cmd, timeout=2.5):
+            if cmd[0] == str(fake_bin1):
+                return 0, json.dumps({"BackendState": "Stopped"})
+            return 0, 'Warning: version mismatch\\n{"BackendState": "Running", "Self": {"TailscaleIPs": ["100.88.1.9"]}}'
+
+        ok, ip, detail = probe(
+            socket_path=str(td_path / "missing.sock"),
+            ipnport_dir=str(td_path / "missing_ipn"),
+            cli_bins=(str(fake_bin1), str(fake_bin2)),
+            exec_cmd_fn=exec_multi_cli,
+            ifconfig_fn=lambda: "",
+        )
+        assert (ok, ip, detail) == (True, "100.88.1.9", "在线 (100.88.1.9)"), f"{name} case3 failed: {(ok, ip, detail)}"
+
+        # 4) App Store 沙盒版无 CLI / 无 ipnport，通过活跃 utun + ULA IPv6 识别在线
+        utun_active = (
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\\n"
+            "\\tinet 127.0.0.1 netmask 0xff000000\\n"
+            "utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\\n"
+            "\\tinet6 fd7a:115c:a1e0::8e2d:ee60 --> fd7a:115c:a1e0::8e2d:ee60 prefixlen 128\\n"
+            "\\tinet 100.112.129.18 --> 100.112.129.18 netmask 0xffffffff\\n"
+        )
+        ok, ip, detail = probe(
+            socket_path=str(td_path / "missing.sock"),
+            ipnport_dir=str(td_path / "missing_ipn"),
+            cli_bins=(),
+            ifconfig_fn=lambda: utun_active,
+        )
+        assert (ok, ip, detail) == (True, "100.112.129.18", "在线 (100.112.129.18)"), f"{name} case4 failed: {(ok, ip, detail)}"
+
+        # 5) 真实已断开（Stopped）：即便存在其他非 Tailscale CGNAT utun（无 fd7a:115c:a1e0:），也绝不误报在线
+        other_vpn_utun = (
+            "utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\\n"
+            "\\tinet 100.64.0.9 --> 100.64.0.1 netmask 0xffffffff\\n"
+        )
+        ok, ip, detail = probe(
+            ps_text="io.tailscale.ipn.macsys.network-extension",
+            socket_path=str(td_path / "missing.sock"),
+            ipnport_dir=str(ipn_dir),
+            cli_bins=(),
+            http_get_fn=lambda url, hdrs, t=2.0: (200, json.dumps({"BackendState": "Stopped"})),
+            ifconfig_fn=lambda: other_vpn_utun,
+        )
+        assert (ok, ip, detail) == (False, "", "未连接"), f"{name} case5 failed: {(ok, ip, detail)}"
+
+        # 6) NeedsLogin 状态转中文「未登录」
+        ok, ip, detail = probe(
+            socket_path=str(td_path / "missing.sock"),
+            ipnport_dir=str(ipn_dir),
+            cli_bins=(),
+            http_get_fn=lambda url, hdrs, t=2.0: (200, json.dumps({"BackendState": "NeedsLogin"})),
+            ifconfig_fn=lambda: "",
+        )
+        assert (ok, ip, detail) == (False, "", "未登录"), f"{name} case6 failed: {(ok, ip, detail)}"
+
+print("ALL_TS_PROBE_TESTS_OK")
+`
+  const out = execFileSync('python3', ['-c', pyScript], { encoding: 'utf-8' })
+  assert.ok(out.includes('ALL_TS_PROBE_TESTS_OK'))
 })

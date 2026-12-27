@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -1965,6 +1966,232 @@ def _detect_local_ssh_tunnel_host() -> str:
     return "macmini-ssh.huangbai.top"
 
 
+_TS_UTUN_HEADER_RE = re.compile(r"^(utun\d+):\s+flags=[0-9a-fA-F]+<([^>]*)>")
+_TS_IPV4_CGNAT_RE = re.compile(
+    r"\binet\s+(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\s+-->"
+)
+_TS_IPV6_ULA_RE = re.compile(r"\binet6\s+fd7a:115c:a1e0:[0-9a-f:]*", re.I)
+_TS_STATE_LABELS = {
+    "Stopped": "未连接",
+    "NoState": "未连接",
+    "NeedsLogin": "未登录",
+    "NeedsMachineAuth": "待授权",
+    "Starting": "启动中",
+}
+
+
+def _pick_tailscale_ipv4(ips) -> str:
+    if not isinstance(ips, list):
+        return ""
+    for item in ips:
+        s = str(item or "").strip()
+        if s and "." in s:
+            return s
+    for item in ips:
+        s = str(item or "").strip()
+        if s:
+            return s
+    return ""
+
+
+def _parse_tailscale_status_json(raw_text: str) -> tuple[str, str]:
+    txt = (raw_text or "").strip()
+    if not txt:
+        return "", ""
+    brace_idx = txt.find("{")
+    if brace_idx > 0:
+        txt = txt[brace_idx:]
+    data = json.loads(txt)
+    if not isinstance(data, dict):
+        return "", ""
+    b_state = str(data.get("BackendState") or "").strip()
+    ips = data.get("TailscaleIPs")
+    if not isinstance(ips, list):
+        self_node = data.get("Self")
+        if isinstance(self_node, dict):
+            ips = self_node.get("TailscaleIPs")
+    return b_state, _pick_tailscale_ipv4(ips)
+
+
+def _extract_utun_tailscale_ipv4(ifconfig_text: str, allow_without_ula: bool = False) -> str:
+    if not ifconfig_text:
+        return ""
+    blocks: list[tuple[set[str], list[str]]] = []
+    cur_flags: set[str] | None = None
+    cur_lines: list[str] = []
+    for line in ifconfig_text.splitlines():
+        if line and not line[0].isspace():
+            if cur_flags is not None:
+                blocks.append((cur_flags, cur_lines))
+            m = _TS_UTUN_HEADER_RE.match(line)
+            if m:
+                cur_flags = {f.strip().upper() for f in m.group(2).split(",") if f.strip()}
+                cur_lines = [line]
+            else:
+                cur_flags = None
+                cur_lines = []
+        elif cur_flags is not None:
+            cur_lines.append(line)
+    if cur_flags is not None:
+        blocks.append((cur_flags, cur_lines))
+
+    for flags, lines in blocks:
+        if "UP" not in flags or "RUNNING" not in flags:
+            continue
+        body = "\n".join(lines)
+        m_v4 = _TS_IPV4_CGNAT_RE.search(body)
+        if not m_v4:
+            continue
+        if _TS_IPV6_ULA_RE.search(body) or allow_without_ula:
+            return m_v4.group(1)
+    return ""
+
+
+def probe_tailscale_status(
+    *,
+    ps_text: str = "",
+    socket_path: str = "/var/run/tailscaled.socket",
+    ipnport_dir: str = "/Library/Tailscale",
+    cli_bins: tuple[str, ...] | None = None,
+    exec_cmd_fn=None,
+    http_get_fn=None,
+    ifconfig_fn=None,
+) -> tuple[bool, str, str]:
+    """
+    多通道探测本机异地组网直连状态，避免命令行守护 tailscaled 与桌面版系统扩展并存（一活一停）
+    或应用目录迁移导致的漏检与误报关闭。
+    """
+    if cli_bins is None:
+        candidates = [
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            str(Path.home() / "Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+            str(Path.home() / "Applications_Backup/Tailscale.app/Contents/MacOS/Tailscale"),
+        ]
+        seen_b: set[str] = set()
+        cli_bins = tuple(b for b in candidates if not (b in seen_b or seen_b.add(b)))
+
+    if exec_cmd_fn is None:
+        def _default_exec(cmd: list[str], timeout: float = 2.5) -> tuple[int, str]:
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, env=C_LOCALE_ENV, timeout=timeout)
+                return p.returncode, p.stdout or ""
+            except Exception:
+                return -1, ""
+
+        exec_cmd_fn = _default_exec
+
+    if http_get_fn is None:
+        def _default_http_get(url: str, headers: dict[str, str], timeout: float = 2.0) -> tuple[int, str]:
+            try:
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                with NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+                    return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
+            except Exception:
+                return -1, ""
+
+        http_get_fn = _default_http_get
+
+    if ifconfig_fn is None:
+        def _default_ifconfig() -> str:
+            rc, out = exec_cmd_fn(["/sbin/ifconfig"], 2.0)
+            return out if rc == 0 else ""
+
+        ifconfig_fn = _default_ifconfig
+
+    existing_bins = [b for b in cli_bins if os.path.exists(b)]
+    seen_states: list[str] = []
+    running_ip = ""
+    is_running = False
+
+    # 1) 优先直查 /var/run/tailscaled.socket（防止 CLI 在 macOS 下默认连到已停止的 ipnport 系统扩展）
+    if socket_path and os.path.exists(socket_path) and existing_bins:
+        for ts_bin in existing_bins:
+            rc, out = exec_cmd_fn([ts_bin, f"--socket={socket_path}", "status", "--json"], 2.5)
+            if rc == 0 and out.strip():
+                try:
+                    b_state, ip = _parse_tailscale_status_json(out)
+                    if b_state == "Running":
+                        is_running = True
+                        running_ip = ip
+                        break
+                    if b_state:
+                        seen_states.append(b_state)
+                    break
+                except Exception:
+                    continue
+
+    # 2) 探测桌面版 / 系统扩展 LocalAPI（/Library/Tailscale/ipnport + sameuserproof-ro-<port>）
+    if not is_running and ipnport_dir:
+        ipnport_link = os.path.join(ipnport_dir, "ipnport")
+        if os.path.islink(ipnport_link):
+            try:
+                port_str = os.readlink(ipnport_link).strip()
+                if port_str.isdigit():
+                    proof = ""
+                    for prefix in ("sameuserproof-ro-", "sameuserproof-"):
+                        pf = os.path.join(ipnport_dir, f"{prefix}{port_str}")
+                        if os.path.isfile(pf) and os.access(pf, os.R_OK):
+                            proof = Path(pf).read_text(encoding="utf-8", errors="ignore").strip()
+                            if proof:
+                                break
+                    headers: dict[str, str] = {}
+                    if proof:
+                        token = base64.b64encode(f":{proof}".encode("utf-8")).decode("ascii")
+                        headers["Authorization"] = f"Basic {token}"
+                    st_code, body = http_get_fn(f"http://127.0.0.1:{port_str}/localapi/v0/status", headers, 2.0)
+                    if st_code == 200 and body.strip():
+                        b_state, ip = _parse_tailscale_status_json(body)
+                        if b_state == "Running":
+                            is_running = True
+                            running_ip = ip
+                        elif b_state:
+                            seen_states.append(b_state)
+            except Exception:
+                pass
+
+    # 3) 遍历所有 CLI 默认通道（遇到 Stopped 不提前终止）
+    if not is_running:
+        for ts_bin in existing_bins:
+            rc, out = exec_cmd_fn([ts_bin, "status", "--json"], 2.5)
+            if rc != 0 or not out.strip():
+                continue
+            try:
+                b_state, ip = _parse_tailscale_status_json(out)
+                if b_state == "Running":
+                    is_running = True
+                    running_ip = ip
+                    break
+                if b_state:
+                    seen_states.append(b_state)
+            except Exception:
+                continue
+
+    # 4) 内核 utun 网卡真值校验与 IP 补全
+    if not is_running or not running_ip:
+        ifconfig_text = ifconfig_fn()
+        has_ts_proc = bool(re.search(r"tailscaled|io\.tailscale\.ipn|Tailscale", ps_text or ""))
+        allow_no_ula = is_running or (has_ts_proc and not seen_states)
+        utun_ip = _extract_utun_tailscale_ipv4(ifconfig_text, allow_without_ula=allow_no_ula)
+        if utun_ip:
+            is_running = True
+            if not running_ip:
+                running_ip = utun_ip
+
+    if is_running:
+        detail = f"在线 ({running_ip})" if running_ip else "在线"
+        return True, running_ip, detail
+
+    for preferred in ("NeedsLogin", "NeedsMachineAuth", "Starting", "Stopped", "NoState"):
+        if preferred in seen_states:
+            return False, "", _TS_STATE_LABELS[preferred]
+    if seen_states:
+        first_state = seen_states[0]
+        return False, "", _TS_STATE_LABELS.get(first_state, "未连接")
+    return False, "", "未连接"
+
+
 def collect_worker_services() -> list[dict]:
     """采集当前主力/顶班抓取机已配置的后台守护与定时任务实时状态（自适应 Mac mini 与备用顶班机）。"""
     running_labels: set[str] = set()
@@ -2069,38 +2296,8 @@ def collect_worker_services() -> list[dict]:
             "detail": "未配置定时同步",
         }
 
-    # Tailscale 异地组网直连状态
-    ts_running = False
-    ts_detail = "未连接"
-    for ts_bin in (
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-    ):
-        if not os.path.exists(ts_bin):
-            continue
-        try:
-            ts_proc = subprocess.run(
-                [ts_bin, "status", "--json"],
-                capture_output=True,
-                text=True,
-                env=C_LOCALE_ENV,
-                timeout=2.5,
-            )
-            if ts_proc.returncode == 0 and ts_proc.stdout.strip():
-                ts_j = json.loads(ts_proc.stdout)
-                b_state = str(ts_j.get("BackendState") or "")
-                if b_state == "Running":
-                    ts_running = True
-                    ips = ts_j.get("TailscaleIPs") or []
-                    ts_detail = f"在线 ({ips[0]})" if ips else "在线"
-                elif b_state == "Stopped":
-                    ts_detail = "未连接"
-                elif b_state:
-                    ts_detail = b_state
-            break
-        except Exception:
-            break
+    # Tailscale 异地组网直连状态（兼容命令行守护与桌面系统扩展双装/迁移）
+    ts_running, _ts_ip, ts_detail = probe_tailscale_status(ps_text=ps_text)
 
     vf_desktop_on = ("向量森林" in ps_text) or ("Orca" in ps_text) or ("orcad" in ps_text)
     vf_desktop_installed = os.path.exists("/Applications/向量森林.app")

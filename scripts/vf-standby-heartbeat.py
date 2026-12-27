@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """向量森林备用机轻量心跳与服务巡检守护（仅上报状态，不抢占主节点队列）。"""
 
+from __future__ import annotations
+
 import argparse
+import base64
 import datetime
 import json
 import os
@@ -179,6 +182,236 @@ def probe_local_ego_login_readiness():
         return None, 7, []
 
 
+_TS_UTUN_HEADER_RE = re.compile(r"^(utun\d+):\s+flags=[0-9a-fA-F]+<([^>]*)>")
+_TS_IPV4_CGNAT_RE = re.compile(
+    r"\binet\s+(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\s+-->"
+)
+_TS_IPV6_ULA_RE = re.compile(r"\binet6\s+fd7a:115c:a1e0:[0-9a-f:]*", re.I)
+_TS_STATE_LABELS = {
+    "Stopped": "未连接",
+    "NoState": "未连接",
+    "NeedsLogin": "未登录",
+    "NeedsMachineAuth": "待授权",
+    "Starting": "启动中",
+}
+
+
+def _pick_tailscale_ipv4(ips) -> str:
+    if not isinstance(ips, list):
+        return ""
+    for item in ips:
+        s = str(item or "").strip()
+        if s and "." in s:
+            return s
+    for item in ips:
+        s = str(item or "").strip()
+        if s:
+            return s
+    return ""
+
+
+def _parse_tailscale_status_json(raw_text: str) -> tuple[str, str]:
+    txt = (raw_text or "").strip()
+    if not txt:
+        return "", ""
+    brace_idx = txt.find("{")
+    if brace_idx > 0:
+        txt = txt[brace_idx:]
+    data = json.loads(txt)
+    if not isinstance(data, dict):
+        return "", ""
+    b_state = str(data.get("BackendState") or "").strip()
+    ips = data.get("TailscaleIPs")
+    if not isinstance(ips, list):
+        self_node = data.get("Self")
+        if isinstance(self_node, dict):
+            ips = self_node.get("TailscaleIPs")
+    return b_state, _pick_tailscale_ipv4(ips)
+
+
+def _extract_utun_tailscale_ipv4(ifconfig_text: str, allow_without_ula: bool = False) -> str:
+    if not ifconfig_text:
+        return ""
+    blocks: list[tuple[set[str], list[str]]] = []
+    cur_flags: set[str] | None = None
+    cur_lines: list[str] = []
+    for line in ifconfig_text.splitlines():
+        if line and not line[0].isspace():
+            if cur_flags is not None:
+                blocks.append((cur_flags, cur_lines))
+            m = _TS_UTUN_HEADER_RE.match(line)
+            if m:
+                cur_flags = {f.strip().upper() for f in m.group(2).split(",") if f.strip()}
+                cur_lines = [line]
+            else:
+                cur_flags = None
+                cur_lines = []
+        elif cur_flags is not None:
+            cur_lines.append(line)
+    if cur_flags is not None:
+        blocks.append((cur_flags, cur_lines))
+
+    for flags, lines in blocks:
+        if "UP" not in flags or "RUNNING" not in flags:
+            continue
+        body = "\n".join(lines)
+        m_v4 = _TS_IPV4_CGNAT_RE.search(body)
+        if not m_v4:
+            continue
+        if _TS_IPV6_ULA_RE.search(body) or allow_without_ula:
+            return m_v4.group(1)
+    return ""
+
+
+def probe_tailscale_status(
+    *,
+    ps_text: str = "",
+    socket_path: str = "/var/run/tailscaled.socket",
+    ipnport_dir: str = "/Library/Tailscale",
+    cli_bins: tuple[str, ...] | None = None,
+    exec_cmd_fn=None,
+    http_get_fn=None,
+    ifconfig_fn=None,
+) -> tuple[bool, str, str]:
+    """
+    多通道探测本机异地组网直连状态，避免命令行守护 tailscaled 与桌面版系统扩展并存（一活一停）
+    或应用目录迁移导致的漏检与误报关闭。
+    """
+    if cli_bins is None:
+        candidates = [
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            str(Path.home() / "Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+            str(Path.home() / "Applications_Backup/Tailscale.app/Contents/MacOS/Tailscale"),
+        ]
+        seen_b: set[str] = set()
+        cli_bins = tuple(b for b in candidates if not (b in seen_b or seen_b.add(b)))
+
+    if exec_cmd_fn is None:
+        c_env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+
+        def _default_exec(cmd: list[str], timeout: float = 2.5) -> tuple[int, str]:
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, env=c_env, timeout=timeout)
+                return p.returncode, p.stdout or ""
+            except Exception:
+                return -1, ""
+
+        exec_cmd_fn = _default_exec
+
+    if http_get_fn is None:
+        no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def _default_http_get(url: str, headers: dict[str, str], timeout: float = 2.0) -> tuple[int, str]:
+            try:
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                with no_proxy_opener.open(req, timeout=timeout) as resp:
+                    return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
+            except Exception:
+                return -1, ""
+
+        http_get_fn = _default_http_get
+
+    if ifconfig_fn is None:
+        def _default_ifconfig() -> str:
+            rc, out = exec_cmd_fn(["/sbin/ifconfig"], 2.0)
+            return out if rc == 0 else ""
+
+        ifconfig_fn = _default_ifconfig
+
+    existing_bins = [b for b in cli_bins if os.path.exists(b)]
+    seen_states: list[str] = []
+    running_ip = ""
+    is_running = False
+
+    # 1) 优先直查 /var/run/tailscaled.socket（防止 CLI 在 macOS 下默认连到已停止的 ipnport 系统扩展）
+    if socket_path and os.path.exists(socket_path) and existing_bins:
+        for ts_bin in existing_bins:
+            rc, out = exec_cmd_fn([ts_bin, f"--socket={socket_path}", "status", "--json"], 2.5)
+            if rc == 0 and out.strip():
+                try:
+                    b_state, ip = _parse_tailscale_status_json(out)
+                    if b_state == "Running":
+                        is_running = True
+                        running_ip = ip
+                        break
+                    if b_state:
+                        seen_states.append(b_state)
+                    break
+                except Exception:
+                    continue
+
+    # 2) 探测桌面版 / 系统扩展 LocalAPI（/Library/Tailscale/ipnport + sameuserproof-ro-<port>）
+    if not is_running and ipnport_dir:
+        ipnport_link = os.path.join(ipnport_dir, "ipnport")
+        if os.path.islink(ipnport_link):
+            try:
+                port_str = os.readlink(ipnport_link).strip()
+                if port_str.isdigit():
+                    proof = ""
+                    for prefix in ("sameuserproof-ro-", "sameuserproof-"):
+                        pf = os.path.join(ipnport_dir, f"{prefix}{port_str}")
+                        if os.path.isfile(pf) and os.access(pf, os.R_OK):
+                            proof = Path(pf).read_text(encoding="utf-8", errors="ignore").strip()
+                            if proof:
+                                break
+                    headers: dict[str, str] = {}
+                    if proof:
+                        token = base64.b64encode(f":{proof}".encode("utf-8")).decode("ascii")
+                        headers["Authorization"] = f"Basic {token}"
+                    st_code, body = http_get_fn(f"http://127.0.0.1:{port_str}/localapi/v0/status", headers, 2.0)
+                    if st_code == 200 and body.strip():
+                        b_state, ip = _parse_tailscale_status_json(body)
+                        if b_state == "Running":
+                            is_running = True
+                            running_ip = ip
+                        elif b_state:
+                            seen_states.append(b_state)
+            except Exception:
+                pass
+
+    # 3) 遍历所有 CLI 默认通道（遇到 Stopped 不提前终止）
+    if not is_running:
+        for ts_bin in existing_bins:
+            rc, out = exec_cmd_fn([ts_bin, "status", "--json"], 2.5)
+            if rc != 0 or not out.strip():
+                continue
+            try:
+                b_state, ip = _parse_tailscale_status_json(out)
+                if b_state == "Running":
+                    is_running = True
+                    running_ip = ip
+                    break
+                if b_state:
+                    seen_states.append(b_state)
+            except Exception:
+                continue
+
+    # 4) 内核 utun 网卡真值校验与 IP 补全
+    if not is_running or not running_ip:
+        ifconfig_text = ifconfig_fn()
+        has_ts_proc = bool(re.search(r"tailscaled|io\.tailscale\.ipn|Tailscale", ps_text or ""))
+        allow_no_ula = is_running or (has_ts_proc and not seen_states)
+        utun_ip = _extract_utun_tailscale_ipv4(ifconfig_text, allow_without_ula=allow_no_ula)
+        if utun_ip:
+            is_running = True
+            if not running_ip:
+                running_ip = utun_ip
+
+    if is_running:
+        detail = f"在线 ({running_ip})" if running_ip else "在线"
+        return True, running_ip, detail
+
+    for preferred in ("NeedsLogin", "NeedsMachineAuth", "Starting", "Stopped", "NoState"):
+        if preferred in seen_states:
+            return False, "", _TS_STATE_LABELS[preferred]
+    if seen_states:
+        first_state = seen_states[0]
+        return False, "", _TS_STATE_LABELS.get(first_state, "未连接")
+    return False, "", "未连接"
+
+
 def collect_services_and_ts_ip():
     rc_lctl, lctl_out = run_cmd(["/bin/launchctl", "list"])
     running_labels = set()
@@ -191,32 +424,7 @@ def collect_services_and_ts_ip():
     rc_ps, ps_out = run_cmd(["/bin/ps", "-eo", "comm="])
     ps_text = ps_out if rc_ps == 0 else ""
 
-    ts_running = False
-    ts_ip = ""
-    ts_detail = "未连接"
-    for ts_bin in (
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-    ):
-        if not os.path.exists(ts_bin):
-            continue
-        rc_ts, ts_out = run_cmd([ts_bin, "status", "--json"], timeout=4)
-        if rc_ts == 0:
-            try:
-                ts_j = json.loads(ts_out)
-                if ts_j.get("BackendState") == "Running":
-                    ts_running = True
-                    ips = ts_j.get("TailscaleIPs") or []
-                    ts_ip = ips[0] if ips else ""
-                    ts_detail = f"在线 ({ts_ip})" if ts_ip else "在线"
-                elif ts_j.get("BackendState") == "Stopped":
-                    ts_detail = "未连接"
-                else:
-                    ts_detail = ts_j.get("BackendState") or "已停止"
-            except Exception:
-                pass
-        break
+    ts_running, ts_ip, ts_detail = probe_tailscale_status(ps_text=ps_text)
 
     worker_running = "com.huangbai.vf-macmini-worker" in running_labels
     kb_root = Path.home() / "orca/projects/Home/topic-reference-kb"
@@ -366,6 +574,57 @@ def send_heartbeat(base_url, api_key, ca_file, worker_id, worker_name, interval_
         return resp.status, raw
 
 
+def apply_desired_toggles(toggles):
+    """根据工作台运维页下发的后台程序开关，在备用值班机本机自动启停对应守护服务。"""
+    if not isinstance(toggles, dict):
+        return
+    uid = str(os.getuid())
+    rc_lctl, lctl_out = run_cmd(["/bin/launchctl", "list"])
+    running_labels = set()
+    if rc_lctl == 0:
+        for line in lctl_out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] != "-":
+                running_labels.add(parts[2])
+
+    def sync_agent(label, plist_path, want_on):
+        is_on = label in running_labels
+        if want_on and not is_on and plist_path.is_file():
+            run_cmd(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], timeout=4)
+            run_cmd(["/bin/launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], timeout=4)
+        elif (not want_on) and is_on:
+            run_cmd(["/bin/launchctl", "bootout", f"gui/{uid}/{label}"], timeout=4)
+
+    la_dir = Path.home() / "Library" / "LaunchAgents"
+    if isinstance(toggles.get("keepawake"), bool):
+        sync_agent("com.huangbai.keepawake", la_dir / "com.huangbai.keepawake.plist", toggles["keepawake"])
+    if isinstance(toggles.get("terminalAutoclose"), bool):
+        sync_agent("com.huangbai.terminal-autoclose", la_dir / "com.huangbai.terminal-autoclose.plist", toggles["terminalAutoclose"])
+    if isinstance(toggles.get("dutyAutostart"), bool):
+        sync_agent("com.huangbai.cloudflared-ssh", la_dir / "com.huangbai.cloudflared-ssh.plist", toggles["dutyAutostart"])
+
+    # 网页一键切换抓片执行：开启时拉起本机 vf-macmini-worker（保持备用心跳低频同步以便后续可从网页切回），关闭时卸载退回待命
+    if isinstance(toggles.get("scraperWorker"), bool):
+        want_worker = toggles["scraperWorker"]
+        worker_label = "com.huangbai.vf-macmini-worker"
+        worker_on = worker_label in running_labels
+        tpl = Path.home() / ".config" / "vf-macmini-worker" / f"{worker_label}.plist.standby"
+        dst = la_dir / f"{worker_label}.plist"
+        if want_worker and not worker_on and tpl.is_file():
+            try:
+                shutil.copy2(tpl, dst)
+                run_cmd(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(dst)], timeout=5)
+                run_cmd(["/bin/launchctl", "kickstart", "-k", f"gui/{uid}/{worker_label}"], timeout=5)
+            except Exception:
+                pass
+        elif (not want_worker) and (worker_on or dst.is_file()):
+            run_cmd(["/bin/launchctl", "bootout", f"gui/{uid}/{worker_label}"], timeout=5)
+            try:
+                dst.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--url", default=os.environ.get("VF_WORKBENCH_URL", "https://work.huangbai.online"))
@@ -384,8 +643,14 @@ def main():
     while True:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
-            code, _ = send_heartbeat(args.url, api_key, ca_file, args.worker_id, args.worker_name, args.interval)
+            code, raw_resp = send_heartbeat(args.url, api_key, ca_file, args.worker_id, args.worker_name, args.interval)
             print(f"[{ts}] standby heartbeat ok ({code})", flush=True)
+            try:
+                parsed_resp = json.loads(raw_resp)
+                if isinstance(parsed_resp, dict) and isinstance(parsed_resp.get("desiredToggles"), dict):
+                    apply_desired_toggles(parsed_resp["desiredToggles"])
+            except Exception:
+                pass
             if args.once:
                 return
         except urllib.error.HTTPError as e:
