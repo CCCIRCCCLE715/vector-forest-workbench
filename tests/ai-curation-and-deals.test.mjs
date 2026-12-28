@@ -60,7 +60,17 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   assert.equal(initMon.data.config.aiCuration.hotSlots, 7)
   assert.equal(initMon.data.config.aiCuration.darkHorseSlots, 3)
   assert.equal(initMon.data.config.aiCuration.maxOtherInspiration, 2)
+  assert.equal(initMon.data.config.aiCuration.otherInspirationMaxPercent, 20)
+  assert.equal(initMon.data.config.aiCuration.otherInspirationMinScore, 4)
   assert.equal(initMon.data.config.aiCuration.minMatchScore, 3)
+  assert.deepEqual(initMon.data.config.aiCuration.categoryWeights, {
+    AIGC教程: 'high',
+    VibeCoding教程: 'high',
+    设计教程: 'medium',
+    AI办公教程: 'medium',
+    AI内容: 'medium',
+    其他灵感: 'low',
+  })
   assert.equal(initMon.data.config.aiCuration.skipFeedKeywordFilter, true)
   assert.equal(initMon.data.config.aiCuration.linkActiveDeals, true)
   assert.match(initMon.data.config.aiCuration.profilePrompt, /我是黄白/)
@@ -143,6 +153,16 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
       hotSlots: 8,
       darkHorseSlots: 4,
       maxOtherInspiration: 2,
+      otherInspirationMaxPercent: 30,
+      otherInspirationMinScore: 3,
+      categoryWeights: {
+        AIGC教程: 'high',
+        VibeCoding教程: 'high',
+        设计教程: 'high',
+        AI办公教程: 'medium',
+        AI内容: 'medium',
+        其他灵感: 'low',
+      },
       minMatchScore: 3,
       skipFeedKeywordFilter: true,
       linkActiveDeals: true,
@@ -152,6 +172,9 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   assert.equal(saveCfg.status, 200)
   assert.equal(saveCfg.data.config.aiCuration.model, 'neon')
   assert.equal(saveCfg.data.config.aiCuration.keepPerRun, 12)
+  assert.equal(saveCfg.data.config.aiCuration.otherInspirationMaxPercent, 30)
+  assert.equal(saveCfg.data.config.aiCuration.otherInspirationMinScore, 3)
+  assert.equal(saveCfg.data.config.aiCuration.categoryWeights.设计教程, 'high')
   assert.equal(saveCfg.data.config.rules[0].overseas.feedStepsPerPlatform, 25)
 
   const monAfter = await req('?opsMonitor=1')
@@ -305,6 +328,37 @@ mid_items = [
 md_kept, _ = curate_and_rank_items(mid_items, {"enabled": True, "keepPerRun": 10, "hotSlots": 7, "darkHorseSlots": 3, "maxOtherInspiration": 2, "minMatchScore": 3})
 md_other = [x for x in md_kept if x.get("typeTags") == ["其他灵感"]]
 assert len(md_other) == 1 and len(md_kept) == 5, f"4条教程时其他灵感最多1条(20%)，实际 {len(md_other)}/{len(md_kept)}"
+
+# 自定义可配置权重与比例上限生效验证：把设计教程调高权重、把其他灵感上限放宽到 50% / >=3 分
+custom_items = [
+    {"sourcePostId": "c-design", "likes": 1200, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["设计教程"]},
+    {"sourcePostId": "c-aigc", "likes": 1200, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["AIGC教程"]},
+    {"sourcePostId": "c-other3", "likes": 8000, "aiMatchScore": 3, "aiTutorialScore": 3, "aiViralScore": 4, "typeTags": ["其他灵感"]},
+]
+custom_kept, _ = curate_and_rank_items(custom_items, {
+    "enabled": True,
+    "keepPerRun": 2,
+    "hotSlots": 0,
+    "darkHorseSlots": 2,
+    "maxOtherInspiration": 2,
+    "otherInspirationMaxPercent": 50,
+    "otherInspirationMinScore": 3,
+    "minMatchScore": 3,
+    "categoryWeights": {"AIGC教程": "low", "VibeCoding教程": "medium", "设计教程": "high", "AI办公教程": "medium", "AI内容": "medium", "其他灵感": "low"},
+})
+assert custom_kept[0]["sourcePostId"] == "c-design", f"自定义设计教程高权重应排第一，实际 {[x['sourcePostId'] for x in custom_kept]}"
+custom_kept_all, _ = curate_and_rank_items(custom_items, {
+    "enabled": True,
+    "keepPerRun": 3,
+    "hotSlots": 1,
+    "darkHorseSlots": 2,
+    "maxOtherInspiration": 2,
+    "otherInspirationMaxPercent": 50,
+    "otherInspirationMinScore": 3,
+    "minMatchScore": 3,
+    "categoryWeights": {"AIGC教程": "low", "VibeCoding教程": "medium", "设计教程": "high", "AI办公教程": "medium", "AI内容": "medium", "其他灵感": "low"},
+})
+assert any(x["sourcePostId"] == "c-other3" for x in custom_kept_all), "调宽其他灵感门槛至3分且占比上限50%后应允许3分其他灵感入选"
 print("PY_CURATION_OK")
 `
   const pyOut = execFileSync('python3', ['-c', pyCheck], { encoding: 'utf8' })

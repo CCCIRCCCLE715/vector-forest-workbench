@@ -14,7 +14,7 @@ import {
 } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import WeeklyHotConfigPanel, {
-  FEED_PLATFORM_OPTIONS, SEARCH_PLATFORM_OPTIONS, formatRuleSchedule, formatRuleScopeBrief, normalizeFrontendRules,
+  AiCurationMonitorModule, FEED_PLATFORM_OPTIONS, SEARCH_PLATFORM_OPTIONS, formatRuleSchedule, formatRuleScopeBrief, normalizeFrontendRules,
 } from './WeeklyHotConfigPanel.jsx'
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import TeamDevicesSection from './TeamDevicesSection.jsx'
@@ -2509,7 +2509,6 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         <WeeklyHotConfigPanel
           variant="ops-minimal"
           config={data.config}
-          activeDealsSummary={data.activeDealsSummary}
           refreshAuth={refreshAuth}
           onSaved={nextConfig => {
             readVersion.current++
@@ -2522,6 +2521,23 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           onEnqueued={nextMonitor => {
             applySnapshot(nextMonitor)
             setListTab('queue')
+          }}
+        />
+      </Card>
+
+      {/* 3.5 AI 选品与排序策略独立模块：全部权重、其他灵感约束、商单联动与选品手册一屏可见可配 */}
+      <Card className="ops-clean-rule-card ops-clean-curation-card">
+        <AiCurationMonitorModule
+          config={data.config}
+          activeDealsSummary={data.activeDealsSummary}
+          refreshAuth={refreshAuth}
+          onSaved={nextConfig => {
+            readVersion.current++
+            abortInFlightMonitorLoad()
+            const bestCfg = mergeMonotonicWeeklyConfig(latestConfigRef.current, nextConfig)
+            latestConfigRef.current = bestCfg
+            setSnapshot(cur => cur ? { ...cur, config: bestCfg } : cur)
+            syncTopicsConfigStore(bestCfg)
           }}
         />
       </Card>

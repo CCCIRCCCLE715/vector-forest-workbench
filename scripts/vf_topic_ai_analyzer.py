@@ -149,20 +149,42 @@ def _normalize_matched_deals(raw_val: Any, active_deals: list[dict[str, Any]] | 
     return out
 
 
-HIGH_WEIGHT_TYPE_TAGS = {"AIGC教程", "VibeCoding教程"}
-MEDIUM_WEIGHT_TYPE_TAGS = {"设计教程", "AI办公教程", "AI内容"}
+DEFAULT_CATEGORY_WEIGHTS = {
+    "AIGC教程": "high",
+    "VibeCoding教程": "high",
+    "设计教程": "medium",
+    "AI办公教程": "medium",
+    "AI内容": "medium",
+    "其他灵感": "low",
+}
+
+WEIGHT_LEVEL_BONUS = {"high": 2, "medium": 1, "low": 0}
 
 
-def _type_weight_bonus(item: dict[str, Any]) -> int:
+def _resolve_category_weights(cfg: dict[str, Any] | None) -> dict[str, str]:
+    merged = dict(DEFAULT_CATEGORY_WEIGHTS)
+    raw = cfg.get("categoryWeights") if isinstance(cfg, dict) else None
+    if isinstance(raw, dict):
+        for k in DEFAULT_CATEGORY_WEIGHTS:
+            lv = str(raw.get(k) or "").strip().lower()
+            if lv in WEIGHT_LEVEL_BONUS:
+                merged[k] = lv
+    return merged
+
+
+def _type_weight_bonus(item: dict[str, Any], category_weights: dict[str, str] | None = None) -> int:
     tags = item.get("typeTags")
     if not isinstance(tags, list) or not tags:
         return 0
-    clean = {str(t or "").strip() for t in tags if str(t or "").strip()}
-    if clean & HIGH_WEIGHT_TYPE_TAGS:
-        return 2
-    if clean & MEDIUM_WEIGHT_TYPE_TAGS:
-        return 1
-    return 0
+    weights = category_weights or DEFAULT_CATEGORY_WEIGHTS
+    best = 0
+    for raw_t in tags:
+        clean_t = str(raw_t or "").strip()
+        if not clean_t:
+            continue
+        lv = weights.get(clean_t, "low")
+        best = max(best, WEIGHT_LEVEL_BONUS.get(lv, 0))
+    return best
 
 
 def _is_other_inspiration_only(item: dict[str, Any]) -> bool:
@@ -173,12 +195,22 @@ def _is_other_inspiration_only(item: dict[str, Any]) -> bool:
     return bool(clean) and all(t == "其他灵感" for t in clean)
 
 
+def _max_other_allowed_for_main(main_count: int, max_other_cap: int, max_percent: int) -> int:
+    if max_other_cap <= 0 or max_percent <= 0:
+        return 0
+    if max_percent >= 100:
+        return max_other_cap
+    if main_count <= 0:
+        return 0
+    return min(max_other_cap, (main_count * max_percent) // (100 - max_percent))
+
+
 def curate_and_rank_items(
     items: list[dict[str, Any]],
     curation_config: dict[str, Any] | None = None,
     log_fn=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """根据 AI 打分、品类权重（AIGC/VibeCoding高权重、设计/办公/AI内容中权重、其他灵感<=20%仅选最优）、商单绿色通道与双轨配额执行精筛与排序。"""
+    """根据 AI 打分、可配置品类权重、其他灵感占比与精选门槛、商单绿色通道与双轨配额执行精筛与排序。"""
     if not items:
         return [], []
     cfg = curation_config if isinstance(curation_config, dict) else {}
@@ -189,8 +221,11 @@ def curate_and_rank_items(
     hot_slots = max(0, min(keep_per_run, int(cfg.get("hotSlots") if cfg.get("hotSlots") is not None else 7)))
     dark_horse_slots = max(0, min(keep_per_run, int(cfg.get("darkHorseSlots") if cfg.get("darkHorseSlots") is not None else 3)))
     raw_max_other = max(0, min(keep_per_run, int(cfg.get("maxOtherInspiration") if cfg.get("maxOtherInspiration") is not None else 2)))
-    max_other = min(raw_max_other, int(keep_per_run * 0.2))
+    other_max_pct = max(0, min(100, int(cfg.get("otherInspirationMaxPercent") if cfg.get("otherInspirationMaxPercent") is not None else 20)))
+    other_min_score = max(1, min(5, int(cfg.get("otherInspirationMinScore") if cfg.get("otherInspirationMinScore") is not None else 4)))
+    max_other = min(raw_max_other, (keep_per_run * other_max_pct) // 100) if other_max_pct < 100 else raw_max_other
     min_match = max(1, min(5, int(cfg.get("minMatchScore") or 3)))
+    category_weights = _resolve_category_weights(cfg)
 
     scored_any = any(
         _clamp_score(it.get("aiMatchScore")) is not None or _clamp_score(it.get("aiTutorialScore")) is not None
@@ -231,8 +266,8 @@ def curate_and_rank_items(
             filtered_out.append(it)
             continue
 
-        # 「其他灵感」仅选最优秀的（至少匹配分 >= 4 或 转化/势能极佳）
-        if _is_other_inspiration_only(it) and eff_match < max(4, min_match) and eff_tut < 4:
+        # 「其他灵感」按可配置的最低精选分过滤（默认 >= 4 分）
+        if _is_other_inspiration_only(it) and eff_match < max(other_min_score, min_match) and eff_tut < other_min_score:
             it["aiCurationSlot"] = "filtered_out"
             filtered_out.append(it)
             continue
@@ -240,7 +275,7 @@ def curate_and_rank_items(
         it["_effMatch"] = eff_match
         it["_effTut"] = eff_tut
         it["_effViral"] = eff_viral
-        it["_typeBonus"] = _type_weight_bonus(it)
+        it["_typeBonus"] = _type_weight_bonus(it, category_weights)
         qualified.append(it)
 
     picked: list[dict[str, Any]] = []
@@ -286,10 +321,10 @@ def curate_and_rank_items(
     if len(picked) < keep_per_run:
         _try_pick(hot_sorted, keep_per_run - len(picked), "hot", enforce_other_cap=True)
 
-    # 按实际常规入选量复核「其他灵感」严格 <= 20%（非其他类入选 N 条时，其他灵感最多 floor(N / 4) 条）
+    # 按实际常规入选量复核「其他灵感」严格不超过可配置比例上限（默认 <= 20%）
     picked_main = [c for c in picked if not _is_other_inspiration_only(c)]
     picked_other = [c for c in picked if _is_other_inspiration_only(c)]
-    allowed_other_actual = min(max_other, len(picked_main) // 4)
+    allowed_other_actual = _max_other_allowed_for_main(len(picked_main), max_other, other_max_pct)
     if len(picked_other) > allowed_other_actual:
         ranked_other = sorted(
             picked_other,
@@ -309,7 +344,6 @@ def curate_and_rank_items(
                 kept_reduced.append(cand)
         picked = kept_reduced
         other_insp_count = len(keep_other_ids)
-        # 用未选中的合格非其他类候选优先补足空位
         non_other_rem = [c for c in dark_sorted if id(c) not in picked_ids and not _is_other_inspiration_only(c)]
         for cand in non_other_rem:
             if len(picked) >= keep_per_run:
@@ -317,9 +351,8 @@ def curate_and_rank_items(
             cand["aiCurationSlot"] = "dark_horse"
             picked.append(cand)
             picked_ids.add(id(cand))
-        # 若替补后非其他类数量增加且仍符合 20% 约束，再按最优顺序补回其他灵感
         final_main_cnt = sum(1 for c in picked if not _is_other_inspiration_only(c))
-        final_other_cap = min(max_other, final_main_cnt // 4)
+        final_other_cap = _max_other_allowed_for_main(final_main_cnt, max_other, other_max_pct)
         if other_insp_count < final_other_cap and len(picked) < keep_per_run:
             for cand in ranked_other:
                 if other_insp_count >= final_other_cap or len(picked) >= keep_per_run:
@@ -937,6 +970,19 @@ def call_gemini_topic_analysis(
         curation_block = ""
         if profile_prompt:
             curation_block += f"\n\n【黄白账号选品手册（必须严格对照打分）】\n{profile_prompt[:6000]}\n"
+        if cur_cfg:
+            eff_weights = _resolve_category_weights(cur_cfg)
+            high_cats = [k for k, v in eff_weights.items() if v == "high"]
+            med_cats = [k for k, v in eff_weights.items() if v == "medium"]
+            low_cats = [k for k, v in eff_weights.items() if v == "low"]
+            eff_pct = max(0, min(100, int(cur_cfg.get("otherInspirationMaxPercent") if cur_cfg.get("otherInspirationMaxPercent") is not None else 20)))
+            eff_other_min = max(1, min(5, int(cur_cfg.get("otherInspirationMinScore") if cur_cfg.get("otherInspirationMinScore") is not None else 4)))
+            curation_block += (
+                "\n【当前生效品类权重配置】\n"
+                f"- 高权重：{'、'.join(high_cats) or '无'}\n"
+                f"- 中权重：{'、'.join(med_cats) or '无'}\n"
+                f"- 低权重/控量：{'、'.join(low_cats) or '无'}（其中「其他灵感」上限 {eff_pct}% 且需达 ≥{eff_other_min} 分）\n"
+            )
         if deals_list:
             deal_lines = []
             for d in deals_list[:15]:

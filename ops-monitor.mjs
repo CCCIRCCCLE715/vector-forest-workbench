@@ -86,6 +86,17 @@ export const DEFAULT_HUANGBAI_PROFILE_PROMPT = [
   '- 有新意与时效：优先新工具、新玩法、反直觉创意与高完成度作品。',
 ].join('\n')
 
+export const VALID_CATEGORY_WEIGHT_LEVELS = new Set(['high', 'medium', 'low'])
+export const CURATION_CATEGORY_KEYS = ['AIGC教程', 'VibeCoding教程', '设计教程', 'AI办公教程', 'AI内容', '其他灵感']
+export const DEFAULT_CATEGORY_WEIGHTS = {
+  AIGC教程: 'high',
+  VibeCoding教程: 'high',
+  设计教程: 'medium',
+  AI办公教程: 'medium',
+  AI内容: 'medium',
+  其他灵感: 'low',
+}
+
 export const DEFAULT_AI_CURATION = {
   enabled: true,
   model: 'gemini-3.1-pro-preview',
@@ -94,14 +105,24 @@ export const DEFAULT_AI_CURATION = {
   hotSlots: 7,
   darkHorseSlots: 3,
   maxOtherInspiration: 2,
+  otherInspirationMaxPercent: 20,
+  otherInspirationMinScore: 4,
   minMatchScore: 3,
+  categoryWeights: { ...DEFAULT_CATEGORY_WEIGHTS },
   skipFeedKeywordFilter: true,
   linkActiveDeals: true,
   dealWindowDays: 30,
 }
 
 export function normalizeAiCurationConfig(input = {}, base = DEFAULT_AI_CURATION, strict = false) {
-  const fallback = { ...DEFAULT_AI_CURATION, ...(base && typeof base === 'object' ? base : {}) }
+  const fallback = {
+    ...DEFAULT_AI_CURATION,
+    ...(base && typeof base === 'object' ? base : {}),
+    categoryWeights: {
+      ...DEFAULT_CATEGORY_WEIGHTS,
+      ...(base?.categoryWeights && typeof base.categoryWeights === 'object' ? base.categoryWeights : {}),
+    },
+  }
   const src = input && typeof input === 'object' ? input : {}
 
   const enabled = parseStrictBoolean(src.enabled, fallback.enabled, strict, 'AI 精筛与排序开关')
@@ -143,8 +164,23 @@ export function normalizeAiCurationConfig(input = {}, base = DEFAULT_AI_CURATION
   const hotSlots = resolveInt('hotSlots', 0, 50, '高热稳妥位名额')
   const darkHorseSlots = resolveInt('darkHorseSlots', 0, 50, '高匹配黑马位名额')
   const maxOtherInspiration = resolveInt('maxOtherInspiration', 0, 50, '其他灵感最多保留条数')
+  const otherInspirationMaxPercent = resolveInt('otherInspirationMaxPercent', 0, 100, '其他灵感占比上限')
+  const otherInspirationMinScore = resolveInt('otherInspirationMinScore', 1, 5, '其他灵感最低精选分')
   const minMatchScore = resolveInt('minMatchScore', 1, 5, '最低匹配分门槛')
   const dealWindowDays = resolveInt('dealWindowDays', 7, 90, '待拍商单提前匹配天数')
+
+  const inWeights = src.categoryWeights && typeof src.categoryWeights === 'object' ? src.categoryWeights : {}
+  const categoryWeights = {}
+  for (const catKey of CURATION_CATEGORY_KEYS) {
+    const rawLevel = inWeights[catKey] !== undefined ? inWeights[catKey] : fallback.categoryWeights[catKey]
+    const cleanLevel = typeof rawLevel === 'string' ? rawLevel.trim().toLowerCase() : ''
+    if (strict && inWeights[catKey] !== undefined && !VALID_CATEGORY_WEIGHT_LEVELS.has(cleanLevel)) {
+      fail(`品类「${catKey}」的权重只能是高、中或低`)
+    }
+    categoryWeights[catKey] = VALID_CATEGORY_WEIGHT_LEVELS.has(cleanLevel)
+      ? cleanLevel
+      : DEFAULT_CATEGORY_WEIGHTS[catKey]
+  }
 
   return {
     enabled,
@@ -154,7 +190,10 @@ export function normalizeAiCurationConfig(input = {}, base = DEFAULT_AI_CURATION
     hotSlots,
     darkHorseSlots,
     maxOtherInspiration,
+    otherInspirationMaxPercent,
+    otherInspirationMinScore,
     minMatchScore,
+    categoryWeights,
     skipFeedKeywordFilter,
     linkActiveDeals,
     dealWindowDays,
