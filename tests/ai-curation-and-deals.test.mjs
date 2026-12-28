@@ -464,6 +464,26 @@ assert [p for p, _, _ in c3] == ["x", "tiktok", "instagram"], f"三平台刷流�
 assert all(mx == 25 and tg == 25 for _, mx, tg in c3), f"每平台应完整允许 25 条候选，实际 {c3}"
 c60 = _sim_run(["tiktok"], 60)
 assert c60 == [("tiktok", 60, 60)], f"单平台 60 条刷流不得被 50 截断，实际 {c60}"
+
+# 验证规则 maxItemsPerRun=5 小于全局 keepPerRun=10 时，按最终可入库名额计算比例（2条最高赞其他灵感不得占 2/5=40%，最多 1/5=20%）
+cap5_items = [
+    {"sourcePostId": "cap5-o1", "likes": 90000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    {"sourcePostId": "cap5-o2", "likes": 85000, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 5, "typeTags": ["其他灵感"]},
+    *[{"sourcePostId": f"cap5-a{i}", "likes": 50000 - i * 100, "aiMatchScore": 5, "aiTutorialScore": 5, "aiViralScore": 4, "typeTags": ["AIGC教程"]} for i in range(10)],
+]
+cap5_kept, _ = curate_and_rank_items(cap5_items, {
+    "enabled": True,
+    "keepPerRun": 10,
+    "maxTotalItems": 5,
+    "hotSlots": 7,
+    "darkHorseSlots": 3,
+    "maxOtherInspiration": 2,
+    "otherInspirationMaxPercent": 20,
+    "otherInspirationMinScore": 4,
+    "minMatchScore": 3,
+})
+cap5_other = [x for x in cap5_kept if x.get("typeTags") == ["其他灵感"]]
+assert len(cap5_kept) == 5 and len(cap5_other) <= 1, f"maxTotalItems=5 时其他灵感最多 1 条(20%)，实际 {len(cap5_other)}/{len(cap5_kept)}"
 print("PY_CURATION_OK")
 `
   const pyOut = execFileSync('python3', ['-c', pyCheck], { encoding: 'utf8' })

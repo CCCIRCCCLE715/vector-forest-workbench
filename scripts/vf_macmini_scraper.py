@@ -1943,7 +1943,8 @@ def main() -> int:
             items_list = []
         elif ai_curation_enabled and callable(_ai_curate_fn) and items_list:
             try:
-                items_list, filtered_out_items = _ai_curate_fn(items_list, curation_config=ai_curation_cfg, log_fn=log)
+                effective_cur_cfg = {**ai_curation_cfg, "maxTotalItems": max_per_run}
+                items_list, filtered_out_items = _ai_curate_fn(items_list, curation_config=effective_cur_cfg, log_fn=log)
             except Exception as cur_exc:
                 log(f"⚠️ AI 精筛排序跳过异常（保留全部候选）: {str(cur_exc)[:140]}")
     if len(items_list) > max_per_run:

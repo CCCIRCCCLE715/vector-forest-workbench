@@ -218,12 +218,13 @@ def curate_and_rank_items(
         return list(items), []
 
     keep_per_run = max(1, min(50, int(cfg.get("keepPerRun") or 10)))
-    hot_slots = max(0, min(keep_per_run, int(cfg.get("hotSlots") if cfg.get("hotSlots") is not None else 7)))
-    dark_horse_slots = max(0, min(keep_per_run, int(cfg.get("darkHorseSlots") if cfg.get("darkHorseSlots") is not None else 3)))
+    raw_max_total = cfg.get("maxTotalItems")
+    max_total_items = max(1, min(500, int(raw_max_total))) if raw_max_total is not None and int(raw_max_total) > 0 else None
+    raw_hot_slots = max(0, int(cfg.get("hotSlots") if cfg.get("hotSlots") is not None else 7))
+    raw_dark_slots = max(0, int(cfg.get("darkHorseSlots") if cfg.get("darkHorseSlots") is not None else 3))
     raw_max_other = max(0, min(keep_per_run, int(cfg.get("maxOtherInspiration") if cfg.get("maxOtherInspiration") is not None else 2)))
     other_max_pct = max(0, min(100, int(cfg.get("otherInspirationMaxPercent") if cfg.get("otherInspirationMaxPercent") is not None else 20)))
     other_min_score = max(1, min(5, int(cfg.get("otherInspirationMinScore") if cfg.get("otherInspirationMinScore") is not None else 4)))
-    max_other = min(raw_max_other, (keep_per_run * other_max_pct) // 100) if other_max_pct < 100 else raw_max_other
     min_match = max(1, min(5, int(cfg.get("minMatchScore") or 3)))
     category_weights = _resolve_category_weights(cfg)
 
@@ -233,12 +234,13 @@ def curate_and_rank_items(
         if isinstance(it, dict)
     )
     if not scored_any:
+        fallback_keep = min(keep_per_run, max_total_items) if max_total_items is not None else keep_per_run
         ordered_fallback = sorted(
             [it for it in items if isinstance(it, dict)],
             key=lambda x: int(x.get("likes") or 0),
             reverse=True,
         )
-        return ordered_fallback[:keep_per_run], ordered_fallback[keep_per_run:]
+        return ordered_fallback[:fallback_keep], ordered_fallback[fallback_keep:]
 
     deal_green_lane: list[dict[str, Any]] = []
     qualified: list[dict[str, Any]] = []
@@ -278,6 +280,30 @@ def curate_and_rank_items(
         it["_typeBonus"] = _type_weight_bonus(it, category_weights)
         qualified.append(it)
 
+    deal_green_lane.sort(key=lambda x: (int(x.get("aiMatchScore") or 0), int(x.get("likes") or 0)), reverse=True)
+    if max_total_items is not None and len(deal_green_lane) > max_total_items:
+        for overflow_deal in deal_green_lane[max_total_items:]:
+            overflow_deal["aiCurationSlot"] = "filtered_out"
+            filtered_out.append(overflow_deal)
+        deal_green_lane = deal_green_lane[:max_total_items]
+
+    effective_keep = (
+        min(keep_per_run, max(0, max_total_items - len(deal_green_lane)))
+        if max_total_items is not None
+        else keep_per_run
+    )
+    if raw_hot_slots + raw_dark_slots > effective_keep and (raw_hot_slots + raw_dark_slots) > 0:
+        if raw_dark_slots > 0 and effective_keep >= 2:
+            dark_horse_slots = max(1, min(raw_dark_slots, round(effective_keep * raw_dark_slots / (raw_hot_slots + raw_dark_slots))))
+            hot_slots = max(0, min(raw_hot_slots, effective_keep - dark_horse_slots))
+        else:
+            hot_slots = min(raw_hot_slots, effective_keep)
+            dark_horse_slots = max(0, effective_keep - hot_slots)
+    else:
+        hot_slots = min(raw_hot_slots, effective_keep)
+        dark_horse_slots = min(raw_dark_slots, effective_keep)
+    max_other = min(raw_max_other, (effective_keep * other_max_pct) // 100) if other_max_pct < 100 else min(raw_max_other, effective_keep)
+
     picked: list[dict[str, Any]] = []
     picked_ids: set[int] = set()
     other_insp_count = 0
@@ -286,7 +312,7 @@ def curate_and_rank_items(
         nonlocal other_insp_count
         added = 0
         for cand in cand_list:
-            if added >= quota or len(picked) >= keep_per_run:
+            if added >= quota or len(picked) >= effective_keep:
                 break
             oid = id(cand)
             if oid in picked_ids:
@@ -316,10 +342,10 @@ def curate_and_rank_items(
     )
     _try_pick(dark_sorted, dark_horse_slots, "dark_horse", enforce_other_cap=True)
 
-    if len(picked) < keep_per_run:
-        _try_pick(dark_sorted, keep_per_run - len(picked), "dark_horse", enforce_other_cap=True)
-    if len(picked) < keep_per_run:
-        _try_pick(hot_sorted, keep_per_run - len(picked), "hot", enforce_other_cap=True)
+    if len(picked) < effective_keep:
+        _try_pick(dark_sorted, effective_keep - len(picked), "dark_horse", enforce_other_cap=True)
+    if len(picked) < effective_keep:
+        _try_pick(hot_sorted, effective_keep - len(picked), "hot", enforce_other_cap=True)
 
     # 按实际常规入选量复核「其他灵感」严格不超过可配置比例上限（默认 <= 20%）
     picked_main = [c for c in picked if not _is_other_inspiration_only(c)]
@@ -346,16 +372,16 @@ def curate_and_rank_items(
         other_insp_count = len(keep_other_ids)
         non_other_rem = [c for c in dark_sorted if id(c) not in picked_ids and not _is_other_inspiration_only(c)]
         for cand in non_other_rem:
-            if len(picked) >= keep_per_run:
+            if len(picked) >= effective_keep:
                 break
             cand["aiCurationSlot"] = "dark_horse"
             picked.append(cand)
             picked_ids.add(id(cand))
         final_main_cnt = sum(1 for c in picked if not _is_other_inspiration_only(c))
         final_other_cap = _max_other_allowed_for_main(final_main_cnt, max_other, other_max_pct)
-        if other_insp_count < final_other_cap and len(picked) < keep_per_run:
+        if other_insp_count < final_other_cap and len(picked) < effective_keep:
             for cand in ranked_other:
-                if other_insp_count >= final_other_cap or len(picked) >= keep_per_run:
+                if other_insp_count >= final_other_cap or len(picked) >= effective_keep:
                     break
                 if id(cand) in picked_ids:
                     continue
@@ -372,7 +398,6 @@ def curate_and_rank_items(
             cand["aiCurationSlot"] = "filtered_out"
             filtered_out.append(cand)
 
-    deal_green_lane.sort(key=lambda x: (int(x.get("aiMatchScore") or 0), int(x.get("likes") or 0)), reverse=True)
     final_kept = [*deal_green_lane, *picked]
     if callable(log_fn):
         log_fn(
