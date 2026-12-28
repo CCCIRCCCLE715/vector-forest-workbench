@@ -291,7 +291,11 @@ function TopicThumbBox({ item, index = 999, isTopic, isImageNote, hasPreview }) 
   const retryTimerRef = useRef(null)
 
   const activeSrc = resolveCoverAttemptUrl(sources, attempt)
-  const canTryHighRes = Boolean((hasPreview || sources.hasHighResCandidate) && activeSrc && !hdFailed)
+  const canTryHighRes = Boolean(sources.hasHighResCandidate && activeSrc && !hdFailed)
+
+  useEffect(() => {
+    setAspect(inferDefaultCoverAspect(item))
+  }, [item.id, item.thumbAspect])
 
   useEffect(() => {
     if (retryTimerRef.current) {
@@ -301,14 +305,13 @@ function TopicThumbBox({ item, index = 999, isTopic, isImageNote, hasPreview }) 
     setAttempt(0)
     setHdLoaded(false)
     setHdFailed(false)
-    setAspect(inferDefaultCoverAspect(item))
     return () => {
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
       }
     }
-  }, [item.id, item.thumbAspect, sources.directSrc, sources.fallbackSrc])
+  }, [item.id, sources.directSrc, sources.fallbackSrc])
 
   const handleImgRef = el => {
     if (el && el.complete && el.naturalWidth > 0) {

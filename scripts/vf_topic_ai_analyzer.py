@@ -34,6 +34,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -778,8 +779,59 @@ def _try_fetch_douyin_share_page_cover(clean_url: str, proxy_url: str = "") -> d
 EGO_COVER_BACKFILL_SPACE = "vf-cover-backfill"
 
 
+def _resolve_scraper_runs_dir() -> Path:
+    custom = os.environ.get("VF_SCRAPER_RUNS_DIR", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-scraper-runs")
+
+
+def _resolve_browser_lock_path() -> Path:
+    custom = os.environ.get("VF_BROWSER_LOCK_FILE", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-macmini-browser.lock")
+
+
+def _record_ego_recovery_blocked(plat: str, slot_name: str, reason: str = "Ego Lite 封面补抓检测到登录或安全验证") -> None:
+    runs_dir = _resolve_scraper_runs_dir()
+    try:
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        if plat == "xiaohongshu":
+            xhs_file = runs_dir / "xhs-slots-state.json"
+            st: dict[str, Any] = {}
+            if xhs_file.is_file():
+                try:
+                    loaded = json.loads(xhs_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                    if isinstance(loaded, dict):
+                        st = loaded
+                except Exception:
+                    st = {}
+            eff_slot = "xhs-backup" if slot_name == "xhs-backup" else "default"
+            prev_slot = st.get(eff_slot) if isinstance(st.get(eff_slot), dict) else {}
+            st[eff_slot] = {**prev_slot, "status": "blocked", "reason": reason, "blockedAt": now_iso}
+            tmp_f = runs_dir / f".xhs-slots-state.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp_f.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_f), str(xhs_file))
+        elif plat == "douyin":
+            plat_file = runs_dir / "platform-health-state.json"
+            st_p: dict[str, Any] = {}
+            if plat_file.is_file():
+                try:
+                    loaded = json.loads(plat_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                    if isinstance(loaded, dict):
+                        st_p = loaded
+                except Exception:
+                    st_p = {}
+            prev_dy = st_p.get("douyin") if isinstance(st_p.get("douyin"), dict) else {}
+            st_p["douyin"] = {**prev_dy, "status": "blocked", "reason": reason, "blockedAt": now_iso}
+            tmp_f = runs_dir / f".platform-health-state.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp_f.write_text(json.dumps(st_p, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_f), str(plat_file))
+    except Exception:
+        pass
+
+
 def _is_platform_healthy_for_ego_recovery(plat: str) -> tuple[bool, str]:
-    runs_dir = Path.home() / ".vf-scraper-runs"
+    runs_dir = _resolve_scraper_runs_dir()
+    backup_srv_name = os.environ.get("VF_EGO_BACKUP_SERVER_NAME", "xhs-backup").strip() or "xhs-backup"
     if plat == "xiaohongshu":
         xhs_file = runs_dir / "xhs-slots-state.json"
         slot_order = ["default", "xhs-backup"]
@@ -792,7 +844,7 @@ def _is_platform_healthy_for_ego_recovery(plat: str) -> tuple[bool, str]:
                 ]
                 if not healthy_slots:
                     return False, ""
-                return True, ("ego-lite-backup" if healthy_slots[0] == "xhs-backup" else "")
+                return True, (backup_srv_name if healthy_slots[0] == "xhs-backup" else "")
             except Exception:
                 pass
         return True, ""
@@ -814,7 +866,7 @@ def recover_cover_via_egolite(
     item: dict[str, Any],
     proxy_url: str = "",
     log_fn=None,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """当常规接口/yt-dlp 无法获取小红书无 token 或抖音封面时，通过本机 Ego Lite 临时任务空间低频补抓封面并强制关闭空间。"""
     if os.environ.get("VF_DISABLE_EGO_COVER_RECOVERY") == "1":
         return {}
@@ -826,7 +878,7 @@ def recover_cover_via_egolite(
         return {}
     healthy, ego_srv = _is_platform_healthy_for_ego_recovery(plat)
     if not healthy:
-        return {}
+        return {"blocked": True, "platform": plat}
 
     raw_url = normalize_douyin_modal_url(str(item.get("resolvedUrl") or item.get("url") or "").strip())
     source_post_id = str(item.get("sourcePostId") or "").strip()
@@ -845,22 +897,35 @@ def recover_cover_via_egolite(
     if plat == "douyin" and not re.fullmatch(r"\d{15,21}", post_id):
         return {}
 
-    cfg = {
-        "space": EGO_COVER_BACKFILL_SPACE,
-        "platform": plat,
-        "postId": post_id,
-        "url": f"https://www.douyin.com/video/{post_id}" if plat == "douyin" else raw_url,
-        "title": title_clean[:60],
-        "author": author_clean[:40],
-    }
+    lock_path = _resolve_browser_lock_path()
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fp = open(lock_path, "a+", encoding="utf-8")
+    except Exception:
+        return {"skipped": "lock_open_failed"}
 
-    ego_js = r"""
+    try:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"skipped": "browser_locked"}
+
+        cfg = {
+            "space": EGO_COVER_BACKFILL_SPACE,
+            "platform": plat,
+            "postId": post_id,
+            "url": f"https://www.douyin.com/video/{post_id}" if plat == "douyin" else raw_url,
+            "title": title_clean[:60],
+            "author": author_clean[:40],
+        }
+
+        ego_js = r"""
 (async () => {
   const cfg = __CFG__;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const spaces = await listTaskSpaces();
-  if (spaces.some(s => s && (s.name === "vf-weekly-hot-search" || s.name === "vf-overseas-feed-cruise"))) {
-    console.log("EGOCOVER:" + JSON.stringify({ skipped: "active_scraper_space" }));
+  if (spaces.some(s => s && typeof s.name === "string" && s.name !== cfg.space && s.name.startsWith("vf-"))) {
+    console.log("EGOCOVER:" + JSON.stringify({ skipped: "active_vf_space" }));
     return;
   }
   const existing = spaces.find(s => s && s.name === cfg.space);
@@ -937,20 +1002,25 @@ def recover_cover_via_egolite(
           return s.startsWith("//") ? "https:" + s : s;
         };
         const normTxt = s => String(s || "").toLowerCase().replace(/\s+/g, "");
-        const wantId = String(target.postId || "").toLowerCase();
-        const wantTitle = normTxt(target.title).slice(0, 18);
+        const wantId = /^[0-9a-f]{24}$/i.test(String(target.postId || "")) ? String(target.postId).toLowerCase() : "";
+        const wantTitle = normTxt(target.title).slice(0, 24);
         const wantAuthor = normTxt(target.author);
         const secs = [...document.querySelectorAll("section.note-item")];
         let matched = null;
         for (const sec of secs) {
           const href = sec.querySelector("a.cover, a[href*='/search_result/'], a[href*='/explore/']")?.href || "";
-          if (wantId && href.toLowerCase().includes(wantId)) {
-            matched = { sec, href };
-            break;
+          const cardId = (href.match(/\/(?:explore|discovery\/item|search_result)\/([0-9a-f]{24})/i)?.[1] || "").toLowerCase();
+          if (wantId) {
+            // 已知明确 24 位笔记 ID 时，只允许严格 ID 一致命中，绝不模糊匹配其他作品防串图
+            if (cardId === wantId) {
+              matched = { sec, href };
+              break;
+            }
+            continue;
           }
           const t = normTxt(sec.querySelector("a.title span, .title")?.innerText || "");
           const a = normTxt(sec.querySelector(".author .name, .name")?.innerText || "");
-          if (wantTitle && t && (t.includes(wantTitle) || wantTitle.includes(t.slice(0, 12))) && (!wantAuthor || !a || a.includes(wantAuthor) || wantAuthor.includes(a))) {
+          if (wantTitle.length >= 10 && t && t.includes(wantTitle) && wantAuthor && a && a === wantAuthor) {
             matched = { sec, href };
             break;
           }
@@ -978,39 +1048,58 @@ def recover_cover_via_egolite(
 })();
 """.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
 
-    cmd = [ego_bin]
-    if ego_srv:
-        cmd.append(f"--ego-server-name={ego_srv}")
-    cmd.append("nodejs")
-    try:
-        proc = subprocess.run(cmd, input=ego_js, capture_output=True, text=True, encoding="utf-8", timeout=45)
-        parsed: dict[str, Any] = {}
-        for line in reversed(((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()):
-            s = line.strip()
-            if s.startswith("EGOCOVER:"):
-                parsed = json.loads(s[len("EGOCOVER:") :])
-                break
-        if not parsed or not parsed.get("ok"):
+        cmd = [ego_bin]
+        if ego_srv:
+            cmd.append(f"--ego-server-name={ego_srv}")
+        cmd.append("nodejs")
+        try:
+            proc = subprocess.run(cmd, input=ego_js, capture_output=True, text=True, encoding="utf-8", timeout=45)
+            parsed: dict[str, Any] = {}
+            for line in reversed(((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()):
+                s = line.strip()
+                if s.startswith("EGOCOVER:"):
+                    parsed = json.loads(s[len("EGOCOVER:") :])
+                    break
+            if not parsed:
+                return {}
+            if parsed.get("skipped"):
+                return {"skipped": str(parsed["skipped"])}
+            if parsed.get("blocked"):
+                slot_used = "xhs-backup" if ego_srv else "default"
+                _record_ego_recovery_blocked(plat, slot_used)
+                if callable(log_fn):
+                    log_fn(f"🛑 [Ego Lite 封面补抓触发风控熔断] {plat}:{slot_used}，已 0 重试停止该平台补抓")
+                return {"blocked": True, "platform": plat}
+            if not parsed.get("ok"):
+                return {}
+            cov_data = str(parsed.get("coverDataUrl") or "").strip()
+            if cov_data.startswith("data:image/"):
+                raw_b64 = _parse_data_url_base64(cov_data)
+                if raw_b64:
+                    compressed = compress_image_bytes_to_jpeg_data_url(base64.b64decode(raw_b64))
+                    cov_data = compressed or cov_data
+            elif parsed.get("coverUrl"):
+                cov_data = download_image_as_data_url(str(parsed["coverUrl"]), plat, proxy_url)
+            if not cov_data.startswith("data:image/"):
+                return {}
+            res_out: dict[str, Any] = {"coverDataUrl": cov_data}
+            res_u = str(parsed.get("resolvedUrl") or "").strip()
+            if res_u.startswith("https://") and "xsec_token=" in res_u:
+                res_out["resolvedUrl"] = res_u
+            if callable(log_fn):
+                log_fn(f"🖼️ [Ego Lite 封面补抓成功] {source_post_id or raw_url} (spaceClosed={parsed.get('closedSpace')})")
+            return res_out
+        except Exception:
             return {}
-        cov_data = str(parsed.get("coverDataUrl") or "").strip()
-        if cov_data.startswith("data:image/"):
-            raw_b64 = _parse_data_url_base64(cov_data)
-            if raw_b64:
-                compressed = compress_image_bytes_to_jpeg_data_url(base64.b64decode(raw_b64))
-                cov_data = compressed or cov_data
-        elif parsed.get("coverUrl"):
-            cov_data = download_image_as_data_url(str(parsed["coverUrl"]), plat, proxy_url)
-        if not cov_data.startswith("data:image/"):
-            return {}
-        res_out = {"coverDataUrl": cov_data}
-        res_u = str(parsed.get("resolvedUrl") or "").strip()
-        if res_u.startswith("https://") and "xsec_token=" in res_u:
-            res_out["resolvedUrl"] = res_u
-        if callable(log_fn):
-            log_fn(f"🖼️ [Ego Lite 封面补抓成功] {source_post_id or raw_url} (spaceClosed={parsed.get('closedSpace')})")
-        return res_out
-    except Exception:
-        return {}
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 def extract_media_cover_and_frames(
@@ -1470,12 +1559,20 @@ def analyze_single_topic_item(
 
     cover_data_url = media_res.get("coverDataUrl") or ""
     recovered_resolved_url = ""
+    ego_blocked_plat = ""
+    ego_deferred = False
     if need_cover and not cover_data_url and allow_ego_cover_recovery and plat in ("xiaohongshu", "douyin"):
         ego_cov = recover_cover_via_egolite(item, proxy_url=proxy_url, log_fn=log_fn)
-        if ego_cov.get("coverDataUrl"):
-            cover_data_url = ego_cov["coverDataUrl"]
-        if ego_cov.get("resolvedUrl"):
-            recovered_resolved_url = ego_cov["resolvedUrl"]
+        if ego_cov.get("blocked"):
+            ego_blocked_plat = str(ego_cov.get("platform") or plat)
+            ego_deferred = True
+        elif ego_cov.get("skipped"):
+            ego_deferred = True
+        else:
+            if ego_cov.get("coverDataUrl"):
+                cover_data_url = str(ego_cov["coverDataUrl"])
+            if ego_cov.get("resolvedUrl"):
+                recovered_resolved_url = str(ego_cov["resolvedUrl"])
 
     frames_b64 = list(media_res.get("framesBase64") or [])
     if not frames_b64 and cover_data_url.startswith("data:image/"):
@@ -1495,10 +1592,12 @@ def analyze_single_topic_item(
 
     if cover_data_url:
         out["cover"] = cover_data_url
-    elif need_cover:
+    elif need_cover and not ego_deferred:
         out["coverFetchFailed"] = True
     if recovered_resolved_url:
         out["resolvedUrl"] = recovered_resolved_url
+    if ego_blocked_plat:
+        out["_egoBlockedPlatform"] = ego_blocked_plat
 
     if media_res.get("duration") and not item.get("duration"):
         out["duration"] = int(media_res["duration"])
@@ -1792,7 +1891,7 @@ def _with_pending_cover_queue_lock(mutator_fn):
                     )
                     for drop_k in ordered_keys[: len(current) - PENDING_COVER_MAX_ENTRIES]:
                         current.pop(drop_k, None)
-                tmp_path = qpath.parent / f".{qpath.name}.{os.getpid()}.tmp"
+                tmp_path = qpath.parent / f".{qpath.name}.{os.getpid()}.{threading.get_ident()}.{int(time.time() * 1000000)}.tmp"
                 payload_txt = json.dumps({"version": 1, "updatedAt": time.time(), "entries": current}, ensure_ascii=False)
                 fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as wf:
@@ -1833,11 +1932,36 @@ def has_pending_cover_uploads(due_only: bool = False) -> bool:
     return any(now_ts >= float(v.get("nextRetryAt") or 0.0) for v in entries.values())
 
 
-def _pending_cover_entry_key(entry: dict[str, Any]) -> str:
-    sid = str(entry.get("sourcePostId") or "").strip()
+def _extract_canonical_post_key_from_url(raw_url: str) -> str:
+    u = normalize_douyin_modal_url(str(raw_url or "").strip())
+    if not u.startswith(("http://", "https://")):
+        return ""
+    patterns = (
+        (r"/(?:explore|discovery/item|search_result)/([0-9a-f]{24})(?:[/?#]|$)", lambda m: f"xiaohongshu:{m.group(1).lower()}"),
+        (r"(?:douyin\.com|iesdouyin\.com)/video/(\d{15,21})(?:[/?#]|$)", lambda m: f"douyin:{m.group(1)}"),
+        (r"bilibili\.com/video/(BV[A-Za-z0-9]{10})(?:[/?#]|$)", lambda m: f"bilibili:{m.group(1)}"),
+        (r"(?:x\.com|twitter\.com)/(?:[^/]+/)?status/(\d{10,24})(?:[/?#]|$)", lambda m: f"x:{m.group(1)}"),
+        (r"tiktok\.com/(?:@[^/]+/)?(?:video|photo)/(\d{15,24})(?:[/?#]|$)", lambda m: f"tiktok:{m.group(1)}"),
+        (r"instagram\.com/(?:[^/]+/)?(?:reels?|p|tv)/([\w-]{5,24})(?:[/?#]|$)", lambda m: f"instagram:{m.group(1)}"),
+        (r"(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})(?:[/?#&]|$)", lambda m: f"youtube:{m.group(1)}"),
+    )
+    for pat, fmt in patterns:
+        m = re.search(pat, u, re.IGNORECASE)
+        if m:
+            return fmt(m)
+    return ""
+
+
+def _normalize_pending_cover_identifiers(entry: dict[str, Any]) -> tuple[str, str, str]:
     tid = str(entry.get("id") or "").strip()
+    sid = str(entry.get("sourcePostId") or "").strip()
     url = str(entry.get("url") or "").strip()
-    return sid or (f"id:{tid}" if tid else url)
+    if not sid and url:
+        sid = _extract_canonical_post_key_from_url(url)
+    if not sid and not tid:
+        return "", "", ""
+    key = sid or f"id:{tid}"
+    return key, tid, sid
 
 
 def enqueue_pending_cover_uploads(entries: list[dict[str, Any]], error_reason: str = "") -> int:
@@ -1848,14 +1972,14 @@ def enqueue_pending_cover_uploads(entries: list[dict[str, Any]], error_reason: s
         cov = str(raw.get("cover") or raw.get("thumbnail") or "").strip()
         if not cov.startswith("data:image/"):
             continue
-        ekey = _pending_cover_entry_key(raw)
+        ekey, tid, sid = _normalize_pending_cover_identifiers(raw)
         if not ekey:
             continue
         valid_rows.append(
             {
                 "key": ekey,
-                "id": str(raw.get("id") or "").strip(),
-                "sourcePostId": str(raw.get("sourcePostId") or "").strip(),
+                "id": tid,
+                "sourcePostId": sid,
                 "url": str(raw.get("url") or "").strip(),
                 "cover": cov,
             }
@@ -1922,103 +2046,136 @@ def flush_pending_cover_uploads(
     ignore_backoff: bool = False,
     log_fn=None,
 ) -> dict[str, int]:
-    if not base_url or not workbench_api_key or not resolve_pending_cover_queue_path().is_file():
+    qpath = resolve_pending_cover_queue_path()
+    if not base_url or not workbench_api_key or not qpath.is_file():
         return {"due": 0, "confirmed": 0, "remaining": 0}
-    entries_map = load_pending_cover_uploads()
-    if not entries_map:
+    flush_lock_path = qpath.parent / (qpath.name + ".flush.lock")
+    try:
+        flush_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flush_lf = open(flush_lock_path, "a+", encoding="utf-8")
+    except Exception:
         return {"due": 0, "confirmed": 0, "remaining": 0}
 
-    now_ts = time.time()
-    due_entries = [
-        v
-        for v in sorted(entries_map.values(), key=lambda x: float(x.get("nextRetryAt") or 0.0))
-        if ignore_backoff or now_ts >= float(v.get("nextRetryAt") or 0.0)
-    ]
-    if not due_entries:
-        return {"due": 0, "confirmed": 0, "remaining": len(entries_map)}
-
-    safe_batch = max(1, min(20, int(batch_size)))
-    selected = due_entries[: safe_batch * max(1, int(max_batches))]
-    confirmed_keys: set[str] = set()
-    dropped_keys: set[str] = set()
-    failed_updates: dict[str, tuple[str, bool]] = {}
-
-    for start in range(0, len(selected), safe_batch):
-        chunk = selected[start : start + safe_batch]
-        req_items = []
-        for ent in chunk:
-            row_payload: dict[str, Any] = {"cover": ent["cover"]}
-            if ent.get("id"):
-                row_payload["id"] = ent["id"]
-            if ent.get("sourcePostId"):
-                row_payload["sourcePostId"] = ent["sourcePostId"]
-            req_items.append(row_payload)
+    try:
         try:
-            resp = _post_workbench_https(
-                base_url,
-                workbench_api_key,
-                "topics.applyBatchEnrichment",
-                {"items": req_items, "includeCoverReceipts": True},
-            )
-            has_receipt_fields = any(
-                rk in resp for rk in ("savedCoverIds", "savedCoverPostIds", "failedCoverIds", "failedCoverPostIds")
-            )
-            saved_ids = {str(x) for x in (resp.get("savedCoverIds") or []) if x}
-            saved_posts = {str(x) for x in (resp.get("savedCoverPostIds") or []) if x}
-            unmatched_keys = {str(x) for x in (resp.get("unmatchedKeys") or []) if x}
-            for ent in chunk:
-                ek = ent["key"]
-                eid = str(ent.get("id") or "")
-                epid = str(ent.get("sourcePostId") or "")
-                if (
-                    (eid and eid in saved_ids)
-                    or (epid and epid in saved_posts)
-                    or (not has_receipt_fields and int(resp.get("coversSaved") or 0) == len(chunk))
-                ):
-                    confirmed_keys.add(ek)
-                else:
-                    is_unmatched = bool((eid and eid in unmatched_keys) or (epid and epid in unmatched_keys))
-                    failed_updates[ek] = ("unmatched_on_server" if is_unmatched else "cover_not_confirmed", is_unmatched)
-        except Exception as exc:
-            err_msg = str(exc)[:180]
-            for ent in chunk:
-                failed_updates[ent["key"]] = (err_msg, False)
+            fcntl.flock(flush_lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"due": 0, "confirmed": 0, "remaining": len(load_pending_cover_uploads())}
 
-    done_ts = time.time()
+        entries_map = load_pending_cover_uploads()
+        if not entries_map:
+            return {"due": 0, "confirmed": 0, "remaining": 0}
 
-    def _commit(cur: dict[str, dict[str, Any]]):
-        dirty = False
-        for ck in confirmed_keys:
-            if ck in cur:
-                cur.pop(ck, None)
-                dirty = True
-        for fk, (err_txt, is_unmatched) in failed_updates.items():
-            ent = cur.get(fk)
-            if not ent:
+        now_ts = time.time()
+        due_entries = [
+            v
+            for v in sorted(entries_map.values(), key=lambda x: float(x.get("nextRetryAt") or 0.0))
+            if ignore_backoff or now_ts >= float(v.get("nextRetryAt") or 0.0)
+        ]
+        if not due_entries:
+            return {"due": 0, "confirmed": 0, "remaining": len(entries_map)}
+
+        safe_batch = max(1, min(20, int(batch_size)))
+        selected = due_entries[: safe_batch * max(1, int(max_batches))]
+        confirmed_keys: set[str] = set()
+        dropped_keys: set[str] = set()
+        failed_updates: dict[str, tuple[str, bool]] = {}
+
+        for start in range(0, len(selected), safe_batch):
+            chunk = []
+            req_items = []
+            for ent in selected[start : start + safe_batch]:
+                eid = str(ent.get("id") or "").strip()
+                epid = str(ent.get("sourcePostId") or "").strip() or _extract_canonical_post_key_from_url(str(ent.get("url") or ""))
+                if not eid and not epid:
+                    dropped_keys.add(ent["key"])
+                    continue
+                row_payload: dict[str, Any] = {"cover": ent["cover"]}
+                if eid:
+                    row_payload["id"] = eid
+                if epid:
+                    row_payload["sourcePostId"] = epid
+                chunk.append((ent, eid, epid))
+                req_items.append(row_payload)
+            if not req_items:
                 continue
-            att = int(ent.get("attempts") or 0) + 1
-            unm = int(ent.get("unmatchedAttempts") or 0) + (1 if is_unmatched else 0)
-            if att >= PENDING_COVER_MAX_ATTEMPTS or unm >= PENDING_COVER_MAX_UNMATCHED:
-                cur.pop(fk, None)
-                dropped_keys.add(fk)
-                dirty = True
-            else:
-                ent["attempts"] = att
-                ent["unmatchedAttempts"] = unm
-                ent["lastAttemptAt"] = done_ts
-                ent["nextRetryAt"] = done_ts + _compute_cover_retry_backoff_sec(att)
-                ent["lastError"] = err_txt
-                dirty = True
-        return len(cur), dirty
+            try:
+                resp = _post_workbench_https(
+                    base_url,
+                    workbench_api_key,
+                    "topics.applyBatchEnrichment",
+                    {"items": req_items, "includeCoverReceipts": True},
+                )
+                has_receipt_fields = any(
+                    rk in resp for rk in ("savedCoverIds", "savedCoverPostIds", "failedCoverIds", "failedCoverPostIds")
+                )
+                saved_ids = {str(x) for x in (resp.get("savedCoverIds") or []) if x}
+                saved_posts = {str(x) for x in (resp.get("savedCoverPostIds") or []) if x}
+                unmatched_keys = {str(x) for x in (resp.get("unmatchedKeys") or []) if x}
+                for ent, eid, epid in chunk:
+                    ek = ent["key"]
+                    if (
+                        (eid and eid in saved_ids)
+                        or (epid and epid in saved_posts)
+                        or (not has_receipt_fields and int(resp.get("coversSaved") or 0) == len(chunk))
+                    ):
+                        confirmed_keys.add(ek)
+                    else:
+                        is_unmatched = bool((eid and eid in unmatched_keys) or (epid and epid in unmatched_keys))
+                        failed_updates[ek] = ("unmatched_on_server" if is_unmatched else "cover_not_confirmed", is_unmatched)
+            except Exception as exc:
+                err_msg = str(exc)[:180]
+                for ent, _eid, _epid in chunk:
+                    failed_updates[ent["key"]] = (err_msg, False)
 
-    rem_cnt = int(_with_pending_cover_queue_lock(_commit) or 0)
-    if callable(log_fn) and (confirmed_keys or failed_updates):
-        log_fn(
-            f"🔄 [封面重传队列] 本轮到期 {len(selected)} 条 -> 确认落盘 {len(confirmed_keys)} 条 | "
-            f"待继续重试 {rem_cnt} 条"
-            + (f" | 超限淘汰 {len(dropped_keys)} 条" if dropped_keys else "")
-        )
-    return {"due": len(selected), "confirmed": len(confirmed_keys), "remaining": rem_cnt}
+        done_ts = time.time()
+
+        def _commit(cur: dict[str, dict[str, Any]]):
+            dirty = False
+            for dk in dropped_keys:
+                if dk in cur:
+                    cur.pop(dk, None)
+                    dirty = True
+            for ck in confirmed_keys:
+                if ck in cur:
+                    cur.pop(ck, None)
+                    dirty = True
+            for fk, (err_txt, is_unmatched) in failed_updates.items():
+                ent = cur.get(fk)
+                if not ent:
+                    continue
+                att = int(ent.get("attempts") or 0) + 1
+                unm = int(ent.get("unmatchedAttempts") or 0) + (1 if is_unmatched else 0)
+                if att >= PENDING_COVER_MAX_ATTEMPTS or unm >= PENDING_COVER_MAX_UNMATCHED:
+                    cur.pop(fk, None)
+                    dropped_keys.add(fk)
+                    dirty = True
+                else:
+                    ent["attempts"] = att
+                    ent["unmatchedAttempts"] = unm
+                    ent["lastAttemptAt"] = done_ts
+                    ent["nextRetryAt"] = done_ts + _compute_cover_retry_backoff_sec(att)
+                    ent["lastError"] = err_txt
+                    dirty = True
+            return len(cur), dirty
+
+        rem_cnt = int(_with_pending_cover_queue_lock(_commit) or 0)
+        if callable(log_fn) and (confirmed_keys or failed_updates or dropped_keys):
+            log_fn(
+                f"🔄 [封面重传队列] 本轮到期 {len(selected)} 条 -> 确认落盘 {len(confirmed_keys)} 条 | "
+                f"待继续重试 {rem_cnt} 条"
+                + (f" | 超限淘汰 {len(dropped_keys)} 条" if dropped_keys else "")
+            )
+        return {"due": len(selected), "confirmed": len(confirmed_keys), "remaining": rem_cnt}
+    finally:
+        try:
+            fcntl.flock(flush_lf.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            flush_lf.close()
+        except Exception:
+            pass
 
 
 def _flush_print(msg: str) -> None:
@@ -2111,6 +2268,7 @@ def run_backfill_once(
     updates: list[dict[str, Any]] = []
     actual_updated = int(flush_res.get("confirmed") or 0)
     ego_recovery_used = 0
+    ego_blocked_platforms: set[str] = set()
     for idx, item in enumerate(pending_items):
         cid = str(item.get("sourcePostId") or "").strip()
         need_cov = bool(item.get("needCover"))
@@ -2140,6 +2298,7 @@ def run_backfill_once(
                 allow_ego_cover_recovery
                 and need_cov
                 and plat_low in ("xiaohongshu", "douyin")
+                and plat_low not in ego_blocked_platforms
                 and ego_recovery_used < max(0, int(max_ego_recoveries))
             )
             patch = analyze_single_topic_item(
@@ -2152,7 +2311,10 @@ def run_backfill_once(
                 allow_ego_cover_recovery=can_try_ego,
                 log_fn=log_fn,
             )
-            if can_try_ego and (patch.get("cover") or patch.get("resolvedUrl") or patch.get("coverFetchFailed")):
+            blocked_plat = str(patch.pop("_egoBlockedPlatform", "") or "").strip()
+            if blocked_plat:
+                ego_blocked_platforms.add(blocked_plat)
+            elif can_try_ego and (patch.get("cover") or patch.get("resolvedUrl") or patch.get("coverFetchFailed")):
                 ego_recovery_used += 1
             if cid in kb_titles and need_cn and not has_meaningful_chinese_title(str(patch.get("title") or "")):
                 patch["title"] = kb_titles[cid]

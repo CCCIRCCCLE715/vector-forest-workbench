@@ -2,9 +2,15 @@ export const DEFAULT_COVER_PRELOAD_COUNT = 100
 export const COVER_RETRY_DELAYS_MS = [450, 1100, 2400]
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i
+const MAX_LQIP_PREVIEW_CHARS = 32768
+const MAX_INLINE_COVER_CHARS = 600000
 
 export function isSafeInlinePreviewDataUrl(value) {
-  return typeof value === 'string' && value.length <= 32768 && SAFE_DATA_IMAGE_RE.test(value)
+  return typeof value === 'string' && value.length <= MAX_LQIP_PREVIEW_CHARS && SAFE_DATA_IMAGE_RE.test(value)
+}
+
+export function isSafeInlineCoverDataUrl(value) {
+  return typeof value === 'string' && value.length <= MAX_INLINE_COVER_CHARS && SAFE_DATA_IMAGE_RE.test(value)
 }
 
 export function resolveTopicCoverSources(item) {
@@ -19,18 +25,20 @@ export function resolveTopicCoverSources(item) {
     }
   }
   const previewSrc = isSafeInlinePreviewDataUrl(item.thumbPreview) ? item.thumbPreview : ''
-  const inlineOrHttp = typeof item.thumbnail === 'string' && (
-    isSafeInlinePreviewDataUrl(item.thumbnail) ||
-    /^https?:\/\//i.test(item.thumbnail)
-  )
+  const inlineDataCover = isSafeInlineCoverDataUrl(item.thumbnail) ? item.thumbnail : ''
+  // 当服务端已确认落盘（hasThumb / thumbKey）但未下发对象存储直链（如本地存储模式）时，绝不优先直连防盗链平台外链，直接走工作台本机缓存接口
+  const hasPersistedServerThumb = Boolean(item.hasThumb || item.thumbKey)
+  const externalHttpCover = (!hasPersistedServerThumb && typeof item.thumbnail === 'string' && /^https?:\/\//i.test(item.thumbnail))
     ? item.thumbnail
     : ''
   const fallbackSrc = item.id
     ? '/api/workbench?topicThumb=1&id=' + encodeURIComponent(String(item.id)) + (item.thumbUpdatedAt ? '&t=' + encodeURIComponent(String(item.thumbUpdatedAt)) : '')
     : ''
-  const directSrc = (typeof item.thumbUrl === 'string' && item.thumbUrl) ? item.thumbUrl : inlineOrHttp
+  const directSrc = (typeof item.thumbUrl === 'string' && item.thumbUrl)
+    ? item.thumbUrl
+    : (inlineDataCover || externalHttpCover)
   const primarySrc = directSrc || fallbackSrc
-  const hasHighResCandidate = Boolean(item.hasThumb || item.thumbKey || directSrc)
+  const hasHighResCandidate = Boolean(hasPersistedServerThumb || directSrc)
   const hasCover = Boolean(hasHighResCandidate || previewSrc)
   return {
     directSrc,
@@ -121,6 +129,7 @@ export function createTopicCoverPreloader({
   const safeConcurrency = Math.max(1, Math.min(16, Math.trunc(Number(concurrency)) || 6))
   const loadedKeys = new Set()
   const inflightKeys = new Set()
+  const activeCancels = new Set()
   let queue = []
   let activeWorkers = 0
   let generation = 0
@@ -147,48 +156,76 @@ export function createTopicCoverPreloader({
 
   function loadOneWithRetry(task, genAtStart) {
     return new Promise(resolve => {
-      if (!ImageCtor) {
+      if (!ImageCtor || generation !== genAtStart) {
         resolve(false)
         return
       }
       const maxAttempts = 1 + retryDelaysMs.length
       let attempt = 0
       let retryTimer = null
+      let currentImg = null
+      let done = false
+
+      const cleanupAndResolve = ok => {
+        if (done) return
+        done = true
+        activeCancels.delete(cancelNow)
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer)
+          retryTimer = null
+        }
+        if (currentImg) {
+          currentImg.onload = null
+          currentImg.onerror = null
+          currentImg = null
+        }
+        resolve(ok)
+      }
+
+      const cancelNow = () => cleanupAndResolve(false)
+      activeCancels.add(cancelNow)
 
       const tryOnce = () => {
-        if (generation !== genAtStart) {
-          resolve(false)
+        retryTimer = null
+        if (done || generation !== genAtStart) {
+          cleanupAndResolve(false)
           return
         }
         const targetUrl = resolveCoverAttemptUrl(task.sources, attempt)
         if (!targetUrl) {
-          resolve(false)
+          cleanupAndResolve(false)
           return
         }
         let settled = false
         const img = new ImageCtor()
+        currentImg = img
         try { img.decoding = 'async' } catch {}
-        const finish = ok => {
-          if (settled) return
+        const finishAttempt = ok => {
+          if (settled || done) return
           settled = true
           img.onload = null
           img.onerror = null
+          if (currentImg === img) currentImg = null
+          if (generation !== genAtStart) {
+            cleanupAndResolve(false)
+            return
+          }
           if (ok) {
             rememberLoaded(task.cacheKey)
             rememberLoaded(targetUrl)
-            resolve(true)
+            cleanupAndResolve(true)
             return
           }
-          if (attempt + 1 < maxAttempts && generation === genAtStart) {
+          if (attempt + 1 < maxAttempts) {
             const delay = Math.max(0, Number(retryDelaysMs[attempt]) || 0)
             attempt++
             retryTimer = setTimeout(tryOnce, delay)
             return
           }
-          resolve(false)
+          cleanupAndResolve(false)
         }
-        img.onload = () => finish(true)
-        img.onerror = () => finish(false)
+        img.onload = () => finishAttempt(true)
+        img.onerror = () => finishAttempt(false)
         img.src = targetUrl
       }
 
@@ -214,7 +251,7 @@ export function createTopicCoverPreloader({
       void loadOneWithRetry(nextTask, currentGen).finally(() => {
         inflightKeys.delete(nextTask.cacheKey)
         activeWorkers = Math.max(0, activeWorkers - 1)
-        if (generation === currentGen && queue.length > 0) {
+        if (queue.length > 0) {
           pump()
         } else {
           notifyIdleIfDone()
@@ -266,6 +303,9 @@ export function createTopicCoverPreloader({
     generation++
     queue = []
     if (clearLoaded) loadedKeys.clear()
+    for (const cancelFn of [...activeCancels]) {
+      cancelFn()
+    }
     notifyIdleIfDone()
   }
 

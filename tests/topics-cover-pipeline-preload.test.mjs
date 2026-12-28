@@ -12,11 +12,13 @@ import { normalizeDouyinModalUrl } from '../src/favorite-rules.js'
 import {
   DEFAULT_COVER_PRELOAD_COUNT,
   createTopicCoverPreloader,
+  isSafeInlineCoverDataUrl,
   isSafeInlinePreviewDataUrl,
   resolveCoverAttemptUrl,
   resolveTopicCoverSources,
   selectPriorityCoverItems,
 } from '../src/topic-cover-preloader.js'
+import { buildThumbPreviewMeta } from '../topic-parser.mjs'
 
 const runFile = promisify(execFile)
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -151,6 +153,73 @@ test('抖音弹窗链接规范化、封面来源解析、签名直链保护与 1
     true,
     '直链连续失败后应自动切回工作台封面接口重试',
   )
+
+  // 6. 红队回归（P0-3）：满并发在途时触发 cancelPending({ clearLoaded: true }) 切号，随后新账号 preload 绝不死锁，且旧在途回调绝不污染新账号缓存
+  const pendingImgInstances = []
+  class ManualFlushImage {
+    set src(url) {
+      this._src = url
+      pendingImgInstances.push(this)
+    }
+  }
+  const switchPreloader = createTopicCoverPreloader({
+    concurrency: 2,
+    retryDelaysMs: [5000],
+    ImageCtor: ManualFlushImage,
+  })
+  const batchA = [
+    { id: 'a-1', hasThumb: true, thumbUrl: 'https://cdn.example.com/a-1.jpg' },
+    { id: 'a-2', hasThumb: true, thumbUrl: 'https://cdn.example.com/a-2.jpg' },
+  ]
+  const batchB = [
+    { id: 'b-1', hasThumb: true, thumbUrl: 'https://cdn.example.com/b-1.jpg' },
+    { id: 'b-2', hasThumb: true, thumbUrl: 'https://cdn.example.com/b-2.jpg' },
+  ]
+  assert.equal(switchPreloader.preload(batchA, { maxCount: 10, preserveOrder: true }), 2)
+  assert.equal(pendingImgInstances.length, 2)
+  const oldImgs = pendingImgInstances.splice(0)
+
+  // 切号取消旧队列后立即提交新账号批次
+  switchPreloader.cancelPending({ clearLoaded: true })
+  await Promise.resolve()
+  assert.equal(switchPreloader.preload(batchB, { maxCount: 10, preserveOrder: true }), 2)
+  assert.equal(pendingImgInstances.length, 2, '取消后新批次必须立即启动，不得卡死在队列中')
+
+  // 旧批次迟到的 onload 绝不污染新账号缓存
+  for (const im of oldImgs) im.onload?.()
+  assert.equal(switchPreloader.isLoaded(batchA[0]), false)
+
+  for (const im of pendingImgInstances.splice(0)) im.onload?.()
+  await switchPreloader.whenIdle()
+  assert.equal(switchPreloader.isLoaded(batchB[0]), true)
+  assert.equal(switchPreloader.isLoaded(batchB[1]), true)
+
+  // 7. 红队回归（P1-4 & P0-1）：>32KB 合法内联封面不被截断、已落盘条目跳过防盗链外链直走本机缓存、伪造魔数头空缓冲不产出假预览
+  const largeValidDataUrl = 'data:image/jpeg;base64,' + 'A'.repeat(48000)
+  assert.equal(isSafeInlineCoverDataUrl(largeValidDataUrl), true)
+  const inline48kSources = resolveTopicCoverSources({ id: 'in48', hasThumb: false, thumbnail: largeValidDataUrl })
+  assert.equal(inline48kSources.directSrc, largeValidDataUrl)
+  assert.equal(inline48kSources.hasHighResCandidate, true)
+
+  const cachedWithAntiHotlink = resolveTopicCoverSources({
+    id: 'fav-1',
+    hasThumb: true,
+    thumbnail: 'https://sns-webpic-qc.xhscdn.com/abc!nc_n_webp_mw_1',
+  })
+  assert.equal(cachedWithAntiHotlink.directSrc, '', '已落盘但无 TOS 签名直链时不得优先请求防盗链平台外链')
+  assert.match(cachedWithAntiHotlink.primarySrc, /^\/api\/workbench\?topicThumb=1&id=fav-1$/)
+
+  const previewOnlySources = resolveTopicCoverSources({
+    id: 'lqip-only',
+    hasThumb: false,
+    thumbPreview: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+  })
+  assert.equal(previewOnlySources.hasCover, true)
+  assert.equal(previewOnlySources.hasHighResCandidate, false, '仅有低清预览无落盘封面时不得标记高清候选防白打 404')
+
+  const bogusJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(600)])
+  const bogusMeta = await buildThumbPreviewMeta(bogusJpeg)
+  assert.equal(bogusMeta.thumbPreview, '', '无合法帧头与像素的伪造 JPEG 严禁生成无效 thumbPreview')
 })
 
 test('服务端封面回执确认、48px 低清预览直出、比例识别与 healCovers 本地孤儿封面修复', async () => {
@@ -323,6 +392,52 @@ test('服务端封面回执确认、48px 低清预览直出、比例识别与 he
     const list3 = (await req('?topics=1')).body.items
     const updatedXhs = list3.find(x => x.id === healedXhs.id)
     assert.match(updatedXhs.resolvedUrl || '', /xsec_token=FreshRecoveredTok99/)
+
+    // 6. 红队回归（P0-2）：严禁通过 applyBatchEnrichment 的 resolvedUrl 将卡片篡改为任意第三方钓鱼域名或其他作品链接
+    await req('topics.applyBatchEnrichment', {
+      items: [
+        {
+          id: healedXhs.id,
+          sourcePostId: healedXhs.sourcePostId,
+          resolvedUrl: 'https://evil.example.com/phishing-redirect',
+        },
+        {
+          id: healedXhs.id,
+          sourcePostId: healedXhs.sourcePostId,
+          resolvedUrl: 'https://www.xiaohongshu.com/explore/ffffffffffffffffffffffff?xsec_token=OtherNoteToken',
+        },
+      ],
+    }, true)
+    const listAfterAttack = (await req('?topics=1')).body.items
+    const safeXhs = listAfterAttack.find(x => x.id === healedXhs.id)
+    assert.match(safeXhs.resolvedUrl || '', /6b24aabbccddeeff00112233\?xsec_token=FreshRecoveredTok99/)
+
+    // 7. 红队回归（P1-1 & P2-3）：大量纯无图新条目绝不饿死较早的本地孤儿封面；悬空 hasThumb 自动纠偏使 remaining 收敛为 0
+    await req('topics.importWeeklyHot', {
+      runId: 'cov-pipe-run-starve-check',
+      items: [
+        {
+          platform: 'x',
+          postId: '1900000000000001001',
+          url: 'https://x.com/u/status/1900000000000001001',
+          title: '纯无图较新条目一',
+          author: 'u1',
+          likes: 5000,
+        },
+        {
+          platform: 'x',
+          postId: '1900000000000001002',
+          url: 'https://x.com/u/status/1900000000000001002',
+          title: '纯无图较新条目二',
+          author: 'u2',
+          likes: 6000,
+        },
+      ],
+    }, true)
+    // 给较早入库的 dyAdded 清除内存标志但留本地文件测试小 limit=1 仍精确优先命中真实孤儿文件且收敛到 remaining=0
+    const healSmallLimit = await req('topics.healCovers', { limit: 1 }, true)
+    assert.equal(healSmallLimit.status, 200)
+    assert.equal(healSmallLimit.body.remaining, 0)
   } finally {
     await new Promise(resolve => server.close(resolve))
     closeDatabase(dataDir)
@@ -449,8 +564,54 @@ try:
     r2 = az.flush_pending_cover_uploads("https://127.0.0.1:4173", "k", ignore_backoff=True, log_fn=lambda *a: None)
     assert r2 == {"due": 1, "confirmed": 1, "remaining": 0}, r2
     assert az.has_pending_cover_uploads() is False
+
+    # 5. 红队回归（P1-2、P1-3、P2-1）：备号名 xhs-backup 准确、仅含未知 URL 无 ID 记录拒绝入队、Ego 风控触发 0 重试立即熔断同平台后续条目
+    assert az.enqueue_pending_cover_uploads([{"url": "https://unknown.example.com/no-id", "cover": sample_cov}]) == 0
+    assert az.enqueue_pending_cover_uploads([{"url": "https://x.com/demo/status/1888777666555", "cover": sample_cov}]) == 1
+    q_url_extracted = az.load_pending_cover_uploads()
+    assert "x:1888777666555" in q_url_extracted
 finally:
     az._post_workbench_https = orig_post
+
+with tempfile.TemporaryDirectory() as runs_td:
+    os.environ["VF_SCRAPER_RUNS_DIR"] = runs_td
+    xhs_st_path = Path(runs_td) / "xhs-slots-state.json"
+    xhs_st_path.write_text(json.dumps({"default": {"status": "blocked"}, "xhs-backup": {"status": "ok"}}), encoding="utf-8")
+    healthy_ok, backup_srv = az._is_platform_healthy_for_ego_recovery("xiaohongshu")
+    assert healthy_ok is True and backup_srv == "xhs-backup", (healthy_ok, backup_srv)
+
+    # 模拟第 1 条小红书补抓触发风控 blocked，验证 run_backfill_once 立即 0 重试熔断第 2、3 条小红书补抓
+    ego_attempted_ids = []
+    orig_ego = az.recover_cover_via_egolite
+    orig_post2 = az._post_workbench_https
+    orig_ext = az.extract_media_cover_and_frames
+    def fake_ego_block(it, **kw):
+        ego_attempted_ids.append(it["id"])
+        return {"blocked": True, "platform": "xiaohongshu"}
+    def fake_wb_block(base_url, api_key, action, payload, timeout_s=45):
+        if action == "topics.listPendingEnrichment":
+            return {
+                "ok": True,
+                "totalPending": 3,
+                "items": [
+                    {"id": "xhs-b1", "platform": "xiaohongshu", "sourcePostId": "xiaohongshu:111111111111111111111111", "url": "https://www.xiaohongshu.com/explore/111111111111111111111111", "title": "测试一", "needCover": True, "needSummary": False, "needChineseTitle": False},
+                    {"id": "xhs-b2", "platform": "xiaohongshu", "sourcePostId": "xiaohongshu:222222222222222222222222", "url": "https://www.xiaohongshu.com/explore/222222222222222222222222", "title": "测试二", "needCover": True, "needSummary": False, "needChineseTitle": False},
+                    {"id": "xhs-b3", "platform": "xiaohongshu", "sourcePostId": "xiaohongshu:333333333333333333333333", "url": "https://www.xiaohongshu.com/explore/333333333333333333333333", "title": "测试三", "needCover": True, "needSummary": False, "needChineseTitle": False},
+                ],
+            }
+        return {"ok": True, "updated": 0}
+    az.recover_cover_via_egolite = fake_ego_block
+    az._post_workbench_https = fake_wb_block
+    az.extract_media_cover_and_frames = lambda **kw: {"coverDataUrl": "", "framesBase64": [], "duration": None, "fetchedTitle": "", "fetchedDescription": "", "fetchedAuthor": ""}
+    try:
+        os.environ["VF_PENDING_COVER_QUEUE_PATH"] = str(Path(runs_td) / "empty-q.json")
+        az.run_backfill_once("https://127.0.0.1:4173", "k", limit=10, allow_ego_cover_recovery=True, max_ego_recoveries=3, log_fn=lambda *a: None)
+        assert ego_attempted_ids == ["xhs-b1"], f"风控后必须 0 重试熔断同平台后续调用，实际调用: {ego_attempted_ids}"
+    finally:
+        az.recover_cover_via_egolite = orig_ego
+        az._post_workbench_https = orig_post2
+        az.extract_media_cover_and_frames = orig_ext
+        os.environ.pop("VF_SCRAPER_RUNS_DIR", None)
 
 print("PY_COVER_PIPELINE_OK")
 `

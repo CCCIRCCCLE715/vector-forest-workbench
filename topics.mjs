@@ -20,7 +20,7 @@ import {
   MAX_TOPIC_VIDEO_BYTES, buildSavedThumbPreviewMeta, buildThumbPreviewMeta,
   cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
   copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
-  imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
+  imageType, isSafePublicUrl, listLocalTopicThumbIds, normalizeAndStoreTopicVideoFile,
   parseTopicMetadata, promoteTopicVideoProtection, readLocalTopicThumbBytes, readPersistedTopicThumbBytes,
   removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
@@ -1559,6 +1559,7 @@ export async function importWeeklyHot(input = {}) {
             }
             if (meta?.thumbPreview && target.thumbPreview !== meta.thumbPreview) {
               target.thumbPreview = meta.thumbPreview
+              delete target.thumbPreviewUnrecoverable
               changed = true
             }
             if (meta?.thumbAspect && target.thumbAspect !== meta.thumbAspect) {
@@ -1780,9 +1781,12 @@ async function collectFavorites(rows, actor, options = {}) {
           target.hasThumb = true
           if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
           target.thumbUpdatedAt = nowMs
-          if (meta?.thumbPreview) target.thumbPreview = meta.thumbPreview
+          if (meta?.thumbPreview) {
+            target.thumbPreview = meta.thumbPreview
+            delete target.thumbPreviewUnrecoverable
+          }
           if (meta?.thumbAspect) target.thumbAspect = meta.thumbAspect
-          if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
+          if (typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
             delete target.thumbnail
           }
           changed = true
@@ -2265,7 +2269,10 @@ export async function enrichTopic(input) {
       item.hasThumb = true
       if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
       if (force || !item.thumbUpdatedAt) item.thumbUpdatedAt = Date.now()
-      if (enrichedThumbMeta?.thumbPreview) item.thumbPreview = enrichedThumbMeta.thumbPreview
+      if (enrichedThumbMeta?.thumbPreview) {
+        item.thumbPreview = enrichedThumbMeta.thumbPreview
+        delete item.thumbPreviewUnrecoverable
+      }
       if (enrichedThumbMeta?.thumbAspect) item.thumbAspect = enrichedThumbMeta.thumbAspect
     }
     if (meta.videoUrl && (!preserveVerified || !item.videoUrl)) {
@@ -2338,9 +2345,11 @@ async function applyInstagramPost(data, item, post) {
       await saveFavoriteCover(item.id, bytes)
       item.hasThumb = true
       if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(item.id)
-      item.thumbUpdatedAt = Date.now()
       const igMeta = await buildSavedThumbPreviewMeta(item.id, bytes).catch(() => null)
-      if (igMeta?.thumbPreview) item.thumbPreview = igMeta.thumbPreview
+      if (igMeta?.thumbPreview) {
+        item.thumbPreview = igMeta.thumbPreview
+        delete item.thumbPreviewUnrecoverable
+      }
       if (igMeta?.thumbAspect) item.thumbAspect = igMeta.thumbAspect
     }
   }
@@ -3041,7 +3050,12 @@ export async function applyBatchTopicEnrichments(input = {}) {
       if (candResolved && isSafePublicUrl(candResolved) && candResolved !== item.resolvedUrl) {
         const candKey = canonicalPostKey({ url: candResolved })
         const curKey = item.sourcePostId || canonicalPostKey(item)
-        if (!curKey || !candKey || candKey === curKey) {
+        const curHostPlat = inferPlatformFromUrlHost(item.resolvedUrl || item.url || '') || inferTopicPlatform(item)
+        const candHostPlat = inferPlatformFromUrlHost(candResolved)
+        const keyMatchesStrictly = curKey
+          ? (Boolean(candKey) && candKey === curKey)
+          : (Boolean(candHostPlat) && Boolean(curHostPlat) && candHostPlat === curHostPlat)
+        if (keyMatchesStrictly) {
           item.resolvedUrl = candResolved
           itemChanged = true
         }
@@ -3290,7 +3304,10 @@ export async function applyBatchTopicEnrichments(input = {}) {
           target.hasThumb = true
           if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
           target.thumbUpdatedAt = nowMs
-          if (meta?.thumbPreview) target.thumbPreview = meta.thumbPreview
+          if (meta?.thumbPreview) {
+            target.thumbPreview = meta.thumbPreview
+            delete target.thumbPreviewUnrecoverable
+          }
           if (meta?.thumbAspect) target.thumbAspect = meta.thumbAspect
           delete target.fallbackThumbOwnerId
           delete target.coverFetchAttempts
@@ -3338,27 +3355,38 @@ export async function applyBatchTopicEnrichments(input = {}) {
 }
 
 export async function healTopicCoversAndPreviews(input = {}) {
-  if (cloud) return { ok: true, scanned: 0, migratedToTos: 0, healedHasThumb: 0, previewsGenerated: 0, remaining: 0 }
+  if (cloud) return { ok: true, scanned: 0, updated: 0, migratedToTos: 0, healedHasThumb: 0, previewsGenerated: 0, remaining: 0 }
   const limit = Math.max(1, Math.min(500, Math.trunc(Number(input?.limit)) || 150))
   const migrateLocalToTos = input?.migrateLocalToTos !== false
   const generatePreviews = input?.generatePreviews !== false
   const tosActive = isTosEnabled()
 
-  const { data } = await readJson(path, empty)
+  const [{ data }, localThumbIds] = await Promise.all([
+    readJson(path, empty),
+    listLocalTopicThumbIds(),
+  ])
   const active = (data.items || []).filter(it => it && !it.deletedAt)
+
+  function classifyHealNeed(it, localSet) {
+    const hasLocalFile = Boolean(it?.id && localSet.has(it.id))
+    const hasInlineData = typeof it?.thumbnail === 'string' && it.thumbnail.startsWith('data:image/')
+    const needsMigration = migrateLocalToTos && (
+      (hasLocalFile && (!it.hasThumb || (tosActive && !it.thumbKey))) ||
+      hasInlineData
+    )
+    const hasPotentialCover = Boolean(it.hasThumb || it.thumbKey || hasLocalFile || hasInlineData)
+    const needsPreview = generatePreviews &&
+      hasPotentialCover &&
+      !it.thumbPreviewUnrecoverable &&
+      (!it.thumbPreview || !it.thumbAspect)
+    if (!needsMigration && !needsPreview) return null
+    return { item: it, priority: needsMigration ? 0 : 1 }
+  }
 
   const candidates = []
   for (const it of active) {
-    const missingTosMigration = migrateLocalToTos && (!it.hasThumb || (tosActive && !it.thumbKey))
-    const hasPotentialCover = Boolean(
-      it.hasThumb ||
-      it.thumbKey ||
-      (typeof it.thumbnail === 'string' && it.thumbnail.startsWith('data:image/'))
-    )
-    const missingPreview = generatePreviews && hasPotentialCover && (!it.thumbPreview || !it.thumbAspect)
-    if (missingTosMigration || missingPreview) {
-      candidates.push({ item: it, priority: missingTosMigration ? 0 : 1 })
-    }
+    const entry = classifyHealNeed(it, localThumbIds)
+    if (entry) candidates.push(entry)
   }
   candidates.sort((a, b) => a.priority - b.priority || String(b.item.createdAt || '').localeCompare(String(a.item.createdAt || '')))
   const slice = candidates.slice(0, limit).map(x => x.item)
@@ -3374,8 +3402,9 @@ export async function healTopicCoversAndPreviews(input = {}) {
       let bytes = null
       let migratedNow = false
       let confirmedPersisted = false
+      let stripInlineData = false
 
-      const localBytes = await readLocalTopicThumbBytes(id)
+      const localBytes = localThumbIds.has(id) ? await readLocalTopicThumbBytes(id) : null
       if (localBytes) {
         bytes = localBytes
         if (tosActive) {
@@ -3402,8 +3431,14 @@ export async function healTopicCoversAndPreviews(input = {}) {
             try {
               await saveFavoriteCover(id, cov.bytes)
               confirmedPersisted = await hasPersistedTopicThumb(id)
-              if (confirmedPersisted && tosActive && !it.thumbKey) migratedNow = true
+              if (confirmedPersisted) {
+                stripInlineData = true
+                if (tosActive && !it.thumbKey) migratedNow = true
+              }
             } catch {}
+          } else {
+            patches.set(id, { _deleteInlineThumb: true, thumbPreviewUnrecoverable: true })
+            return
           }
         }
         if (!bytes && (it.hasThumb || it.thumbKey)) {
@@ -3414,14 +3449,22 @@ export async function healTopicCoversAndPreviews(input = {}) {
         }
       }
 
-      if (!confirmedPersisted && !bytes) return
+      if (!confirmedPersisted && !bytes) {
+        if (it.hasThumb || it.thumbKey) {
+          patches.set(id, { hasThumb: false, _deleteThumbKey: true })
+        }
+        return
+      }
 
       let meta = null
+      let previewAttempted = false
       if (generatePreviews && bytes && (!it.thumbPreview || !it.thumbAspect)) {
+        previewAttempted = true
         meta = await buildThumbPreviewMeta(bytes).catch(() => null)
       }
 
       const patch = {}
+      if (stripInlineData) patch._deleteInlineThumb = true
       if (confirmedPersisted && !it.hasThumb) {
         patch.hasThumb = true
         healedHasThumb++
@@ -3435,7 +3478,10 @@ export async function healTopicCoversAndPreviews(input = {}) {
       }
       if (meta?.thumbPreview && it.thumbPreview !== meta.thumbPreview) {
         patch.thumbPreview = meta.thumbPreview
+        patch._clearUnrecoverable = true
         previewsGenerated++
+      } else if (previewAttempted && !it.thumbPreview && !meta?.thumbPreview) {
+        patch.thumbPreviewUnrecoverable = true
       }
       if (meta?.thumbAspect && it.thumbAspect !== meta.thumbAspect) {
         patch.thumbAspect = meta.thumbAspect
@@ -3453,10 +3499,16 @@ export async function healTopicCoversAndPreviews(input = {}) {
       for (const [id, patch] of patches.entries()) {
         const target = latest.data.items.find(r => r.id === id && !r.deletedAt)
         if (!target) continue
-        Object.assign(target, patch)
+        const { _deleteInlineThumb, _deleteThumbKey, _clearUnrecoverable, ...restPatch } = patch
+        Object.assign(target, restPatch)
+        if (_deleteThumbKey) delete target.thumbKey
+        if (_clearUnrecoverable) delete target.thumbPreviewUnrecoverable
+        if (_deleteInlineThumb && typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
+          delete target.thumbnail
+        }
         if (target.hasThumb) {
           delete target.coverFetchAttempts
-          if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
+          if (typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
             delete target.thumbnail
           }
           const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
@@ -3473,14 +3525,14 @@ export async function healTopicCoversAndPreviews(input = {}) {
     })
   }
 
-  // 计算剩余确实缺预览或缺迁移的可修复项（排除既无本地文件也未持久化封面的纯无图历史项）
   let remaining = 0
-  const { data: afterData } = await readJson(path, empty)
+  const [{ data: afterData }, afterLocalIds] = await Promise.all([
+    readJson(path, empty),
+    listLocalTopicThumbIds(),
+  ])
   for (const it of (afterData.items || [])) {
     if (!it || it.deletedAt) continue
-    if (generatePreviews && (it.hasThumb || it.thumbKey) && (!it.thumbPreview || !it.thumbAspect)) {
-      remaining++
-    }
+    if (classifyHealNeed(it, afterLocalIds)) remaining++
   }
 
   return {

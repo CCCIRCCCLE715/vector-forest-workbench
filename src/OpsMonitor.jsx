@@ -193,6 +193,10 @@ function RunTopicThumb({ item, onPlay }) {
   const playable = isPlayableTopicMedia(item)
 
   useEffect(() => {
+    setAspect(defaultAspect)
+  }, [item?.id, defaultAspect])
+
+  useEffect(() => {
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current)
       retryTimerRef.current = null
@@ -200,14 +204,23 @@ function RunTopicThumb({ item, onPlay }) {
     setAttempt(0)
     setHdLoaded(false)
     setFailed(false)
-    setAspect(defaultAspect)
     return () => {
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
       }
     }
-  }, [item?.id, defaultAspect, sources.directSrc, sources.fallbackSrc])
+  }, [item?.id, sources.directSrc, sources.fallbackSrc])
+
+  const handleImgRef = el => {
+    if (el && el.complete && el.naturalWidth > 0) {
+      if (el.naturalWidth >= 24 && el.naturalHeight >= 24) {
+        const r = el.naturalWidth / el.naturalHeight
+        setAspect(r >= 1.14 ? 'landscape' : r >= 0.88 ? 'square' : 'portrait')
+      }
+      if (!hdLoaded) setHdLoaded(true)
+    }
+  }
 
   return (
     <div
@@ -229,6 +242,7 @@ function RunTopicThumb({ item, onPlay }) {
       {canTryHighRes ? (
         <img
           key={`${item?.id || 'run'}:${attempt}`}
+          ref={handleImgRef}
           className={'topic-thumb-hd' + ((hdLoaded || !sources.previewSrc) ? ' is-loaded' : '')}
           src={src}
           alt={item?.title || '封面'}

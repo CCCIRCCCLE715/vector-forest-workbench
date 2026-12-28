@@ -468,18 +468,21 @@ function runFfmpegPipeThumbPreview(inputBytes, timeoutMs = 4500) {
 }
 
 export async function buildThumbPreviewMeta(bytes) {
-  if (!Buffer.isBuffer(bytes) || bytes.length < 32 || !imageType(bytes)) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 32) {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  const mime = imageType(bytes)
+  if (!mime) {
     return { thumbPreview: '', thumbAspect: '' }
   }
   const dims = readImageDimensions(bytes)
+  // JPEG / PNG / WebP 必须具备合法头部与帧宽高（拦截仅含魔数头但无有效帧数据的损坏/伪造图片）
+  if (!dims && mime !== 'image/avif') {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
   const hasRealDims = Boolean(dims && dims.width >= 24 && dims.height >= 24)
   let thumbAspect = hasRealDims ? classifyThumbAspect(dims.width, dims.height) : ''
-  if (bytes.length <= 2400 && imageType(bytes) === 'image/jpeg') {
-    return {
-      thumbPreview: `data:image/jpeg;base64,${bytes.toString('base64')}`,
-      thumbAspect,
-    }
-  }
+
   let previewBuf = await runFfmpegPipeThumbPreview(bytes)
   if (!previewBuf) {
     const tmpIn = join(tmpdir(), `vf-lqip-in-${randomUUID()}.img`)
@@ -505,12 +508,17 @@ export async function buildThumbPreviewMeta(bytes) {
       await unlink(tmpOut).catch(() => {})
     }
   }
-  if (previewBuf && !thumbAspect) {
+  if (!previewBuf) {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  if (!thumbAspect) {
     const pDims = readImageDimensions(previewBuf)
-    if (pDims) thumbAspect = classifyThumbAspect(pDims.width, pDims.height)
+    if (pDims && pDims.width >= 24 && pDims.height >= 24) {
+      thumbAspect = classifyThumbAspect(pDims.width, pDims.height)
+    }
   }
   return {
-    thumbPreview: previewBuf ? `data:image/jpeg;base64,${previewBuf.toString('base64')}` : '',
+    thumbPreview: `data:image/jpeg;base64,${previewBuf.toString('base64')}`,
     thumbAspect,
   }
 }
@@ -554,10 +562,10 @@ export async function fetchFavoriteCover(value) {
 }
 
 export async function saveFavoriteCover(id, bytes) {
-  rememberSavedThumbBytes(id, bytes)
   if (isTosEnabled()) {
     const key = topicThumbObjectKey(id)
     await putObject(key, bytes, imageType(bytes) || 'image/jpeg')
+    rememberSavedThumbBytes(id, bytes)
     upsertMediaObject({
       objectKey: key,
       category: 'topic-thumb',
@@ -568,6 +576,7 @@ export async function saveFavoriteCover(id, bytes) {
   }
   await mkdir(thumbDir(), { recursive: true, mode: 0o700 })
   await writeFile(thumbFile(id), bytes, { mode: 0o600 })
+  rememberSavedThumbBytes(id, bytes)
   upsertMediaObject({
     objectKey: `topic-thumbs/${id}.jpg`,
     category: 'topic-thumb',
@@ -575,6 +584,22 @@ export async function saveFavoriteCover(id, bytes) {
     sizeBytes: bytes.length,
   })
   return `topic-thumbs/${id}.jpg`
+}
+
+export async function listLocalTopicThumbIds() {
+  if (cloud) return new Set()
+  try {
+    const files = await readdir(thumbDir())
+    const ids = new Set()
+    for (const name of files) {
+      if (typeof name === 'string' && name.endsWith('.jpg') && name.length > 4) {
+        ids.add(name.slice(0, -4))
+      }
+    }
+    return ids
+  } catch {
+    return new Set()
+  }
 }
 
 export async function readLocalTopicThumbBytes(id) {
