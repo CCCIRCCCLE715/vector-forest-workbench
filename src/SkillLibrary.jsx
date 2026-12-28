@@ -258,6 +258,8 @@ export default function SkillLibrary({ refreshAuth }) {
   const [sourceMode, setSourceMode] = useState('upload') // 'upload' | 'github'
   const [staged, setStaged] = useState(null)
   const [conflictSkill, setConflictSkill] = useState(null)
+  const [missingGithubRepo, setMissingGithubRepo] = useState(false)
+  const [needsGithubToken, setNeedsGithubToken] = useState(false)
   const [uploadingPkg, setUploadingPkg] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [nameInput, setNameInput] = useState('')
@@ -268,6 +270,12 @@ export default function SkillLibrary({ refreshAuth }) {
   const [submitting, setSubmitting] = useState(false)
   const [submitStatus, setSubmitStatus] = useState('')
   const [formError, setFormError] = useState('')
+
+  const [tokenModalOpen, setTokenModalOpen] = useState(false)
+  const [tokenInput, setTokenInput] = useState('')
+  const [tokenSaving, setTokenSaving] = useState(false)
+  const [tokenError, setTokenError] = useState('')
+  const pendingAfterTokenRef = useRef(null)
 
   const [toastMsg, setToastMsg] = useState('')
   const [toastDanger, setToastDanger] = useState(false)
@@ -315,11 +323,12 @@ export default function SkillLibrary({ refreshAuth }) {
         return
       }
       if (!res.ok) throw new Error(json.error || '暂时无法读取 Skill 列表')
-      setMeta({
+      setMeta(prev => ({
         revision: json.revision || 0,
         canManage: json.canManage !== false,
         deletedBuiltinCount: json.deletedBuiltinCount || 0,
-      })
+        githubAuth: json.githubAuth || prev?.githubAuth || null,
+      }))
       if (!json.unchanged) {
         setItems(pageResult('skills', json))
       }
@@ -444,6 +453,8 @@ export default function SkillLibrary({ refreshAuth }) {
     setSourceMode('upload')
     setStaged(null)
     setConflictSkill(null)
+    setMissingGithubRepo(false)
+    setNeedsGithubToken(false)
     setNameInput('')
     setCategoryInput(filter !== 'all' ? filter : 'general')
     setDescInput('')
@@ -460,6 +471,8 @@ export default function SkillLibrary({ refreshAuth }) {
     setSourceMode(defaultMode || (skill.githubUrl ? 'github' : 'upload'))
     setStaged(null)
     setConflictSkill(null)
+    setMissingGithubRepo(false)
+    setNeedsGithubToken(false)
     setNameInput(skill.name || '')
     setCategoryInput(skill.category || 'general')
     setDescInput(skill.description || '')
@@ -486,8 +499,66 @@ export default function SkillLibrary({ refreshAuth }) {
     setModal(null)
     setStaged(null)
     setConflictSkill(null)
+    setMissingGithubRepo(false)
+    setNeedsGithubToken(false)
     setFormError('')
     setSubmitStatus('')
+  }
+
+  function openGithubTokenModal(initialError = '', retryAction = null) {
+    pendingAfterTokenRef.current = retryAction
+    setTokenInput('')
+    setTokenError(initialError)
+    setTokenModalOpen(true)
+  }
+
+  async function handleSaveGithubToken(event) {
+    event?.preventDefault?.()
+    if (tokenSaving) return
+    const trimmed = tokenInput.trim()
+    if (!trimmed) {
+      setTokenError('请粘贴有效的 GitHub 访问令牌')
+      return
+    }
+    setTokenSaving(true)
+    setTokenError('')
+    try {
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'skills.setGithubToken', input: { token: trimmed } }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) await refreshAuth?.()
+      if (!res.ok) throw new Error(json.error || '验证并保存 GitHub 令牌失败')
+      setMeta(m => ({ ...(m || { canManage: true }), githubAuth: json.githubAuth }))
+      setTokenModalOpen(false)
+      setTokenInput('')
+      setNeedsGithubToken(false)
+      showToast(`已保存团队 GitHub 令牌${json.githubAuth?.owner ? `（${json.githubAuth.owner}）` : ''}`)
+      const nextRetry = pendingAfterTokenRef.current
+      pendingAfterTokenRef.current = null
+      if (typeof nextRetry === 'function') {
+        setTimeout(() => void nextRetry(), 50)
+      }
+    } catch (err) {
+      setTokenError(err.message || '保存 GitHub 令牌失败')
+    } finally {
+      setTokenSaving(false)
+    }
+  }
+
+  function formatSaveToast({ unchanged, isUpdate, savedName, githubSync }) {
+    if (githubSync?.pushed) {
+      return `${isUpdate ? '已更新' : '已发布'}「${savedName}」并同步到 GitHub (${githubSync.commit})`
+    }
+    if (githubSync?.alreadyUpToDate) {
+      return unchanged
+        ? `「${savedName}」与 GitHub (${githubSync.commit}) 均已是最新`
+        : `${isUpdate ? '已更新' : '已发布'}「${savedName}」（GitHub 已是最新 ${githubSync.commit}）`
+    }
+    if (unchanged) return '内容未发生变化'
+    return isUpdate ? `已更新「${savedName}」` : `已发布「${savedName}」`
   }
 
   function clearStagedSelection() {
@@ -609,7 +680,7 @@ export default function SkillLibrary({ refreshAuth }) {
     }
   }
 
-  async function submitSkillForm({ forceOverwriteId = '' } = {}) {
+  async function submitSkillForm({ forceOverwriteId = '', createGithubRepo = false } = {}) {
     if (!modal || submitting || uploadingPkg) return
     const sessionSeq = modalSessionRef.current
     submitCancelRef.current = false
@@ -631,7 +702,8 @@ export default function SkillLibrary({ refreshAuth }) {
 
     const prevGithub = (targetSkill?.githubUrl || '').trim()
     const nextGithub = githubInput.trim()
-    const clearGithub = Boolean(isUpdate && !useGithub && prevGithub && !nextGithub)
+    const clearGithub = Boolean(modal.kind === 'update' && !forceOverwriteId && !useGithub && prevGithub && !nextGithub)
+    const willPushGithub = Boolean(!useGithub && !clearGithub && staged?.packageToken && (nextGithub || prevGithub))
 
     if (isUpdate && !useGithub && !staged?.packageToken && !forceOverwriteId) {
       const nothingChanged = (
@@ -649,6 +721,8 @@ export default function SkillLibrary({ refreshAuth }) {
 
     const startedAt = Date.now()
     setSubmitting(true)
+    setMissingGithubRepo(false)
+    setNeedsGithubToken(false)
     setFormError('')
     try {
       const keepDescription = Boolean(
@@ -682,15 +756,18 @@ export default function SkillLibrary({ refreshAuth }) {
       setSubmitStatus(
         useGithub
           ? '正在从 GitHub 同步…'
-          : !keepDescription && !trimmedDesc
-            ? '正在整理用途…'
-            : '正在保存 Skill…'
+          : willPushGithub
+            ? '正在推送至 GitHub…'
+            : !keepDescription && !trimmedDesc
+              ? '正在整理用途…'
+              : '正在保存 Skill…'
       )
 
       const payload = {
         ...(isUpdate && targetSkill?.id ? { id: targetSkill.id } : {}),
         ...(isUpdate && !forceOverwriteId && targetSkill?.updatedAt ? { expectedUpdatedAt: targetSkill.updatedAt } : {}),
         ...(forceOverwriteId ? { overwriteExisting: true } : {}),
+        ...(createGithubRepo ? { createGithubRepo: true } : {}),
         name: effectiveSubmitName,
         category: categoryInput,
         description: trimmedDesc,
@@ -716,6 +793,16 @@ export default function SkillLibrary({ refreshAuth }) {
       if (res.status === 401) await refreshAuth?.()
       if (res.status === 409 && json.code === 'SKILL_EXISTS' && json.existingSkill) {
         setConflictSkill(json.existingSkill)
+        setFormError(json.error)
+        return
+      }
+      if (res.status === 404 && json.code === 'GITHUB_REPO_NOT_FOUND') {
+        setMissingGithubRepo(true)
+        setFormError(json.error)
+        return
+      }
+      if (json.code === 'GITHUB_TOKEN_MISSING' || json.code === 'GITHUB_AUTH_FAILED') {
+        setNeedsGithubToken(true)
         setFormError(json.error)
         return
       }
@@ -790,13 +877,20 @@ export default function SkillLibrary({ refreshAuth }) {
       // Token was consumed by server on successful save
       setStaged(null)
       setConflictSkill(null)
+      setMissingGithubRepo(false)
+      setNeedsGithubToken(false)
       setModal(null)
       setError('')
       if (!isUpdate) {
         setFilter('all')
         setQuery('')
       }
-      showToast(json.unchanged ? '内容未发生变化' : (isUpdate ? `已更新「${json.saved?.name || ''}」` : `已发布「${json.saved?.name || ''}」`))
+      showToast(formatSaveToast({
+        unchanged: json.unchanged,
+        isUpdate,
+        savedName: json.saved?.name || '',
+        githubSync: json.githubSync,
+      }))
       void refreshLocalSkills()
     } catch (err) {
       if (!submitCancelRef.current && sessionSeq === modalSessionRef.current) {
@@ -862,6 +956,14 @@ export default function SkillLibrary({ refreshAuth }) {
       })
       const saveJson = await saveRes.json().catch(() => ({}))
       if (saveRes.status === 401) await refreshAuth?.()
+      if (saveJson.code === 'GITHUB_TOKEN_MISSING' || saveJson.code === 'GITHUB_AUTH_FAILED') {
+        if (stagedToken) {
+          discardServerStage(stagedToken)
+          stagedToken = ''
+        }
+        openGithubTokenModal(saveJson.error || '请先配置团队 GitHub 访问令牌', () => handlePushLocalToCloud(skill))
+        return
+      }
       if (saveRes.status === 409) {
         await loadSkills()
         throw new Error(saveJson.error || '该 Skill 已被其他成员更新，已刷新列表，请确认后再试')
@@ -881,11 +983,67 @@ export default function SkillLibrary({ refreshAuth }) {
       if (saveJson.saved) {
         setDetailSkill(curr => (curr?.id === skill.id ? saveJson.saved : curr))
       }
-      showToast(saveJson.unchanged ? `「${skill.name}」与云端内容已一致` : `已将「${saveJson.saved?.name || skill.name}」更新上云`)
+      showToast(formatSaveToast({
+        unchanged: saveJson.unchanged,
+        isUpdate: true,
+        savedName: saveJson.saved?.name || skill.name,
+        githubSync: saveJson.githubSync,
+      }))
       void refreshLocalSkills()
     } catch (err) {
       if (stagedToken) discardServerStage(stagedToken)
       showToast(err.message || '更新上云失败', true)
+    } finally {
+      setUploadingSlugs(prev => ({ ...prev, [skill.slug]: false }))
+    }
+  }
+
+  async function handlePushStoredToGithub(skill) {
+    if (!skill?.id || !skill?.slug || uploadingSlugs[skill.slug] || syncingSlugs[skill.slug]) return
+    const startedAt = Date.now()
+    setUploadingSlugs(prev => ({ ...prev, [skill.slug]: true }))
+    try {
+      const saveRes = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'skills.save',
+          input: {
+            id: skill.id,
+            ...(skill.updatedAt ? { expectedUpdatedAt: skill.updatedAt } : {}),
+            pushToGithub: true,
+          },
+        }),
+      })
+      const saveJson = await saveRes.json().catch(() => ({}))
+      if (saveRes.status === 401) await refreshAuth?.()
+      if (saveJson.code === 'GITHUB_TOKEN_MISSING' || saveJson.code === 'GITHUB_AUTH_FAILED') {
+        openGithubTokenModal(saveJson.error || '请先配置团队 GitHub 访问令牌', () => handlePushStoredToGithub(skill))
+        return
+      }
+      if (saveRes.status === 409) {
+        await loadSkills()
+        throw new Error(saveJson.error || '该 Skill 已被其他成员更新，已刷新列表，请确认后再试')
+      }
+      if (!saveRes.ok) throw new Error(saveJson.error || '推送到 GitHub 失败')
+      await waitMinVisualFeedback(startedAt, 420)
+
+      readVersion.current++
+      setLoading(false)
+      if (Array.isArray(saveJson.items)) setItems(saveJson.items)
+      else await loadSkills()
+      if (saveJson.revision) setMeta(m => ({ ...(m || { canManage: true }), revision: saveJson.revision }))
+      if (saveJson.saved) {
+        setDetailSkill(curr => (curr?.id === skill.id ? saveJson.saved : curr))
+      }
+      showToast(formatSaveToast({
+        unchanged: saveJson.unchanged,
+        isUpdate: true,
+        savedName: saveJson.saved?.name || skill.name,
+        githubSync: saveJson.githubSync,
+      }))
+    } catch (err) {
+      showToast(err.message || '推送到 GitHub 失败', true)
     } finally {
       setUploadingSlugs(prev => ({ ...prev, [skill.slug]: false }))
     }
@@ -1322,6 +1480,15 @@ export default function SkillLibrary({ refreshAuth }) {
                               {isUploadingLocal ? '正在更新上云…' : '从本机目录更新上云'}
                             </DropdownMenu.Item>
                           )}
+                          {skill.githubUrl && skill.contentHash && !skill.githubCommit && (
+                            <DropdownMenu.Item
+                              disabled={isUploadingLocal || isSyncing || syncingAll}
+                              onSelect={() => void handlePushStoredToGithub(skill)}
+                            >
+                              <GitBranch size={15}/>
+                              {isUploadingLocal ? '正在推送到 GitHub…' : '同步推送到 GitHub'}
+                            </DropdownMenu.Item>
+                          )}
                           <DropdownMenu.Item
                             className="skill-delete-btn"
                             disabled={isUploadingLocal || isSyncing || syncingAll}
@@ -1443,6 +1610,17 @@ export default function SkillLibrary({ refreshAuth }) {
                     <Button type="button" variant="outline" onClick={() => handleDownload(detailSkill)}>
                       <Download size={14}/>下载压缩包
                     </Button>
+                    {canManage && detailSkill.githubUrl && detailSkill.contentHash && !detailSkill.githubCommit && dLocal?.status !== 'local_modified' && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={dUploading || dSyncing || syncingAll}
+                        onClick={() => handlePushStoredToGithub(detailSkill)}
+                      >
+                        {dUploading ? <RefreshCw size={14} className="is-spinning"/> : <GitBranch size={14}/>}
+                        {dUploading ? '正在推送到 GitHub…' : '推送到 GitHub'}
+                      </Button>
+                    )}
                     {canManage && localSnap.supported && dLocal?.status === 'local_modified' && (
                       <Button
                         type="button"
@@ -1688,8 +1866,53 @@ export default function SkillLibrary({ refreshAuth }) {
                 </div>
               </div>
 
+              {sourceMode === 'upload' && (
+                <div className="skill-field" style={{ marginTop: 14 }}>
+                  <div className="skill-field-label">
+                    <label htmlFor="skill-repo-optional">GitHub 仓库</label>
+                    <button
+                      type="button"
+                      className="skill-inline-link"
+                      disabled={submitting || uploadingPkg}
+                      onClick={() => openGithubTokenModal()}
+                    >
+                      {meta?.githubAuth?.configured
+                        ? `令牌已就绪 (${meta.githubAuth.owner})`
+                        : '配置写入令牌'}
+                    </button>
+                  </div>
+                  <input
+                    id="skill-repo-optional"
+                    type="text"
+                    disabled={submitting || uploadingPkg}
+                    placeholder={
+                      modal?.kind === 'update' && modal.skill?.githubUrl
+                        ? '清空即解除关联；保留则上传时自动推送至该仓库'
+                        : 'https://github.com/owner/repo（选填，填写后自动同步推送）'
+                    }
+                    value={githubInput}
+                    onChange={event => {
+                      setGithubInput(event.target.value)
+                      if (missingGithubRepo) setMissingGithubRepo(false)
+                    }}
+                  />
+                  {modal?.kind === 'create' && !githubInput.trim() && staged?.detectedSlug && (
+                    <div className="skill-quick-fill-row">
+                      <button
+                        type="button"
+                        className="skill-quick-fill"
+                        disabled={submitting || uploadingPkg}
+                        onClick={() => setGithubInput(`https://github.com/${meta?.githubAuth?.owner || 'huangbai-AI'}/${staged.detectedSlug}`)}
+                      >
+                        填入 github.com/{meta?.githubAuth?.owner || 'huangbai-AI'}/{staged.detectedSlug}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <details className="skill-optional" key={modal?.kind} open={modal?.kind === 'update'}>
-                <summary>{modal?.kind === 'update' ? '编辑名称、仓库与用途' : '自定义名称与用途（选填）'}</summary>
+                <summary>{modal?.kind === 'update' ? '编辑名称与用途' : '自定义名称与用途（选填）'}</summary>
                 <div className="skill-form-fields">
                   <div className="skill-field">
                     <label className="skill-field-label" htmlFor="skill-name-input">
@@ -1708,25 +1931,6 @@ export default function SkillLibrary({ refreshAuth }) {
                       onChange={event => setNameInput(event.target.value)}
                     />
                   </div>
-
-                  {sourceMode === 'upload' && (
-                    <div className="skill-field">
-                      <label className="skill-field-label" htmlFor="skill-repo-optional">
-                        <span>关联 GitHub 仓库</span>
-                        <span className="skill-field-hint">
-                          {modal?.kind === 'update' && modal.skill?.githubUrl ? '清空即可解除关联' : '选填，保存版本与后续同步'}
-                        </span>
-                      </label>
-                      <input
-                        id="skill-repo-optional"
-                        type="text"
-                        disabled={submitting || uploadingPkg}
-                        placeholder="https://github.com/owner/repo"
-                        value={githubInput}
-                        onChange={event => setGithubInput(event.target.value)}
-                      />
-                    </div>
-                  )}
 
                   <div className="skill-field">
                     <label className="skill-field-label" htmlFor="skill-desc-input">
@@ -1759,17 +1963,47 @@ export default function SkillLibrary({ refreshAuth }) {
               {formError && (
                 <div className="skills-error-banner" style={{ marginTop: 12 }} role="alert">
                   <span>{formError}</span>
-                  {conflictSkill && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={submitting}
-                      onClick={() => void submitSkillForm({ forceOverwriteId: conflictSkill.id })}
-                    >
-                      直接更新「{conflictSkill.name}」
-                    </Button>
-                  )}
+                  <div className="skills-error-actions">
+                    {conflictSkill && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={submitting}
+                        onClick={() => void submitSkillForm({ forceOverwriteId: conflictSkill.id })}
+                      >
+                        直接更新「{conflictSkill.name}」
+                      </Button>
+                    )}
+                    {missingGithubRepo && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={submitting}
+                        onClick={() => void submitSkillForm({
+                          ...(conflictSkill?.id ? { forceOverwriteId: conflictSkill.id } : {}),
+                          createGithubRepo: true,
+                        })}
+                      >
+                        创建该仓库并推送
+                      </Button>
+                    )}
+                    {needsGithubToken && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={submitting}
+                        onClick={() => openGithubTokenModal('', () => submitSkillForm({
+                          ...(conflictSkill?.id ? { forceOverwriteId: conflictSkill.id } : {}),
+                          ...(missingGithubRepo ? { createGithubRepo: true } : {}),
+                        }))}
+                      >
+                        配置 GitHub 令牌
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1835,6 +2069,78 @@ export default function SkillLibrary({ refreshAuth }) {
                 {deleting ? '正在删除…' : '确认删除'}
               </Button>
             </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* GitHub Token Setup Dialog */}
+      <Dialog.Root
+        open={tokenModalOpen}
+        onOpenChange={open => {
+          if (!open && !tokenSaving) {
+            setTokenModalOpen(false)
+            setTokenError('')
+            pendingAfterTokenRef.current = null
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay skill-overlay skill-token-overlay"/>
+          <Dialog.Content className="dialog-content skill-dialog-content skill-token-dialog" style={{ width: 'min(460px, calc(100vw - 24px))' }}>
+            <div className="dialog-head">
+              <Dialog.Title>配置团队 GitHub 访问令牌</Dialog.Title>
+              <Dialog.Description className="skill-detail-desc">
+                用于将工作台上传或更新的 Skill 自动推送至对应 GitHub 仓库（需开启目标仓库 Contents 读写权限）。
+                {meta?.githubAuth?.configured ? ` 当前已生效：${meta.githubAuth.owner}（${meta.githubAuth.masked || '已配置'}${meta.githubAuth.source === 'env' ? ' · 服务端环境变量' : ''}）。` : ''}
+              </Dialog.Description>
+            </div>
+            <Dialog.Close className="icon-button dialog-close" aria-label="关闭令牌配置" disabled={tokenSaving}>
+              <X size={18}/>
+            </Dialog.Close>
+
+            <form onSubmit={handleSaveGithubToken}>
+              <div className="skill-field">
+                <label className="skill-field-label" htmlFor="skill-gh-token-input">
+                  <span>GitHub Personal Access Token</span>
+                </label>
+                <input
+                  id="skill-gh-token-input"
+                  type="password"
+                  autoComplete="off"
+                  disabled={tokenSaving || meta?.githubAuth?.source === 'env'}
+                  placeholder={meta?.githubAuth?.source === 'env' ? '已由服务器环境变量 GITHUB_TOKEN 统一配置' : 'ghp_... 或 github_pat_...'}
+                  value={tokenInput}
+                  onChange={event => setTokenInput(event.target.value)}
+                />
+              </div>
+
+              {tokenError && (
+                <div className="skills-error-banner" style={{ marginTop: 12 }} role="alert">
+                  <span>{tokenError}</span>
+                </div>
+              )}
+
+              <div className="skill-dialog-foot">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={tokenSaving}
+                  onClick={() => {
+                    setTokenModalOpen(false)
+                    setTokenError('')
+                    pendingAfterTokenRef.current = null
+                  }}
+                >
+                  取消
+                </Button>
+                {meta?.githubAuth?.source !== 'env' && (
+                  <Button type="submit" disabled={tokenSaving}>
+                    {tokenSaving && <RefreshCw size={14} className="is-spinning"/>}
+                    {tokenSaving ? '验证中…' : (pendingAfterTokenRef.current ? '保存并继续同步' : '验证并保存')}
+                  </Button>
+                )}
+              </div>
+            </form>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

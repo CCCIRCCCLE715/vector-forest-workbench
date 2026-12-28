@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -20,6 +21,7 @@ import { cleanSkillDisplayName, skillDisplayName, sortSkillsByCategory } from '.
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const skillsFile = storagePrefix + 'skills.json'
+const skillsGithubAuthFile = storagePrefix + 'skills-github-auth.json'
 const builtinCatalogPath = join(rootDir, 'skills', 'builtin-skills.json')
 const packagesDir = () => join(directory, 'skill-packages')
 const stagingDir = () => join(directory, 'skill-staging')
@@ -663,8 +665,15 @@ const ORIGINAL_FETCH = globalThis.fetch
 const isMockedFetch = () => globalThis.fetch !== ORIGINAL_FETCH
 const OFFICIAL_GITHUB_HOSTS = new Set(['github.com', 'api.github.com', 'codeload.github.com', 'raw.githubusercontent.com'])
 
+function getTestLoopbackGithubOrigin() {
+  const raw = process.env.WORKBENCH_TEST_GITHUB_ORIGIN?.trim() || ''
+  return /^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(raw) ? raw : ''
+}
+
 export function shouldSendGithubAuth(targetUrl) {
   try {
+    const testOrigin = getTestLoopbackGithubOrigin()
+    if (testOrigin && String(targetUrl).startsWith(testOrigin + '/')) return true
     const parsed = new URL(targetUrl)
     return parsed.protocol === 'https:' && OFFICIAL_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())
   } catch {
@@ -695,6 +704,50 @@ async function detectMacSystemProxy() {
   return cachedMacProxy
 }
 
+const emptyGithubAuth = () => ({
+  token: '',
+  login: '',
+  updatedAt: '',
+  updatedBy: null,
+})
+
+export async function getEffectiveGithubToken() {
+  const envToken = process.env.GITHUB_TOKEN?.trim() || ''
+  const defaultOwner = process.env.GITHUB_DEFAULT_OWNER?.trim() || 'huangbai-AI'
+  if (envToken) {
+    return { token: envToken, source: 'env', owner: defaultOwner }
+  }
+  try {
+    const { data } = await readJson(skillsGithubAuthFile, emptyGithubAuth)
+    const stored = typeof data?.token === 'string' ? data.token.trim() : ''
+    if (stored) {
+      return {
+        token: stored,
+        source: 'stored',
+        owner: (typeof data?.login === 'string' && data.login.trim()) || defaultOwner,
+      }
+    }
+  } catch {}
+  return { token: '', source: 'none', owner: defaultOwner }
+}
+
+function maskGithubToken(token) {
+  const t = String(token || '').trim()
+  if (!t) return ''
+  if (t.length <= 10) return `${t.slice(0, 2)}••••${t.slice(-2)}`
+  return `${t.slice(0, 4)}••••${t.slice(-4)}`
+}
+
+export async function getGithubAuthStatus() {
+  const info = await getEffectiveGithubToken()
+  return {
+    configured: Boolean(info.token),
+    source: info.source,
+    owner: info.owner || 'huangbai-AI',
+    masked: maskGithubToken(info.token),
+  }
+}
+
 export function buildCurlDownloadArgs(targetUrl, proxyUrl = '', token = process.env.GITHUB_TOKEN?.trim() || '') {
   const args = ['-fsSL', '--max-time', '90', '-A', 'VectorForest-Workbench/1.0']
   // 安全约束：仅向官方 GitHub HTTPS 域名发送 GITHUB_TOKEN，绝不向第三方镜像泄露密钥
@@ -707,7 +760,8 @@ export function buildCurlDownloadArgs(targetUrl, proxyUrl = '', token = process.
 }
 
 async function curlDownloadBuffer(targetUrl, proxyUrl = '') {
-  const args = buildCurlDownloadArgs(targetUrl, proxyUrl)
+  const { token } = await getEffectiveGithubToken()
+  const args = buildCurlDownloadArgs(targetUrl, proxyUrl, token)
   return new Promise((resolve, reject) => {
     execFile('/usr/bin/curl', args, { encoding: 'buffer', maxBuffer: maxPackageBytes + 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout?.length) return reject(err || new Error('curl empty'))
@@ -722,15 +776,614 @@ export const githubDownloadTransport = {
   allowFallback: () => !isMockedFetch(),
 }
 
+function failWithCode(message, status = 400, code = '', extra = {}) {
+  throw Object.assign(new Error(message), { status, ...(code ? { code } : {}), ...extra })
+}
+
+async function curlGithubApiFallback(method, targetUrl, { token, bodyText = '', proxyUrl = '', timeoutSec = 30 }) {
+  if (!shouldSendGithubAuth(targetUrl)) {
+    failWithCode('拒绝向非官方 GitHub 域名发送授权请求', 400, 'GITHUB_UNSAFE_HOST')
+  }
+  let bodyFile = ''
+  try {
+    const cfgLines = [
+      'silent',
+      'show-error',
+      'location',
+      `max-time = ${Math.max(5, Math.ceil(timeoutSec))}`,
+      `request = "${method}"`,
+      `url = "${targetUrl.replace(/"/g, '\\"')}"`,
+      'header = "User-Agent: VectorForest-Workbench/1.0"',
+      'header = "Accept: application/vnd.github+json"',
+      'header = "X-GitHub-Api-Version: 2022-11-28"',
+    ]
+    if (token) {
+      cfgLines.push(`header = "Authorization: Bearer ${token.replace(/["\\\r\n]/g, '')}"`)
+    }
+    if (proxyUrl) {
+      cfgLines.push(`proxy = "${proxyUrl.replace(/"/g, '\\"')}"`)
+    }
+    if (bodyText) {
+      bodyFile = join(tmpdir(), `vf-gh-req-${randomUUID()}.json`)
+      await writeFile(bodyFile, bodyText, { mode: 0o600 })
+      cfgLines.push('header = "Content-Type: application/json"')
+      cfgLines.push(`data-binary = "@${bodyFile.replace(/"/g, '\\"')}"`)
+    }
+    const configPayload = cfgLines.join('\n') + '\n'
+    return await new Promise((resolve, reject) => {
+      const child = execFile(
+        '/usr/bin/curl',
+        ['-w', '\n%{http_code}', '-K', '-'],
+        { maxBuffer: 32 * 1024 * 1024, timeout: Math.max(8000, timeoutSec * 1000 + 3000) },
+        (err, stdout, stderr) => {
+          if (err) return reject(new Error(stderr?.trim() || err.message || 'curl failed'))
+          const out = String(stdout || '')
+          const idx = out.lastIndexOf('\n')
+          const rawBody = idx >= 0 ? out.slice(0, idx) : ''
+          const status = Number(idx >= 0 ? out.slice(idx + 1).trim() : 0) || 0
+          if (!status) return reject(new Error('GitHub 接口无有效响应'))
+          let data = null
+          try { data = rawBody ? JSON.parse(rawBody) : null } catch {}
+          resolve({ status, ok: status >= 200 && status < 300, data, text: rawBody })
+        },
+      )
+      child.stdin?.end(configPayload)
+    })
+  } finally {
+    if (bodyFile) await unlink(bodyFile).catch(() => {})
+  }
+}
+
+async function githubApiRequest(method, apiPath, { token = '', body = undefined, timeoutMs = 25000 } = {}) {
+  const testOrigin = getTestLoopbackGithubOrigin()
+  const apiBase = testOrigin ? `${testOrigin}/api` : 'https://api.github.com'
+  const targetUrl = apiPath.startsWith('https://') || apiPath.startsWith('http://')
+    ? apiPath
+    : `${apiBase}${apiPath.startsWith('/') ? apiPath : '/' + apiPath}`
+  if (!shouldSendGithubAuth(targetUrl)) {
+    failWithCode('仅允许调用官方 GitHub HTTPS 接口', 400, 'GITHUB_UNSAFE_HOST')
+  }
+  const bodyText = body !== undefined ? JSON.stringify(body) : ''
+  const headers = {
+    'User-Agent': 'VectorForest-Workbench/1.0',
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+  }
+
+  try {
+    const res = await fetch(targetUrl, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: bodyText } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const text = await res.text()
+    let data = null
+    try { data = text ? JSON.parse(text) : null } catch {}
+    return { status: res.status, ok: res.ok, data, text }
+  } catch (err) {
+    if (err?.status) throw err
+    if (githubDownloadTransport.allowFallback()) {
+      const proxy = await githubDownloadTransport.detectProxy()
+      try {
+        return await curlGithubApiFallback(method, targetUrl, {
+          token,
+          bodyText,
+          proxyUrl: proxy,
+          timeoutSec: Math.ceil(timeoutMs / 1000),
+        })
+      } catch {}
+    }
+    failWithCode(`连接 GitHub 接口失败（${err?.message || '网络超时'}），请检查服务器或本机网络后重试`, 502, 'GITHUB_NETWORK_ERROR')
+  }
+}
+
+export async function saveGithubToken(input, actor) {
+  await assertSkillAdmin(actor)
+  if (input?.clear) {
+    await queueWrite(async () => {
+      const { etag } = await readJson(skillsGithubAuthFile, emptyGithubAuth, true)
+      await writeJson(skillsGithubAuthFile, emptyGithubAuth(), etag)
+    })
+    return { ok: true, githubAuth: await getGithubAuthStatus() }
+  }
+
+  const rawToken = typeof input?.token === 'string' ? input.token.trim() : ''
+  if (!rawToken || /\s/.test(rawToken) || rawToken.length < 12 || rawToken.length > 300) {
+    fail('请填写有效的 GitHub 访问令牌（不含空格，例如 ghp_ 或 github_pat_ 开头）')
+  }
+
+  const verifyRes = await githubApiRequest('GET', '/user', { token: rawToken, timeoutMs: 12000 })
+  if (verifyRes.status === 401) {
+    failWithCode('该 GitHub 访问令牌无效或已过期，请核对后重试', 422, 'GITHUB_AUTH_FAILED')
+  }
+  if (!verifyRes.ok) {
+    const detail = clean(verifyRes.data?.message || verifyRes.text, 140)
+    failWithCode(`验证 GitHub 令牌失败（HTTP ${verifyRes.status}${detail ? `：${detail}` : ''}）`, 502, 'GITHUB_VERIFY_FAILED')
+  }
+
+  const login = clean(verifyRes.data?.login, 80)
+  await queueWrite(async () => {
+    const { etag } = await readJson(skillsGithubAuthFile, emptyGithubAuth, true)
+    await writeJson(skillsGithubAuthFile, {
+      token: rawToken,
+      login,
+      updatedAt: new Date().toISOString(),
+      updatedBy: actor ? { id: actor.id, name: actor.name, username: actor.username } : null,
+    }, etag)
+  })
+  return { ok: true, githubAuth: await getGithubAuthStatus() }
+}
+
+export function computeGitBlobSha1(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '')
+  const header = Buffer.from(`blob ${buf.length}\0`, 'utf8')
+  return createHash('sha1').update(header).update(buf).digest('hex')
+}
+
+function gitModeForEntry(relPath, data, rawMode) {
+  const isExec = (typeof rawMode === 'number' && (rawMode & 0o111) !== 0)
+    || /\.(sh|bash|zsh|command)$/i.test(relPath)
+    || (/^(scripts|bin)\//i.test(relPath) && /\.(py|mjs|js|ts|rb|pl)$/i.test(relPath))
+    || (data.length >= 2 && data[0] === 0x23 && data[1] === 0x21)
+  return isExec ? '100755' : '100644'
+}
+
+function encodeGitPathSegments(p) {
+  return String(p || '').split('/').filter(Boolean).map(encodeURIComponent).join('/')
+}
+
+export async function pushSkillPackageToGithub({
+  githubUrl,
+  entries,
+  skillName = 'Skill',
+  skillDescription = '',
+  actor = null,
+  createRepoIfMissing = false,
+  repoPrivate = true,
+  commitMessage = '',
+}) {
+  const parsed = parseGithubRepoUrl(githubUrl)
+  if (!Array.isArray(entries) || !entries.length) {
+    fail('待推送到 GitHub 的 Skill 文件内容为空')
+  }
+  const { token } = await getEffectiveGithubToken()
+  if (!token) {
+    failWithCode(
+      `尚未配置 GitHub 写入令牌（GITHUB_TOKEN），无法将「${skillName}」同步推送到 ${parsed.owner}/${parsed.repo}。请先配置团队 GitHub 令牌后重试`,
+      422,
+      'GITHUB_TOKEN_MISSING',
+    )
+  }
+
+  const repoApiBase = `/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`
+  let repoRes = await githubApiRequest('GET', repoApiBase, { token, timeoutMs: 15000 })
+
+  if (repoRes.status === 401) {
+    failWithCode('GitHub 访问令牌无效或已过期，请更新团队 GitHub 令牌后重试', 422, 'GITHUB_AUTH_FAILED')
+  }
+  if (repoRes.status === 403) {
+    const msg = clean(repoRes.data?.message, 140)
+    failWithCode(`GitHub 令牌无权访问仓库 ${parsed.owner}/${parsed.repo}${msg ? `（${msg}）` : ''}`, 422, 'GITHUB_AUTH_FORBIDDEN')
+  }
+  if (repoRes.status === 404) {
+    if (!createRepoIfMissing) {
+      failWithCode(
+        `GitHub 上找不到仓库 ${parsed.owner}/${parsed.repo}（若该仓库尚未创建，可点击「创建该仓库并推送」；若为私有仓库，请确认令牌拥有访问权限）`,
+        404,
+        'GITHUB_REPO_NOT_FOUND',
+      )
+    }
+    if (parsed.subpath) {
+      failWithCode(`仓库 ${parsed.owner}/${parsed.repo} 不存在，子目录模式不支持自动建库，请先在 GitHub 创建仓库`, 404, 'GITHUB_REPO_NOT_FOUND')
+    }
+    const userRes = await githubApiRequest('GET', '/user', { token, timeoutMs: 12000 })
+    if (!userRes.ok) {
+      failWithCode('无法读取当前 GitHub 令牌所属账号，建库失败', 422, 'GITHUB_AUTH_FAILED')
+    }
+    const authLogin = String(userRes.data?.login || '').trim()
+    const createEndpoint = authLogin.toLowerCase() === parsed.owner.toLowerCase()
+      ? '/user/repos'
+      : `/orgs/${encodeURIComponent(parsed.owner)}/repos`
+    const createRes = await githubApiRequest('POST', createEndpoint, {
+      token,
+      timeoutMs: 20000,
+      body: {
+        name: parsed.repo,
+        description: clean(skillDescription || skillName, 200),
+        private: Boolean(repoPrivate),
+        auto_init: true,
+      },
+    })
+    if (!createRes.ok) {
+      const detail = clean(createRes.data?.message, 160)
+      failWithCode(
+        `自动创建 GitHub 仓库 ${parsed.owner}/${parsed.repo} 失败（HTTP ${createRes.status}${detail ? `：${detail}` : ''}）`,
+        createRes.status === 401 || createRes.status === 403 || createRes.status === 422 ? 422 : 502,
+        'GITHUB_CREATE_REPO_FAILED',
+      )
+    }
+    repoRes = createRes
+  }
+  if (!repoRes.ok) {
+    const detail = clean(repoRes.data?.message, 140)
+    failWithCode(`读取 GitHub 仓库 ${parsed.owner}/${parsed.repo} 失败（HTTP ${repoRes.status}${detail ? `：${detail}` : ''}）`, 502, 'GITHUB_API_ERROR')
+  }
+
+  const repoMeta = repoRes.data || {}
+  if (repoMeta.permissions && repoMeta.permissions.push === false) {
+    failWithCode(
+      `当前 GitHub 令牌对仓库 ${parsed.owner}/${parsed.repo} 没有写入权限，请配置具备该仓库 Contents 读写权限的令牌`,
+      422,
+      'GITHUB_NO_PUSH_PERMISSION',
+    )
+  }
+
+  let targetBranch = parsed.branch || ''
+  let subpath = parsed.subpath || ''
+  let canonicalUrl = parsed.canonicalUrl
+
+  if (parsed.refAndPath) {
+    const refsListRes = await githubApiRequest('GET', `${repoApiBase}/git/matching-refs/heads/`, { token, timeoutMs: 12000 })
+    if (refsListRes.ok && Array.isArray(refsListRes.data)) {
+      const branches = new Map()
+      for (const r of refsListRes.data) {
+        if (typeof r?.ref === 'string' && r.ref.startsWith('refs/heads/') && r.object?.sha) {
+          branches.set(r.ref.slice('refs/heads/'.length), r.object.sha)
+        }
+      }
+      const resolved = resolveBranchAndSubpathFromRefs(parsed, {
+        defaultBranch: repoMeta.default_branch || 'main',
+        branches,
+      })
+      targetBranch = resolved.branch || targetBranch
+      subpath = resolved.subpath
+      canonicalUrl = resolved.canonicalUrl
+    }
+  }
+  if (!targetBranch) {
+    targetBranch = repoMeta.default_branch || 'main'
+  }
+  const cleanSubpath = posix.normalize(String(subpath || '').replace(/\\/g, '/')).replace(/^\/+|\/+$/g, '')
+  const scopedSubpath = cleanSubpath === '.' ? '' : cleanSubpath
+
+  const actorLabel = clean(actor?.name || actor?.username || '', 40)
+  const finalMessage = clean(commitMessage, 240)
+    || `chore(skill): 同步工作台更新「${clean(skillName, 80)}」${actorLabel ? `（${actorLabel}）` : ''}`
+
+  // Normalize desired files for Git tree
+  const desiredEntries = []
+  const desiredMap = new Map()
+  for (const item of entries) {
+    const rel = sanitizeRelPath(item.path)
+    if (!rel) continue
+    const buf = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data || '')
+    const repoPath = scopedSubpath ? `${scopedSubpath}/${rel}` : rel
+    const mode = gitModeForEntry(rel, buf, item.mode)
+    const localBlobSha = computeGitBlobSha1(buf)
+    const entryObj = { rel, repoPath, mode, data: buf, localBlobSha }
+    desiredEntries.push(entryObj)
+    desiredMap.set(repoPath, entryObj)
+  }
+  if (!desiredEntries.length) fail('没有可推送到 GitHub 的有效 Skill 文件')
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let refRes = await githubApiRequest('GET', `${repoApiBase}/git/ref/heads/${encodeGitPathSegments(targetBranch)}`, {
+      token,
+      timeoutMs: 12000,
+    })
+    let branchExists = refRes.ok
+    let baseCommitSha = refRes.ok ? String(refRes.data?.object?.sha || '') : ''
+    let replaceBootstrapCommit = false
+
+    // Empty 0-commit repository returns 409 ("Git Repository is empty.") or 404 when default branch has not been born yet
+    if (refRes.status === 409 || (refRes.status === 404 && !branchExists)) {
+      if (refRes.status === 404 && targetBranch !== (repoMeta.default_branch || 'main')) {
+        const defBranch = repoMeta.default_branch || 'main'
+        const defRefRes = await githubApiRequest('GET', `${repoApiBase}/git/ref/heads/${encodeGitPathSegments(defBranch)}`, {
+          token,
+          timeoutMs: 12000,
+        })
+        if (defRefRes.ok && defRefRes.data?.object?.sha) {
+          baseCommitSha = String(defRefRes.data.object.sha)
+          branchExists = false
+        } else if (defRefRes.status === 409 || defRefRes.status === 404) {
+          refRes = { ...defRefRes, status: 409 }
+        } else {
+          const detail = clean(defRefRes.data?.message, 140)
+          failWithCode(`读取 GitHub 默认分支 ${defBranch} 失败（HTTP ${defRefRes.status}${detail ? `：${detail}` : ''}）`, 502, 'GITHUB_API_ERROR')
+        }
+      }
+
+      if (!baseCommitSha) {
+        // Bootstrap empty 0-commit repository via Contents API so Git Data object store is initialized
+        const seedEntry = desiredEntries.find(e => e.rel === 'SKILL.md') || desiredEntries[0]
+        const initRes = await githubApiRequest('PUT', `${repoApiBase}/contents/${encodeGitPathSegments(seedEntry.repoPath)}`, {
+          token,
+          timeoutMs: 20000,
+          body: {
+            message: finalMessage,
+            content: seedEntry.data.toString('base64'),
+            branch: targetBranch,
+          },
+        })
+        if (!initRes.ok) {
+          const detail = clean(initRes.data?.message, 160)
+          failWithCode(
+            `初始化空 GitHub 仓库分支 ${targetBranch} 失败（HTTP ${initRes.status}${detail ? `：${detail}` : ''}）`,
+            initRes.status === 401 || initRes.status === 403 || initRes.status === 422 ? 422 : 502,
+            'GITHUB_PUSH_FAILED',
+          )
+        }
+        const initCommitSha = String(initRes.data?.commit?.sha || '')
+        if (!initCommitSha) failWithCode('GitHub 空仓库初始化后未返回提交编号', 502, 'GITHUB_PUSH_FAILED')
+        if (desiredEntries.length === 1 && seedEntry.mode === '100644') {
+          return {
+            pushed: true,
+            alreadyUpToDate: false,
+            commit: initCommitSha.slice(0, 7).toLowerCase(),
+            fullCommit: initCommitSha.toLowerCase(),
+            branch: targetBranch,
+            canonicalUrl,
+          }
+        }
+        baseCommitSha = initCommitSha
+        branchExists = true
+        replaceBootstrapCommit = true
+      }
+    } else if (!refRes.ok || !baseCommitSha) {
+      const detail = clean(refRes.data?.message, 140)
+      failWithCode(`读取 GitHub 分支 ${targetBranch} 失败（HTTP ${refRes.status}${detail ? `：${detail}` : ''}）`, 502, 'GITHUB_API_ERROR')
+    }
+
+    const commitInfoRes = await githubApiRequest('GET', `${repoApiBase}/git/commits/${encodeURIComponent(baseCommitSha)}`, {
+      token,
+      timeoutMs: 12000,
+    })
+    if (!commitInfoRes.ok || !commitInfoRes.data?.tree?.sha) {
+      failWithCode(`读取 GitHub 基准提交 ${baseCommitSha.slice(0, 7)} 失败`, 502, 'GITHUB_API_ERROR')
+    }
+    const baseTreeSha = String(commitInfoRes.data.tree.sha)
+
+    const treeInfoRes = await githubApiRequest('GET', `${repoApiBase}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`, {
+      token,
+      timeoutMs: 20000,
+    })
+    const treeTruncated = !treeInfoRes.ok || Boolean(treeInfoRes.data?.truncated)
+    const existingTreeItems = (!treeTruncated && Array.isArray(treeInfoRes.data?.tree)) ? treeInfoRes.data.tree : []
+
+    const existingBlobMap = new Map()
+    const existingInScope = []
+    const existingOutsideScope = []
+    for (const node of existingTreeItems) {
+      if (node?.type !== 'blob' || typeof node.path !== 'string' || !node.sha) continue
+      existingBlobMap.set(node.path, { sha: String(node.sha), mode: String(node.mode || '100644') })
+      const inScope = scopedSubpath ? node.path.startsWith(scopedSubpath + '/') : true
+      if (inScope) existingInScope.push(node)
+      else existingOutsideScope.push(node)
+    }
+
+    const toUpload = []
+    const modeOnlyChanged = []
+    for (const entry of desiredEntries) {
+      const existingBlob = existingBlobMap.get(entry.repoPath)
+      if (!existingBlob || existingBlob.sha !== entry.localBlobSha) {
+        toUpload.push(entry)
+      } else if (existingBlob.mode !== entry.mode) {
+        modeOnlyChanged.push(entry)
+      }
+    }
+
+    const toDelete = []
+    if (!treeTruncated) {
+      for (const oldNode of existingInScope) {
+        if (!desiredMap.has(oldNode.path)) {
+          toDelete.push(oldNode.path)
+        }
+      }
+    }
+
+    if (!treeTruncated && !replaceBootstrapCommit && branchExists && !toUpload.length && !modeOnlyChanged.length && !toDelete.length) {
+      return {
+        pushed: false,
+        alreadyUpToDate: true,
+        commit: baseCommitSha.slice(0, 7).toLowerCase(),
+        fullCommit: baseCommitSha.toLowerCase(),
+        branch: targetBranch,
+        canonicalUrl,
+      }
+    }
+
+    const uploadedShas = new Map()
+    for (let i = 0; i < toUpload.length; i += 6) {
+      const batch = toUpload.slice(i, i + 6)
+      await Promise.all(batch.map(async entry => {
+        const blobRes = await githubApiRequest('POST', `${repoApiBase}/git/blobs`, {
+          token,
+          timeoutMs: 40000,
+          body: {
+            content: entry.data.toString('base64'),
+            encoding: 'base64',
+          },
+        })
+        if (!blobRes.ok || !blobRes.data?.sha) {
+          const detail = clean(blobRes.data?.message, 160)
+          failWithCode(
+            `上传文件 ${entry.repoPath} 到 GitHub 失败（HTTP ${blobRes.status}${detail ? `：${detail}` : ''}）`,
+            blobRes.status === 401 || blobRes.status === 403 || blobRes.status === 422 ? 422 : 502,
+            'GITHUB_PUSH_FAILED',
+          )
+        }
+        uploadedShas.set(entry.repoPath, String(blobRes.data.sha))
+      }))
+    }
+
+    const desiredPaths = desiredEntries.map(e => e.repoPath)
+    const hasPathTypeConflict = toDelete.some(delPath =>
+      desiredPaths.some(addPath => addPath.startsWith(delPath + '/') || delPath.startsWith(addPath + '/'))
+    )
+
+    let treeReqBody
+    if (!treeTruncated && !replaceBootstrapCommit && !hasPathTypeConflict) {
+      const deltaNodes = [
+        ...toUpload.map(entry => ({
+          path: entry.repoPath,
+          mode: entry.mode,
+          type: 'blob',
+          sha: uploadedShas.get(entry.repoPath),
+        })),
+        ...modeOnlyChanged.map(entry => ({
+          path: entry.repoPath,
+          mode: entry.mode,
+          type: 'blob',
+          sha: entry.localBlobSha,
+        })),
+        ...toDelete.map(delPath => ({
+          path: delPath,
+          mode: '100644',
+          type: 'blob',
+          sha: null,
+        })),
+      ]
+      treeReqBody = { base_tree: baseTreeSha, tree: deltaNodes }
+    } else if (!scopedSubpath) {
+      treeReqBody = {
+        tree: desiredEntries.map(entry => ({
+          path: entry.repoPath,
+          mode: entry.mode,
+          type: 'blob',
+          sha: uploadedShas.get(entry.repoPath) || entry.localBlobSha,
+        })),
+      }
+    } else if (!treeTruncated) {
+      treeReqBody = {
+        tree: [
+          ...existingOutsideScope.map(node => ({
+            path: node.path,
+            mode: String(node.mode || '100644'),
+            type: 'blob',
+            sha: String(node.sha),
+          })),
+          ...desiredEntries.map(entry => ({
+            path: entry.repoPath,
+            mode: entry.mode,
+            type: 'blob',
+            sha: uploadedShas.get(entry.repoPath) || entry.localBlobSha,
+          })),
+        ],
+      }
+    } else {
+      treeReqBody = {
+        base_tree: baseTreeSha,
+        tree: desiredEntries.map(entry => ({
+          path: entry.repoPath,
+          mode: entry.mode,
+          type: 'blob',
+          sha: uploadedShas.get(entry.repoPath) || entry.localBlobSha,
+        })),
+      }
+    }
+
+    const createTreeRes = await githubApiRequest('POST', `${repoApiBase}/git/trees`, {
+      token,
+      timeoutMs: 25000,
+      body: treeReqBody,
+    })
+    if (!createTreeRes.ok || !createTreeRes.data?.sha) {
+      const detail = clean(createTreeRes.data?.message, 180)
+      const isWorkflowPerm = /workflow/i.test(detail)
+      failWithCode(
+        isWorkflowPerm
+          ? `推送失败：包内修改了 .github/workflows 文件，当前 GitHub 令牌需要勾选 workflow（Workflows 读写）权限`
+          : `构建 GitHub 提交目录树失败（HTTP ${createTreeRes.status}${detail ? `：${detail}` : ''}）`,
+        createTreeRes.status === 401 || createTreeRes.status === 403 || createTreeRes.status === 422 ? 422 : 502,
+        'GITHUB_PUSH_FAILED',
+      )
+    }
+
+    const newTreeSha = String(createTreeRes.data.sha)
+    if (newTreeSha === baseTreeSha && branchExists && !replaceBootstrapCommit) {
+      return {
+        pushed: false,
+        alreadyUpToDate: true,
+        commit: baseCommitSha.slice(0, 7).toLowerCase(),
+        fullCommit: baseCommitSha.toLowerCase(),
+        branch: targetBranch,
+        canonicalUrl,
+      }
+    }
+
+    const createCommitRes = await githubApiRequest('POST', `${repoApiBase}/git/commits`, {
+      token,
+      timeoutMs: 20000,
+      body: {
+        message: finalMessage,
+        tree: newTreeSha,
+        parents: replaceBootstrapCommit ? [] : [baseCommitSha],
+      },
+    })
+    if (!createCommitRes.ok || !createCommitRes.data?.sha) {
+      const detail = clean(createCommitRes.data?.message, 160)
+      failWithCode(`创建 GitHub 提交记录失败（HTTP ${createCommitRes.status}${detail ? `：${detail}` : ''}）`, 502, 'GITHUB_PUSH_FAILED')
+    }
+    const newCommitSha = String(createCommitRes.data.sha)
+
+    const updateRefRes = branchExists
+      ? await githubApiRequest('PATCH', `${repoApiBase}/git/refs/heads/${encodeGitPathSegments(targetBranch)}`, {
+          token,
+          timeoutMs: 15000,
+          body: { sha: newCommitSha, force: Boolean(replaceBootstrapCommit) },
+        })
+      : await githubApiRequest('POST', `${repoApiBase}/git/refs`, {
+          token,
+          timeoutMs: 15000,
+          body: { ref: `refs/heads/${targetBranch}`, sha: newCommitSha },
+        })
+
+    if (!updateRefRes.ok) {
+      if (branchExists && (updateRefRes.status === 422 || updateRefRes.status === 409) && attempt === 0) {
+        // Concurrent remote commit arrived while building tree; retry once against latest HEAD
+        continue
+      }
+      const detail = clean(updateRefRes.data?.message, 180)
+      const isProtected = /protected branch|push declined|GH006/i.test(detail)
+      failWithCode(
+        isProtected
+          ? `GitHub 分支 ${targetBranch} 开启了分支保护，拒绝直接推送（${detail}）`
+          : `更新 GitHub 分支 ${targetBranch} 失败（HTTP ${updateRefRes.status}${detail ? `：${detail}` : ''}）`,
+        updateRefRes.status === 401 || updateRefRes.status === 403 || updateRefRes.status === 422 ? 422 : 502,
+        'GITHUB_PUSH_FAILED',
+      )
+    }
+
+    const updatedSha = String(updateRefRes.data?.object?.sha || newCommitSha)
+    return {
+      pushed: true,
+      alreadyUpToDate: false,
+      commit: updatedSha.slice(0, 7).toLowerCase(),
+      fullCommit: updatedSha.toLowerCase(),
+      branch: targetBranch,
+      canonicalUrl,
+    }
+  }
+
+  failWithCode('GitHub 远端分支正在并发更新，请重试', 409, 'GITHUB_CONCURRENT_PUSH')
+}
+
 async function fetchGithubSmartRefs(owner, repo) {
   try {
+    const { token } = await getEffectiveGithubToken()
+    const testOrigin = getTestLoopbackGithubOrigin()
+    const base = testOrigin ? `${testOrigin}/git` : 'https://github.com'
     const headers = {
       'User-Agent': 'git/2.43.0 VectorForest-Workbench',
-      ...(process.env.GITHUB_TOKEN?.trim()
-        ? { Authorization: `Basic ${Buffer.from('x-access-token:' + process.env.GITHUB_TOKEN.trim()).toString('base64')}` }
+      ...(token
+        ? { Authorization: `Basic ${Buffer.from('x-access-token:' + token).toString('base64')}` }
         : {}),
     }
-    const res = await fetch(`https://github.com/${owner}/${repo}.git/info/refs?service=git-upload-pack`, {
+    const res = await fetch(`${base}/${owner}/${repo}.git/info/refs?service=git-upload-pack`, {
       headers,
       signal: AbortSignal.timeout(3200),
     })
@@ -776,13 +1429,16 @@ function resolveBranchAndSubpathFromRefs(parsed, refsInfo) {
 }
 
 async function probeCodeloadHead(owner, repo, branchCandidates) {
+  const { token } = await getEffectiveGithubToken()
+  const testOrigin = getTestLoopbackGithubOrigin()
+  const codeloadBase = testOrigin ? `${testOrigin}/codeload` : 'https://codeload.github.com'
   for (const candidate of branchCandidates) {
     try {
-      const res = await fetch(`https://codeload.github.com/${owner}/${repo}/zip/${encodeURIComponent(candidate)}`, {
+      const res = await fetch(`${codeloadBase}/${owner}/${repo}/zip/${encodeURIComponent(candidate)}`, {
         method: 'HEAD',
         headers: {
           'User-Agent': 'VectorForest-Workbench/1.0',
-          ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         signal: AbortSignal.timeout(4500),
       })
@@ -838,15 +1494,18 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
   }
 
   // Fallback to GitHub REST API (also preserves compatibility with unit test fetch mocks)
+  const testOrigin = getTestLoopbackGithubOrigin()
+  const apiBase = testOrigin ? `${testOrigin}/api` : 'https://api.github.com'
+  const { token: activeGhToken } = await getEffectiveGithubToken()
   const headers = {
     'User-Agent': 'VectorForest-Workbench/1.0',
     Accept: 'application/vnd.github+json',
-    ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+    ...(activeGhToken ? { Authorization: `Bearer ${activeGhToken}` } : {}),
   }
   let branch = parsed.branch || codeloadProbe?.branch || ''
   if (!branch) {
     try {
-      const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+      const metaRes = await fetch(`${apiBase}/repos/${parsed.owner}/${parsed.repo}`, {
         headers,
         signal: AbortSignal.timeout(3500),
       })
@@ -863,7 +1522,7 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
   const targetBranch = branch || 'main'
   let commit = ''
   try {
-    const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(targetBranch)}`, {
+    const commitRes = await fetch(`${apiBase}/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(targetBranch)}`, {
       headers,
       signal: AbortSignal.timeout(3500),
     })
@@ -887,10 +1546,14 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
 
 async function fetchGithubSkillPackage(rawUrl) {
   const parsed = parseGithubRepoUrl(rawUrl)
+  const testOrigin = getTestLoopbackGithubOrigin()
+  const codeloadBase = testOrigin ? `${testOrigin}/codeload` : 'https://codeload.github.com'
+  const apiBase = testOrigin ? `${testOrigin}/api` : 'https://api.github.com'
+  const { token: activeGhToken } = await getEffectiveGithubToken()
   const apiHeaders = {
     'User-Agent': 'VectorForest-Workbench/1.0',
     Accept: 'application/vnd.github+json',
-    ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+    ...(activeGhToken ? { Authorization: `Bearer ${activeGhToken}` } : {}),
   }
 
   let branch = parsed.branch
@@ -900,9 +1563,9 @@ async function fetchGithubSkillPackage(rawUrl) {
   let apiReachable = false
 
   const smart = await fetchGithubSmartRefs(parsed.owner, parsed.repo)
-  if (smart?.notFound && !process.env.GITHUB_TOKEN) {
+  if (smart?.notFound && !activeGhToken) {
     try {
-      const probe = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+      const probe = await fetch(`${apiBase}/repos/${parsed.owner}/${parsed.repo}`, {
         headers: apiHeaders,
         signal: AbortSignal.timeout(3500),
       })
@@ -928,7 +1591,7 @@ async function fetchGithubSkillPackage(rawUrl) {
   // 若 smart 已因网络阻断超时，不再空耗 12 秒调 api.github.com，直接进入 codeload 极速下载
   if (!branch && smart !== null) {
     try {
-      const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+      const metaRes = await fetch(`${apiBase}/repos/${parsed.owner}/${parsed.repo}`, {
         headers: apiHeaders,
         signal: AbortSignal.timeout(3500),
       })
@@ -951,14 +1614,14 @@ async function fetchGithubSkillPackage(rawUrl) {
   let resolvedBranch = ''
   let lastNetworkErr = false
   for (const candidate of branchCandidates) {
-    const codeloadUrl = `https://codeload.github.com/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`
+    const codeloadUrl = `${codeloadBase}/${parsed.owner}/${parsed.repo}/zip/${encodeURIComponent(candidate)}`
     let res = null
     let streamErr = false
     try {
       res = await fetch(codeloadUrl, {
         headers: {
           'User-Agent': 'VectorForest-Workbench/1.0',
-          ...(process.env.GITHUB_TOKEN?.trim() ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN.trim()}` } : {}),
+          ...(activeGhToken ? { Authorization: `Bearer ${activeGhToken}` } : {}),
         },
         signal: AbortSignal.timeout(60000),
       })
@@ -1015,7 +1678,7 @@ async function fetchGithubSkillPackage(rawUrl) {
 
   if (!githubCommit && apiReachable) {
     try {
-      const commitRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(resolvedBranch)}`, {
+      const commitRes = await fetch(`${apiBase}/repos/${parsed.owner}/${parsed.repo}/commits/${encodeURIComponent(resolvedBranch)}`, {
         headers: apiHeaders,
         signal: AbortSignal.timeout(3500),
       })
@@ -1434,7 +2097,10 @@ function summarizeItem(item) {
 }
 
 export async function readSkills(actor = null, options = {}) {
-  const data = await ensureSkillsInitialized()
+  const [data, githubAuth] = await Promise.all([
+    ensureSkillsInitialized(),
+    getGithubAuthStatus(),
+  ])
   if (options.checkRemote && process.env.WORKBENCH_SKIP_AI_CLI !== '1') {
     void checkGithubSkillUpdates({ force: false }).catch(() => {})
   }
@@ -1445,7 +2111,7 @@ export async function readSkills(actor = null, options = {}) {
   if (options.sinceRevision !== undefined && options.sinceRevision !== null && options.sinceRevision !== '') {
     const since = Number(options.sinceRevision)
     if (Number.isFinite(since) && since === revision) {
-      return { revision, unchanged: true, canManage, deletedBuiltinCount }
+      return { revision, unchanged: true, canManage, deletedBuiltinCount, githubAuth }
     }
   }
 
@@ -1455,6 +2121,7 @@ export async function readSkills(actor = null, options = {}) {
     revision,
     canManage,
     deletedBuiltinCount,
+    githubAuth,
     items,
   }
 }
@@ -1713,16 +2380,24 @@ export async function saveSkill(input, actor) {
   const rawGithubUrl = clean(input?.githubUrl, 600)
   const clearGithub = Boolean(input?.clearGithub)
   const syncGithub = Boolean(input?.syncGithub || (!id && !packageToken && rawGithubUrl))
+  const pushToGithubOnly = Boolean(input?.pushToGithub && !packageToken && !syncGithub && !clearGithub)
   const hasDescField = Object.prototype.hasOwnProperty.call(input || {}, 'description')
   const manualDesc = clean(input?.description, 1200)
   const clientAiDesc = clean(input?.clientAiDescription, 1200)
   const overwriteExisting = Boolean(input?.overwriteExisting)
+  const inputName = clean(input?.name, 100)
+  const expectedUpdatedAt = clean(input?.expectedUpdatedAt, 64)
+
+  const initialSnapshot = (await readJson(skillsFile, emptySkills)).data
+  const snapshotItems = Array.isArray(initialSnapshot.items) ? initialSnapshot.items : []
 
   let snapshotExisting = null
   if (id) {
-    const current = (await readJson(skillsFile, emptySkills)).data
-    snapshotExisting = (current.items || []).find(item => item.id === id)
+    snapshotExisting = snapshotItems.find(item => item.id === id) || null
     if (!snapshotExisting) fail('找不到该 Skill，可能已被删除', 404)
+    if (expectedUpdatedAt && snapshotExisting.updatedAt && snapshotExisting.updatedAt !== expectedUpdatedAt) {
+      fail('该 Skill 刚刚已被其他成员更新，已刷新最新内容，请确认后再保存', 409)
+    }
   } else if (!packageToken && !rawGithubUrl) {
     fail('请先上传 Skill 文件/文件夹，或填写 GitHub 仓库地址')
   }
@@ -1737,10 +2412,85 @@ export async function saveSkill(input, actor) {
     if (!targetUrl) fail('请填写要读取的 GitHub 仓库地址')
     pkg = await fetchGithubSkillPackage(targetUrl)
     parsedInputGithub = { canonicalUrl: pkg.githubUrl }
+  } else if (pushToGithubOnly) {
+    if (!snapshotExisting) fail('找不到要推送到 GitHub 的 Skill', 404)
+    const storedZip = await readPackageBuffer(snapshotExisting.id)
+    if (!storedZip) {
+      fail(`「${snapshotExisting.name}」尚未在工作台保存完整安装包，请先上传 Skill 文件夹或压缩包`, 404)
+    }
+    const storedInspected = inspectSkillEntries(parseZipBuffer(storedZip))
+    pkg = {
+      zipBuffer: storedZip,
+      entries: storedInspected.entries,
+      detectedName: cleanSkillDisplayName(storedInspected.frontmatterName || storedInspected.headingTitle || snapshotExisting.name),
+      detectedSlug: snapshotExisting.slug,
+      contentHash: storedInspected.contentHash,
+      files: storedInspected.files,
+      fileCount: storedInspected.fileCount,
+      skillMarkdown: storedInspected.skillMarkdown,
+    }
   }
 
-  const inputName = clean(input?.name, 100)
-  const expectedUpdatedAt = clean(input?.expectedUpdatedAt, 64)
+  // 在发起外部 GitHub 推送前预先校验重名冲突与目标仓库，避免发生冲突时误向远端仓库写入提交
+  let preTargetExisting = snapshotExisting
+  const preRawName = inputName
+    || (preTargetExisting && pkg && Object.prototype.hasOwnProperty.call(input || {}, 'name') ? pkg.detectedName : '')
+    || preTargetExisting?.name
+    || pkg?.detectedName
+    || '未命名 Skill'
+  const preEffectiveName = (skillDisplayName({ name: preRawName, builtin: Boolean(preTargetExisting?.builtin) }) || preRawName).trim()
+  const preDesiredSlug = preTargetExisting?.slug || pkg?.detectedSlug || toSlug(preEffectiveName)
+
+  if (!preTargetExisting) {
+    const preConflict = snapshotItems.find(item => {
+      const itemCleanName = (skillDisplayName(item) || item.name || '').trim().toLowerCase()
+      return item.slug.toLowerCase() === preDesiredSlug.toLowerCase() ||
+        itemCleanName === preEffectiveName.toLowerCase()
+    })
+    if (preConflict) {
+      const cleanConflict = decorateRecord(preConflict)
+      if (!overwriteExisting) {
+        throw Object.assign(
+          new Error(`库中已存在同名 Skill「${cleanConflict.name}」，请直接更新该 Skill 或修改名称`),
+          { status: 409, code: 'SKILL_EXISTS', existingSkill: summarizeItem(cleanConflict) },
+        )
+      }
+      preTargetExisting = preConflict
+    }
+  } else {
+    const preRenameCollision = snapshotItems.find(item =>
+      item.id !== preTargetExisting.id &&
+      (skillDisplayName(item) || item.name || '').trim().toLowerCase() === preEffectiveName.toLowerCase()
+    )
+    if (preRenameCollision) {
+      const cleanCollision = decorateRecord(preRenameCollision)
+      fail(`库中已存在同名 Skill「${cleanCollision.name}」，请使用其他名称`, 409)
+    }
+  }
+
+  const preTargetGithubUrl = clearGithub
+    ? ''
+    : (parsedInputGithub?.canonicalUrl || preTargetExisting?.githubUrl || '')
+
+  let githubSync = null
+  if (!clearGithub && !syncGithub && preTargetGithubUrl && (packageToken || pushToGithubOnly) && pkg) {
+    const pushEntries = Array.isArray(pkg.entries) && pkg.entries.length
+      ? pkg.entries
+      : inspectSkillEntries(parseZipBuffer(pkg.zipBuffer)).entries
+    pkg.entries = pushEntries
+    githubSync = await pushSkillPackageToGithub({
+      githubUrl: preTargetGithubUrl,
+      entries: pushEntries,
+      skillName: preEffectiveName,
+      skillDescription: manualDesc || clientAiDesc || preTargetExisting?.description || '',
+      actor,
+      createRepoIfMissing: Boolean(input?.createGithubRepo),
+      repoPrivate: input?.githubRepoPrivate !== false,
+      commitMessage: clean(input?.commitMessage, 240),
+    })
+  } else if (pushToGithubOnly && !preTargetGithubUrl) {
+    fail('请先填写关联的 GitHub 仓库地址')
+  }
 
   const result = await queueWrite(async () => {
     const { data, etag } = await readJson(skillsFile, emptySkills, true)
@@ -1753,7 +2503,7 @@ export async function saveSkill(input, actor) {
       if (expectedUpdatedAt && existing.updatedAt && existing.updatedAt !== expectedUpdatedAt) {
         fail('该 Skill 刚刚已被其他成员更新，已刷新最新内容，请确认后再保存', 409)
       }
-      if (syncGithub && !rawGithubUrl && snapshotExisting && (existing.githubUrl || '') !== (snapshotExisting.githubUrl || '')) {
+      if ((syncGithub || githubSync) && !rawGithubUrl && snapshotExisting && (existing.githubUrl || '') !== (snapshotExisting.githubUrl || '')) {
         fail('该 Skill 的关联仓库刚刚已被更换，请刷新后再试', 409)
       }
     }
@@ -1802,6 +2552,9 @@ export async function saveSkill(input, actor) {
     if (clearGithub) {
       githubUrl = ''
       githubCommit = ''
+    } else if (githubSync) {
+      githubUrl = githubSync.canonicalUrl || parsedInputGithub?.canonicalUrl || existing?.githubUrl || ''
+      githubCommit = githubSync.commit || ''
     } else if (syncGithub && pkg) {
       githubUrl = pkg.githubUrl || parsedInputGithub?.canonicalUrl || githubUrl
       githubCommit = pkg.githubCommit || ''
@@ -1815,7 +2568,7 @@ export async function saveSkill(input, actor) {
         repoSwitchedWithoutNewPkg = true
       }
     } else if (packageToken) {
-      // Local package replacement no longer matches the previous GitHub commit SHA
+      // 未关联 GitHub 的纯本地包替换时清空旧提交号
       githubCommit = ''
     }
 
@@ -1907,6 +2660,7 @@ export async function saveSkill(input, actor) {
           items: decorated,
           saved: decorateRecord(existing),
           unchanged: true,
+          ...(githubSync ? { githubSync } : {}),
         }
       }
     }
@@ -1960,7 +2714,12 @@ export async function saveSkill(input, actor) {
       throw err
     }
 
-    return { revision: data.revision, items: data.items, saved: record }
+    return {
+      revision: data.revision,
+      items: data.items,
+      saved: record,
+      ...(githubSync ? { githubSync } : {}),
+    }
   })
 
   if (packageToken) {
