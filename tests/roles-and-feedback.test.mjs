@@ -465,15 +465,75 @@ await (async () => {
   await until(() => document.querySelector('a.navitem[href="#monitor"]'), 'admin sees monitor nav');
   const adminNavs = [...document.querySelectorAll('.sidebar a.navitem')].map(a => a.getAttribute('aria-label'));
 
-  // 2. 点击进入运维监控，校验「身份与模块权限」面板，把「团队成员」取消勾选「数据看板」并保存
+  // 2. 点击进入运维监控，校验单层紧凑「成员身份」卡片（不含冗余文案），打开「角色权限」弹窗将「团队成员」取消勾选「数据看板」并保存
   document.querySelector('a.navitem[href="#monitor"]').click();
-  await until(() => document.querySelector('.ops-role-card .ops-role-mod-chip'), 'role card rendered');
-  const analyticsChip = [...document.querySelectorAll('.ops-role-card .ops-role-mod-chip')].find(b => b.textContent.includes('数据看板'));
-  if (!analyticsChip) throw new Error('missing analytics chip');
+  await until(() => document.querySelector('.ops-role-card .ops-role-member-row'), 'role card rendered');
+  const cardText = document.querySelector('.ops-role-card').textContent || '';
+  const selectOptionTexts = [...document.querySelectorAll('.ops-role-card select option')].map(o => o.textContent.trim());
+  if (cardText.includes('个模块') || cardText.includes('切换即刻生效')) {
+    throw new Error('redundant role card copy still present: ' + cardText);
+  }
+  if (selectOptionTexts.some(t => t.includes('个模块') || t.includes('全部可见'))) {
+    throw new Error('select option should only show role name: ' + selectOptionTexts.join(','));
+  }
+
+  // 验证切换成员身份需点「确认」生效（原地出现确认/取消按钮）
+  const memberSelect = document.querySelector('.ops-role-card select');
+  setNativeValue(memberSelect, 'admin');
+  const cancelAssignBtn = await until(() => [...document.querySelectorAll('.ops-role-confirm-group button')].find(b => b.textContent.includes('取消')), 'confirm/cancel buttons appear on select change');
+  cancelAssignBtn.click();
+  await until(() => !document.querySelector('.ops-role-confirm-group'), 'cancel clears pending assign');
+
+  // 验证删除成员待确认选中的自定义角色后，外层下拉框安全回落为成员当前角色且清除失效确认按钮
+  const openRoleDialogBtn0 = [...document.querySelectorAll('.ops-role-bar-head button')].find(b => b.textContent.includes('角色权限'));
+  if (!openRoleDialogBtn0) throw new Error('missing 角色权限 button');
+  openRoleDialogBtn0.click();
+  await until(() => document.querySelector('.ops-role-config-dialog .ops-role-mod-chip'), 'role dialog open for create');
+  const newRoleBtn = [...document.querySelectorAll('.ops-role-config-dialog button')].find(b => b.textContent.includes('新建角色'));
+  newRoleBtn.click();
+  const roleNameInput = await until(() => document.querySelector('.ops-role-config-dialog input'), 'new role name input');
+  setNativeValue(roleNameInput, '临时测试角色');
+  const createBtn = await until(() => [...document.querySelectorAll('.ops-role-config-dialog button[type="submit"]')].find(b => b.textContent.includes('创建角色') && !b.disabled), 'create role btn enabled');
+  createBtn.click();
+  await until(() => [...document.querySelectorAll('.ops-role-config-dialog .ops-role-tab')].some(t => t.textContent.includes('临时测试角色')), 'temp role created');
+  document.querySelector('.ops-role-config-dialog .dialog-close').click();
+  await until(() => !document.querySelector('.ops-role-config-dialog'), 'role dialog closed after create');
+
+  const tempOpt = await until(() => [...document.querySelectorAll('.ops-role-card select option')].find(o => o.textContent.trim() === '临时测试角色'), 'temp role option in select');
+  setNativeValue(document.querySelector('.ops-role-card select'), tempOpt.value);
+  await until(() => document.querySelector('.ops-role-confirm-group'), 'pending confirm appears for temp role');
+
+  // 打开弹窗删除「临时测试角色」，验证关闭后下拉框恢复 member 且不再残留确认按钮
+  openRoleDialogBtn0.click();
+  const tempTab = await until(() => [...document.querySelectorAll('.ops-role-config-dialog .ops-role-tab')].find(t => t.textContent.includes('临时测试角色')), 'temp role tab');
+  tempTab.click();
+  const delRoleBtn = await until(() => [...document.querySelectorAll('.ops-role-config-dialog button')].find(b => b.textContent.includes('删除角色')), 'delete role btn');
+  delRoleBtn.click();
+  const confirmDelRoleBtn = await until(() => [...document.querySelectorAll('.ops-role-config-dialog button')].find(b => b.textContent.includes('确认删除')), 'confirm delete role btn');
+  confirmDelRoleBtn.click();
+  await until(() => ![...document.querySelectorAll('.ops-role-config-dialog .ops-role-tab')].some(t => t.textContent.includes('临时测试角色')), 'temp role deleted');
+  document.querySelector('.ops-role-config-dialog .dialog-close').click();
+  await until(() => !document.querySelector('.ops-role-config-dialog'), 'role dialog closed after delete');
+  if (document.querySelector('.ops-role-confirm-group')) {
+    throw new Error('stale confirm buttons remained after deleting pending custom role');
+  }
+  if (document.querySelector('.ops-role-card select')?.value !== 'member') {
+    throw new Error('select did not fall back to member after deleting pending role: ' + document.querySelector('.ops-role-card select')?.value);
+  }
+
+  // 点击「角色权限」打开弹窗 -> 取消「团队成员」的「数据看板」 -> 保存并关闭弹窗
+  const openRoleDialogBtn = [...document.querySelectorAll('.ops-role-bar-head button')].find(b => b.textContent.includes('角色权限'));
+  if (!openRoleDialogBtn) throw new Error('missing 角色权限 button');
+  openRoleDialogBtn.click();
+  await until(() => document.querySelector('.ops-role-config-dialog .ops-role-mod-chip'), 'role config dialog rendered');
+  const analyticsChip = [...document.querySelectorAll('.ops-role-config-dialog .ops-role-mod-chip')].find(b => b.textContent.includes('数据看板'));
+  if (!analyticsChip) throw new Error('missing analytics chip in dialog');
   analyticsChip.click();
-  const saveBtn = await until(() => [...document.querySelectorAll('.ops-role-card button')].find(b => b.textContent.includes('保存可见模块') && !b.disabled), 'save role btn enabled');
+  const saveBtn = await until(() => [...document.querySelectorAll('.ops-role-config-dialog button[type="submit"]')].find(b => !b.disabled), 'save role btn enabled');
   saveBtn.click();
-  await until(() => [...document.querySelectorAll('.ops-role-card button')].find(b => b.textContent.includes('保存可见模块') && b.disabled), 'role saved');
+  await until(() => document.querySelector('.ops-role-dialog-notice'), 'role saved notice visible');
+  document.querySelector('.ops-role-config-dialog .dialog-close').click();
+  await until(() => !document.querySelector('.ops-role-config-dialog'), 'role dialog closed');
 
   // 3. 退出黄白，登录普通成员奕伶
   await logoutThroughDialog();
