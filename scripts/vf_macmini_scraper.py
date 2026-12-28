@@ -956,6 +956,12 @@ def main() -> int:
     raw_cfg_steps = overseas_cfg.get("feedStepsPerPlatform")
     feed_steps = args.feed_steps if args.feed_steps > 0 else max(3, min(60, int(raw_cfg_steps) if raw_cfg_steps is not None else 25))
     feed_candidate_cap = max(max_per_kw, feed_steps) if ai_curation_enabled else max_per_kw
+    ov_feed_plat_count = sum(1 for p in platforms if p in {"x", "tiktok", "instagram"}) if rule_mode not in ("search", "target") else 0
+    candidate_pool_cap = (
+        min(500, max(max_per_run, feed_steps * max(1, ov_feed_plat_count)))
+        if (ai_curation_enabled and ov_feed_plat_count > 0)
+        else max_per_run
+    )
 
     if args.keyword is not None:
         x_search_keywords: list[str] | None = args.keyword
@@ -1277,7 +1283,7 @@ def main() -> int:
                     platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
 
         for p_idx, plat in enumerate([] if is_target_task else platforms):
-            if task_stopped or len(collected_by_id) >= max_per_run:
+            if task_stopped or len(collected_by_id) >= candidate_pool_cap:
                 break
 
             # P0-1 & P2-13: 每次读取实时最新平台状态——若处于 blocked / pending_verify / offline，验证通过前拒绝访问原站
@@ -1319,7 +1325,7 @@ def main() -> int:
                 def ingest_overseas_batch(items_raw: list[dict[str, Any]], kw_tag: str, quota_limit: int) -> int:
                     kept = 0
                     for raw_row in items_raw:
-                        if len(collected_by_id) >= max_per_run or kept >= quota_limit:
+                        if len(collected_by_id) >= candidate_pool_cap or kept >= quota_limit:
                             break
                         row_in = {**raw_row, "_skip_cover_inline": True} if args.dry_run and isinstance(raw_row, dict) else raw_row
                         norm = normalize_scraped_item(row_in, kw_tag)
@@ -1445,7 +1451,7 @@ def main() -> int:
                     if len(cleaned_x_kws) > 1 and x_queries_executed > 0 and not task_stopped and not comm_aborted:
                         update_platform_state("_meta", {"status": "meta", "xKwOffset": (x_rot_offset + x_queries_executed) % len(cleaned_x_kws)})
 
-                    rem_for_feed = max_per_run - len(collected_by_id)
+                    rem_for_feed = candidate_pool_cap - len(collected_by_id)
                     if allow_x_feed and not x_blocked and not x_failed and not task_stopped and rem_for_feed > 0:
                         if report_progress_and_check_cancel("准备执行 [x] For You 推荐流巡航", pct):
                             task_stopped = True
@@ -1537,7 +1543,7 @@ def main() -> int:
                     continue
 
                 # TikTok / Instagram 拟人慢速刷流
-                rem_run = max_per_run - len(collected_by_id)
+                rem_run = candidate_pool_cap - len(collected_by_id)
                 if rem_run <= 0:
                     break
                 call_max = min(feed_candidate_cap, rem_run)
@@ -1940,6 +1946,8 @@ def main() -> int:
                 items_list, filtered_out_items = _ai_curate_fn(items_list, curation_config=ai_curation_cfg, log_fn=log)
             except Exception as cur_exc:
                 log(f"⚠️ AI 精筛排序跳过异常（保留全部候选）: {str(cur_exc)[:140]}")
+    if len(items_list) > max_per_run:
+        items_list = items_list[:max_per_run]
     has_exec_failure = bool(exec_errors)
     effective_platform_logs = list(platform_logs)
     if has_exec_failure and not any(r.get("status") not in ("ok", None) for r in effective_platform_logs):

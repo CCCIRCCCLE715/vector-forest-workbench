@@ -76,10 +76,18 @@ test('AI 选品策略配置、黄白账号画像默认值、待拍商单联动�
   assert.match(initMon.data.config.aiCuration.profilePrompt, /我是黄白/)
   assert.match(initMon.data.config.aiCuration.profilePrompt, /高权重.*AIGC教程.*VibeCoding教程/)
   assert.match(initMon.data.config.aiCuration.profilePrompt, /中权重.*设计教程.*AI办公教程.*AI内容/)
-  assert.match(initMon.data.config.aiCuration.profilePrompt, /20% 以下/)
+  assert.match(initMon.data.config.aiCuration.profilePrompt, /仅选最优秀的/)
   assert.match(initMon.data.config.aiCuration.profilePrompt, /不一定非得是教程/)
   assert.doesNotMatch(initMon.data.config.aiCuration.profilePrompt, /明确排除/)
   assert.equal(initMon.data.activeDealsSummary.count, 0)
+
+  // 验证前端 pageResult('opsMonitor', ...) 保留 activeDealsSummary 不被白名单洗掉
+  const { pageResult } = await import('../src/page-data.js')
+  const mappedPage = pageResult('opsMonitor', {
+    activeDealsSummary: { enabled: true, windowDays: 30, count: 1, items: [{ id: 'd1', client: '即梦' }] },
+  })
+  assert.equal(mappedPage.activeDealsSummary.count, 1)
+  assert.equal(mappedPage.activeDealsSummary.items[0].client, '即梦')
 
   // 2. 新建未来 10 天待拍商单 + 3 天前过期商单 + 无日期商单 + 已交付商单 + 60 天后远期商单
   const fmtShanghaiOffset = days => {
@@ -359,6 +367,103 @@ custom_kept_all, _ = curate_and_rank_items(custom_items, {
     "categoryWeights": {"AIGC教程": "low", "VibeCoding教程": "medium", "设计教程": "high", "AI办公教程": "medium", "AI内容": "medium", "其他灵感": "low"},
 })
 assert any(x["sourcePostId"] == "c-other3" for x in custom_kept_all), "调宽其他灵感门槛至3分且占比上限50%后应允许3分其他灵感入选"
+
+# 验证修改权重与比例后，实际发给模型的 systemInstruction 第 9 条动态反映当前高权重，无硬编码冲突，且声明结构化配置优先
+import urllib.request
+from vf_topic_ai_analyzer import call_gemini_topic_analysis
+captured_sys = {}
+class _FakeResp:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps({"title": "测试中文标题示例视频", "longDescription": "这是一段用于测试完整请求构造的中文看片总结内容", "matchScore": 4, "tutorialScore": 4, "viralScore": 4, "typeTags": ["设计教程"]})}]}}]}).encode("utf-8")
+class _FakeOpener:
+    def open(self, req, timeout=35):
+        payload = json.loads(req.data.decode("utf-8"))
+        captured_sys["text"] = payload["systemInstruction"]["parts"][0]["text"]
+        return _FakeResp()
+orig_build = urllib.request.build_opener
+urllib.request.build_opener = lambda *a, **kw: _FakeOpener()
+try:
+    call_gemini_topic_analysis(
+        meta={"platform": "x", "author": "demo", "likes": 1200, "title": "demo", "description": "demo"},
+        images_base64=[],
+        api_key="fake-key",
+        curation_config={
+            "enabled": True,
+            "model": "neon",
+            "profilePrompt": "默认手册内容",
+            "otherInspirationMaxPercent": 50,
+            "otherInspirationMinScore": 5,
+            "minMatchScore": 3,
+            "categoryWeights": {"AIGC教程": "low", "VibeCoding教程": "low", "设计教程": "high", "AI办公教程": "high", "AI内容": "medium", "其他灵感": "high"},
+        },
+    )
+finally:
+    urllib.request.build_opener = orig_build
+sys_txt = captured_sys.get("text", "")
+assert "设计教程 / AI办公教程 / 其他灵感" in sys_txt, f"第9条应动态引用当前高权重: {sys_txt}"
+assert "尤其高权重的 AIGC教程 / VibeCoding教程" not in sys_txt, "不得写死旧高权重示例"
+assert "优先级最高" in sys_txt and "「其他灵感」独立约束：占比上限 50%，最低精选分 ≥5 分" in sys_txt
+
+# 验证开启 AI 精筛时，三平台 3x25=75 刷流不会被 maxItemsPerRun=50 提前截断而跳过 Instagram，且单平台 60 条完整传入 targetItems=60, maxItems=60
+import contextlib, io, os, tempfile
+from pathlib import Path
+import vf_macmini_scraper as scr
+def _sim_run(platforms, feed_steps):
+    calls = []
+    orig_env = dict(os.environ)
+    orig_argv = list(sys.argv)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["VF_TASK_JSON"] = json.dumps({
+                "id": "qtask-pool-1",
+                "kind": "overseas_feed",
+                "ruleMode": "feed",
+                "platforms": platforms,
+                "thresholds": {"maxItemsPerRun": 50, "maxItemsPerKeyword": 10},
+                "overseas": {"autoBookmark": False, "feedStepsPerPlatform": feed_steps},
+                "aiCuration": {"enabled": True, "skipFeedKeywordFilter": True, "keepPerRun": 10},
+            })
+            os.environ["VF_WORKBENCH_URL"] = ""
+            os.environ["VF_AUTOMATION_API_KEY"] = ""
+            sys.argv = ["vf_macmini_scraper.py"]
+            saved = {k: getattr(scr, k) for k in ("RUNS_DIR", "load_platform_state", "update_platform_state", "resolve_overseas_ego_slot", "ensure_egolite_slot_running", "run_overseas_ego", "close_overseas_space", "enrich_scraped_items_with_ai", "time")}
+            class _NoSleep:
+                @staticmethod
+                def sleep(_s): pass
+                @staticmethod
+                def time(): return 1700000000
+            def _fake_ego(_srv, cfg):
+                calls.append((cfg["platform"], cfg.get("maxItems"), cfg.get("targetItems")))
+                cnt = int(cfg.get("maxItems") or 0)
+                return {"scanned": cnt, "validCards": cnt, "items": [{"platform": cfg["platform"], "url": f"https://x.com/u/status/{cfg['platform']}{i}", "title": f"t{i}", "author": "u", "likes": 5000 + i} for i in range(cnt)]}
+            try:
+                scr.RUNS_DIR = Path(td)
+                scr.load_platform_state = lambda: {}
+                scr.update_platform_state = lambda *a, **kw: {}
+                scr.resolve_overseas_ego_slot = lambda *a, **kw: "default"
+                scr.ensure_egolite_slot_running = lambda *a, **kw: ""
+                scr.run_overseas_ego = _fake_ego
+                scr.close_overseas_space = lambda *a, **kw: True
+                scr.enrich_scraped_items_with_ai = lambda items, **kw: 0
+                scr.time = _NoSleep
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc = scr.main()
+                assert rc == 0
+            finally:
+                for k, v in saved.items():
+                    setattr(scr, k, v)
+    finally:
+        os.environ.clear()
+        os.environ.update(orig_env)
+        sys.argv = orig_argv
+    return calls
+
+c3 = _sim_run(["x", "tiktok", "instagram"], 25)
+assert [p for p, _, _ in c3] == ["x", "tiktok", "instagram"], f"三平台刷流不得跳过 Instagram，实际 {c3}"
+assert all(mx == 25 and tg == 25 for _, mx, tg in c3), f"每平台应完整允许 25 条候选，实际 {c3}"
+c60 = _sim_run(["tiktok"], 60)
+assert c60 == [("tiktok", 60, 60)], f"单平台 60 条刷流不得被 50 截断，实际 {c60}"
 print("PY_CURATION_OK")
 `
   const pyOut = execFileSync('python3', ['-c', pyCheck], { encoding: 'utf8' })

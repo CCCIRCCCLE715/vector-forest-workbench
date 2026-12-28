@@ -1168,11 +1168,15 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
   flex: 1;
-  max-width: 440px;
+  min-width: 0;
+  max-width: min(440px, 100%);
 }
 
 .ops-curation-model-pick select,
 .ops-curation-model-pick input {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   height: 32px;
   padding: 0 9px;
   border-radius: 7px;

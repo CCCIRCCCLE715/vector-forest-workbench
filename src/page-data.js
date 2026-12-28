@@ -79,6 +79,7 @@ export function pageResult(key, data) {
       controlCommands: Array.isArray(data?.controlCommands) ? data.controlCommands : [],
       activeQrSnapshots: Array.isArray(data?.activeQrSnapshots) ? data.activeQrSnapshots : [],
       config: data?.config || null,
+      activeDealsSummary: data?.activeDealsSummary ?? null,
       platforms: Array.isArray(data?.platforms) ? data.platforms : [],
       jobs: Array.isArray(data?.jobs) ? data.jobs : [],
       runs: Array.isArray(data?.runs) ? data.runs : [],

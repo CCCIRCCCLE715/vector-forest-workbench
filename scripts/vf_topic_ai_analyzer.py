@@ -967,22 +967,26 @@ def call_gemini_topic_analysis(
     else:
         profile_prompt = str(cur_cfg.get("profilePrompt") or "").strip()
         deals_list = [d for d in (active_deals or []) if isinstance(d, dict) and (d.get("client") or d.get("title"))]
+        eff_weights = _resolve_category_weights(cur_cfg)
+        high_cats = [k for k, v in eff_weights.items() if v == "high"]
+        med_cats = [k for k, v in eff_weights.items() if v == "medium"]
+        low_cats = [k for k, v in eff_weights.items() if v == "low"]
+        eff_pct = max(0, min(100, int(cur_cfg.get("otherInspirationMaxPercent") if cur_cfg.get("otherInspirationMaxPercent") is not None else 20)))
+        eff_other_min = max(1, min(5, int(cur_cfg.get("otherInspirationMinScore") if cur_cfg.get("otherInspirationMinScore") is not None else 4)))
+        eff_min_match = max(1, min(5, int(cur_cfg.get("minMatchScore") if cur_cfg.get("minMatchScore") is not None else 3)))
+        high_cats_hint = f"尤其当前高权重品类（{' / '.join(high_cats)}）或顶尖作品 case" if high_cats else "尤其当前重点品类或顶尖作品 case"
+
         curation_block = ""
         if profile_prompt:
-            curation_block += f"\n\n【黄白账号选品手册（必须严格对照打分）】\n{profile_prompt[:6000]}\n"
-        if cur_cfg:
-            eff_weights = _resolve_category_weights(cur_cfg)
-            high_cats = [k for k, v in eff_weights.items() if v == "high"]
-            med_cats = [k for k, v in eff_weights.items() if v == "medium"]
-            low_cats = [k for k, v in eff_weights.items() if v == "low"]
-            eff_pct = max(0, min(100, int(cur_cfg.get("otherInspirationMaxPercent") if cur_cfg.get("otherInspirationMaxPercent") is not None else 20)))
-            eff_other_min = max(1, min(5, int(cur_cfg.get("otherInspirationMinScore") if cur_cfg.get("otherInspirationMinScore") is not None else 4)))
-            curation_block += (
-                "\n【当前生效品类权重配置】\n"
-                f"- 高权重：{'、'.join(high_cats) or '无'}\n"
-                f"- 中权重：{'、'.join(med_cats) or '无'}\n"
-                f"- 低权重/控量：{'、'.join(low_cats) or '无'}（其中「其他灵感」上限 {eff_pct}% 且需达 ≥{eff_other_min} 分）\n"
-            )
+            curation_block += f"\n\n【黄白账号选品手册（参考定位与案例标准）】\n{profile_prompt[:6000]}\n"
+        curation_block += (
+            "\n【当前生效结构化权重与配额配置（优先级最高：若与上方手册正文中的权重分组、比例或门槛分数存在差异，一律以本段为准）】\n"
+            f"- 高权重：{'、'.join(high_cats) or '无'}\n"
+            f"- 中权重：{'、'.join(med_cats) or '无'}\n"
+            f"- 低权重：{'、'.join(low_cats) or '无'}\n"
+            f"- 常规最低匹配分门槛：≥{eff_min_match} 分\n"
+            f"- 「其他灵感」独立约束：占比上限 {eff_pct}%，最低精选分 ≥{eff_other_min} 分\n"
+        )
         if deals_list:
             deal_lines = []
             for d in deals_list[:15]:
@@ -993,7 +997,7 @@ def call_gemini_topic_analysis(
 
         system_text = (
             "你是黄白短视频团队选题中台的资深看片编导与选品官。请结合提供的视频抽帧画面（或封面）与原帖文案信息，"
-            "为这条参考视频生成中文标题、深度看片总结，并对照黄白账号定位打分，严格输出 JSON 对象，包含以下键：\n"
+            "为这条参考视频生成中文标题、深度看片总结，并对照下方选品手册与当前生效结构化权重配置打分，严格输出 JSON 对象，包含以下键：\n"
             "1. \"title\": 简洁自然的中文标题（14～36 字）。若原帖本身已有清晰准确的中文标题，保留核心意思并去掉多余话题标签、表情和“查看翻译”；"
             "若原帖是英文、纯标签、纯符号或无标题，必须根据画面与内容提炼一句直白好懂的中文标题。\n"
             "2. \"longDescription\": 一段完整连贯的中文 AI 看片总结（180～340 字，单段话不分点）。自然讲清：视频画面里具体展示了什么、"
@@ -1004,7 +1008,7 @@ def call_gemini_topic_analysis(
             "6. \"typeTags\": 数组，严格从 [\"AIGC教程\", \"设计教程\", \"VibeCoding教程\", \"AI办公教程\", \"AI内容\", \"其他灵感\"] 中选 1～2 个。\n"
             "7. \"toolsMentioned\": 数组，视频明确展示或提到的具体 AI 模型/软件/工具名（如 [\"Seedance\", \"Claude Code\", \"Blender\"]，不确定或无则填 []）。\n"
             "8. \"tutorialScore\": 1～5 整数（教程与案例转化度：5=极易拆成黄白实操教程，或原视频虽非教程但本身是极佳作品 case，可直接拿来做开头钩子或演示改编；3=有一定借鉴价值；1=较难转化为教程或案例）。\n"
-            "9. \"matchScore\": 1～5 整数（账号匹配度：5=高度契合黄白定位，尤其高权重的 AIGC教程 / VibeCoding教程 或顶尖 case；3=基本匹配可上选题会；1～2=不匹配建议剔除）。\n"
+            f"9. \"matchScore\": 1～5 整数（账号匹配度：5=高度契合黄白定位与当前生效权重，{high_cats_hint}；3=基本匹配可上选题会；1～2=不匹配建议剔除）。\n"
             "10. \"viralScore\": 1～5 整数（内容传播势能与画面冲击力）。\n"
             "11. \"curationReason\": 一句精炼中文（18～60 字）说明为什么推荐上选题会或为什么建议剔除。\n"
             "12. \"matchedDeals\": 数组，仅当该视频明显贴合上述待拍商单清单中的某条时填入 [{\"dealId\": \"...\", \"client\": \"品牌名\", \"angle\": \"一句结合思路\"}]，不贴合一律填 []。\n"

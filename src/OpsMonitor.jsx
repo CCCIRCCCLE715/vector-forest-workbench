@@ -458,6 +458,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       normalized.config = bestConfig
       syncTopicsConfigStore(bestConfig)
     }
+    if (next.activeDealsSummary === undefined && snapshot?.activeDealsSummary) {
+      normalized.activeDealsSummary = snapshot.activeDealsSummary
+    }
     setSnapshot(normalized)
     onAlertCountChange?.(normalized.unresolvedErrorCount || 0)
     onWarningStateChange?.(normalized.warningCount || 0, normalized.warningSummary || '')
@@ -2538,6 +2541,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             latestConfigRef.current = bestCfg
             setSnapshot(cur => cur ? { ...cur, config: bestCfg } : cur)
             syncTopicsConfigStore(bestCfg)
+            void load({ silentError: true })
           }}
         />
       </Card>

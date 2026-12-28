@@ -75,6 +75,31 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
   })
   testSessionCookie = (regRes.headers.get('set-cookie') || '').split(';')[0]
 
+  // 预置一条未来 10 天内「已定题」待拍商单，核验运维监控独立模块与弹窗真实展示该商单（防止 pageResult 白名单洗掉 activeDealsSummary）
+  const shNowParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date())
+  const shMap = Object.fromEntries(shNowParts.map(p => [p.type, p.value]))
+  const nearDealDate = new Date(Date.UTC(Number(shMap.year), Number(shMap.month) - 1, Number(shMap.day) + 10)).toISOString().slice(0, 10)
+  const dealSeedRes = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: testSessionCookie },
+    body: JSON.stringify({
+      action: 'deals.save',
+      input: {
+        client: '即梦联名测试',
+        title: '实拍转电影感商单',
+        status: '已定题',
+        deliveryDate: nearDealDate,
+        brief: '主打实拍转超现实与电影画面',
+      },
+    }),
+  })
+  assert.equal(dealSeedRes.status, 200)
+
   const browserScript = `
     const issues = []
     const find = sel => document.querySelector(sel)
@@ -327,6 +352,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
           !modTxt.includes('7 高热 + 3 黑马') ||
           !modTxt.includes('AIGC教程 · VibeCoding教程') ||
           !modTxt.includes('其他灵感 ≤20%') ||
+          !modTxt.includes('即梦联名测试') ||
           !modTxt.includes('选品手册')
         ) {
           issues.push('ops-curation-module missing expected config summary: ' + modTxt)
@@ -335,6 +361,10 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       const openCurationBtn = Array.from(document.querySelectorAll('.ops-curation-module-head button')).find(b => b.textContent.includes('AI 选品标准'))
       openCurationBtn?.click()
       await until(() => find('.ops-curation-dialog'), 'curation dialog open')
+      const dealsNoteTxt = find('.ops-curation-deals-note')?.innerText || ''
+      if (!dealsNoteTxt.includes('即梦联名测试')) {
+        issues.push('curation dialog missing active deals note: ' + dealsNoteTxt)
+      }
       const promptTa = find('textarea[aria-label="黄白账号选品手册提示词"]')
       if (!promptTa || !promptTa.value.includes('我是黄白')) {
         issues.push('default huangbai profile prompt missing in curation dialog')
