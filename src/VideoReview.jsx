@@ -8,6 +8,7 @@ import {
   Pause, Play, RefreshCw, SkipBack, SkipForward, Upload, Volume2, VolumeX, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import { MemberAvatar } from './components/MemberAvatar.jsx'
 import { Card } from './components/ui/card.jsx'
 import { maxVideosPerStage, projectOwnerIds, videoLimit, videoReplacementPrompt, videoReviewLink, videoTypes } from './model.js'
 import { runVideoUpload } from './review-transfer.js'
@@ -954,8 +955,7 @@ export default function VideoReview({
 
   const renderComment = item => <article className={'footage-comment' + (item.resolved ? ' is-resolved' : '')} key={item.id}>
     <div>
-      <span className="topic-avatar" title={item.author}>{item.author.slice(-2)}</span>
-      {item.author.length > 2 && <strong>{item.author}</strong>}
+      <MemberAvatar name={item.author} avatarClassName="topic-avatar" boldLongName/>
       <div className="footage-comment-time">
         {!archivedOnly && <button type="button" className="review-seek" aria-label={'跳转到 ' + timecode(item.time)} onClick={() => jumpToCommentTime(item.time)}>跳转</button>}
         <span className="footage-time">{timecode(item.time)}</span>
@@ -1323,7 +1323,7 @@ export default function VideoReview({
             />
             <div className="footage-composer-actions">
               <span className="account-composer-person" title={user.name}>
-                <span className="topic-avatar">{user.name.slice(-2)}</span>{user.name.length > 2 && user.name}
+                <MemberAvatar name={user.name} avatarClassName="topic-avatar"/>
               </span>
               <Button size="sm" disabled={busy || !text.trim() || !comments}><Check size={15}/>{busy ? '正在保存…' : '发送'}</Button>
             </div>

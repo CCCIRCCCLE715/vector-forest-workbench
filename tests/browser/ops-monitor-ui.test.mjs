@@ -221,8 +221,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
       const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\\n')
-      if (!allCardsText.includes('哔哩哔哩') || !allCardsText.includes('真机UI验证每周高赞视频标题') || !allCardsText.includes('2.9万')) {
-        issues.push('weekly card content mismatch: ' + allCardsText)
+      if (!allCardsText.includes('AI') || !allCardsText.includes('哔哩哔哩') || !allCardsText.includes('真机UI验证每周高赞视频标题') || !allCardsText.includes('2.9万')) {
+        issues.push('weekly card content mismatch (expected AI avatar + card fields): ' + allCardsText)
       }
       if (document.querySelector('.topic-row .topic-weekly-hot-chip, .topic-row .topic-keyword-chip, .topic-row .topic-kind-badge')) {
         issues.push('weekly card still renders redundant tags or dead kind badge')

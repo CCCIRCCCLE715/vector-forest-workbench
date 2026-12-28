@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
+import { MemberAvatarGroup } from './components/MemberAvatar.jsx'
 import { useAccount, usePageState } from './Account.jsx'
 import {
   buildAccountHistory, formatOpsTime, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
@@ -20,10 +21,10 @@ import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import TeamDevicesSection from './TeamDevicesSection.jsx'
 import { syncLocalDeviceNow } from './local-device-bridge.js'
 import {
-  cleanScrapedTitleNoise, displayCardTypeTags, formatLikes, humanTopicRecommenders,
-  isAiProposedTopic, isGenericSystemRecommendationText, isPlayableTopicMedia,
+  cleanScrapedTitleNoise, displayCardTypeTags, formatLikes,
+  isGenericSystemRecommendationText, isPlayableTopicMedia,
   meaningfulWeeklyKeywords, resolveDisplayTopicTitle, resolveTopicAiSummary,
-  sanitizeTopicWording, sourceLabel,
+  sanitizeTopicWording, sourceLabel, topicMemberNames, topicPrimaryMember,
 } from './topic-week.js'
 import './ops-monitor.css'
 
@@ -37,19 +38,7 @@ const PLATFORM_NAMES = {
   website: '特定网站',
 }
 
-function resolveTopicCardOwnerDisplay(item) {
-  if (!item) return '未知成员'
-  const rawName = item.owner?.name || ''
-  if (item.owner?.id === 'weekly-hot' || ['AI', '每周高赞', '海外高赞'].includes(rawName) || (!rawName && isAiProposedTopic(item))) {
-    return 'AI'
-  }
-  return (
-    rawName ||
-    (Array.isArray(item.contributors) && item.contributors[0]) ||
-    (item.recommendations?.[0]?.sourceType === 'weekly-hot' ? 'AI' : item.recommendations?.[0]?.author) ||
-    '未知成员'
-  )
-}
+const resolveTopicCardOwnerDisplay = topicPrimaryMember
 
 function formatMonitorTime(iso, short = false) {
   return formatOpsTime(iso, short)
@@ -3213,7 +3202,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         {visibleTopicCards.map(item => {
                           const likesText = item.likesLabel || formatLikes(item.likes)
                           const weeklyKeywords = meaningfulWeeklyKeywords(item)
-                          const humanRecommenders = humanTopicRecommenders(item)
+                          const cardMembers = topicMemberNames(item)
                           const cardTypeTags = displayCardTypeTags(item.typeTags)
                           const displayTitle = resolveDisplayTopicTitle(item) || cleanScrapedTitleNoise(item.sourceDescription || '').slice(0, 60) || '无标题参考内容'
                           const aiSummary = resolveTopicAiSummary(item)
@@ -3233,11 +3222,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                   <span className={'ops-run-match-chip ' + (isDup ? 'is-dup' : 'is-added')}>
                                     {isDup ? '库内已有' : '新增入库'}
                                   </span>
-                                  {humanRecommenders.length > 0 && (
-                                    <span className="topic-owner-chip">
-                                      {humanRecommenders.slice(0, 2).join('、')}
-                                    </span>
-                                  )}
+                                  <MemberAvatarGroup
+                                    names={cardMembers.length ? cardMembers : ['未知']}
+                                    avatarClassName="topic-avatar"
+                                    className="topic-owner-chip"
+                                    titlePrefix="推荐人："
+                                  />
                                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                                   {likesText && <span className="topic-stat-chip is-hot-likes"><Heart size={11}/>{likesText}</span>}

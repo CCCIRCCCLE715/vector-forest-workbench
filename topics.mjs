@@ -11,9 +11,9 @@ import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
   cleanScrapedTitleNoise, extractVideoShare, hasMeaningfulChineseTitle, isPlaceholderShareTitle,
-  matchesAccount, normalizeTopicTags, normalizeTopicTypeTag, normalizeTopicTypeTags,
-  resolveDisplayTopicTitle, sanitizeTopicWording, shanghaiDate, topicDescriptionIssue,
-  topicReasonIssue, topicWeekEnd, topicWeekStart,
+  matchesAccount, normalizeTopicMemberName, normalizeTopicTags, normalizeTopicTypeTag,
+  normalizeTopicTypeTags, resolveDisplayTopicTitle, sanitizeTopicWording, shanghaiDate,
+  topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
@@ -2747,7 +2747,9 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
       collectedOn: item.collectedOn || '',
       month: item.month || '',
       months: Array.isArray(item.months) ? item.months : [],
-      contributors: Array.isArray(item.contributors) ? item.contributors : [],
+      contributors: Array.isArray(item.contributors)
+        ? [...new Set(item.contributors.map(c => (typeof c === 'string' ? (normalizeTopicMemberName(c) || c.trim()) : '')).filter(Boolean))]
+        : [],
       duration: item.duration ?? null,
       mediaType: item.mediaType || (item.url ? 'video' : 'original'),
       typeTags: Array.isArray(item.typeTags)

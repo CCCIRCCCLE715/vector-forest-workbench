@@ -65,7 +65,7 @@
 .topic-collect-foot > span { display:inline-flex; align-items:center; gap:6px; }
 .topic-notice-inline { color:var(--foreground); font-weight:500; }
 .topic-collect-foot a { margin-left:auto; display:inline-flex; align-items:center; gap:4px; color:var(--foreground); }
-.topic-avatar { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; border-radius:50%; background:var(--muted); border:1px solid var(--border); color:var(--foreground); font-size:10.5px; font-weight:620; line-height:1; text-align:center; padding:0; flex-shrink:0; }
+.topic-avatar { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; border-radius:50%; background:var(--secondary); border:1px solid var(--border); color:var(--secondary-foreground); font-size:10.5px; font-weight:620; line-height:1; letter-spacing:0; text-align:center; padding:0; flex-shrink:0; }
 .topic-error { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; border-radius:9px; background:var(--vf-danger-soft); border:1px solid var(--vf-danger-border); color:var(--vf-danger); font-size:12.5px; }
 
 .topic-board-layout { display:grid; grid-template-columns:224px minmax(0,1fr); gap:16px; align-items:start; min-width:0; }
@@ -124,7 +124,8 @@
 
 .topic-row-main { min-width:0; overflow:hidden; display:grid; gap:6px; align-content:start; }
 .topic-row-meta { display:flex; align-items:center; gap:7px; flex-wrap:wrap; font-size:11.5px; color:var(--muted-foreground); min-width:0; }
-.topic-owner-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 7px; border-radius:5px; background:var(--secondary); color:var(--foreground); font-size:11px; font-weight:580; }
+.topic-owner-chip { display:inline-flex; align-items:center; gap:6px; color:var(--foreground); font-size:12px; font-weight:560; }
+.owner-more { font-size:11px; color:var(--muted-foreground); font-weight:580; }
 .topic-weekly-hot-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:5px; background:var(--vf-warning-soft, #fff7ed); border:1px solid var(--vf-warning-border, #fed7aa); color:var(--vf-warning, #c2410c); font-size:11px; font-weight:620; }
 .topic-keyword-chip { display:inline-flex; align-items:center; gap:3px; padding:2px 7px; border-radius:5px; background:var(--sidebar); border:1px solid var(--border); color:var(--foreground); font-size:11px; font-weight:540; }
 .topic-platform-chip { padding:2px 7px; border-radius:5px; background:var(--muted); color:var(--foreground); font-size:11px; }

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { Archive, Bell, Check, ChevronDown, Clapperboard, FileText, HardDrive, Plus, Trash2, Upload, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import { MemberAvatar } from './components/MemberAvatar.jsx'
 import VideoReview, { VideoDropButton, useVideoUpload, VideoUpload } from './VideoReview.jsx'
 import { ReviewBadge } from './ReviewWorkflow.jsx'
 import { useAccount } from './Account.jsx'
@@ -361,7 +362,7 @@ export default function ReviewWorkspace({
         </label>
       )}
       {project && <span className="review-workspace-owner">
-        {owners.map(person => <span key={person.id} className="owner" title={person.name}><span className="topic-avatar">{person.name.slice(-2)}</span>{person.name.length > 2 && person.name}</span>)}
+        {owners.map(person => <MemberAvatar key={person.id} name={person.name} avatarClassName="topic-avatar"/>)}
       </span>}
       {project?.link && <Button variant="outline" size="sm" asChild><a href={project.link} target="_blank" rel="noopener noreferrer"><FileText size={15}/>项目文档</a></Button>}
       {stage?.link && <Button variant="outline" size="sm" asChild><a href={stage.link} target="_blank" rel="noopener noreferrer">阶段资料</a></Button>}
