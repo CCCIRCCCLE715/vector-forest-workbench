@@ -5,7 +5,7 @@ import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from '
 import { join } from 'node:path'
 import { getFastOpsStorageLedger, invalidateStorageSummaryCache, removeMediaObjects, resolveDataDirectory, upsertMediaObject } from './db.mjs'
 import { readDeals } from './deals.mjs'
-import { canonicalPostKey } from './src/favorite-rules.js'
+import { canonicalPostKey, favoriteKey } from './src/favorite-rules.js'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { isTosEnabled, listAllObjects } from './volc-tos.mjs'
 import { readDeviceNodesSnapshot, readDutyDesiredToggles } from './device-nodes.mjs'
@@ -5381,10 +5381,7 @@ async function collectKnownYoutubeVideoIds() {
     ]
     for (const item of rows) {
       if (!item || typeof item !== 'object') continue
-      const rawSp = typeof item.sourcePostId === 'string' ? item.sourcePostId.trim() : ''
-      const key = rawSp.toLowerCase().startsWith('youtube:')
-        ? 'youtube:' + rawSp.slice('youtube:'.length).trim()
-        : canonicalPostKey(item)
+      const key = favoriteKey(item) || canonicalPostKey(item)
       if (typeof key === 'string' && key.startsWith('youtube:')) {
         const yid = key.slice('youtube:'.length).trim()
         if (/^[A-Za-z0-9_-]{11}$/.test(yid) && !seen.has(yid)) {

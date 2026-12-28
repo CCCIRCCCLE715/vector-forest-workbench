@@ -1832,7 +1832,7 @@ async function collectFavorites(rows, actor, options = {}) {
     }
     const excluded = new Set(
       (data.excluded || [])
-        .map(item => favoriteKey(item) || canonicalPostKey(item) || item?.sourcePostId)
+        .map(item => favoriteKey(item) || canonicalPostKey(item))
         .filter(Boolean)
     )
     const now = new Date().toISOString()

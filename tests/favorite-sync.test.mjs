@@ -102,6 +102,10 @@ test('不同链接、多平台分享参数统一为原帖唯一 ID', () => {
   assert.equal(favoriteKey({ url: 'https://notdouyin.com/video/' + dy }), '')
   assert.equal(favoriteKey({ url: 'https://notdouyin.com/video/' + dy, sourcePostId: 'douyin:' + dy }), '')
   assert.equal(favoriteKey({ url: 'https://x.com/openai/status/1800000000000000001', sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(canonicalPostKey({ url: 'https://notdouyin.com/video/' + dy, sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(canonicalPostKey({ url: 'https://evil-site.example.com/explore/' + xhs, sourcePostId: 'xiaohongshu:' + xhs }), '')
+  assert.equal(canonicalPostKey({ url: 'https://notdouyin.com/video/' + dy, resolvedUrl: 'https://v.douyin.com/abc/', sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(canonicalPostKey({ url: 'https://x.com/openai/status/1800000000000000777', sourcePostId: 'youtube:YtSpoofed77' }), 'x:1800000000000000777')
   assert.equal(favoriteKey({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=LL' }), 'youtube:dQw4w9WgXcQ')
   assert.equal(favoriteKey({ url: 'https://youtu.be/dQw4w9WgXcQ?si=abc' }), 'youtube:dQw4w9WgXcQ')
   assert.equal(canonicalPostKey('https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007'), 'bilibili:BV1xx411c7mD')
@@ -525,6 +529,38 @@ test('T05 QA R1 回归：短链先入库跨通道去重、已删/无sourcePostId
   assert.equal(favDedup.status, 200)
   assert.deepEqual(favDedup.data, { added: 0, duplicates: 2, skipped: 0 })
 
+  // 1b) T05-R2-01：外站未知域名配伪造 sourcePostId 及跨站 X 链接配伪造 youtube:ID 绝不污染 known / knownIds，不误拦真实收藏入库
+  const preSpoofDoc = (await readJson('topics.json', () => ({ revision: 1, items: [] }))).data
+  preSpoofDoc.items.push(
+    {
+      id: 'forged-external-xhs',
+      url: 'https://evil-site.example.com/explore/67a000000000000000000999',
+      sourcePostId: 'xiaohongshu:67a000000000000000000999',
+      category: '参考',
+      title: '外站未知域名伪造小红书 sourcePostId',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'forged-x-as-yt',
+      url: 'https://x.com/openai/status/1800000000000000777',
+      sourcePostId: 'youtube:YtSpoofed77',
+      category: '参考',
+      title: 'X 链接伪造 YouTube sourcePostId',
+      createdAt: new Date().toISOString(),
+    },
+  )
+  preSpoofDoc.revision = (preSpoofDoc.revision || 0) + 1
+  await writeJson('topics.json', preSpoofDoc)
+
+  const realAfterSpoof = await memberCall('topics.importFavorites', {
+    accountId: memberUser.id,
+    items: [
+      { sourcePostId: 'xiaohongshu:67a000000000000000000999', type: 'video', likes: 3600, title: '真实小红书 AI 教程不应被外站伪造卡误判重复', publishedAt: today, author: '真实作者' },
+    ],
+  })
+  assert.equal(realAfterSpoof.status, 200)
+  assert.deepEqual(realAfterSpoof.data, { added: 1, duplicates: 0, skipped: 0 })
+
   // 2) T05-R1-02：超过 400 条历史 YouTube + 无 sourcePostId 仅含 url 的卡片 + 已软删除卡片 + 领单前新入库卡片，全部纳入 claimedTask.knownIds
   const topicsDoc = (await readJson('topics.json', () => ({ revision: 1, items: [] }))).data
   const bulkYtItems = Array.from({ length: 420 }, (_, idx) => {
@@ -581,6 +617,7 @@ test('T05 QA R1 回归：短链先入库跨通道去重、已删/无sourcePostId
   assert.ok(enqueuedKnown.includes('YtUrlOnly02'))
   assert.ok(enqueuedKnown.includes('YtBulk00000'))
   assert.ok(enqueuedKnown.includes('YtBulk00419'))
+  assert.equal(enqueuedKnown.includes('YtSpoofed77'), false, '跨站伪造 youtube:YtSpoofed77 绝不能进入 task.knownIds')
 
   // 普通成员尝试派发 weekly_hot 或携带特权参数必须被 403 拒绝
   const memberForbiddenWeekly = await memberCall('ops.enqueueTask', {
@@ -629,6 +666,7 @@ test('T05 QA R1 回归：短链先入库跨通道去重、已删/无sourcePostId
   assert.ok(hbClaim.data.claimedTask.knownIds.includes('YtDeleted01'))
   assert.ok(hbClaim.data.claimedTask.knownIds.includes('YtUrlOnly02'))
   assert.ok(hbClaim.data.claimedTask.knownIds.includes('YtQueuedNew'))
+  assert.equal(hbClaim.data.claimedTask.knownIds.includes('YtSpoofed77'), false)
 
   // 4) T05-R1-04：校验节点端 vf_overseas_collector.py 连续已知停止阈值全部对齐为 12 条且语法编译通过
   const pySrc = await readFile(new URL('../scripts/vf_overseas_collector.py', import.meta.url), 'utf8')
