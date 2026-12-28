@@ -170,7 +170,7 @@ test('team client devices, configurable switches, single-primary scraper mutex &
     assert.equal(demotedMiniHb.desiredToggles.scraperWorker, false)
     assert.equal(demotedMiniHb.claimedTask, null, 'demoted macmini must not claim queued scrape task')
 
-    const demotedPoll = await pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, t0 + 193_500)
+    const demotedPoll = await pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: t0 + 193_500 })
     assert.deepEqual(demotedPoll.commands, [], 'demoted macmini must not steal control commands')
 
     // 当前主节点 huangremote 正常领到队列任务与远控指令，且期间 macmini 心跳绝不误杀 huangremote 正在运行的任务
@@ -200,7 +200,7 @@ test('team client devices, configurable switches, single-primary scraper mutex &
     assert.equal(checkQueueMidRun.macminiHost.systemMetrics.cpuPercent, 7.5)
     assert.equal(checkQueueMidRun.macminiHost.systemMetrics.nasMounted, true)
 
-    const promotedPoll = await pollWorkerCommands({ workerId: 'huangremote', waitMs: 0 }, t0 + 196_000)
+    const promotedPoll = await pollWorkerCommands({ workerId: 'huangremote', waitMs: 0 }, { nowMs: t0 + 196_000 })
     assert.equal(promotedPoll.commands.length, 1, 'promoted huangremote claims the control command')
 
     // 4. 团队智能体派单全生命周期与安全边界

@@ -106,10 +106,9 @@ test('P0-1: 备份与清理权限门控 — 未登录 401，普通成员无白�
   })
   assert.equal(selfPromote.status, 403)
 
-  // 未设 VF_OPS_ADMIN_EMAILS 时：普通成员 403 & canManage=false；可信 admin 200 & canManage=true
+  // 未设 VF_OPS_ADMIN_EMAILS 时：运维监控仅超级管理员可见，普通成员访问 opsMonitor / 备份清理一律 403；可信 admin 200 & canManage=true
   const memMon = await httpJson('/api/workbench?opsMonitor=1', { cookie: memberSign.cookie })
-  assert.equal(memMon.status, 200)
-  assert.equal(memMon.json.storageStatus.canManage, false)
+  assert.equal(memMon.status, 403)
 
   assert.equal((await httpJson('/api/workbench', {
     method: 'POST',

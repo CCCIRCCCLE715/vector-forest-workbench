@@ -1594,12 +1594,27 @@ test('Mac mini 机器负载监控 (systemMetrics) + 远程打开登录窗口 / �
       input: { name: '同事乙', email: 'colleague-b@example.com', password: 'password123' },
     }),
   })
+  const member2Json = await member2Reg.json()
   const member2Cookie = (member2Reg.headers.get('set-cookie') || '').split(';')[0]
+  // 普通成员完全不可访问运维扫码接口（403）
+  const memberCrossQr = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`, {
+    useCookie: false,
+    headers: { Cookie: member2Cookie },
+  })
+  assert.equal(memberCrossQr.status, 403, 'Non-super-admin must be denied opsQrSnapshot')
+
+  // 即便同为超级管理员的另一账号，也不能偷看当前发起人的扫码截图 (P0-05)
+  const promoteB = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'account.assignRole', input: { accountId: member2Json.user.id, roleId: 'admin' } },
+  })
+  assert.equal(promoteB.status, 200)
   const crossUserQr = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`, {
     useCookie: false,
     headers: { Cookie: member2Cookie },
   })
-  assert.equal(crossUserQr.json.available, false, 'Other user must not access initiator QR image')
+  assert.equal(crossUserQr.status, 200)
+  assert.equal(crossUserQr.json.available, false, 'Other super admin must not access initiator QR image')
 
   // 发起人本人按 commandId 可读
   const authedQr1 = await call(`/api/workbench?opsQrSnapshot=1&platform=xiaohongshu&slot=xhs-backup&commandId=${qrCmd1.json.command.id}`)
@@ -2024,13 +2039,25 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
   const pollVerA = await call('/api/workbench', { method: 'POST', useCookie: false, headers: authHeaders, body: { action: 'ops.pollWorkerCommands', input: { waitMs: 0 } } })
   assert.equal(pollVerA.json.commands[0].id, verA.json.command.id)
 
-  // 另一账号尝试清理或占用同一槽位：不得销毁发起人 A 的二维码 (P0-05)
+  // 另一账号尝试清理或占用同一槽位：普通成员直接 403；升为另一位超管后也不得销毁或抢占发起人 A 的二维码 (P0-05)
   const peerReg = await fetch(base + '/api/workbench', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'account.register', input: { name: '同事丙', email: 'colleague-c@example.com', password: 'password123' } }),
   })
+  const peerJson = await peerReg.json()
   const peerCookie = (peerReg.headers.get('set-cookie') || '').split(';')[0]
+  const memberClearDenied = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: { Cookie: peerCookie },
+    body: { action: 'ops.clearQrSnapshot', input: { platform: 'douyin', slot: 'default', commandId: capA.json.command.id, qrSessionId: 'qrs-cross-A' } },
+  })
+  assert.equal(memberClearDenied.status, 403)
+  assert.equal((await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'account.assignRole', input: { accountId: peerJson.user.id, roleId: 'admin' } },
+  })).status, 200)
   const peerClear = await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -2154,7 +2181,7 @@ test('Mac mini worker actively probes dual Xiaohongshu sub-accounts, enforces fa
 
   // P0-01 自然过期三种时序（181s 后派发 / 图有效时入队 181s 后领取 / 176s 领取 181s 回报）+ P1-13 已取消指令 75s 租约到期直接终态不重领（直接调用 ops-monitor 模块测试时钟）
   const opsMod = await import('../ops-monitor.mjs')
-  const actorDirect = { id: 'usr-exp-test', name: '测试员', username: 'exp@test.local' }
+  const actorDirect = { id: 'usr-exp-test', name: '测试员', username: 'exp@test.local', role: 'admin', isSuperAdmin: true }
   const tBase = Date.now() + 300_000
   // 时序 1：出图后第 181s 派发核验 -> 409
   const expCap1 = await opsMod.sendWorkerCommand({ command: 'capture_login_qr', platform: 'tiktok', slot: 'default', qrSessionId: 'qrs-exp-1' }, actorDirect, tBase)
@@ -3356,7 +3383,7 @@ test('一屏渐进式运维改造：火山服务器与数据库存储监控、�
   assert.deepEqual(normalizedPage.serverStatus, mon.json.serverStatus)
   assert.deepEqual(normalizedPage.storageStatus, mon.json.storageStatus)
 
-  // 4. 手动触发数据库快照备份与到期媒体清理接口鉴权与实效（未登录 401，普通成员无名单 403，白名单为空/无效 403，可信管理员 200）
+  // 4. 手动触发数据库快照备份与到期媒体清理接口鉴权与实效（未登录 401，普通成员 403，白名单为空/无效 403，可信管理员 200）
   delete process.env.VF_OPS_ADMIN_EMAILS
   const unauthBackup = await call('/api/workbench', {
     method: 'POST',
@@ -3365,15 +3392,26 @@ test('一屏渐进式运维改造：火山服务器与数据库存储监控、�
   })
   assert.equal(unauthBackup.status, 401)
 
+  const normalMemReg = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'account.register', input: { name: '普通同事', email: 'normal-member@example.com', password: 'password123' } }),
+  })
+  const normalMemCookie = (normalMemReg.headers.get('set-cookie') || '').split(';')[0]
+
   const memberDeniedBackup = await call('/api/workbench', {
     method: 'POST',
+    useCookie: false,
+    headers: { Cookie: normalMemCookie },
     body: { action: 'ops.backupDatabase', input: {} },
   })
   assert.equal(memberDeniedBackup.status, 403)
-  assert.equal(mon.json.storageStatus.canManage, false)
+  assert.equal(mon.json.storageStatus.canManage, true)
 
   const memberDeniedCleanup = await call('/api/workbench', {
     method: 'POST',
+    useCookie: false,
+    headers: { Cookie: normalMemCookie },
     body: { action: 'ops.cleanupExpiredMedia', input: {} },
   })
   assert.equal(memberDeniedCleanup.status, 403)

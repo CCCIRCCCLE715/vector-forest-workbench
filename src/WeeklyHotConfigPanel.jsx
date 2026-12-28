@@ -4,6 +4,8 @@ import {
   Check, ChevronRight, Flame, Globe, Play, Plus, SlidersHorizontal, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
+import { useAccount } from './Account.jsx'
+import { canUserViewModule } from './modules.js'
 import './topics.css'
 
 export const RULE_MODE_OPTIONS = [
@@ -368,6 +370,8 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
 }
 
 export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onEnqueued, variant = 'default' }) {
+  const { user } = useAccount()
+  const canViewMonitor = canUserViewModule(user, 'monitor')
   const savedConfig = useMemo(() => mergeWithDefaults(config), [config])
   const rulesList = savedConfig.rules
 
@@ -1038,9 +1042,15 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
               {enabledRulesCount > 0 ? `已启用 ${enabledRulesCount} 条` : '已暂停'}
             </span>
             {queueFeedback && (
-              <a href="#monitor" className="weekly-hot-saved-inline">
-                <Check size={13}/>{queueFeedback} · 查看队列 →
-              </a>
+              canViewMonitor ? (
+                <a href="#monitor" className="weekly-hot-saved-inline">
+                  <Check size={13}/>{queueFeedback} · 查看队列 →
+                </a>
+              ) : (
+                <span className="weekly-hot-saved-inline" role="status">
+                  <Check size={13}/>{queueFeedback}
+                </span>
+              )
             )}
             {savedNotice && !open && !queueFeedback && (
               <span className="weekly-hot-saved-inline" role="status">
@@ -1510,11 +1520,11 @@ export default function WeeklyHotConfigPanel({ config, refreshAuth, onSaved, onE
                     <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
                   ) : variant === 'ops-minimal' ? (
                     <span className="muted" style={{ fontSize: 12 }}>Mac mini 下次心跳或领单时自动同步最新规则</span>
-                  ) : (
+                  ) : canViewMonitor ? (
                     <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
                       查看抓取机状态与队列 →
                     </a>
-                  )}
+                  ) : null}
                 </div>
 
                 <div className="weekly-hot-foot-actions">

@@ -322,7 +322,7 @@ export function NotificationCenter({
                         <span>{item.videoAvailable ? '定位到审片版本' : '打开项目协作'}</span>
                         <ArrowUpRight size={13}/>
                       </button>
-                      {item.videoAvailable && (
+                      {item.videoAvailable && onOpenStudio && (
                         <button
                           type="button"
                           className="notify-secondary-btn"

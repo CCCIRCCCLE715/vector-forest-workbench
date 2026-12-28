@@ -53,7 +53,12 @@ import {
   createAgentDispatch, reportAgentDispatchResult, updateDeviceConfig,
 } from './device-nodes.mjs'
 import { proxyTopicMedia, sendCachedTopicThumbById, sendCachedTopicVideo, sendTopicThumb } from './topic-parser.mjs'
-import { createInviteCode, currentAccount, getAccountPolicy, isTeamAccount, listTeamAccess, revokeInviteCode, setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile } from './accounts.mjs'
+import {
+  assertAnyModuleAccess, assertModuleAccess, assertSuperAdmin, assignMemberRole,
+  createInviteCode, currentAccount, deleteRoleConfig, getAccountPolicy, getActiveAccountById, getRoleConfig,
+  hasModuleAccess, isTeamAccount, listTeamAccess, revokeInviteCode, saveRoleConfig,
+  setMemberAccess, signInAccount, signOutAccount, tokenHashFromRequest, updateAccountProfile,
+} from './accounts.mjs'
 import { deleteDeal, findDealById, linkDealToProject, readDeals, saveDeal, syncDealFromProject, unlinkProjectFromDeals } from './deals.mjs'
 import {
   decideReviewProposal, issueReviewTaskToken, listReviewProposals,
@@ -66,6 +71,10 @@ import {
   readTeamOps, sendOpsFile, updateAttendanceStatus, updateExpenseStatus,
 } from './team-ops.mjs'
 import {
+  addFeedback, deleteFeedback, readFeedback, replyFeedback,
+  sendFeedbackFile, updateFeedbackStatus,
+} from './feedback.mjs'
+import {
   acceptSkillPackage, checkGithubSkillUpdates, deleteSkill, discardStagedPackage,
   readSkillDetail, readSkills, restoreBuiltinSkills, saveSkill, sendSkillPackage,
 } from './skills.mjs'
@@ -73,7 +82,7 @@ import { handleLoopbackLocalSkills } from './local-skills.mjs'
 import {
   chatWithAgent, clearAgentRuns, decideAgentAction, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
-  testAgentConnection, workbenchToolSpecs,
+  testAgentConnection, toolSpecsForActor, workbenchToolSpecs,
 } from './agents.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
@@ -456,7 +465,11 @@ function json(response, status, value) {
 
 async function authenticateTopicsAgentRequest(request) {
   const scoped = resolveScopedToken(request)
-  if (scoped?.actor) return scoped.actor
+  if (scoped?.actor?.id) {
+    const freshActor = await getActiveAccountById(scoped.actor.id, true)
+    assertAnyModuleAccess(freshActor, ['topics', 'monitor'])
+    return freshActor
+  }
   const bearer = String(request.headers.authorization || '').startsWith('Bearer ')
     ? String(request.headers.authorization).slice(7).trim()
     : ''
@@ -467,9 +480,11 @@ async function authenticateTopicsAgentRequest(request) {
     process.env.WORKBENCH_IMPORT_KEY?.trim(),
   ].filter(Boolean)
   if (headerKey && configuredKeys.some(expected => equal(headerKey, expected))) {
-    return { id: 'agent-api-key', name: 'AI 助手', username: 'agent@workbench' }
+    return { id: 'agent-api-key', name: 'AI 助手', username: 'agent@workbench', isSuperAdmin: true }
   }
-  return await currentAccount(request)
+  const user = await currentAccount(request)
+  assertAnyModuleAccess(user, ['topics', 'monitor'])
+  return user
 }
 
 export async function api(request, response) {
@@ -508,15 +523,15 @@ export async function api(request, response) {
       await recordActivity(actor, activityAction, activityTarget)
       return json(response, status, value)
     }
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('commentsCsv') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('skillDownload') || query.has('studioFile')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('commentsCsv') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('feedbackFile') || query.has('skillDownload') || query.has('studioFile')))) {
       if (query.has('account')) {
         const user = await currentAccount(request, false)
         return json(response, 200, query.has('policy') ? { user, policy: getAccountPolicy() } : { user })
       }
       if (query.has('agent_tools')) {
         const scoped = resolveScopedToken(request)
-        if (!scoped) await currentAccount(request)
-        return json(response, 200, { tools: workbenchToolSpecs })
+        const freshActor = scoped?.actor?.id ? await getActiveAccountById(scoped.actor.id, true) : await currentAccount(request)
+        return json(response, 200, { tools: toolSpecsForActor(freshActor) })
       }
       if (query.has('commentsCsv') && query.has('dlToken')) {
         const dlEntry = csvDownloadTokens.get(query.get('dlToken'))
@@ -535,11 +550,15 @@ export async function api(request, response) {
       }
       if (query.has('weeklyHotConfig')) {
         if (hasAutomationHeader(request)) verifyAutomationKey(request)
-        else await currentAccount(request)
+        else {
+          const user = await currentAccount(request)
+          assertAnyModuleAccess(user, ['topics', 'monitor'])
+        }
         return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
       }
       if (query.has('opsQrSnapshot')) {
         const user = await currentAccount(request)
+        assertModuleAccess(user, 'monitor')
         return json(response, 200, readQrSnapshot({
           platform: query.get('platform') || '',
           slot: query.get('slot') || 'default',
@@ -550,11 +569,17 @@ export async function api(request, response) {
       }
       if (query.has('opsCommand')) {
         const user = await currentAccount(request)
+        assertModuleAccess(user, 'monitor')
         return json(response, 200, await readControlCommand(query.get('opsCommand') || '', user))
       }
       actor = await currentAccount(request)
+      if (query.has('roleConfig')) {
+        assertSuperAdmin(actor, '仅超级管理员可查看身份与模块权限配置')
+        return json(response, 200, await getRoleConfig(actor))
+      }
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
       if (query.has('deals')) {
+        assertModuleAccess(actor, 'deals')
         const sinceDealRev = query.get('sinceRevision')
         if (!cloud && sinceDealRev !== null && sinceDealRev !== '') {
           const dealMeta = kvReadRevision(storagePrefix + 'deals.json')
@@ -568,17 +593,35 @@ export async function api(request, response) {
       if (query.has('agents')) return json(response, 200, await getAgentState(actor))
       if (query.has('activity')) return json(response, 200, await readActivity(query, actor))
       if (query.has('skills')) {
+        assertModuleAccess(actor, 'skills')
         return json(response, 200, await readSkills(actor, {
           summary: query.get('summary') === '1',
           sinceRevision: query.get('sinceRevision'),
           checkRemote: query.get('checkGithub') === '1',
         }))
       }
-      if (query.has('skillDetail')) return json(response, 200, await readSkillDetail(query.get('skillDetail')))
-      if (query.has('skillDownload')) return await sendSkillPackage(response, query.get('skillDownload'), request.method)
-      if (query.has('ops')) return json(response, 200, await readTeamOps())
-      if (query.has('opsMonitor')) return json(response, 200, await readOpsMonitor({ actorId: actor.id, actor }))
+      if (query.has('skillDetail')) {
+        assertModuleAccess(actor, 'skills')
+        return json(response, 200, await readSkillDetail(query.get('skillDetail')))
+      }
+      if (query.has('skillDownload')) {
+        assertModuleAccess(actor, 'skills')
+        return await sendSkillPackage(response, query.get('skillDownload'), request.method)
+      }
+      if (query.has('ops')) {
+        assertAnyModuleAccess(actor, ['expenses', 'attendance'])
+        const opsData = await readTeamOps()
+        return json(response, 200, {
+          expenses: hasModuleAccess(actor, 'expenses') ? opsData.expenses : [],
+          attendance: hasModuleAccess(actor, 'attendance') ? opsData.attendance : [],
+        })
+      }
+      if (query.has('opsMonitor')) {
+        assertModuleAccess(actor, 'monitor')
+        return json(response, 200, await readOpsMonitor({ actorId: actor.id, actor }))
+      }
       if (query.has('opsRunTopics')) {
+        assertModuleAccess(actor, 'monitor')
         const targetRunId = String(query.get('opsRunTopics') || '').trim()
         if (!targetRunId) return json(response, 200, { ok: true, runId: '', items: [] })
         const [runRecord, topicsData] = await Promise.all([
@@ -625,10 +668,28 @@ export async function api(request, response) {
           items: matched,
         })
       }
-      if (query.has('opsAlert')) return json(response, 200, await readOpsAlertSummary())
-      if (query.has('opsFile')) return await sendOpsFile(response, query.get('opsFile'), request.method)
-      if (query.has('trafficTags')) return json(response, 200, await trafficTags.read())
+      if (query.has('opsAlert')) {
+        assertModuleAccess(actor, 'monitor')
+        return json(response, 200, await readOpsAlertSummary())
+      }
+      if (query.has('opsFile')) {
+        assertModuleAccess(actor, 'expenses')
+        return await sendOpsFile(response, query.get('opsFile'), request.method)
+      }
+      if (query.has('feedback')) {
+        assertModuleAccess(actor, 'feedback')
+        return json(response, 200, await readFeedback())
+      }
+      if (query.has('feedbackFile')) {
+        assertModuleAccess(actor, 'feedback')
+        return await sendFeedbackFile(response, query.get('feedbackFile'), request.method)
+      }
+      if (query.has('trafficTags')) {
+        assertAnyModuleAccess(actor, ['topics', 'monitor'])
+        return json(response, 200, await trafficTags.read())
+      }
       if (query.has('topics')) {
+        assertModuleAccess(actor, 'topics')
         const sinceRevRaw = query.get('sinceRevision')
         const topicsMeta = !cloud ? kvReadRevision(storagePrefix + 'topics.json') : null
         const [curRev, weeklyHotConfig] = await Promise.all([
@@ -684,6 +745,7 @@ export async function api(request, response) {
         return json(response, 200, { ...topics, weeklyHotConfig })
       }
       if (query.has('topicMedia')) {
+        assertAnyModuleAccess(actor, ['topics', 'monitor'])
         const item = await findTopicById(query.get('id') || '')
         if (!item) fail('找不到这条选题视频', 404)
         if (await sendCachedTopicVideo(item, request, response)) return
@@ -691,6 +753,7 @@ export async function api(request, response) {
         return await proxyTopicMedia(item.videoUrl, request, response)
       }
       if (query.has('topicThumb')) {
+        assertAnyModuleAccess(actor, ['topics', 'monitor'])
         const thumbId = query.get('id') || ''
         if (await sendCachedTopicThumbById(thumbId, response, request.method, query.get('t') || '')) return
         const item = await findTopicById(thumbId)
@@ -698,26 +761,35 @@ export async function api(request, response) {
         return await sendTopicThumb(item, response)
       }
       if (query.has('coverCapabilities')) {
+        assertAnyModuleAccess(actor, ['cover', 'studio'])
         return json(response, 200, await getCoverCapabilities())
       }
       if (query.has('coverHistory')) {
+        assertAnyModuleAccess(actor, ['cover', 'studio'])
         const all = query.get('all') === '1'
         const rawPid = query.get('projectId') || ''
         const docKey = query.get('docKey') || normalizeDocKey(query.get('docUrl') || '', rawPid, actor.id)
         return json(response, 200, { docKey, items: await listCoverHistory(docKey, { projectId: rawPid, all }) })
       }
       if (query.has('coverFace')) {
+        assertAnyModuleAccess(actor, ['cover', 'studio'])
         const facePreset = query.get('facePreset') || (query.get('coverFace') !== '1' ? query.get('coverFace') : '') || 'portrait'
         return await sendCoverFace(response, request.method, facePreset)
       }
-      if (query.has('coverImage')) return await sendCoverImage(response,query.get('coverImage'),request.method)
+      if (query.has('coverImage')) {
+        assertAnyModuleAccess(actor, ['cover', 'studio'])
+        return await sendCoverImage(response,query.get('coverImage'),request.method)
+      }
       if (query.has('analytics')) {
+        assertAnyModuleAccess(actor, ['analytics', 'studio'])
         return json(response,200,await readSnapshot())
       }
       if (query.has('reviewStorage')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
         return json(response, 200, await getReviewStorageStats())
       }
       if (query.has('commentsCsv')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
         const { data } = await loadData()
         const { body: csvBody, filename } = await exportCommentsCsv(data, query.get('stage'), query.get('video'), query.get('filter') || 'all')
         const encoded = encodeURIComponent(filename)
@@ -741,17 +813,33 @@ export async function api(request, response) {
             unchanged: true,
             revision: wbMeta.revision,
             currentAccount: actor,
-            opsAlert: await readOpsAlertSummary(),
+            opsAlert: hasModuleAccess(actor, 'monitor') ? await readOpsAlertSummary() : null,
           })
         }
       }
       const { data } = await loadData()
-      if (query.has('studioFile')) return await downloadStudioFile(response, findStudioProject(data, query.get('projectId')), query.get('studioFile'), request, query.get('preview'))
-      if (query.has('studioProgress')) return json(response, 200, await studioProgress(data, findStudioProject(data, query.get('studioProgress'))))
-      if (query.has('projectPlans')) return json(response, 200, await readPlans(findStudioProject(data, query.get('projectPlans'))))
-      if (query.has('media')) return await sendVideo(data,request,response,query)
-      if (query.has('proposals')) return json(response, 200, await listReviewProposals(data, query.get('stage'), query.get('video')))
+      if (query.has('studioFile')) {
+        assertModuleAccess(actor, 'studio')
+        return await downloadStudioFile(response, findStudioProject(data, query.get('projectId')), query.get('studioFile'), request, query.get('preview'))
+      }
+      if (query.has('studioProgress')) {
+        assertModuleAccess(actor, 'studio')
+        return json(response, 200, await studioProgress(data, findStudioProject(data, query.get('studioProgress'))))
+      }
+      if (query.has('projectPlans')) {
+        assertModuleAccess(actor, 'studio')
+        return json(response, 200, await readPlans(findStudioProject(data, query.get('projectPlans'))))
+      }
+      if (query.has('media')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+        return await sendVideo(data,request,response,query)
+      }
+      if (query.has('proposals')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+        return json(response, 200, await listReviewProposals(data, query.get('stage'), query.get('video')))
+      }
       if (query.has('comments')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
         const stageId = query.get('stage')
         const videoId = query.get('video')
         const comments = await readComments(data, stageId, videoId)
@@ -775,10 +863,15 @@ export async function api(request, response) {
           }
         }
       }
-      return json(response, 200, { ...workspaceView(data, actor), currentAccount: actor, opsAlert: await readOpsAlertSummary() })
+      return json(response, 200, {
+        ...workspaceView(data, actor),
+        currentAccount: actor,
+        opsAlert: hasModuleAccess(actor, 'monitor') ? await readOpsAlertSummary() : null,
+      })
     }
     if (request.method === 'PUT' && query.has('topicVideo')) {
       actor = await currentAccount(request)
+      assertModuleAccess(actor, 'topics')
       const uploaded = await uploadTopicLocalVideo(request, query, actor)
       activityAction = 'topics.uploadVideo'
       activityTarget = uploaded.topic?.title || query.get('id') || ''
@@ -786,6 +879,7 @@ export async function api(request, response) {
     }
     if (request.method === 'PUT' && query.has('studioFile')) {
       actor = await currentAccount(request)
+      assertModuleAccess(actor, 'studio')
       const project = findStudioProject((await loadData()).data, query.get('projectId'))
       activityAction = 'studio.upload'
       activityTarget = project.name
@@ -793,11 +887,13 @@ export async function api(request, response) {
     }
     if (request.method === 'PUT' && query.has('skillPackage')) {
       actor = await currentAccount(request)
+      assertModuleAccess(actor, 'skills')
       const staged = await acceptSkillPackage(request, query.get('name') || '', actor)
       return json(response, 201, staged)
     }
     if (!cloud && request.method === 'PUT' && query.has('upload')) {
       actor = await currentAccount(request)
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       activityAction = 'video.upload'
       const { data } = await loadData()
       const stage = data.stages.find(item => item.id === query.get('stage'))
@@ -809,6 +905,7 @@ export async function api(request, response) {
     if (request.method !== 'POST') return json(response, 405, { error: '请求方式不支持' })
     if (query.has('cover')) {
       actor = await currentAccount(request)
+      assertAnyModuleAccess(actor, ['cover', 'studio'])
       const coverOp = query.get('cover')
       const input = await bodyJson(request, 17 * 1024 * 1024)
       if (coverOp === 'codex') {
@@ -827,13 +924,24 @@ export async function api(request, response) {
     }
     if (query.has('opsExpense')) {
       actor = await currentAccount(request)
+      assertModuleAccess(actor, 'expenses')
       activityAction = 'ops.expense.add'
       return await success(await addExpense(await bodyJson(request, 15 * 1024 * 1024), actor))
+    }
+    if (query.has('feedbackSubmit')) {
+      actor = await currentAccount(request)
+      assertModuleAccess(actor, 'feedback')
+      const input = await bodyJson(request, 58 * 1024 * 1024)
+      activityAction = 'feedback.add'
+      const result = await addFeedback(input, actor)
+      activityTarget = result.item?.title || ''
+      return await success(result)
     }
     if (query.has('analyticsImport') || query.has('analyticsPush')) {
       const pushKey = process.env.WORKBENCH_ANALYTICS_KEY?.trim() || process.env.WORKBENCH_IMPORT_KEY?.trim()
       const authorizedByKey = query.has('analyticsPush') && Boolean(pushKey) && equal(request.headers['x-workbench-analytics-key'], pushKey)
       actor = authorizedByKey ? null : await currentAccount(request)
+      if (actor) assertModuleAccess(actor, 'analytics')
       const payload = await bodyJson(request, 12 * 1024 * 1024)
       let incoming = payload?.snapshot || payload
       if (typeof payload?.fileBase64 === 'string' && payload.fileBase64) {
@@ -865,7 +973,10 @@ export async function api(request, response) {
     }
     if (body?.action === 'topics.getWeeklyHotConfig') {
       if (hasAutomationHeader(request)) verifyAutomationKey(request)
-      else await currentAccount(request)
+      else {
+        const user = await currentAccount(request)
+        assertAnyModuleAccess(user, ['topics', 'monitor'])
+      }
       return json(response, 200, { ok: true, config: await readWeeklyHotConfig() })
     }
     if (body?.action === 'ops.pollWorkerCommands' || body?.action === 'ops.reportWorkerCommand') {
@@ -915,13 +1026,14 @@ export async function api(request, response) {
         sessionActor = await currentAccount(request)
       }
       const result = await reportAgentDispatchResult(payload, { actor: sessionActor, dispatchToken })
-      if (sessionActor) {
+      if (sessionActor && hasModuleAccess(sessionActor, 'monitor')) {
         return json(response, 200, {
           ...result,
           monitor: await readOpsMonitor({ actorId: sessionActor.id, actor: sessionActor }),
         })
       }
-      return json(response, 200, result)
+      const { deviceNodes: _dropNodes, ...safeResult } = result || {}
+      return json(response, 200, safeResult)
     }
     if (body?.action === 'ops.workerHeartbeat' || body?.action === 'ops.updateWorkerTask') {
       actor = verifyAutomationKey(request)
@@ -989,6 +1101,7 @@ export async function api(request, response) {
     if (body.action === 'orca.readReview' || body.action === 'orca.proposeComment') {
       const tokenEntry = await verifyReviewTaskToken(request)
       actor = tokenEntry.actor
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       activityAction = body.action
       const { data } = await loadData()
       const result = body.action === 'orca.readReview'
@@ -1019,7 +1132,7 @@ export async function api(request, response) {
     }
     if (body.action === 'agent.tool') {
       const scoped = resolveScopedToken(request)
-      actor = scoped?.actor || await currentAccount(request)
+      actor = scoped?.actor?.id ? await getActiveAccountById(scoped.actor.id, true) : await currentAccount(request)
       activityAction = 'agent.tool'
       activityTarget = typeof body.input.name === 'string' ? body.input.name : ''
       if (activityTarget === 'list_traffic_tags') activityTarget = '查询流量标签'
@@ -1077,6 +1190,21 @@ export async function api(request, response) {
       activityTarget = updated.user.name
       return await success({ user: updated.user })
     }
+    if (body.action === 'account.saveRole') {
+      const saved = await saveRoleConfig(actor, body.input)
+      activityTarget = saved.role?.name || ''
+      return await success(saved)
+    }
+    if (body.action === 'account.deleteRole') {
+      const deleted = await deleteRoleConfig(actor, body.input)
+      activityTarget = deleted.deletedRoleName || body.input?.id || ''
+      return await success(deleted)
+    }
+    if (body.action === 'account.assignRole') {
+      const assigned = await assignMemberRole(actor, body.input)
+      activityTarget = `${assigned.member?.name || ''} -> ${assigned.member?.roleName || ''}`
+      return await success(assigned)
+    }
     if (body.action === 'account.setAccess') {
       activityTarget = body.input.email || body.input.accountId || ''
       const updated = await setMemberAccess(actor, body.input)
@@ -1097,6 +1225,7 @@ export async function api(request, response) {
       return await success(updated)
     }
     if (body.action === 'orca.issueReviewToken') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       const { data } = await loadData()
       const issued = await issueReviewTaskToken({
         data,
@@ -1109,14 +1238,17 @@ export async function api(request, response) {
       return await success(issued)
     }
     if (body.action === 'orca.revokeReviewToken') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       return await success(await revokeReviewTaskToken({ actor, input: body.input }))
     }
     if (body.action === 'review.issueCsvToken') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       const { data } = await loadData()
       await exportCommentsCsv(data, body.input.stageId, body.input.videoId, body.input.filter || 'all')
       return await success({ token: issueCsvToken(actor.id, body.input.stageId, body.input.videoId) })
     }
     if (body.action === 'orca.decideProposal') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       const { data } = await loadData()
       const decided = await decideReviewProposal({ data, actor, input: body.input, saveReviewComments })
       const st = data.stages.find(item => item.id === body.input.stageId)
@@ -1125,6 +1257,7 @@ export async function api(request, response) {
       return await success(decided)
     }
     if (body.action === 'deals.save') {
+      assertModuleAccess(actor, 'deals')
       const { data } = await loadData()
       const result = await saveDeal(body.input, actor, data.members)
       let workspace
@@ -1149,6 +1282,7 @@ export async function api(request, response) {
       return await success(workspace ? { ...result, workspace } : result)
     }
     if (body.action === 'deals.delete') {
+      assertModuleAccess(actor, 'deals')
       const result = await deleteDeal(body.input, actor)
       let workspace
       const cleanOp = writes.then(async () => {
@@ -1173,6 +1307,7 @@ export async function api(request, response) {
       return await success(workspace ? { ...result, workspace } : result)
     }
     if (body.action === 'topic.promote') {
+      assertModuleAccess(actor, 'topics')
       const topic = await findTopicById(body.input.topicId)
       if (!topic) fail('找不到这条选题', 404)
       let created = false
@@ -1311,6 +1446,7 @@ export async function api(request, response) {
       })
     }
     if (body.action === 'deals.promote') {
+      assertModuleAccess(actor, 'deals')
       const deal = await findDealById(body.input.dealId)
       if (!deal) fail('找不到这条商单', 404)
       if (deal.status === '已终止') fail('已终止的商单不能直接立项，请先调整商单状态', 422)
@@ -1450,30 +1586,68 @@ export async function api(request, response) {
       activityTarget = visitTarget(body.input.route)
       return await success({ ok: true })
     }
-    if (body.action === 'ops.expense.status') return await success(await updateExpenseStatus(body.input, actor))
-    if (body.action === 'ops.expense.delete') return await success(await deleteExpense(body.input))
-    if (body.action === 'ops.attendance.add') return await success(await addAttendance(body.input, actor))
-    if (body.action === 'ops.attendance.status') return await success(await updateAttendanceStatus(body.input, actor))
-    if (body.action === 'ops.attendance.delete') return await success(await deleteAttendance(body.input))
+    if (body.action === 'ops.expense.status') {
+      assertModuleAccess(actor, 'expenses')
+      return await success(await updateExpenseStatus(body.input, actor))
+    }
+    if (body.action === 'ops.expense.delete') {
+      assertModuleAccess(actor, 'expenses')
+      return await success(await deleteExpense(body.input))
+    }
+    if (body.action === 'ops.attendance.add') {
+      assertModuleAccess(actor, 'attendance')
+      return await success(await addAttendance(body.input, actor))
+    }
+    if (body.action === 'ops.attendance.status') {
+      assertModuleAccess(actor, 'attendance')
+      return await success(await updateAttendanceStatus(body.input, actor))
+    }
+    if (body.action === 'ops.attendance.delete') {
+      assertModuleAccess(actor, 'attendance')
+      return await success(await deleteAttendance(body.input))
+    }
+    if (body.action === 'feedback.reply') {
+      assertModuleAccess(actor, 'feedback')
+      const result = await replyFeedback(body.input, actor)
+      activityTarget = result.item?.title || ''
+      return await success(result)
+    }
+    if (body.action === 'feedback.status') {
+      assertModuleAccess(actor, 'feedback')
+      const result = await updateFeedbackStatus(body.input, actor)
+      activityTarget = `${result.item?.title || ''} -> ${body.input?.status || ''}`
+      return await success(result)
+    }
+    if (body.action === 'feedback.delete') {
+      assertModuleAccess(actor, 'feedback')
+      const result = await deleteFeedback(body.input, actor)
+      activityTarget = body.input?.title || body.input?.id || ''
+      return await success(result)
+    }
     if (body.action === 'ops.acknowledgeErrors') {
+      assertModuleAccess(actor, 'monitor')
       activityTarget = body.input.all ? '全部未处理报错' : (typeof body.input.runId === 'string' ? body.input.runId : '')
       return await success(await acknowledgeOpsErrors(body.input, actor))
     }
     if (body.action === 'ops.enqueueTask') {
+      assertModuleAccess(actor, 'monitor')
       const result = await enqueueWorkerTask(body.input, actor)
       activityTarget = result.task?.title || '抓取队列任务'
       return await success(result)
     }
     if (body.action === 'ops.manageQueue') {
+      assertModuleAccess(actor, 'monitor')
       activityTarget = `${body.input.operation || ''}${body.input.taskId ? ' · ' + body.input.taskId : ''}`
       return await success(await manageWorkerQueue(body.input, actor))
     }
     if (body.action === 'ops.sendWorkerCommand') {
+      assertModuleAccess(actor, 'monitor')
       const result = await sendWorkerCommand(body.input, actor)
       activityTarget = result.command?.title || body.input.command || ''
       return await success(result)
     }
     if (body.action === 'ops.clearQrSnapshot') {
+      assertModuleAccess(actor, 'monitor')
       activityTarget = [body.input?.platform, body.input?.slot].filter(Boolean).join(':') || (body.input?.all ? 'all' : '')
       return await success(await clearQrSnapshot(body.input, actor))
     }
@@ -1485,36 +1659,53 @@ export async function api(request, response) {
       const result = await updateDeviceConfig(body.input, actor)
       notifyWorkerTogglesUpdated()
       activityTarget = result.targetId || '设备后台开关'
-      return await success({
-        ...result,
-        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
-      })
+      if (hasModuleAccess(actor, 'monitor')) {
+        return await success({
+          ...result,
+          monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+        })
+      }
+      const { deviceNodes: _dropNodes, ...safeResult } = result || {}
+      return await success(safeResult)
     }
     if (body.action === 'ops.createAgentDispatch') {
       const result = await createAgentDispatch(body.input, actor)
       activityTarget = `${result.dispatch?.targetDeviceName || result.dispatch?.targetOwnerName || '团队电脑'} · ${result.dispatch?.title || ''}`
-      return await success({
-        ...result,
-        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
-      })
+      if (hasModuleAccess(actor, 'monitor')) {
+        return await success({
+          ...result,
+          monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+        })
+      }
+      const { deviceNodes: _dropNodes, ...safeResult } = result || {}
+      return await success(safeResult)
     }
     if (body.action === 'ops.claimAgentDispatch') {
       const result = await claimAgentDispatch(body.input, actor)
       activityTarget = result.dispatch?.title || '接单执行'
-      return await success({
-        ...result,
-        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
-      })
+      if (hasModuleAccess(actor, 'monitor')) {
+        return await success({
+          ...result,
+          monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+        })
+      }
+      const { deviceNodes: _dropNodes, ...safeResult } = result || {}
+      return await success(safeResult)
     }
     if (body.action === 'ops.cancelAgentDispatch') {
       const result = await cancelOrRejectAgentDispatch(body.input, actor)
       activityTarget = result.dispatch?.title || '取消派单'
-      return await success({
-        ...result,
-        monitor: await readOpsMonitor({ actorId: actor.id, actor }),
-      })
+      if (hasModuleAccess(actor, 'monitor')) {
+        return await success({
+          ...result,
+          monitor: await readOpsMonitor({ actorId: actor.id, actor }),
+        })
+      }
+      const { deviceNodes: _dropNodes, ...safeResult } = result || {}
+      return await success(safeResult)
     }
     if (body.action === 'ops.backupDatabase') {
+      assertModuleAccess(actor, 'monitor')
       assertOpsSystemAdminAccess(actor)
       const backup = await runDatabaseBackup()
       await calibrateTosDatabaseBackups(undefined, { force: true }).catch(() => {})
@@ -1527,6 +1718,7 @@ export async function api(request, response) {
       })
     }
     if (body.action === 'ops.cleanupExpiredMedia') {
+      assertModuleAccess(actor, 'monitor')
       assertOpsSystemAdminAccess(actor)
       const cleanup = await runMediaCleanup()
       invalidateOpsInfraCache()
@@ -1538,6 +1730,7 @@ export async function api(request, response) {
       })
     }
     if (body.action === 'skills.save') {
+      assertModuleAccess(actor, 'skills')
       try {
         const result = await saveSkill(body.input, actor)
         if (!result.unchanged) {
@@ -1554,19 +1747,23 @@ export async function api(request, response) {
       }
     }
     if (body.action === 'skills.delete') {
+      assertModuleAccess(actor, 'skills')
       const result = await deleteSkill(body.input, actor)
       await recordActivity(actor, 'skills.delete', body.input.name || body.input.id || '').catch(() => {})
       return json(response, 200, result)
     }
     if (body.action === 'skills.discardStage') {
+      assertModuleAccess(actor, 'skills')
       return json(response, 200, await discardStagedPackage(body.input, actor))
     }
     if (body.action === 'skills.restoreBuiltins') {
+      assertModuleAccess(actor, 'skills')
       const result = await restoreBuiltinSkills(actor)
       if (result.restored > 0) await recordActivity(actor, 'skills.update', `恢复 ${result.restored} 个内置 Skill`).catch(() => {})
       return json(response, 200, result)
     }
     if (body.action === 'skills.checkGithub') {
+      assertModuleAccess(actor, 'skills')
       const result = await checkGithubSkillUpdates({ force: true, actor })
       if (result.updatedCount > 0) {
         await recordActivity(actor, 'skills.update', `同步 GitHub 更新：${result.updatedNames.join('、')}`).catch(() => {})
@@ -1574,6 +1771,7 @@ export async function api(request, response) {
       return json(response, 200, result)
     }
     if (body.action === 'skills.localBridge') {
+      assertModuleAccess(actor, 'skills')
       const remoteAddr = String(request.socket?.remoteAddress || '')
       const isLocalSocket = !cloud && !request.headers['x-forwarded-for'] && (
         remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1'
@@ -1582,56 +1780,66 @@ export async function api(request, response) {
       return json(response, 200, await handleLoopbackLocalSkills(body.input))
     }
     if (['topics.add','topics.update'].includes(body.action) && body.input.projectId) {
+      assertModuleAccess(actor, 'topics')
       findStudioProject((await loadData()).data, body.input.projectId)
     }
     if (body.action === 'topics.importFavorites') {
+      assertModuleAccess(actor, 'topics')
       const result = await importFavorites(body.input, actor)
       activityTarget = '新增 ' + result.added + ' 条'
       return await success(result)
     }
     if (body.action === 'topics.saveWeeklyHotConfig') {
+      assertAnyModuleAccess(actor, ['topics', 'monitor'])
       const savedConfig = await saveWeeklyHotConfig(body.input, actor)
       const enabledRulesCount = Array.isArray(savedConfig.rules) ? savedConfig.rules.filter(r => r?.enabled).length : (savedConfig.enabled ? 1 : 0)
       activityTarget = `${savedConfig.enabled ? `已启用 ${enabledRulesCount} 条规则` : '已暂停'} · ${savedConfig.platforms.length} 个平台`
       return await success({ ok: true, config: savedConfig })
     }
     if (body.action === 'topics.add') {
+      assertModuleAccess(actor, 'topics')
       const result = await addTopic(body.input, actor)
       const saved = result.items?.find(i => i.id === result.collectedId)
       activityTarget = saved?.title || (saved?.url ? saved.url.split('?')[0] : '')
       return await success(result)
     }
     if (body.action === 'topics.enrich') {
+      assertModuleAccess(actor, 'topics')
       const result = await enrichTopic(body.input)
       const saved = result.items?.find(i => i.id === body.input.id)
       activityTarget = saved?.title || ''
       return await success(result)
     }
     if (body.action === 'topics.update') {
+      assertModuleAccess(actor, 'topics')
       const result = await updateTopic(body.input, actor)
       const saved = result.items?.find(i => i.id === body.input.id)
       activityTarget = saved?.title || (saved?.url ? saved.url.split('?')[0] : '')
       return await success(result)
     }
     if (body.action === 'topics.favorite') {
+      assertModuleAccess(actor, 'topics')
       const result = await toggleTopicFavorite(body.input, actor)
       const saved = result.items?.find(i => i.id === body.input.id)
       activityTarget = saved?.title || ''
       return await success(result)
     }
     if (body.action === 'topics.comment') {
+      assertModuleAccess(actor, 'topics')
       const result = await addTopicComment(body.input, actor)
       const saved = result.items?.find(i => i.id === body.input.id)
       activityTarget = saved?.title || ''
       return await success(result)
     }
     if (body.action === 'topics.delete') {
+      assertModuleAccess(actor, 'topics')
       const result = await setTopicDeleted(body.input, actor)
       const saved = result.items?.find(i => i.id === body.input.id)
       activityTarget = saved?.title || ''
       return await success(result)
     }
     if (['studio.search','studio.import','studio.draft','studio.sync'].includes(body.action)) {
+      assertModuleAccess(actor, 'studio')
       const { data } = await loadData()
       const project = findStudioProject(data, body.input.projectId)
       if (body.action === 'studio.search') return await success(await topicSearch(project, body.input))
@@ -1644,6 +1852,7 @@ export async function api(request, response) {
       return await success(await writePrompt(project, data.stages.filter(s => s.projectId === project.id), body.input, topics))
     }
     if (body.action === 'content.read' || body.action === 'content.assist' || body.action === 'content.package' || body.action === 'content.creative') {
+      assertAnyModuleAccess(actor, ['studio', 'cover'])
       const { input } = body
       if (body.action === 'content.package') {
         if (typeof input.rawReply === 'string') {
@@ -1681,39 +1890,60 @@ export async function api(request, response) {
       return await success(await assistProjectStep({ key: input.key, projectName: project.name, sources, instruction: input.instruction }))
     }
     if (body.action === 'plan.local' || body.action === 'plan.complete') {
+      assertModuleAccess(actor, 'studio')
       const project = findStudioProject((await loadData()).data, body.input.projectId)
       const result = body.action === 'plan.local' ? await runPlan(project, body.input, actor.id, true)
         : await finishLocalPlan(project, body.input, actor.id)
       return json(response, 200, result)
     }
     if (body.action === 'cover.prepare') {
+      assertAnyModuleAccess(actor, ['cover', 'studio'])
       return json(response, 200, await prepareCoverPrompt(body.input, actor.id))
     }
     if (body.action === 'cover.generate') {
+      assertAnyModuleAccess(actor, ['cover', 'studio'])
       return await success(await generateCover(body.input, actor.id, actor))
     }
     if (body.action === 'cover.finalize') {
+      assertAnyModuleAccess(actor, ['cover', 'studio'])
       const items = await finalizeCover(body.input)
       return await success({ items })
     }
     if (body.action === 'cover.adaptHorizontal') {
+      assertAnyModuleAccess(actor, ['cover', 'studio'])
       return await success(await adaptHorizontalCovers(body.input, actor.id))
     }
     if (body.action === 'cover.switchVariant') {
+      assertAnyModuleAccess(actor, ['cover', 'studio'])
       return await success({ item: await switchHorizontalVariant(body.input) })
     }
     if (body.action === 'video.begin') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       const result = await beginVideo((await loadData()).data, body.input, actor)
       activityTarget = body.input.name
       return await success(result)
     }
     if (body.action === 'comments.update') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       activityAction = body.input.operation === 'status' ? (body.input.resolved ? 'comments.resolved' : 'comments.open') : 'comments.' + body.input.operation
       const { data } = await loadData()
       const stage = data.stages.find(item => item.id === body.input.stageId)
       activityTarget = [data.projects.find(item => item.id === stage?.projectId)?.name, stage?.kind].filter(Boolean).join(' / ')
       const comments = await saveReviewComments(body.input, actor)
       return await success(comments)
+    }
+    if (['review.submit', 'review.decide', 'review.sync', 'review.withdraw', 'video.commit', 'video.delete'].includes(body.action)) {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+    } else if (['project.save', 'project.delete'].includes(body.action)) {
+      assertAnyModuleAccess(actor, ['overview', 'studio', 'timeline', 'tasks', 'deals', 'topics'])
+    } else if (['stage.save', 'stage.delete'].includes(body.action)) {
+      assertAnyModuleAccess(actor, ['overview', 'studio', 'timeline', 'tasks', 'review'])
+    } else if (['workflow.cover', 'workflow.copyDraft'].includes(body.action)) {
+      assertAnyModuleAccess(actor, ['studio', 'cover'])
+    } else if (body.action === 'workflow.work') {
+      assertAnyModuleAccess(actor, ['studio', 'analytics'])
+    } else if (body.action?.startsWith('workflow.')) {
+      assertModuleAccess(actor, 'studio')
     }
     let task
     let deletedProjectSnapshot = null

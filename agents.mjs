@@ -3,6 +3,7 @@ import { fail, readJson, writeJson } from './storage.mjs'
 import { categories, dateRange, projectStates, release, stageEnd, stagePeriod, stageStart, stageStates, todayDate } from './src/model.js'
 import { readTopics, addTopic } from './topics.mjs'
 import { listTrafficTags } from './traffic-tags.mjs'
+import { assertAnyModuleAccess, assertModuleAccess, hasModuleAccess } from './accounts.mjs'
 import { normalizeTopicTypeTag, normalizeTopicTypeTags, sourceLabel, topicCategoryLabel } from './src/topic-week.js'
 import { readComments } from './review.mjs'
 import { annotateCommentConflicts } from './orca-review.mjs'
@@ -240,18 +241,48 @@ async function getServerCliAvailability() {
   return value
 }
 
+const TOOL_MODULE_ACCESS = {
+  list_projects: ['overview', 'studio', 'timeline', 'tasks', 'review', 'deals'],
+  create_project: ['overview', 'studio', 'timeline', 'tasks'],
+  update_stage: ['overview', 'studio', 'timeline', 'tasks', 'review'],
+  list_review_comments: ['review', 'studio'],
+  add_review_comment: ['review', 'studio'],
+  list_traffic_tags: ['topics', 'monitor'],
+  list_topics: ['topics'],
+  add_topic: ['topics'],
+  read_feishu_doc: ['studio', 'cover', 'topics', 'deals'],
+}
+
+function canActorUseTool(actor, toolName) {
+  const required = TOOL_MODULE_ACCESS[toolName]
+  if (!required || required.length === 0) return true
+  return required.some(modId => hasModuleAccess(actor, modId))
+}
+
+export function toolSpecsForActor(actor) {
+  return workbenchToolSpecs.filter(spec => canActorUseTool(actor, spec.name))
+}
+
+function assertToolAccess(actor, toolName) {
+  const required = TOOL_MODULE_ACCESS[toolName]
+  if (!required || required.length === 0) return
+  if (required.length === 1) assertModuleAccess(actor, required[0])
+  else assertAnyModuleAccess(actor, required)
+}
+
 export async function getAgentState(actor) {
   const [{ bucket }, { items }, serverCli] = await Promise.all([
     readUserAgents(actor.id),
     readUserRuns(actor.id),
     getServerCliAvailability(),
   ])
+  const allowedSpecs = toolSpecsForActor(actor)
   return {
     defaultId: bucket.defaultId || bucket.items[0]?.id || '',
     agents: bucket.items.map(sanitizeAgent),
     runs: items.slice(-60).map(run => ({ ...run, scope: normalizeRunScope(run) })),
-    tools: workbenchToolSpecs.filter(tool => tool.name !== 'list_traffic_tags').map(({ name, description }) => ({ name, description })),
-    toolSpecs: workbenchToolSpecs,
+    tools: allowedSpecs.filter(tool => tool.name !== 'list_traffic_tags').map(({ name, description }) => ({ name, description })),
+    toolSpecs: allowedSpecs,
     serverCli,
   }
 }
@@ -412,6 +443,7 @@ function resolveStageUpdateTarget(data, stage, args = {}) {
 }
 
 export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments, proposeOnly = false, context = null }) {
+  assertToolAccess(actor, name)
   if (name === 'list_projects') {
     const { data } = await loadData()
     const month = clean(args.month, 20)
@@ -741,13 +773,14 @@ async function runGeminiAgent({ agent, message, history, context, actor, toolRun
     ]),
     { role: 'user', parts: [{ text: message }] },
   ]
-  const tools = [{
-    functionDeclarations: workbenchToolSpecs.map(spec => ({
+  const allowedSpecs = toolSpecsForActor(actor)
+  const tools = allowedSpecs.length ? [{
+    functionDeclarations: allowedSpecs.map(spec => ({
       name: spec.name,
       description: spec.description,
       parameters: spec.parameters,
     })),
-  }]
+  }] : []
   const toolCalls = []
   const pendingActions = []
   let dataChanged = false
@@ -806,7 +839,7 @@ async function runOpenAIAgent({ agent, message, history, context, actor, toolRun
     ]),
     { role: 'user', content: message },
   ]
-  const tools = workbenchToolSpecs.map(spec => ({
+  const tools = toolSpecsForActor(actor).map(spec => ({
     type: 'function',
     function: { name: spec.name, description: spec.description, parameters: spec.parameters },
   }))
@@ -818,7 +851,7 @@ async function runOpenAIAgent({ agent, message, history, context, actor, toolRun
     const response = await remoteFetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-      body: JSON.stringify({ model: agent.model, messages, tools }),
+      body: JSON.stringify({ model: agent.model, messages, ...(tools.length ? { tools } : {}) }),
       signal: AbortSignal.timeout(45000),
     })
     const payload = await response.json().catch(() => ({}))
@@ -884,54 +917,69 @@ async function runCloudAgent({ agent, message, history, context, actor, origin }
   }
 }
 
-async function buildWorkbenchSnapshot(loadData, context = null) {
+async function buildWorkbenchSnapshot(loadData, context = null, actor = null) {
   try {
-    const [{ data }, topics] = await Promise.all([loadData(), readTopics()])
-    const memberName = id => data.members.find(m => m.id === id)?.name || '待分配'
-    const projects = (data.projects || []).slice(0, 60).map(p => {
-      const owners = (Array.isArray(p.ownerIds) && p.ownerIds.length ? p.ownerIds : (p.ownerId ? [p.ownerId] : []))
-        .map(memberName).filter(Boolean).join('、') || '待分配'
-      return {
-        id: p.id,
-        name: p.name,
-        month: p.month,
-        category: p.category,
-        status: p.status,
-        owner: owners,
-        start: p.start || '',
-        end: p.end || '',
-        stages: (data.stages || []).filter(s => s.projectId === p.id).map(s => ({
-          id: s.id,
-          kind: s.kind,
-          status: s.status,
-          start: stageStart(s, p) || '',
-          end: stageEnd(s, p) || '',
-          videos: s.videos?.length || 0,
-        })),
-      }
-    })
-    const partition = context?.page === 'topics' && (context.topicPartition === '选题' || context.topicPartition === '参考')
-      ? context.topicPartition
-      : ''
-    const activeTopics = (topics.items || []).filter(t => !t.deletedAt && (!partition || t.category === partition))
-    const recentTopics = activeTopics.slice(0, 25).map(t => ({
-      id: t.id, title: t.title, kind: topicCategoryLabel(t.category), platform: sourceLabel(t.url),
-      author: t.owner?.name || t.recommendations?.[0]?.author, likes: t.likes, url: t.url,
-      reasons: (t.recommendations || []).slice(0, 2).map(r => `${r.author}:${r.text}`),
-    }))
-    const topicLabel = partition === '选题' ? '当前选题库（仅限选题库）' : partition === '参考' ? '当前参考库（仅限参考库）' : '选题中台'
-    return `\n\n【当前工作台实时数据快照】\n项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}\n${topicLabel}（共 ${activeTopics.length} 条，展示最近 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`
+    const canSeeProjects = !actor || ['overview', 'studio', 'timeline', 'tasks', 'review', 'deals'].some(id => hasModuleAccess(actor, id))
+    const canSeeTopics = !actor || hasModuleAccess(actor, 'topics')
+    if (!canSeeProjects && !canSeeTopics) return ''
+    const [loaded, topics] = await Promise.all([
+      canSeeProjects ? loadData() : Promise.resolve({ data: null }),
+      canSeeTopics ? readTopics() : Promise.resolve({ items: [] }),
+    ])
+    const parts = ['\n\n【当前工作台实时数据快照】']
+    if (canSeeProjects && loaded?.data) {
+      const data = loaded.data
+      const memberName = id => data.members.find(m => m.id === id)?.name || '待分配'
+      const projects = (data.projects || []).slice(0, 60).map(p => {
+        const owners = (Array.isArray(p.ownerIds) && p.ownerIds.length ? p.ownerIds : (p.ownerId ? [p.ownerId] : []))
+          .map(memberName).filter(Boolean).join('、') || '待分配'
+        return {
+          id: p.id,
+          name: p.name,
+          month: p.month,
+          category: p.category,
+          status: p.status,
+          owner: owners,
+          start: p.start || '',
+          end: p.end || '',
+          stages: (data.stages || []).filter(s => s.projectId === p.id).map(s => ({
+            id: s.id,
+            kind: s.kind,
+            status: s.status,
+            start: stageStart(s, p) || '',
+            end: stageEnd(s, p) || '',
+            videos: s.videos?.length || 0,
+          })),
+        }
+      })
+      parts.push(`项目列表（共 ${data.projects?.length || 0} 个）：${JSON.stringify(projects)}`)
+    }
+    if (canSeeTopics) {
+      const partition = context?.page === 'topics' && (context.topicPartition === '选题' || context.topicPartition === '参考')
+        ? context.topicPartition
+        : ''
+      const activeTopics = (topics.items || []).filter(t => !t.deletedAt && (!partition || t.category === partition))
+      const recentTopics = activeTopics.slice(0, 25).map(t => ({
+        id: t.id, title: t.title, kind: topicCategoryLabel(t.category), platform: sourceLabel(t.url),
+        author: t.owner?.name || t.recommendations?.[0]?.author, likes: t.likes, url: t.url,
+        reasons: (t.recommendations || []).slice(0, 2).map(r => `${r.author}:${r.text}`),
+      }))
+      const topicLabel = partition === '选题' ? '当前选题库（仅限选题库）' : partition === '参考' ? '当前参考库（仅限参考库）' : '选题中台'
+      parts.push(`${topicLabel}（共 ${activeTopics.length} 条，展示最近 ${recentTopics.length} 条）：${JSON.stringify(recentTopics)}`)
+    }
+    return parts.join('\n')
   } catch {
     return ''
   }
 }
 
 async function runLocalCliAgent({ agent, message, history, context, actor, loadData, toolRunner }) {
-  const snapshot = await buildWorkbenchSnapshot(loadData, context)
-  const toolGuide = [
+  const snapshot = await buildWorkbenchSnapshot(loadData, context, actor)
+  const allowedSpecs = toolSpecsForActor(actor)
+  const toolGuide = allowedSpecs.length ? [
     '\n【中台可执行工具】用户查询流量标签或平台创作活动时调用 list_traffic_tags。只有当用户明确要求此类查询、创建或修改中台数据、读取飞书文档时，才输出工具标签（格式严格为 <workbench_tool>{"name":"工具名","args":{...}}</workbench_tool>）。若仅询问或汇总已有项目与选题快照，请直接用中文回答，不要输出工具标签。',
-    JSON.stringify(workbenchToolSpecs),
-  ].join('\n')
+    JSON.stringify(allowedSpecs),
+  ].join('\n') : ''
   const system = buildSystemInstruction(agent, context, actor) + snapshot + toolGuide
   const transcript = history.slice(-6).flatMap(item => [
     `用户：${item.prompt}`,

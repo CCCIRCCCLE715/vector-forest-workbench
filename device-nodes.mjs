@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { isSuperAdmin } from './accounts.mjs'
 
 const ADMIN_EMAIL_TOKEN_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])+)+$/i
 
@@ -15,6 +16,10 @@ function assertOpsControlAccess(actor) {
     if (tokens.length === 0 || !email || !tokens.includes(email)) {
       fail('你没有设备运维管理权限', 403)
     }
+    return
+  }
+  if (!isSuperAdmin(actor)) {
+    fail('仅超级管理员具备设备运维管理权限', 403)
   }
 }
 

@@ -32,7 +32,7 @@ export function createPageStore() {
   }
 }
 
-const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops', monitor: 'opsMonitor' }
+const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops', feedback: 'feedback', monitor: 'opsMonitor' }
 export const PRELOAD_ORDER = ['topics', 'deals', 'skills', 'ops', 'analytics', 'opsMonitor']
 
 export function resourceKeyForPage(page) {
@@ -576,8 +576,11 @@ function waitIdle(ms, signal) {
   })
 }
 
-export function scheduleIdlePreload(store, { activePage = '', signal } = {}) {
+export function scheduleIdlePreload(store, { activePage = '', allowedPages = null, signal } = {}) {
   const activeKey = resourceKeyForPage(activePage)
+  const allowedKeys = Array.isArray(allowedPages)
+    ? new Set(allowedPages.map(p => resourceKeyForPage(p)).filter(Boolean))
+    : null
   ;(async () => {
     if (store?._hydratedPromise) {
       await store._hydratedPromise.catch(() => {})
@@ -586,6 +589,7 @@ export function scheduleIdlePreload(store, { activePage = '', signal } = {}) {
     let first = true
     for (const key of PRELOAD_ORDER) {
       if (signal?.aborted) return
+      if (allowedKeys && !allowedKeys.has(key)) continue
       const entry = store(key)
       if (entry.prepared || entry.preloaded || entry.inflight) continue
       if (key === activeKey && entry.read() !== null && !entry.needsFullRefresh) continue
@@ -593,7 +597,7 @@ export function scheduleIdlePreload(store, { activePage = '', signal } = {}) {
       first = false
       if (signal?.aborted || entry.prepared || entry.preloaded || entry.inflight) continue
       const status = await preloadPage(store, key, signal)
-      if (status === 'aborted' || status === 401 || status === 403) return
+      if (status === 'aborted' || status === 401) return
     }
   })()
 }

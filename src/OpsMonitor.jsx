@@ -18,6 +18,7 @@ import WeeklyHotConfigPanel, {
 } from './WeeklyHotConfigPanel.jsx'
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import TeamDevicesSection from './TeamDevicesSection.jsx'
+import RoleAccessSection from './RoleAccessSection.jsx'
 import { syncLocalDeviceNow } from './local-device-bridge.js'
 import {
   cleanScrapedTitleNoise, displayCardTypeTags, formatLikes, humanTopicRecommenders,
@@ -288,6 +289,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     if (snapshot !== null) setLoading(false)
   }, [snapshot])
   const [refreshing, setRefreshing] = useState(false)
+  const [roleRefreshTick, setRoleRefreshTick] = useState(0)
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [ackingId, setAckingId] = useState('')
   const [queueBusyKey, setQueueBusyKey] = useState('')
@@ -1948,7 +1950,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           )}
         </div>
         <button type="button" className="ops-monitor-refresh-btn" disabled={refreshing}
-          onClick={() => load({ manual: true })} title="刷新全部状态">
+          onClick={() => {
+            setRoleRefreshTick(t => t + 1)
+            void load({ manual: true })
+          }} title="刷新全部状态">
           <RefreshCw size={13} className={refreshing ? 'spin' : ''}/>
           <span>刷新</span>
         </button>
@@ -2468,6 +2473,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         toggleBusyKey={toggleBusyKey}
         onApplyMonitor={applySnapshot}
         onNotice={msg => setCmdNotice(msg)}
+      />
+
+      {/* 1.8 身份与可见模块配置（仅超级管理员可见与配置，控制各身份可访问的工作台模块） */}
+      <RoleAccessSection
+        currentUser={currentUser}
+        refreshTick={roleRefreshTick}
+        onNotice={msg => setCmdNotice(msg)}
+        onRefreshAuth={refreshAuth}
       />
 
       {/* 2. 平台账号矩阵：外层仅保留「颜色圆点 + 平台名」和「灰色账号名」，点击查看历史与操作 */}

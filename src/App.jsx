@@ -11,8 +11,9 @@ import { coldResource, preloadPage, preparePage, resourceKeyForPage, scheduleIdl
 import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Activity as MonitorIcon, BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, RefreshCw, Search, Smartphone, Sparkles, UserRound, Users, WandSparkles, X } from 'lucide-react'
+import { Activity as MonitorIcon, BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, RefreshCw, Search, Smartphone, Sparkles, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectCategories, projectOwnerIds, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
+import { WORKBENCH_SECTIONS, canUserViewModule, getUserVisibleModules, isUserSuperAdmin, sameVisibleModules } from './modules.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
 import Timeline from './Timeline.jsx'
 import VideoReview, { VideoDropButton } from './VideoReview.jsx'
@@ -29,6 +30,7 @@ import { runLocalPlan } from './ProjectPlans.jsx'
 import { hasNativeCliBridge, setPreferredLocalCli } from './local-cli-bridge.js'
 import AgentDock from './AgentDock.jsx'
 import { AttendanceWorkspace, ExpensesWorkspace } from './TeamOps.jsx'
+import FeedbackWorkspace from './FeedbackWorkspace.jsx'
 import OpsMonitorWorkspace from './OpsMonitor.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
 import SkillSyncNotifier from './SkillSyncNotifier.jsx'
@@ -73,7 +75,8 @@ const pages = [
   ['analytics', '数据看板', BarChart3, '查看各平台的整体表现、账号增长和作品数据。'],
   ['expenses', '报销', Receipt, '提交有发票或无发票报销，随时查看报销进度。'],
   ['attendance', '请假加班', Clock, '填报加班工时与休假申请，汇总团队考勤记录。'],
-  ['monitor', '运维监控', MonitorIcon, '设备与云服务、平台账号、任务配置与队列运行记录。'],
+  ['feedback', '问题反馈', MessageSquarePlus, '提交工作台问题、体验优化与功能建议，随时跟进处理进度。'],
+  ['monitor', '运维监控', MonitorIcon, '设备与云服务、平台账号、任务配置、队列运行记录与身份配置。'],
 ]
 const emptyFilters = { owner: '', type: '', status: '', query: '' }
 const projectScopedPages = new Set(['studio', 'review', 'cover', 'analytics'])
@@ -98,6 +101,7 @@ const mobileSecondaryLabels = {
   analytics: '看板',
   expenses: '报销',
   attendance: '请假加班',
+  feedback: '问题反馈',
   monitor: '运维监控',
 }
 
@@ -257,13 +261,22 @@ function App() {
     }
     const account = next.currentAccount
     if (account) {
-      setUser(current => current?.id === account.id && current.name === account.name && current.username === account.username && current.role === account.role ? current : account)
+      setUser(current => (
+        current?.id === account.id
+        && current.name === account.name
+        && current.username === account.username
+        && current.role === account.role
+        && current.roleId === account.roleId
+        && current.roleName === account.roleName
+        && Boolean(current.isSuperAdmin) === Boolean(account.isSuperAdmin)
+        && sameVisibleModules(current.visibleModules, account.visibleModules)
+      ) ? current : account)
     }
-    if (next.opsAlert) {
+    if (next.opsAlert && canUserViewModule(account || user, 'monitor')) {
       setOpsAlertCount(Number(next.opsAlert?.unresolvedErrorCount) || 0)
       setOpsWarningCount(Number(next.opsAlert?.warningCount) || 0)
       setOpsWarningSummary(next.opsAlert?.warningSummary || '')
-    } else if (!next.unchanged) {
+    } else if (!next.unchanged || !canUserViewModule(account || user, 'monitor')) {
       setOpsAlertCount(0)
       setOpsWarningCount(0)
       setOpsWarningSummary('')
@@ -327,8 +340,36 @@ function App() {
     setMobileNavOpen(false)
   }
 
+  const visibleModuleList = useMemo(
+    () => (user ? getUserVisibleModules(user) : pages.filter(([id]) => id !== 'monitor').map(([id]) => id)),
+    [user],
+  )
+  const visibleModuleSet = useMemo(() => new Set(visibleModuleList), [visibleModuleList])
+  const visiblePages = useMemo(
+    () => pages.filter(([key]) => visibleModuleSet.has(key)),
+    [visibleModuleSet],
+  )
+  const visibleSections = useMemo(
+    () => WORKBENCH_SECTIONS
+      .map(sec => [sec.label, sec.modules.filter(key => visibleModuleSet.has(key))])
+      .filter(([, keys]) => keys.length > 0),
+    [visibleModuleSet],
+  )
+  const visibleMobilePrimaryTabs = useMemo(
+    () => mobilePrimaryTabs.filter(([key]) => visibleModuleSet.has(key)),
+    [visibleModuleSet],
+  )
+  const fallbackPage = visiblePages[0]?.[0] || 'overview'
+  const canViewMonitor = canUserViewModule(user, 'monitor')
+  const canViewSkills = canUserViewModule(user, 'skills')
+  const canViewReview = visibleModuleSet.has('review')
+  const canViewStudio = visibleModuleSet.has('studio')
+  const canUseNotifications = canViewReview || canViewStudio
+  const visibleModulesKey = visibleModuleList.join(',')
+
   function warmDestination(destination) {
     if (!user || !data) return
+    if (!visibleModuleSet.has(destination)) return
     const key = resourceKeyForPage(destination)
     if (!key) return
     const entry = store(key)
@@ -340,6 +381,10 @@ function App() {
   async function navigate(next) {
     cancelOpen()
     const destination = next.split('/')[0]
+    if (user && !visibleModuleSet.has(destination)) {
+      showRoute(fallbackPage)
+      return
+    }
     const key = user && data && coldResource(store, destination)
     // 命中本机 IndexedDB 暂存、后台空闲预加载或悬停预热时 key 为 null，0ms 同步秒切；
     // 仅在全新冷启动首包仍在途中时复用飞行中请求完成后切入，确保不闪空态且慢响应不抢回已改点的页面。
@@ -377,6 +422,10 @@ function App() {
     const key = next.split('/')[0]
     if (!pages.some(item => item[0] === key)) return
     event.preventDefault()
+    if (user && !visibleModuleSet.has(key)) {
+      notify('当前身份暂无该模块访问权限', true)
+      return
+    }
     if (link.matches('.mobile-app-tile')) {
       sheetHistoryPushed.current = false
       setMobileNavOpen(false)
@@ -530,13 +579,33 @@ function App() {
     }
   }, [user?.id ?? user])
 
+  // 当未登录访客停留在运维路由，或已登录用户的可见模块变化 / 直接打开无权限路由时，自动跳回首个可见模块
+  useEffect(() => {
+    if (user === undefined) return
+    if (user === null) {
+      if (page === 'monitor') {
+        if (typeof history !== 'undefined') {
+          try { history.replaceState(null, '', '#overview') } catch {}
+        }
+        showRoute('overview')
+      }
+      return
+    }
+    if (!visibleModuleSet.has(page)) {
+      if (typeof history !== 'undefined') {
+        try { history.replaceState(null, '', '#' + fallbackPage) } catch {}
+      }
+      showRoute(fallbackPage)
+    }
+  }, [user === undefined ? 'loading' : (user?.id || 'guest'), visibleModulesKey, page, fallbackPage])
+
   const hasHomeData = Boolean(data)
   useEffect(() => {
     if (!user?.id || !hasHomeData) return
     const controller = new AbortController()
-    scheduleIdlePreload(store, { activePage: page, signal: controller.signal })
+    scheduleIdlePreload(store, { activePage: page, allowedPages: visibleModuleList, signal: controller.signal })
     return () => controller.abort()
-  }, [user?.id, hasHomeData, store])
+  }, [user?.id, hasHomeData, visibleModulesKey, store])
 
   const reviewing = page === 'review'
   useEffect(() => {
@@ -554,8 +623,8 @@ function App() {
   }, [user?.id, reviewing])
 
   const notifications = useMemo(
-    () => (user && data ? deriveNotifications(data) : []),
-    [data, user?.id]
+    () => (user && data && canUseNotifications ? deriveNotifications(data) : []),
+    [data, user?.id, canUseNotifications]
   )
   const effectiveNotifyState = user?.id
     ? (notifyStateRef.current.userId === user.id ? notifyState : getActiveNotifyState(user.id))
@@ -683,7 +752,7 @@ function App() {
   const filter = (key, value) => setFilters(current => ({ ...current, [key]: value }))
   const editProject = (record, field) => setEditor({ type: 'project', record, field, month: month || todayDate().slice(0, 7) })
   const editStage = (project, record, date, period) => setEditor({ type: 'stage', project, record, date, period })
-  const activePage = pages.find(item => item[0] === page) || pages[0]
+  const activePage = visiblePages.find(item => item[0] === page) || visiblePages[0] || pages[0]
 
   // 若网址明确带了某个项目编号但该项目已删除/不存在，明确提示不存在，不再静默落到第一个项目防改错
   const explicitStudioMissing = Boolean(page === 'studio' && reviewStageId && data && !data.projects.some(p => p.id === reviewStageId))
@@ -693,8 +762,8 @@ function App() {
   const selectedCoverId = reviewStageId === '~' ? '' : reviewStageId || studioProjectId
   const pendingReviewCount = useMemo(() => (data?.stages || []).reduce((sum, st) =>
     sum + (st.videos || []).filter(v => v.review?.status === 'submitted').length, 0), [data?.stages])
-  const isSecondaryMobilePage = !mobilePrimaryTabs.some(([key]) => key === page)
-  const sections = [['协作', ['overview', 'studio', 'deals', 'timeline', 'tasks']], ['内容工具', ['review', 'topics', 'cover', 'skills']], ['复盘', ['analytics']], ['行政', ['expenses', 'attendance']], ['运维', ['monitor']]]
+  const isSecondaryMobilePage = !visibleMobilePrimaryTabs.some(([key]) => key === page)
+  const sections = visibleSections
 
   function selectProject(id, tab) {
     setStudioProjectId(id)
@@ -718,13 +787,13 @@ function App() {
     closeMobileSheet()
     const liveStage = data?.stages?.find(entry => entry.id === item.stageId)
     const hasLiveVideo = Boolean(liveStage?.videos?.some(entry => entry.id === item.videoId))
-    if (hasLiveVideo) {
+    if (hasLiveVideo && canViewReview) {
       setStudioProjectId(item.projectId)
       setReviewTarget({ projectId: item.projectId, stageId: item.stageId, videoId: item.videoId })
       navigate('review')
       return
     }
-    if (data?.projects?.some(entry => entry.id === item.projectId)) {
+    if (canViewStudio && data?.projects?.some(entry => entry.id === item.projectId)) {
       setStudioProjectId(item.projectId)
       const step = stageTypesFor('aroll').includes(item.stageKind)
         ? '/aroll'
@@ -734,7 +803,11 @@ function App() {
       navigate('studio/' + item.projectId + step)
       return
     }
-    navigate('review')
+    if (canViewReview) {
+      navigate('review')
+      return
+    }
+    notify('当前身份暂无审片中台或项目协作访问权限', true)
   }
 
   function openNotificationStudio(item) {
@@ -742,6 +815,10 @@ function App() {
     commitNotifyState(user.id, markNotificationRead(getActiveNotifyState(user.id), item.key))
     setNotifyOpen(false)
     closeMobileSheet()
+    if (!canViewStudio) {
+      notify('当前身份暂无项目协作访问权限', true)
+      return
+    }
     if (data?.projects?.some(entry => entry.id === item.projectId)) {
       setStudioProjectId(item.projectId)
       const step = stageTypesFor('aroll').includes(item.stageKind)
@@ -797,7 +874,7 @@ function App() {
 
   let standaloneReview = null
   let standaloneReviewInfo = null
-  if (page === 'review' && reviewStageId && data && user) {
+  if (page === 'review' && reviewStageId && data && user && canViewReview) {
     const stage = data.stages.find(item => item.id === reviewStageId)
     const video = stage?.videos?.find(item => item.id === reviewVideoId)
     const project = stage && data.projects.find(item => item.id === stage.projectId)
@@ -873,21 +950,22 @@ function App() {
 
   const quickPages = useMemo(() => {
     const q = quickQuery.trim().toLowerCase()
-    return pages.filter(([, label, , desc]) => !q || `${label} ${desc}`.toLowerCase().includes(q))
-  }, [quickQuery])
+    return visiblePages.filter(([, label, , desc]) => !q || `${label} ${desc}`.toLowerCase().includes(q))
+  }, [quickQuery, visiblePages])
 
   const quickProjects = useMemo(() => {
+    if (!visibleModuleSet.has('studio')) return []
     const q = quickQuery.trim().toLowerCase()
     return (data?.projects || [])
       .filter(p => !q || `${p.name} ${p.month} ${p.status}`.toLowerCase().includes(q))
       .slice(0, 8)
-  }, [data?.projects, quickQuery])
+  }, [data?.projects, quickQuery, visibleModuleSet])
 
   const workspace = <div onClick={followLink} className={'workspace' + (compactNav ? ' is-compact' : '') + (agentOpen && user ? ' has-agent-dock' : '') + (mobileNavOpen ? ' is-mobile-nav-open' : '')}
     style={standaloneReview ? { display: 'none' } : agentOpen && user ? { '--agent-dock-width': agentWidth + 'px' } : undefined} key={user?.id || 'guest'}>
     <aside className="sidebar" id="workspace-navigation">
       <div className="sidebar-head">
-        <a className="brand" href="#overview" aria-label="向量森林 · 返回总览" title={compactNav ? '向量森林 · 返回总览' : undefined}>
+        <a className="brand" href={'#' + fallbackPage} aria-label="向量森林 · 返回首页" title={compactNav ? '向量森林 · 返回首页' : undefined}>
           <span className="brand-mark"><BrandMark size={28}/></span>
           <BrandWordmark height={17}/>
         </a>
@@ -919,7 +997,7 @@ function App() {
           })}
         </React.Fragment>)}
       </nav>
-      {user && (
+      {user && canUseNotifications && (
         <SidebarNotificationButton
           unreadCount={unreadNotifyCount}
           open={notifyOpen}
@@ -935,7 +1013,7 @@ function App() {
     <div className="main">
       <div className="topbar">
         <div className="topbar-lead">
-          <a href="#overview" className="mobile-app-brand" aria-label="返回项目总览"><BrandMark size={26}/></a>
+          <a href={'#' + fallbackPage} className="mobile-app-brand" aria-label="返回首页"><BrandMark size={26}/></a>
           <div className="breadcrumbs">
             <h1 title={activePage[3] || undefined}>{activePage[1]}</h1>
             {breadcrumbExtra
@@ -951,7 +1029,7 @@ function App() {
           )}
           {user && page === 'topics' && <TrafficTagsDialog/>}
           <ThemeQuickToggle/>
-          {user && (
+          {user && canUseNotifications && (
             <MobileNotificationButton
               unreadCount={unreadNotifyCount}
               open={notifyOpen}
@@ -975,51 +1053,74 @@ function App() {
         {user === undefined ? <Card className="panel empty">正在确认登录状态…</Card>
         : user === null ? <Card className="panel account-welcome"><h2>登录后开始协作</h2><p>你的选题、修改意见和操作记录会自动保留姓名与账号，手机与电脑端同时在线同步。</p><div className="account-welcome-actions"><Button onClick={openAccount}>登录账号</Button>{!standalone && <Button variant="outline" onClick={triggerInstall}><Download size={15}/>下载客户端</Button>}</div></Card>
         : data ? <>
-          <WorkspacePage active={page === 'review' && !standaloneReview}>
-            <ReviewWorkspace projects={data.projects} stages={data.stages} members={data.members} refreshAuth={refresh} onUpdated={updateData} save={save} request={request} newProject={() => editProject()} editStage={editStage} onContextChange={setReviewContext} initialTarget={reviewTarget} onTargetConsumed={() => setReviewTarget(null)} refreshProblem={problem}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'studio'}>
-            {explicitStudioMissing ? (
-              <Card className="panel empty">
-                <FolderKanban size={28}/>
-                <strong>找不到这个项目</strong>
-                <p>该链接对应的项目可能已被删除，或项目编号有误。为避免误改其他项目，未自动跳转。</p>
-                <div className="account-welcome-actions">
-                  <Button size="sm" variant="outline" onClick={() => navigate('overview')}>返回项目总览</Button>
-                  {data.projects[0] && <Button size="sm" onClick={() => selectProject(data.projects[0].id, 'studio')}>打开现有项目</Button>}
-                </div>
-              </Card>
-            ) : (
-              <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
-                stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={selectStudioStep}
-                editProject={editProject} request={request} save={save} newProject={() => editProject()}/>
-            )}
-          </WorkspacePage>
-          <WorkspacePage active={page === 'deals'}>
-            <DealsBoard projects={data.projects} members={data.members} onWorkspaceUpdated={updateData} refreshAuth={refresh}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'topics'}>
-            <TopicLibrary onPanel={setTopicPanel} projects={data.projects} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'cover'}>
-            <CoverWorkspace projects={data.projects} refreshAuth={refresh}
-              workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
-              onProjectChange={id => selectProject(id, 'cover')} onCopyDraft={(id, output) => save('workflow.copyDraft', id, output)}
-              onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'skills'}>
-            <SkillLibrary refreshAuth={refresh}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'analytics'}>
-            <Analytics projectId={reviewStageId || ''} projects={data.projects} stages={data.stages} save={save}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'expenses'}>
-            <ExpensesWorkspace members={data.members} refreshAuth={refresh}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'attendance'}>
-            <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
-          </WorkspacePage>
-          {page === 'monitor' && (
+          {visibleModuleSet.has('review') && (
+            <WorkspacePage active={page === 'review' && !standaloneReview}>
+              <ReviewWorkspace projects={data.projects} stages={data.stages} members={data.members} refreshAuth={refresh} onUpdated={updateData} save={save} request={request} newProject={() => editProject()} editStage={editStage} onContextChange={setReviewContext} initialTarget={reviewTarget} onTargetConsumed={() => setReviewTarget(null)} refreshProblem={problem}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('studio') && (
+            <WorkspacePage active={page === 'studio'}>
+              {explicitStudioMissing ? (
+                <Card className="panel empty">
+                  <FolderKanban size={28}/>
+                  <strong>找不到这个项目</strong>
+                  <p>该链接对应的项目可能已被删除，或项目编号有误。为避免误改其他项目，未自动跳转。</p>
+                  <div className="account-welcome-actions">
+                    <Button size="sm" variant="outline" onClick={() => navigate(fallbackPage)}>返回首页</Button>
+                    {data.projects[0] && <Button size="sm" onClick={() => selectProject(data.projects[0].id, 'studio')}>打开现有项目</Button>}
+                  </div>
+                </Card>
+              ) : (
+                <ProjectStudio project={selectedStudio} projects={data.projects} stages={data.stages} members={data.members}
+                  stepKey={reviewVideoId} onProject={id => selectProject(id, 'studio')} onStep={selectStudioStep}
+                  editProject={editProject} request={request} save={save} newProject={() => editProject()}/>
+              )}
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('deals') && (
+            <WorkspacePage active={page === 'deals'}>
+              <DealsBoard projects={data.projects} members={data.members} onWorkspaceUpdated={updateData} refreshAuth={refresh}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('topics') && (
+            <WorkspacePage active={page === 'topics'}>
+              <TopicLibrary onPanel={setTopicPanel} projects={data.projects} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('cover') && (
+            <WorkspacePage active={page === 'cover'}>
+              <CoverWorkspace projects={data.projects} refreshAuth={refresh}
+                workspaceProjectId={selectedCoverId} workflow={data.projects.find(project => project.id === selectedCoverId)?.workflow}
+                onProjectChange={id => selectProject(id, 'cover')} onCopyDraft={(id, output) => save('workflow.copyDraft', id, output)}
+                onSaveOutput={(id, artifacts) => save('workflow.cover', id, artifacts)}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('skills') && (
+            <WorkspacePage active={page === 'skills'}>
+              <SkillLibrary refreshAuth={refresh}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('analytics') && (
+            <WorkspacePage active={page === 'analytics'}>
+              <Analytics projectId={reviewStageId || ''} projects={data.projects} stages={data.stages} save={save}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('expenses') && (
+            <WorkspacePage active={page === 'expenses'}>
+              <ExpensesWorkspace members={data.members} refreshAuth={refresh}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('attendance') && (
+            <WorkspacePage active={page === 'attendance'}>
+              <AttendanceWorkspace members={data.members} refreshAuth={refresh}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('feedback') && (
+            <WorkspacePage active={page === 'feedback'}>
+              <FeedbackWorkspace refreshAuth={refresh}/>
+            </WorkspacePage>
+          )}
+          {page === 'monitor' && canViewMonitor && (
             <OpsMonitorWorkspace
               active={true}
               refreshAuth={refresh}
@@ -1030,7 +1131,7 @@ function App() {
               }}
             />
           )}
-          {['overview', 'timeline', 'tasks'].includes(page) && (
+          {['overview', 'timeline', 'tasks'].includes(page) && visibleModuleSet.has(page) && (
             <CollabToolbar
               month={month}
               setMonth={setMonth}
@@ -1046,35 +1147,41 @@ function App() {
               page={page}
             />
           )}
-          <WorkspacePage active={page === 'overview'}>
-            <OverviewWorkspace
-              projects={filtered}
-              month={month}
-              members={data.members}
-              filters={filters}
-              onFilter={filter}
-              owner={owner}
-              editProject={editProject}
-            />
-          </WorkspacePage>
-          <WorkspacePage active={page === 'timeline'}>
-            <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>
-          </WorkspacePage>
-          <WorkspacePage active={page === 'tasks'}>
-            <TasksWorkspace
-              allProjects={data.projects}
-              filteredProjects={filtered}
-              data={data}
-              month={month}
-              includeCarryover={includeCarryover}
-              filters={filters}
-              currentUserId={user?.id || ''}
-              owner={owner}
-              edit={editStage}
-              startNew={editStage}
-              onUploaded={updateData}
-            />
-          </WorkspacePage>
+          {visibleModuleSet.has('overview') && (
+            <WorkspacePage active={page === 'overview'}>
+              <OverviewWorkspace
+                projects={filtered}
+                month={month}
+                members={data.members}
+                filters={filters}
+                onFilter={filter}
+                owner={owner}
+                editProject={editProject}
+              />
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('timeline') && (
+            <WorkspacePage active={page === 'timeline'}>
+              <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>
+            </WorkspacePage>
+          )}
+          {visibleModuleSet.has('tasks') && (
+            <WorkspacePage active={page === 'tasks'}>
+              <TasksWorkspace
+                allProjects={data.projects}
+                filteredProjects={filtered}
+                data={data}
+                month={month}
+                includeCarryover={includeCarryover}
+                filters={filters}
+                currentUserId={user?.id || ''}
+                owner={owner}
+                edit={editStage}
+                startNew={editStage}
+                onUploaded={updateData}
+              />
+            </WorkspacePage>
+          )}
         </> : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}
       </main>
     </div>
@@ -1129,7 +1236,7 @@ function App() {
           <span className="mobile-account-avatar">{user ? user.name.slice(-2) : <UserRound size={15}/>}</span>
           <span>{user ? `${user.name} · 账号与记录` : '登录账号'}</span>
         </button>
-        {user && (
+        {user && canUseNotifications && (
           <button type="button" className="mobile-sheet-action" onClick={() => { closeMobileSheet(); setNotifyOpen(true) }}>
             <Bell size={15}/>
             <span>通知中心{unreadNotifyCount > 0 ? ` (${unreadNotifyCount})` : ''}</span>
@@ -1147,7 +1254,7 @@ function App() {
     </section>
 
     <nav className="mobile-bottom-nav" aria-label="手机快捷导航">
-      {mobilePrimaryTabs.map(([key, label, Icon]) => (
+      {visibleMobilePrimaryTabs.map(([key, label, Icon]) => (
         <a key={key} href={navHref(key)} aria-current={page === key ? 'page' : undefined}
           onPointerEnter={() => warmDestination(key)} onTouchStart={() => warmDestination(key)}
           className={'mobile-tab' + (page === key ? ' active' : '')}
@@ -1159,14 +1266,14 @@ function App() {
           <span>{label}</span>
         </a>
       ))}
-      <button type="button" className={'mobile-tab' + (mobileNavOpen || isSecondaryMobilePage ? ' active' : '')}
+      <button type="button" className={'mobile-tab' + (mobileNavOpen || (isSecondaryMobilePage && visibleModuleSet.has(page)) ? ' active' : '')}
         aria-expanded={mobileNavOpen} onClick={() => mobileNavOpen ? closeMobileSheet() : openMobileSheet()}>
         <span className="mobile-tab-icon">
           <Layers3 size={20}/>
-          {opsAlertCount > 0 && <i className="mobile-tab-dot" title={`${opsAlertCount} 条未处理运维报错`}/>}
-          {opsAlertCount === 0 && opsWarningCount > 0 && <i className="mobile-tab-dot is-warning" title={opsWarningSummary || '小红书小号运行提醒'}/>}
+          {canViewMonitor && opsAlertCount > 0 && <i className="mobile-tab-dot" title={`${opsAlertCount} 条未处理运维报错`}/>}
+          {canViewMonitor && opsAlertCount === 0 && opsWarningCount > 0 && <i className="mobile-tab-dot is-warning" title={opsWarningSummary || '小红书小号运行提醒'}/>}
         </span>
-        <span>{isSecondaryMobilePage ? (mobileSecondaryLabels[page] || '工作台') : '工作台'}</span>
+        <span>{isSecondaryMobilePage && visibleModuleSet.has(page) ? (mobileSecondaryLabels[page] || '工作台') : '工作台'}</span>
       </button>
     </nav>
 
@@ -1258,7 +1365,7 @@ function App() {
       </Dialog.Portal>
     </Dialog.Root>
 
-    {user && (
+    {user && canUseNotifications && (
       <NotificationCenter
         open={notifyOpen}
         onOpenChange={setNotifyOpen}
@@ -1267,13 +1374,13 @@ function App() {
         readKeys={effectiveNotifyState.readKeys}
         currentUser={user}
         onOpenItem={openNotificationTarget}
-        onOpenStudio={openNotificationStudio}
+        onOpenStudio={canViewStudio ? openNotificationStudio : undefined}
         onMarkRead={key => commitNotifyState(user.id, markNotificationRead(getActiveNotifyState(user.id), key))}
         onMarkAllRead={() => commitNotifyState(user.id, markAllNotificationsRead(getActiveNotifyState(user.id), notifications))}
       />
     )}
 
-    {user && !standaloneReview && (
+    {user && canUseNotifications && !standaloneReview && (
       <PersistentToastStack
         items={activeToasts}
         onOpenItem={openNotificationTarget}
@@ -1282,7 +1389,7 @@ function App() {
       />
     )}
 
-    {user && !standaloneReview && (
+    {user && !standaloneReview && canViewSkills && (
       <SkillSyncNotifier
         user={user}
         onOpenSkills={() => navigate('skills')}
@@ -1294,6 +1401,7 @@ function App() {
       <DeviceAgentBridge
         user={user}
         currentPage={page}
+        canOpenMonitor={canViewMonitor}
         onOpenMonitor={() => navigate('monitor')}
         onToast={notify}
       />

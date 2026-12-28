@@ -8,6 +8,7 @@ const labels = {
   'account.register': '创建账号', 'account.signIn': '登录账号', 'account.signOut': '退出账号',
   'account.createInvite': '生成团队邀请码', 'account.revokeInvite': '作废团队邀请码',
   'account.setAccess': '变更成员访问权限', 'account.updateProfile': '更新个人账号资料',
+  'account.saveRole': '配置身份与可见模块', 'account.deleteRole': '删除自定义身份', 'account.assignRole': '调整成员身份',
   'project.save': '保存项目', 'project.delete': '删除项目', 'stage.save': '保存阶段与排期',
   'deals.save': '保存商务合作', 'deals.delete': '删除商务合作', 'deals.promote': '商单立项关联',
   'topic.promote': '选题定题立项',
@@ -38,8 +39,9 @@ const labels = {
   'ops.backupDatabase': '手动备份数据库快照', 'ops.cleanupExpiredMedia': '清理到期媒体文件',
   'ops.workerClaim': 'Mac mini 领单执行', 'ops.workerTaskDone': 'Mac mini 完成队列任务',
   'skills.package': '上传 Skill 文件', 'skills.save': '上传 Skill', 'skills.update': '更新 Skill', 'skills.delete': '删除 Skill',
+  'feedback.add': '提交问题反馈', 'feedback.reply': '回复问题反馈', 'feedback.status': '更新问题反馈状态', 'feedback.delete': '删除问题反馈',
 }
-const pageNames = { studio: '项目协作', deals: '商务排期', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班', monitor: '运维监控' }
+const pageNames = { studio: '项目协作', deals: '商务排期', overview: '项目总览', timeline: '排期甘特图', tasks: '任务进展', review: '审片中台', topics: '选题中台', cover: '封面与文案', skills: 'Skill', analytics: '数据看板', expenses: '报销', attendance: '请假加班', feedback: '问题反馈', monitor: '运维监控' }
 
 export function recordActivity(actor, action, target = '') {
   const pageLabel = pageNames[target.split('/')[0]]

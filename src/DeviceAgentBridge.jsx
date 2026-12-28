@@ -8,7 +8,7 @@ import {
   syncLocalDeviceNow,
 } from './local-device-bridge.js'
 
-export default function DeviceAgentBridge({ user, currentPage, onOpenMonitor, onToast }) {
+export default function DeviceAgentBridge({ user, currentPage, canOpenMonitor = false, onOpenMonitor, onToast }) {
   const snap = useSyncExternalStore(subscribeLocalDevice, getLocalDeviceSnapshot)
 
   useEffect(() => {
@@ -53,9 +53,11 @@ export default function DeviceAgentBridge({ user, currentPage, onOpenMonitor, on
         {pendingItems.length > 1 && <small>（共 {pendingItems.length} 项待执行）</small>}
       </span>
       <span className="vf-dispatch-banner-actions">
-        <button type="button" className="vf-dispatch-banner-link" onClick={onOpenMonitor}>
-          查看详情
-        </button>
+        {canOpenMonitor && (
+          <button type="button" className="vf-dispatch-banner-link" onClick={onOpenMonitor}>
+            查看详情
+          </button>
+        )}
         <button type="button" className="vf-dispatch-banner-btn" disabled={busy} onClick={handleQuickStart}>
           <Play size={12}/>
           <span>{busy ? '启动中…' : '开始本地执行'}</span>

@@ -1,14 +1,109 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
+import {
+  ALL_MODULE_IDS,
+  CONFIGURABLE_MODULE_IDS,
+  DEFAULT_MEMBER_ROLE_ID,
+  MODULE_BY_ID,
+  SUPER_ADMIN_ONLY_MODULE_IDS,
+  SUPER_ADMIN_ROLE,
+  SUPER_ADMIN_ROLE_ID,
+  WORKBENCH_MODULES,
+  WORKBENCH_SECTIONS,
+  defaultMemberRole,
+  defaultReviewerRole,
+  normalizeVisibleModules,
+} from './src/modules.js'
 
 const derive = promisify(scrypt)
 const path = storagePrefix + 'accounts.json'
-const empty = () => ({ users: [], sessions: [] })
+const empty = () => ({ users: [], sessions: [], roles: [defaultMemberRole()] })
 const cookieName = 'workbench_account'
 const lifetime = 30 * 24 * 60 * 60
 const renewThresholdMs = 15 * 24 * 60 * 60 * 1000
 const maxSessionsPerAccount = 24
+const ADMIN_EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])+)+$/i
+
+function configuredSuperAdminEmails() {
+  if (!Object.hasOwn(process.env, 'VF_OPS_ADMIN_EMAILS') || process.env.VF_OPS_ADMIN_EMAILS === undefined) {
+    return null
+  }
+  const tokens = String(process.env.VF_OPS_ADMIN_EMAILS || '')
+    .split(/[,;\s]+/)
+    .map(s => s.trim().toLowerCase())
+    .filter(s => s && ADMIN_EMAIL_RE.test(s))
+  return new Set(tokens)
+}
+
+function normalizeStoredRoles(rawRoles, users = []) {
+  const map = new Map()
+  const list = Array.isArray(rawRoles) ? rawRoles : []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (!id || id === SUPER_ADMIN_ROLE_ID || id === 'super_admin' || map.has(id)) continue
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 24) : (id === DEFAULT_MEMBER_ROLE_ID ? '团队成员' : id)
+    const description = typeof item.description === 'string' ? item.description.trim().slice(0, 120) : ''
+    const visibleModules = normalizeVisibleModules(item.visibleModules, false)
+    map.set(id, {
+      id,
+      name,
+      description,
+      builtin: id === DEFAULT_MEMBER_ROLE_ID,
+      isSuperAdmin: false,
+      visibleModules: visibleModules.length > 0 ? visibleModules : [CONFIGURABLE_MODULE_IDS[0]],
+    })
+  }
+  if (!map.has(DEFAULT_MEMBER_ROLE_ID)) {
+    map.set(DEFAULT_MEMBER_ROLE_ID, defaultMemberRole())
+  }
+  const hasReviewerUser = (users || []).some(u => u && u.role === 'reviewer')
+  if (hasReviewerUser && !map.has('reviewer')) {
+    map.set('reviewer', defaultReviewerRole())
+  }
+  const memberRole = map.get(DEFAULT_MEMBER_ROLE_ID)
+  const others = [...map.values()].filter(r => r.id !== DEFAULT_MEMBER_ROLE_ID)
+  return [memberRole, ...others]
+}
+
+function isEnvSuperAdminUser(user) {
+  if (!user) return false
+  const envEmails = configuredSuperAdminEmails()
+  if (!envEmails || envEmails.size === 0) return false
+  const email = String(user.username || '').trim().toLowerCase()
+  return Boolean(email && envEmails.has(email))
+}
+
+function isSuperAdminUserRecord(user) {
+  if (!user) return false
+  if (user.role === SUPER_ADMIN_ROLE_ID || user.role === 'super_admin') return true
+  if (isEnvSuperAdminUser(user)) return true
+  return false
+}
+
+function resolveUserRoleInfo(user, storedRoles, allUsers = []) {
+  const superAdmin = isSuperAdminUserRecord(user)
+  if (superAdmin) {
+    return {
+      roleId: SUPER_ADMIN_ROLE_ID,
+      roleName: SUPER_ADMIN_ROLE.name,
+      isSuperAdmin: true,
+      envLockedSuperAdmin: isEnvSuperAdminUser(user),
+      visibleModules: [...ALL_MODULE_IDS],
+    }
+  }
+  const roles = normalizeStoredRoles(storedRoles, allUsers)
+  const wantedId = typeof user?.role === 'string' && user.role.trim() ? user.role.trim() : DEFAULT_MEMBER_ROLE_ID
+  const matched = roles.find(r => r.id === wantedId) || roles.find(r => r.id === DEFAULT_MEMBER_ROLE_ID) || defaultMemberRole()
+  return {
+    roleId: matched.id,
+    roleName: matched.name,
+    isSuperAdmin: false,
+    envLockedSuperAdmin: false,
+    visibleModules: [...matched.visibleModules],
+  }
+}
 
 function parseTeamAccounts() {
   return JSON.parse(process.env.WORKBENCH_TEAM_ACCOUNTS || '[]').map(([email, name, password, role]) => {
@@ -47,12 +142,59 @@ function notifyRevoked(info) {
 }
 
 const digest = value => createHash('sha256').update(value).digest('hex')
-const identity = user => ({
-  id: user.id,
-  username: user.username,
-  name: user.name,
-  ...(user.role && user.role !== 'member' ? { role: user.role } : {}),
-})
+const identity = (user, data = null) => {
+  const roleInfo = resolveUserRoleInfo(user, data?.roles, data?.users)
+  return {
+    id: user.id,
+    username: user.username,
+    name: user.name,
+    ...(user.role && user.role !== DEFAULT_MEMBER_ROLE_ID ? { role: user.role } : {}),
+    roleId: roleInfo.roleId,
+    roleName: roleInfo.roleName,
+    isSuperAdmin: roleInfo.isSuperAdmin,
+    visibleModules: roleInfo.visibleModules,
+  }
+}
+
+export function isSuperAdmin(actor) {
+  if (!actor?.id) return false
+  if (typeof actor.isSuperAdmin === 'boolean') return actor.isSuperAdmin
+  return actor.role === SUPER_ADMIN_ROLE_ID || actor.role === 'super_admin' || actor.roleId === SUPER_ADMIN_ROLE_ID
+}
+
+export function hasModuleAccess(actor, moduleId) {
+  if (!actor?.id || !moduleId) return false
+  if (isSuperAdmin(actor)) return MODULE_BY_ID.has(moduleId)
+  if (SUPER_ADMIN_ONLY_MODULE_IDS.includes(moduleId)) return false
+  if (Array.isArray(actor.visibleModules)) {
+    return actor.visibleModules.includes(moduleId)
+  }
+  return CONFIGURABLE_MODULE_IDS.includes(moduleId)
+}
+
+export function assertSuperAdmin(actor, message = '仅超级管理员可执行该操作') {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (!isSuperAdmin(actor)) fail(message, 403)
+}
+
+export function assertModuleAccess(actor, moduleId) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (!hasModuleAccess(actor, moduleId)) {
+    const mod = MODULE_BY_ID.get(moduleId)
+    if (moduleId === 'monitor') {
+      fail('运维监控仅超级管理员可见', 403)
+    }
+    fail(`当前身份暂无「${mod?.label || moduleId}」模块访问权限`, 403)
+  }
+}
+
+export function assertAnyModuleAccess(actor, moduleIds = []) {
+  if (!actor?.id) fail('请先登录账号', 401)
+  if (isSuperAdmin(actor)) return
+  if (moduleIds.some(id => hasModuleAccess(actor, id))) return
+  const names = moduleIds.map(id => MODULE_BY_ID.get(id)?.label || id).join('或')
+  fail(`当前身份暂无「${names}」模块访问权限`, 403)
+}
 
 export const tokenFromRequest = request => (request?.headers?.cookie || '')
   .split(';')
@@ -79,7 +221,7 @@ function change(operation) {
   return result
 }
 
-function assertAccountActive(user, required = true) {
+function assertAccountActive(user, required = true, data = null) {
   if (!user) {
     if (required) throw Object.assign(new Error('请先登录账号'), { status: 401, code: 'ACCOUNT_REQUIRED' })
     return null
@@ -92,7 +234,7 @@ function assertAccountActive(user, required = true) {
     if (required) throw Object.assign(new Error('该账号不在当前授权团队名单中'), { status: 403, code: 'ACCOUNT_NOT_IN_TEAM' })
     return null
   }
-  return identity(user)
+  return identity(user, data)
 }
 
 export async function currentAccount(request, required = true) {
@@ -103,7 +245,7 @@ export async function currentAccount(request, required = true) {
     const session = (data.sessions || []).find(item => item.tokenHash === tokenHash && item.expiresAt > now)
     const user = session && (data.users || []).find(item => item.id === session.accountId)
     if (user) {
-      const active = assertAccountActive(user, required)
+      const active = assertAccountActive(user, required, data)
       if (!active) return null
       if (session.expiresAt - now < renewThresholdMs) {
         void change(latest => {
@@ -118,12 +260,22 @@ export async function currentAccount(request, required = true) {
   return null
 }
 
+export async function getActiveAccountById(accountId, required = true) {
+  if (!accountId) {
+    if (required) throw Object.assign(new Error('请先登录账号'), { status: 401, code: 'ACCOUNT_REQUIRED' })
+    return null
+  }
+  const { data } = await readJson(path, empty)
+  const user = (data.users || []).find(item => item.id === accountId)
+  return assertAccountActive(user, required, data)
+}
+
 export async function verifyActiveSession(accountId, sessionTokenHash) {
   if (!accountId) fail('任务凭证缺少关联账号', 401)
   const { data } = await readJson(path, empty)
   const now = Date.now()
   const user = (data.users || []).find(item => item.id === accountId)
-  const active = assertAccountActive(user, true)
+  const active = assertAccountActive(user, true, data)
   if (sessionTokenHash) {
     const session = (data.sessions || []).find(item => item.accountId === accountId && item.tokenHash === sessionTokenHash && item.expiresAt > now)
     if (!session) throw Object.assign(new Error('原登录会话已退出或过期，请重新在工作台发起任务'), { status: 401, code: 'SESSION_EXPIRED' })
@@ -193,12 +345,15 @@ export async function signInAccount(input, response, register = false, request =
           invitedBy = invite.createdBy || 'team-invite'
         }
       }
-      account = await createAccount(username, name, password, invitedBy ? { invitedBy } : {})
+      const isFirstAccount = data.users.length === 0
+      const hasAnyAdmin = data.users.some(item => item && (item.role === SUPER_ADMIN_ROLE_ID || item.role === 'super_admin'))
+      const bootstrapRole = isFirstAccount && !hasAnyAdmin ? { role: SUPER_ADMIN_ROLE_ID } : {}
+      account = await createAccount(username, name, password, { ...(invitedBy ? { invitedBy } : {}), ...bootstrapRole })
       data.users.push(account)
     } else {
       const hash = await derive(password, account?.salt || 'workbench-sign-in', 64)
       if (!account || !timingSafeEqual(hash, Buffer.from(account.passwordHash, 'hex'))) fail('邮箱或密码不正确', 401)
-      assertAccountActive(account, true)
+      assertAccountActive(account, true, data)
     }
     const otherSessions = data.sessions.filter(item => item.accountId !== account.id)
     const ownSessions = data.sessions.filter(item => item.accountId === account.id).slice(-(maxSessionsPerAccount - 1))
@@ -207,7 +362,7 @@ export async function signInAccount(input, response, register = false, request =
       ...ownSessions,
       { tokenHash: digest(token), accountId: account.id, expiresAt: Date.now() + lifetime * 1000 },
     ]
-    return identity(account)
+    return identity(account, data)
   })
   setCookie(response, token, lifetime, request)
   return user
@@ -267,18 +422,28 @@ export async function setMemberAccess(actor, input = {}) {
     const target = data.users.find(item => (targetId && item.id === targetId) || (targetEmail && item.username === targetEmail))
     if (!target) fail('找不到该成员账号', 404)
     if (target.id === actor.id && input.disabled === true) fail('不能撤销当前登录管理员自己的权限', 400)
-    const actorIsAdmin = (me?.role || actor?.role) === 'admin'
-    if (!actorIsAdmin && (input.role === 'admin' || target.role === 'admin')) {
-      fail('仅系统管理员可授予或变更管理员角色与权限', 403)
+    const actorIsAdmin = isSuperAdminUserRecord(me)
+    const targetIsAdmin = isSuperAdminUserRecord(target)
+    if (!actorIsAdmin && (input.role === SUPER_ADMIN_ROLE_ID || input.role === 'super_admin' || targetIsAdmin)) {
+      fail('仅超级管理员可授予或变更超级管理员角色与权限', 403)
     }
-    if (input.role && ['admin', 'reviewer', 'member'].includes(input.role)) {
-      if (target.id === actor.id && input.role !== 'admin') {
-        const otherAdmins = data.users.filter(item => item.id !== actor.id && !item.disabled && item.role === 'admin')
-        if (!otherAdmins.length) fail('团队至少需要保留一位管理员', 400)
+    if (input.role) {
+      const storedRoles = normalizeStoredRoles(data.roles, data.users)
+      const validRoleIds = new Set([SUPER_ADMIN_ROLE_ID, ...storedRoles.map(r => r.id)])
+      if (!validRoleIds.has(input.role)) fail('指定的身份不存在', 400)
+      if (!actorIsAdmin) fail('仅超级管理员可调整成员身份', 403)
+      if (targetIsAdmin && input.role !== SUPER_ADMIN_ROLE_ID) {
+        if (isEnvSuperAdminUser(target)) fail('该账号由系统环境变量锁定为超级管理员，不可降级', 400)
+        const otherAdmins = data.users.filter(item => item.id !== target.id && !item.disabled && isSuperAdminUserRecord(item))
+        if (!otherAdmins.length) fail('团队至少需要保留一位超级管理员', 400)
       }
       target.role = input.role
     }
     if (typeof input.disabled === 'boolean') {
+      if (input.disabled && targetIsAdmin) {
+        const otherAdmins = data.users.filter(item => item.id !== target.id && !item.disabled && isSuperAdminUserRecord(item))
+        if (!otherAdmins.length) fail('不能停用团队最后一位超级管理员', 400)
+      }
       target.disabled = input.disabled
       if (input.disabled) {
         target.revokedAt = new Date().toISOString()
@@ -289,12 +454,17 @@ export async function setMemberAccess(actor, input = {}) {
         delete target.revokedBy
       }
     }
+    const roleInfo = resolveUserRoleInfo(target, data.roles, data.users)
     return {
       member: {
         id: target.id,
         username: target.username,
         name: target.name,
-        role: target.role || 'member',
+        role: target.role || DEFAULT_MEMBER_ROLE_ID,
+        roleId: roleInfo.roleId,
+        roleName: roleInfo.roleName,
+        isSuperAdmin: roleInfo.isSuperAdmin,
+        visibleModules: roleInfo.visibleModules,
         disabled: Boolean(target.disabled),
       },
       revokedAccountId: input.disabled === true ? target.id : '',
@@ -329,24 +499,212 @@ export async function updateAccountProfile(actor, input = {}) {
       account.name = nextName
       nameChanged = true
     }
-    return { user: identity(account), nameChanged, passwordChanged: Boolean(newPassword) }
+    return { user: identity(account, data), nameChanged, passwordChanged: Boolean(newPassword) }
+  })
+}
+
+function buildRoleConfigPayload(data) {
+  const users = data.users || []
+  const storedRoles = normalizeStoredRoles(data.roles, users)
+  const roles = [SUPER_ADMIN_ROLE, ...storedRoles]
+  const memberCountByRole = new Map()
+  const mappedUsers = users.map(item => {
+    const info = resolveUserRoleInfo(item, storedRoles, users)
+    memberCountByRole.set(info.roleId, (memberCountByRole.get(info.roleId) || 0) + 1)
+    return {
+      id: item.id,
+      username: item.username,
+      name: item.name,
+      role: item.role || DEFAULT_MEMBER_ROLE_ID,
+      roleId: info.roleId,
+      roleName: info.roleName,
+      isSuperAdmin: info.isSuperAdmin,
+      envLockedSuperAdmin: info.envLockedSuperAdmin,
+      visibleModules: info.visibleModules,
+      disabled: Boolean(item.disabled),
+    }
+  })
+  return {
+    modules: WORKBENCH_MODULES,
+    sections: WORKBENCH_SECTIONS,
+    roles: roles.map(r => ({
+      ...r,
+      memberCount: memberCountByRole.get(r.id) || 0,
+    })),
+    users: mappedUsers,
+  }
+}
+
+export async function getRoleConfig(actor) {
+  assertSuperAdmin(actor, '仅超级管理员可查看身份与模块权限配置')
+  const { data } = await readJson(path, empty)
+  const me = (data.users || []).find(item => item.id === actor.id)
+  if (!me || me.disabled || !isSuperAdminUserRecord(me, data.users)) {
+    fail('仅超级管理员可查看身份与模块权限配置', 403)
+  }
+  return buildRoleConfigPayload(data)
+}
+
+export async function saveRoleConfig(actor, input = {}) {
+  assertSuperAdmin(actor, '仅超级管理员可配置身份与可见模块')
+  const rawId = typeof input.id === 'string' ? input.id.trim() : ''
+  const name = typeof input.name === 'string' ? input.name.trim() : ''
+  const description = typeof input.description === 'string' ? input.description.trim().slice(0, 120) : ''
+  if (!name || name.length > 24) fail('请填写 1—24 字以内的身份名称')
+  if (rawId === SUPER_ADMIN_ROLE_ID || rawId === 'super_admin') {
+    fail('超级管理员身份默认拥有全部权限，不可修改或删减')
+  }
+  if (!Array.isArray(input.visibleModules)) fail('请选择该身份可见的模块')
+  if (input.visibleModules.some(id => SUPER_ADMIN_ONLY_MODULE_IDS.includes(id))) {
+    fail('运维监控仅超级管理员可见，不可对其他身份开放')
+  }
+  const visibleModules = normalizeVisibleModules(input.visibleModules, false)
+  if (visibleModules.length === 0) fail('请至少保留 1 个可见模块')
+
+  return change(async data => {
+    const me = (data.users || []).find(item => item.id === actor.id)
+    if (!me || me.disabled || !isSuperAdminUserRecord(me, data.users)) {
+      fail('仅超级管理员可配置身份与可见模块', 403)
+    }
+    const storedRoles = normalizeStoredRoles(data.roles, data.users)
+    const dup = storedRoles.find(r => r.name === name && r.id !== rawId)
+    if (dup || name === SUPER_ADMIN_ROLE.name) fail('已存在同名身份，请换一个名称', 409)
+
+    let savedRole
+    if (rawId) {
+      const existing = storedRoles.find(r => r.id === rawId)
+      if (!existing) fail('找不到要修改的身份', 404)
+      existing.name = name
+      existing.description = description
+      existing.visibleModules = visibleModules
+      savedRole = existing
+    } else {
+      const newId = 'role_' + randomBytes(6).toString('hex')
+      savedRole = {
+        id: newId,
+        name,
+        description,
+        builtin: false,
+        isSuperAdmin: false,
+        visibleModules,
+      }
+      storedRoles.push(savedRole)
+    }
+    data.roles = storedRoles
+    return {
+      ok: true,
+      role: savedRole,
+      roleConfig: buildRoleConfigPayload(data),
+    }
+  })
+}
+
+export async function deleteRoleConfig(actor, input = {}) {
+  assertSuperAdmin(actor, '仅超级管理员可删除身份')
+  const roleId = typeof input.id === 'string' ? input.id.trim() : ''
+  if (!roleId) fail('请指定要删除的身份')
+  if (roleId === SUPER_ADMIN_ROLE_ID || roleId === 'super_admin' || roleId === DEFAULT_MEMBER_ROLE_ID) {
+    fail('系统内置身份不可删除', 400)
+  }
+
+  return change(async data => {
+    const me = (data.users || []).find(item => item.id === actor.id)
+    if (!me || me.disabled || !isSuperAdminUserRecord(me, data.users)) {
+      fail('仅超级管理员可删除身份', 403)
+    }
+    const storedRoles = normalizeStoredRoles(data.roles, data.users)
+    const idx = storedRoles.findIndex(r => r.id === roleId)
+    if (idx < 0) fail('找不到要删除的身份', 404)
+    const removed = storedRoles[idx]
+    storedRoles.splice(idx, 1)
+    let migratedUsers = 0
+    for (const u of data.users || []) {
+      if (u.role === roleId) {
+        u.role = DEFAULT_MEMBER_ROLE_ID
+        migratedUsers++
+      }
+    }
+    data.roles = storedRoles
+    return {
+      ok: true,
+      deletedRoleId: removed.id,
+      deletedRoleName: removed.name,
+      migratedUsers,
+      roleConfig: buildRoleConfigPayload(data),
+    }
+  })
+}
+
+export async function assignMemberRole(actor, input = {}) {
+  assertSuperAdmin(actor, '仅超级管理员可调整成员身份')
+  const targetId = typeof input.accountId === 'string' ? input.accountId.trim() : ''
+  const roleId = typeof input.roleId === 'string' ? input.roleId.trim() : (typeof input.role === 'string' ? input.role.trim() : '')
+  if (!targetId) fail('请指定要调整身份的团队成员')
+  if (!roleId) fail('请选择目标身份')
+
+  return change(async data => {
+    const me = (data.users || []).find(item => item.id === actor.id)
+    if (!me || me.disabled || !isSuperAdminUserRecord(me, data.users)) {
+      fail('仅超级管理员可调整成员身份', 403)
+    }
+    const target = (data.users || []).find(item => item.id === targetId)
+    if (!target) fail('找不到该成员账号', 404)
+
+    const storedRoles = normalizeStoredRoles(data.roles, data.users)
+    const validIds = new Set([SUPER_ADMIN_ROLE_ID, ...storedRoles.map(r => r.id)])
+    if (!validIds.has(roleId)) fail('指定的身份不存在', 400)
+
+    const targetIsAdmin = isSuperAdminUserRecord(target)
+    if (targetIsAdmin && roleId !== SUPER_ADMIN_ROLE_ID) {
+      if (isEnvSuperAdminUser(target)) {
+        fail('该账号由系统环境变量锁定为超级管理员，不可降级', 400)
+      }
+      const otherAdmins = (data.users || []).filter(item => item.id !== target.id && !item.disabled && isSuperAdminUserRecord(item))
+      if (!otherAdmins.length) fail('团队至少需要保留一位超级管理员', 400)
+    }
+
+    target.role = roleId
+    const roleInfo = resolveUserRoleInfo(target, storedRoles, data.users)
+    return {
+      ok: true,
+      member: {
+        id: target.id,
+        username: target.username,
+        name: target.name,
+        role: target.role,
+        roleId: roleInfo.roleId,
+        roleName: roleInfo.roleName,
+        isSuperAdmin: roleInfo.isSuperAdmin,
+        visibleModules: roleInfo.visibleModules,
+        disabled: Boolean(target.disabled),
+      },
+      roleConfig: buildRoleConfigPayload(data),
+    }
   })
 }
 
 export async function listTeamAccess(actor) {
   const { data } = await readJson(path, empty)
   const isManager = canManageTeam(actor, data.users || [])
+  const storedRoles = normalizeStoredRoles(data.roles, data.users || [])
   const now = Date.now()
   return {
     policy: getAccountPolicy(),
     canManage: isManager,
-    users: (data.users || []).map(item => ({
-      id: item.id,
-      username: item.username,
-      name: item.name,
-      role: item.role || 'member',
-      disabled: Boolean(item.disabled),
-    })),
+    users: (data.users || []).map(item => {
+      const info = resolveUserRoleInfo(item, storedRoles, data.users || [])
+      return {
+        id: item.id,
+        username: item.username,
+        name: item.name,
+        role: item.role || DEFAULT_MEMBER_ROLE_ID,
+        roleId: info.roleId,
+        roleName: info.roleName,
+        isSuperAdmin: info.isSuperAdmin,
+        visibleModules: info.visibleModules,
+        disabled: Boolean(item.disabled),
+      }
+    }),
     ...(isManager ? {
       invites: (data.invites || [])
         .filter(item => !item.usedAt && !item.revokedAt && (!item.expiresAt || Date.parse(item.expiresAt) > now))
