@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderSync, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { Alert, Checkbox, Modal } from './components/ui/controls.jsx'
-import { favoriteKey, favoriteStart } from './favorite-rules.js'
+import { canonicalPostKey, favoriteKey, favoriteStart } from './favorite-rules.js'
+import { canUserViewModule } from './modules.js'
 import { shanghaiDate } from './topic-week.js'
 
 const PLATFORM_CHOICES = [
@@ -149,18 +150,22 @@ function start(user, items, syncOptions = {}) {
       update({ running: false, stopping: false, error: error.message })
     })
   }
-  const repair = (items || [])
+  const repair = [...new Set((items || [])
     .filter(i => {
-      if (i.deletedAt) return false
-      const key = i.sourcePostId || favoriteKey(i)
+      if (!i || i.deletedAt) return false
+      const key = favoriteKey(i) || canonicalPostKey(i)
       return key.startsWith('xiaohongshu:') && !hasValidXsecToken(i.resolvedUrl || i.url)
     })
-    .map(i => i.sourcePostId || favoriteKey(i))
+    .map(i => favoriteKey(i) || canonicalPostKey(i))
+    .filter(Boolean))]
+  const known = [...new Set((items || [])
+    .map(i => favoriteKey(i) || canonicalPostKey(i))
+    .filter(k => /^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24}|youtube:[A-Za-z0-9_-]{11})$/.test(k)))]
   hostBridge.postMessage({
     repair,
     accountId: user.id,
     member: user.name + ' · ' + user.username,
-    known: (items || []).map(favoriteKey).filter(Boolean),
+    known,
     platforms,
     skipThemeFilter,
     clearCache,
@@ -177,7 +182,8 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
   const [skipThemeFilter, setSkipThemeFilter] = useState(false)
   const [clearCache, setClearCache] = useState(false)
   const [remoteDispatching, setRemoteDispatching] = useState(false)
-  const [remoteNotice, setRemoteNotice] = useState('')
+  const [remoteSuccess, setRemoteSuccess] = useState('')
+  const [remoteError, setRemoteError] = useState('')
   const radioRefs = useRef([])
 
   const selectedPlatforms = platformScope === 'douyin'
@@ -199,12 +205,22 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
   const partial = rows.some(row => row.message !== '已读完')
   const since = favoriteStart(shanghaiDate())
   const hasBridge = Boolean(bridge())
-  const canRemoteYoutubeSync = !hasBridge && platformScope === 'youtube'
+  const canDispatchYoutubeNode = canUserViewModule(user, 'topics')
+  const canRemoteYoutubeSync = !hasBridge && platformScope === 'youtube' && canDispatchYoutubeNode
+  const skipThemeCheckboxLabel = platformScope === 'youtube'
+    ? '不过滤主题关键词（同步点赞达标的全部 YouTube 收藏视频）'
+    : platformScope === 'douyin'
+      ? '不过滤主题关键词（同步近 3 个月点赞达标的全部抖音视频）'
+      : platformScope === 'xiaohongshu'
+        ? '不过滤主题关键词（同步近 3 个月点赞达标的全部小红书视频与图文）'
+        : platformScope === 'both'
+          ? '不过滤主题关键词（同步近 3 个月点赞达标的全部视频与小红书图文）'
+          : '不过滤主题关键词（同步全部点赞达标的收藏视频与小红书图文）'
 
   async function triggerRemoteYoutubeSync() {
     if (remoteDispatching) return
     setRemoteDispatching(true)
-    setRemoteNotice('')
+    setRemoteError('')
     try {
       const res = await fetch('/api/workbench', {
         method: 'POST',
@@ -222,10 +238,12 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json.error || '派发 YouTube 收藏同步失败')
+      setRemoteError('')
+      setRemoteSuccess('已派发 Mac mini 读取 YouTube「赞过的视频」与「稍后观看」，抓取完成后将自动归入参考库。')
       setModalOpen(false)
-      setRemoteNotice('已派发 Mac mini 读取 YouTube「赞过的视频」与「稍后观看」，抓取完成后将自动归入参考库。')
     } catch (err) {
-      setRemoteNotice(err?.message || '派发失败，请确认账号具备运维派发权限')
+      setRemoteSuccess('')
+      setRemoteError(err?.message || '派发 YouTube 收藏同步失败，请稍后重试')
     } finally {
       setRemoteDispatching(false)
     }
@@ -237,6 +255,8 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
       return
     }
     if (!hasBridge || sync?.running || !library) return
+    setRemoteError('')
+    setRemoteSuccess('')
     setModalOpen(false)
     start(user, library.items, {
       platforms: selectedPlatforms,
@@ -255,6 +275,7 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
     }
     if (nextIdx >= 0) {
       event.preventDefault()
+      setRemoteError('')
       setPlatformScope(PLATFORM_CHOICES[nextIdx][0])
       radioRefs.current[nextIdx]?.focus()
     }
@@ -263,15 +284,23 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
   return <>
     <Button type="button" variant="outline" className="favorite-sync-btn"
       disabled={!library}
-      onClick={() => setModalOpen(true)}>
+      onClick={() => {
+        setRemoteError('')
+        setModalOpen(true)
+      }}>
       <FolderSync size={15}/>{own?.running ? (own.stopping ? '正在停止…' : '同步中…') : '一键读取收藏夹'}
     </Button>
 
     <Modal
       open={modalOpen}
-      onOpenChange={setModalOpen}
+      onOpenChange={open => {
+        if (open) setRemoteError('')
+        setModalOpen(open)
+      }}
       title="一键读取收藏夹"
-      description={`读取本机 Ego Lite 中符合 AI 六大分类的小红书（${since} 起发布 · ≥2000 赞）、抖音（${since} 起发布 · ≥2000 赞）与 YouTube（赞过的视频 / 稍后观看 · ≥500 赞，不限原视频上传时间），自动去重并在追平上次同步位置后停止。`}
+      description={hasBridge
+        ? `读取本机 Ego Lite 中符合 AI 六大分类的小红书（${since} 起发布 · ≥2000 赞）、抖音（${since} 起发布 · ≥2000 赞）与 YouTube（赞过的视频 / 稍后观看 · ≥500 赞，不限原视频上传时间），自动去重并在追平上次同步位置后停止。`
+        : `同步符合 AI 六大分类的小红书（${since} 起发布 · ≥2000 赞）、抖音（${since} 起发布 · ≥2000 赞）与 YouTube（赞过的视频 / 稍后观看 · ≥500 赞，不限原视频上传时间），自动去重并在追平上次同步位置后停止。`}
       footer={<>
         <Button type="button" variant="outline" size="sm" onClick={() => setModalOpen(false)}>取消</Button>
         <Button type="button" size="sm" disabled={(!hasBridge && !canRemoteYoutubeSync) || Boolean(sync?.running) || remoteDispatching || !library} onClick={triggerSync}>
@@ -294,7 +323,10 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
                   aria-checked={checked}
                   tabIndex={checked ? 0 : -1}
                   onKeyDown={e => handlePlatformKeyDown(e, idx)}
-                  onClick={() => setPlatformScope(val)}
+                  onClick={() => {
+                    setRemoteError('')
+                    setPlatformScope(val)
+                  }}
                 >
                   {label}
                 </button>
@@ -305,15 +337,17 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
 
         <div className="favorite-sync-checks">
           <Checkbox
-            label="不过滤主题关键词（同步近 3 个月全部视频与小红书图文）"
+            label={skipThemeCheckboxLabel}
             checked={skipThemeFilter}
             onCheckedChange={v => setSkipThemeFilter(Boolean(v))}
           />
-          <Checkbox
-            label="清空本机已跳过记录，完整重新扫描"
-            checked={clearCache}
-            onCheckedChange={v => setClearCache(Boolean(v))}
-          />
+          {hasBridge && (
+            <Checkbox
+              label="清空本机已跳过记录，完整重新扫描"
+              checked={clearCache}
+              onCheckedChange={v => setClearCache(Boolean(v))}
+            />
+          )}
         </div>
 
         {Boolean(sync?.running && !own?.running) && (
@@ -323,25 +357,29 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
         )}
 
         {!hasBridge && (
-          <Alert tone="info" title={canRemoteYoutubeSync ? '网页端将派发 Mac mini 抓取节点同步 YouTube 点赞与稍后观看' : '当前网页环境无法直接读取本机抖音/小红书收藏'}>
+          <Alert tone="info" title={canRemoteYoutubeSync ? '将通过 Mac mini 抓取节点同步 YouTube 点赞与稍后观看' : !canDispatchYoutubeNode ? '当前账号无选题中台同步权限' : '当前网页环境无法直接读取本机抖音/小红书收藏'}>
             {canRemoteYoutubeSync
-              ? '点击右下角「派发节点同步 YouTube」即可让 Mac mini 读取已登录 YouTube 账号的赞过视频与稍后观看。'
-              : '抖音与小红书收藏请在桌面端工作台中读取；若只需同步 YouTube 点赞与稍后观看，可在上方切换为「仅 YouTube」后直接派发节点执行。'}
+              ? '请确认节点已登录对应 YouTube 账号，读取完成后将自动去重归入参考库。'
+              : !canDispatchYoutubeNode
+                ? '请联系管理员开启选题中台权限后再发起收藏同步。'
+                : '抖音与小红书收藏请在桌面端工作台中读取；若只需同步 YouTube，可在上方切换为「仅 YouTube（点赞+稍后观看）」。'}
           </Alert>
         )}
-        {remoteNotice && !hasBridge && modalOpen && (
-          <p className="form-error" role="status">{remoteNotice}</p>
+        {remoteError && !hasBridge && (
+          <Alert tone="error" title="派发失败">
+            {remoteError}
+          </Alert>
         )}
       </div>
     </Modal>
 
-    {remoteNotice && !own && (
+    {remoteSuccess && !own && !modalOpen && (
       <div className="favorite-report" role="status">
         <div>
           <strong>YouTube 点赞与稍后观看同步</strong>
-          <p>{remoteNotice}</p>
+          <p>{remoteSuccess}</p>
         </div>
-        <button type="button" aria-label="关闭同步结果" onClick={() => setRemoteNotice('')}><X size={16}/></button>
+        <button type="button" aria-label="关闭同步结果" onClick={() => setRemoteSuccess('')}><X size={16}/></button>
       </div>
     )}
 

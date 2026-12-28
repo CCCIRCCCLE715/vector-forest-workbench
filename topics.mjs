@@ -1821,8 +1821,20 @@ async function collectFavorites(rows, actor, options = {}) {
   const added = []
   const result = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
-    const known = new Map(data.items.map(item => [favoriteKey(item), item]))
-    const excluded = new Set((data.excluded || []).map(item => item.sourcePostId || favoriteKey(item)).filter(Boolean))
+    const known = new Map()
+    for (const item of data.items) {
+      if (!item) continue
+      const key = favoriteKey(item) || canonicalPostKey(item)
+      if (!key) continue
+      if (!known.has(key) || (known.get(key)?.deletedAt && !item.deletedAt)) {
+        known.set(key, item)
+      }
+    }
+    const excluded = new Set(
+      (data.excluded || [])
+        .map(item => favoriteKey(item) || canonicalPostKey(item) || item?.sourcePostId)
+        .filter(Boolean)
+    )
     const now = new Date().toISOString()
     const collectedOn = shanghaiDate(now)
     const weekStart = topicWeekStart(collectedOn)

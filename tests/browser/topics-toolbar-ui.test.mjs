@@ -12,6 +12,7 @@ import { build } from 'vite'
 
 const run = promisify(execFile)
 const user = { id: 'u1', name: '黄白', username: 'hb@example.org', role: 'admin', isSuperAdmin: true }
+const memberUser = { id: 'u2', name: '林溪', username: 'member@example.org', role: 'member', isSuperAdmin: false }
 const now = new Date().toISOString()
 const items = [
   {
@@ -22,10 +23,17 @@ const items = [
     recommendations: [{ author: '系统', text: '每周高赞自动收录', sourceType: 'overseas_feed' }],
   },
   {
-    id: '2', url: 'https://www.xiaohongshu.com/explore/2', createdAt: now, category: '参考',
-    title: '设计教程参考', owner: user, sourcePlatform: 'xiaohongshu',
+    id: '2', url: 'http://xhslink.com/a/ShortBridge02', sourcePostId: 'xiaohongshu:67a000000000000000000398', createdAt: now, category: '参考',
+    title: '设计教程短链参考', owner: user, sourcePlatform: 'xiaohongshu',
     sourceType: 'weekly_hot', sourceChannel: 'weekly_hot', likes: 5200,
     typeTags: ['设计教程'], comments: [],
+    recommendations: [{ author: '系统', text: '每周高赞自动收录', sourceType: 'weekly_hot' }],
+  },
+  {
+    id: '4', url: 'https://v.douyin.com/iYShortBridge01/', sourcePostId: 'douyin:8300000000000000399', createdAt: now, category: '参考',
+    title: '抖音短链已入库参考', owner: user, sourcePlatform: 'douyin',
+    sourceType: 'weekly_hot', sourceChannel: 'weekly_hot', likes: 4600,
+    typeTags: ['VibeCoding教程'], comments: [],
     recommendations: [{ author: '系统', text: '每周高赞自动收录', sourceType: 'weekly_hot' }],
   },
   {
@@ -35,8 +43,11 @@ const items = [
   },
 ]
 
+let serveAsMember = false
+
 function serve(req, res, files) {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost')
+  const activeUser = serveAsMember ? memberUser : user
   res.setHeader('Cache-Control', 'no-store')
   if (pathname !== '/api/workbench') {
     const file = files.get(pathname === '/' ? 'index.html' : pathname.slice(1))
@@ -46,12 +57,26 @@ function serve(req, res, files) {
     return res.end(file.code ?? file.source)
   }
   res.setHeader('Content-Type', 'application/json')
-  if (req.method === 'POST') return res.end('{}')
-  if (searchParams.has('account')) return res.end(JSON.stringify({ user, policy: {} }))
+  if (req.method === 'POST') {
+    let rawBody = ''
+    req.on('data', chunk => { rawBody += chunk })
+    req.on('end', () => {
+      let parsed = {}
+      try { parsed = JSON.parse(rawBody || '{}') } catch {}
+      if (parsed.action === 'ops.enqueueTask' && parsed.input?.overseas?.skipThemeFilter === true) {
+        res.writeHead(500)
+        res.end(JSON.stringify({ error: '模拟节点队列繁忙' }))
+        return
+      }
+      res.end(JSON.stringify({ ok: true, task: { id: 'qtask-web-yt-1', kind: 'youtube_favorites' } }))
+    })
+    return
+  }
+  if (searchParams.has('account')) return res.end(JSON.stringify({ user: activeUser, policy: {} }))
   if (searchParams.has('topics')) return res.end(JSON.stringify({ items, revision: 1 }))
   if (searchParams.has('opsMonitor')) return res.end(JSON.stringify({ unresolvedErrorCount: 0, hasUnresolvedError: false, platforms: [], jobs: [], runs: [] }))
   if (searchParams.size) return res.end('{"items":[]}')
-  res.end(JSON.stringify({ currentAccount: user, members: [user], projects: [], stages: [], revision: 1 }))
+  res.end(JSON.stringify({ currentAccount: activeUser, members: [user, memberUser], projects: [], stages: [], revision: 1 }))
 }
 
 const browserScript = `
@@ -92,18 +117,92 @@ if (window.innerWidth >= 1024 && ruleIconLink && favBtn) {
   }
 }
 
-// 3. 点击「一键读取收藏夹」打开标准设置弹窗，绝不跳转 vfworkbench://；启动同步出现 .favorite-report 时规则图标仍稳居原行
-window.vfFavoriteReader = { postMessage() {} }
+// 3. 校验网页端模式（无 vfFavoriteReader 桥接）与桌面桥接模式弹窗文案、无效开关隐藏、成功/失败提示样式与防重复渲染
+delete window.vfFavoriteReader
+favBtn?.click()
+await sleep(60)
+let webModal = document.querySelector('.vf-modal[role="dialog"]')
+if (!webModal) {
+  issues.push('web mode clicking favorite-sync-btn did not open modal')
+} else {
+  const webText = webModal.innerText || ''
+  if (webText.includes('读取本机 Ego Lite')) {
+    issues.push('web modal description should not hardcode 读取本机 Ego Lite')
+  }
+  if (webText.includes('清空本机已跳过记录')) {
+    issues.push('web modal should hide non-functional clearCache checkbox')
+  }
+  const ytRadio = Array.from(webModal.querySelectorAll('button[role="radio"]')).find(b => b.textContent.includes('仅 YouTube'))
+  ytRadio?.click()
+  await sleep(40)
+  const ytModalText = webModal.innerText || ''
+  if (ytModalText.includes('近 3 个月') || ytModalText.includes('小红书图文')) {
+    issues.push('YouTube scope skipThemeFilter label has mismatched 3-month/XHS copy: ' + ytModalText)
+  }
+  if (ytModalText.includes('点击右下角「派发节点同步 YouTube」')) {
+    issues.push('YouTube scope alert redundantly repeats primary button text')
+  }
+  // 3a. 先勾选 skipThemeFilter 触发模拟派发失败：仅在弹窗内展示 error Alert，弹窗背后不重复渲染 .favorite-report
+  const skipCheck = webModal.querySelector('.vf-checkbox')
+  skipCheck?.click()
+  await sleep(30)
+  const dispatchBtn = Array.from(webModal.querySelectorAll('button')).find(b => b.textContent.includes('派发节点同步 YouTube'))
+  dispatchBtn?.click()
+  await sleep(60)
+  if (!webModal.querySelector('.vf-alert[data-tone="error"]')) {
+    issues.push('dispatch error should render Alert[data-tone=error] inside modal')
+  }
+  if (document.querySelector('.favorite-report')) {
+    issues.push('dispatch error should not duplicate in background .favorite-report while modal is open')
+  }
+  // 3b. 取消勾选 skipThemeFilter 触发成功派发：弹窗自动关闭、主界面出现 .favorite-report；重开弹窗不出现红字 .form-error 且不内外重复渲染
+  skipCheck?.click()
+  await sleep(30)
+  dispatchBtn?.click()
+  await sleep(60)
+  if (document.querySelector('.vf-modal[role="dialog"]')) {
+    issues.push('modal should close after successful YouTube remote dispatch')
+  }
+  if (!document.querySelector('.favorite-report')?.innerText.includes('已派发 Mac mini')) {
+    issues.push('main page should show YouTube dispatch report banner after modal closes')
+  }
+  favBtn?.click()
+  await sleep(60)
+  webModal = document.querySelector('.vf-modal[role="dialog"]')
+  if (webModal?.querySelector('.form-error') || webModal?.querySelector('.vf-alert[data-tone="error"]')) {
+    issues.push('reopening modal after successful dispatch must not render error/red text')
+  }
+  if (document.querySelector('.favorite-report')) {
+    issues.push('background .favorite-report must not duplicate while modal is open')
+  }
+  Array.from(webModal?.querySelectorAll('button') || []).find(b => b.textContent.trim() === '取消')?.click()
+  await sleep(50)
+  document.querySelector('.favorite-report button[aria-label="关闭同步结果"]')?.click()
+  await sleep(30)
+}
+
+// 3c. 桌面桥接模式（window.vfFavoriteReader）：显示「清空本机已跳过记录」复选框，启动同步出现 .favorite-report 时规则图标仍稳居原行
+let postedBridgePayload = null
+window.vfFavoriteReader = { postMessage(msg) { postedBridgePayload = msg } }
 favBtn?.click()
 await sleep(60)
 const favModal = document.querySelector('.vf-modal[role="dialog"]')
 if (!favModal || !favModal.innerText.includes('一键读取收藏夹') || !favModal.innerText.includes('同步平台')) {
   issues.push('clicking favorite-sync-btn did not open settings modal')
 }
+if (!favModal?.innerText.includes('清空本机已跳过记录')) {
+  issues.push('desktop bridge modal should render clearCache checkbox')
+}
 const ruleTopBeforeSync = ruleIconLink?.getBoundingClientRect().top
 const startSyncBtn = Array.from(favModal?.querySelectorAll('button') || []).find(b => b.textContent.includes('开始读取'))
 startSyncBtn?.click()
 await sleep(60)
+if (!postedBridgePayload?.known?.includes('douyin:8300000000000000399') || !postedBridgePayload?.known?.includes('xiaohongshu:67a000000000000000000398')) {
+  issues.push('bridge known payload missed short-link items with sourcePostId: ' + JSON.stringify(postedBridgePayload?.known))
+}
+if (!postedBridgePayload?.repair?.includes('xiaohongshu:67a000000000000000000398')) {
+  issues.push('bridge repair payload missed short-link xiaohongshu item without xsec_token: ' + JSON.stringify(postedBridgePayload?.repair))
+}
 const reportBanner = document.querySelector('.favorite-report')
 if (!reportBanner) {
   issues.push('starting sync did not render .favorite-report')
@@ -222,4 +321,39 @@ test('WebKit 多宽度校验：精简筛选栏单行自适应、顶栏单行整�
     const { stdout } = await run(runner, [url, scriptPath, String(width)])
     assert.deepEqual(JSON.parse(stdout), [], 'width ' + width + ': ' + stdout)
   }
+
+  // 普通团队成员（无 monitor 权限，有 topics 权限）在网页端切换「仅 YouTube」并点击「派发节点同步 YouTube」正常可用
+  serveAsMember = true
+  const memberScriptPath = join(dir, 'check-member.js')
+  await writeFile(memberScriptPath, `
+    const sleep = ms => new Promise(r => setTimeout(r, ms))
+    const issues = []
+    while (!document.querySelector('.topic-toolbar')) await sleep(25)
+    await sleep(40)
+    if (document.querySelector('a.topic-ops-rule-link[href="#monitor"]')) {
+      issues.push('non-admin member should not see ops monitor rule link')
+    }
+    document.querySelector('.favorite-sync-btn')?.click()
+    await sleep(60)
+    let modal = document.querySelector('.vf-modal[role="dialog"]')
+    const ytBtn = Array.from(modal?.querySelectorAll('button[role="radio"]') || []).find(b => b.textContent.includes('仅 YouTube'))
+    ytBtn?.click()
+    await sleep(40)
+    const dispatchBtn = Array.from(modal?.querySelectorAll('button') || []).find(b => b.textContent.includes('派发节点同步 YouTube'))
+    if (!dispatchBtn || dispatchBtn.disabled) {
+      issues.push('member with topics access should have enabled 派发节点同步 YouTube button')
+    }
+    dispatchBtn?.click()
+    await sleep(60)
+    if (document.querySelector('.vf-modal[role="dialog"]')) {
+      issues.push('member YouTube dispatch should close modal on 200')
+    }
+    if (!document.querySelector('.favorite-report')?.innerText.includes('已派发 Mac mini')) {
+      issues.push('member YouTube dispatch should show confirmation banner')
+    }
+    window.navigationIssues = issues
+  `)
+  const memberUrl = 'http://127.0.0.1:' + server.address().port + '/#topics'
+  const { stdout: memberStdout } = await run(runner, [memberUrl, memberScriptPath, '1440'])
+  assert.deepEqual(JSON.parse(memberStdout), [], 'member check: ' + memberStdout)
 })

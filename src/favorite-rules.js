@@ -42,11 +42,43 @@ export function favoriteKey(item) {
       if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) return 'youtube:' + id
     }
   }
-  const hasUrlHost = [item.resolvedUrl, item.url].some(raw => {
-    if (typeof raw !== 'string' || !raw) return false
-    try { return Boolean(new URL(raw).hostname) } catch { return false }
-  })
-  if (!hasUrlHost && /^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24}|youtube:[A-Za-z0-9_-]{11})$/.test(item.sourcePostId)) return item.sourcePostId
+  let detectedUrlPlat = ''
+  let hasNonMatchingUrlHost = false
+  for (const raw of [item.resolvedUrl, item.url]) {
+    if (typeof raw !== 'string' || !raw.trim()) continue
+    let parsedHost = ''
+    try { parsedHost = new URL(raw).hostname } catch { continue }
+    if (!parsedHost) continue
+    const plat = inferKnownUrlPlatform(raw)
+    if (!plat) {
+      hasNonMatchingUrlHost = true
+      break
+    }
+    if (!detectedUrlPlat) detectedUrlPlat = plat
+    else if (detectedUrlPlat !== plat) {
+      hasNonMatchingUrlHost = true
+      break
+    }
+  }
+  if (!hasNonMatchingUrlHost && typeof item.sourcePostId === 'string') {
+    const matched = item.sourcePostId.trim().match(/^(douyin:\d{15,21}|xiaohongshu:[\da-f]{24}|youtube:[A-Za-z0-9_-]{11})$/i)?.[1]
+    if (matched) {
+      const idx = matched.indexOf(':')
+      const spPlat = matched.slice(0, idx).toLowerCase()
+      const spId = spPlat === 'xiaohongshu' ? matched.slice(idx + 1).toLowerCase() : matched.slice(idx + 1)
+      if (!detectedUrlPlat || detectedUrlPlat === spPlat) {
+        return `${spPlat}:${spId}`
+      }
+    }
+  }
+  if (!hasNonMatchingUrlHost && detectedUrlPlat) {
+    const fallbackRaw = typeof item.sourcePostId === 'string' && item.sourcePostId.trim() && !item.sourcePostId.includes(':')
+      ? item.sourcePostId.trim()
+      : (typeof item.postId === 'string' ? item.postId.trim() : '')
+    if (detectedUrlPlat === 'douyin' && /^\d{15,21}$/.test(fallbackRaw)) return 'douyin:' + fallbackRaw
+    if (detectedUrlPlat === 'xiaohongshu' && /^[\da-f]{24}$/i.test(fallbackRaw)) return 'xiaohongshu:' + fallbackRaw.toLowerCase()
+    if (detectedUrlPlat === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(fallbackRaw)) return 'youtube:' + fallbackRaw
+  }
   return ''
 }
 
@@ -134,8 +166,8 @@ function inferKnownUrlPlatform(rawUrl) {
     if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
     if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) return 'hellogithub'
     if (host === 'github.com' || host.endsWith('.github.com')) return 'github'
-    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
-    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
+    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com' || host.endsWith('.xhslink.com')) return 'xiaohongshu'
+    if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com' || host.endsWith('.iesdouyin.com')) return 'douyin'
     if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
   } catch {}
   return ''

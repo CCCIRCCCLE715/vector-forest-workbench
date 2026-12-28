@@ -2214,7 +2214,7 @@ if (cfg.platform === "youtube") {
           validCards++;
           if (knownIds.has(r.vid)) {
             consecutiveKnown++;
-            if (consecutiveKnown >= 10) break;
+            if (consecutiveKnown >= 12) break;
             continue;
           }
           consecutiveKnown = 0;
@@ -2264,7 +2264,7 @@ if (cfg.platform === "youtube") {
           if (collected.length >= listTargetCap) break;
         }
 
-        if (consecutiveKnown >= 10 || collected.length >= listTargetCap || seenVids.size >= targetItems * 2 * (pIdx + 1)) break;
+        if (consecutiveKnown >= 12 || collected.length >= listTargetCap || seenVids.size >= targetItems * 2 * (pIdx + 1)) break;
         if (seenVids.size === prevSeen) {
           staleRounds++;
           if (staleRounds >= 2) break;
