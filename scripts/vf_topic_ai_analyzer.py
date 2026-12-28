@@ -980,7 +980,7 @@ def recover_cover_via_egolite(
     console.log("EGOCOVER:" + JSON.stringify({ skipped: "user_owned_space" }));
     return;
   }
-  const task = await useTaskSpace(cfg.space);
+  const task = existing ? await useTaskSpace(cfg.space) : await createTaskSpace(cfg.space);
   let out = { ok: false };
   try {
     const page = task.page("cov1");
@@ -2288,14 +2288,77 @@ def _submit_backfill_batch_with_cover_retry(
     return int((batch_resp or {}).get("updated") or 0)
 
 
+def _is_safe_archive_image_inside_root(cand: Path, root_resolved: Path) -> Path | None:
+    try:
+        if cand.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+            return None
+        resolved = cand.resolve(strict=True)
+        if not resolved.is_file():
+            return None
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            return None
+        if resolved.stat().st_size < 320:
+            return None
+        return resolved
+    except Exception:
+        return None
+
+
+def load_kb_local_covers(kb_root_dir: str) -> dict[str, str]:
+    """从本机历史参考库归档目录（covers/ 与 data/reference_library.json）建立零网络请求的毫秒级本地封面索引。"""
+    out: dict[str, str] = {}
+    if not kb_root_dir:
+        return out
+    root = Path(kb_root_dir)
+    if not root.is_dir():
+        return out
+    try:
+        root_resolved = root.resolve(strict=True)
+    except Exception:
+        return out
+    covers_dir = root_resolved / "covers"
+    if covers_dir.is_dir():
+        try:
+            for p in covers_dir.iterdir():
+                if p.name.startswith("app_"):
+                    safe_p = _is_safe_archive_image_inside_root(p, root_resolved)
+                    app_id = p.stem[4:]
+                    if safe_p and app_id:
+                        out[f"id:{app_id}"] = str(safe_p)
+        except Exception:
+            pass
+    ref_json = root_resolved / "data" / "reference_library.json"
+    if ref_json.is_file():
+        try:
+            raw = json.loads(ref_json.read_text(encoding="utf-8", errors="replace") or "[]")
+            rows = raw if isinstance(raw, list) else (raw.get("items") or [])
+            for rec in rows:
+                if not isinstance(rec, dict):
+                    continue
+                cid = str(rec.get("id") or rec.get("sourcePostId") or "").strip()
+                cpath = str(rec.get("cover_path") or "").strip()
+                if not cid or not cpath:
+                    continue
+                cand = Path(cpath) if Path(cpath).is_absolute() else (root_resolved / cpath)
+                safe_cand = _is_safe_archive_image_inside_root(cand, root_resolved)
+                if safe_cand:
+                    out[cid] = str(safe_cand)
+        except Exception:
+            pass
+    return out
+
+
 def run_backfill_once(
     base_url: str,
     workbench_api_key: str,
     limit: int = 50,
     kb_results_dir: str = "",
+    kb_root_dir: str = "",
     gemini_api_key: str = "",
     allow_ego_cover_recovery: bool = False,
     max_ego_recoveries: int = 3,
+    max_attempts: int = 3,
+    only_missing_cover: bool = False,
     log_fn=_flush_print,
 ) -> dict[str, Any]:
     flush_res = flush_pending_cover_uploads(
@@ -2306,9 +2369,18 @@ def run_backfill_once(
     gkey = (gemini_api_key or resolve_gemini_api_key()).strip()
     proxy_url = detect_local_proxy()
     kb_titles = load_kb_chinese_titles(kb_results_dir) if kb_results_dir else {}
+    eff_kb_root = kb_root_dir
+    if not eff_kb_root and kb_results_dir:
+        cand_root = Path(kb_results_dir).resolve().parent.parent
+        if (cand_root / "covers").is_dir():
+            eff_kb_root = str(cand_root)
+    kb_covers = load_kb_local_covers(eff_kb_root) if eff_kb_root else {}
 
-    pending_query: dict[str, Any] = {"limit": max(1, min(200, limit))}
-    if not gkey and not kb_titles:
+    pending_query: dict[str, Any] = {
+        "limit": max(1, min(200, limit)),
+        "maxAttempts": max(1, min(10, int(max_attempts) or 3)),
+    }
+    if only_missing_cover or (not gkey and not kb_titles):
         pending_query["onlyMissingCover"] = True
     pending_resp = _post_workbench_https(
         base_url,
@@ -2333,14 +2405,35 @@ def run_backfill_once(
     ego_blocked_platforms: set[str] = set()
     for idx, item in enumerate(pending_items):
         cid = str(item.get("sourcePostId") or "").strip()
+        tid = str(item.get("id") or "").strip()
         need_cov = bool(item.get("needCover"))
-        need_sum = bool(item.get("needSummary"))
-        need_cn = bool(item.get("needChineseTitle"))
+        need_sum = False if only_missing_cover else bool(item.get("needSummary"))
+        need_cn = False if only_missing_cover else bool(item.get("needChineseTitle"))
         raw_t = str(item.get("title") or "")
-        has_title_noise = clean_title_noise(raw_t) != raw_t
+        has_title_noise = (not only_missing_cover) and (clean_title_noise(raw_t) != raw_t)
 
+        local_cov_data_url = ""
+        if need_cov and kb_covers:
+            local_cov_file = kb_covers.get(cid) or (kb_covers.get(f"id:{tid}") if tid else "")
+            if local_cov_file and Path(local_cov_file).is_file():
+                try:
+                    local_cov_data_url = compress_image_bytes_to_jpeg_data_url(Path(local_cov_file).read_bytes())
+                except Exception:
+                    local_cov_data_url = ""
+
+        # 若本地历史库已有现成封面（且不缺总结），直接毫秒级零网络请求恢复封面与历史中文标题
+        if need_cov and local_cov_data_url and not need_sum and (not need_cn or cid in kb_titles):
+            fast_patch: dict[str, Any] = {"id": tid, "sourcePostId": cid, "cover": local_cov_data_url}
+            if need_cn and cid in kb_titles:
+                fast_patch["title"] = kb_titles[cid]
+                fast_patch["aiTitle"] = kb_titles[cid]
+            elif has_title_noise:
+                fast_patch["title"] = clean_title_noise(raw_t)
+            updates.append(fast_patch)
+            if callable(log_fn):
+                log_fn(f"[{idx + 1}/{len(pending_items)}] 从本机归档秒级恢复封面 {cid or tid}")
         # 若仅缺中文标题且历史拆解结果 jsonl 已有中文标题，直接毫秒级零成本恢复
-        if not need_cov and not need_sum and need_cn and cid in kb_titles:
+        elif not need_cov and not need_sum and need_cn and cid in kb_titles:
             updates.append(
                 {
                     "id": item["id"],
@@ -2355,16 +2448,18 @@ def run_backfill_once(
             # 未配置 Gemini Key 且既不缺封面、也不在历史 KB 标题映射中、也无标题尾部噪音时直接跳过，绝不白下视频或空转
             continue
         else:
+            item_for_analyze = {**item, "cover": local_cov_data_url} if local_cov_data_url else item
+            eff_need_cov_remote = need_cov and not bool(local_cov_data_url)
             plat_low = str(item.get("platform") or "").lower().strip()
             can_try_ego = (
                 allow_ego_cover_recovery
-                and need_cov
+                and eff_need_cov_remote
                 and plat_low in ("xiaohongshu", "douyin")
                 and plat_low not in ego_blocked_platforms
                 and ego_recovery_used < max(0, int(max_ego_recoveries))
             )
             patch = analyze_single_topic_item(
-                item,
+                item_for_analyze,
                 api_key=gkey,
                 proxy_url=proxy_url,
                 need_cover=need_cov,
@@ -2419,6 +2514,14 @@ def main() -> int:
         default=str(Path.home() / "orca/projects/Home/topic-reference-kb/batches/results"),
         help="历史 AI 拆解结果目录（可选，用于直接恢复被英文覆盖的历史中文标题）",
     )
+    parser.add_argument(
+        "--kb-root-dir",
+        default=str(Path.home() / "orca/projects/Home/topic-reference-kb"),
+        help="本机历史参考库根目录（含 covers/ 与 data/reference_library.json，用于毫秒级零网络恢复历史封面）",
+    )
+    parser.add_argument("--max-attempts", type=int, default=3, help="单条最大补抓尝试上限")
+    parser.add_argument("--max-rounds", type=int, default=45, help="循环模式最大轮数")
+    parser.add_argument("--only-missing-cover", action="store_true", help="仅处理缺封面条目")
     parser.add_argument("--loop", action="store_true", help="循环处理直至待补全队列清空")
     parser.add_argument("--no-ego-cover-recovery", action="store_true", help="禁用 Ego Lite 封面兜底补抓")
     args = parser.parse_args()
@@ -2437,6 +2540,9 @@ def main() -> int:
             workbench_api_key=wb_key,
             limit=args.limit,
             kb_results_dir=args.kb_results_dir,
+            kb_root_dir=args.kb_root_dir,
+            max_attempts=args.max_attempts,
+            only_missing_cover=args.only_missing_cover,
             allow_ego_cover_recovery=(not args.no_ego_cover_recovery and os.environ.get("VF_DISABLE_EGO_COVER_RECOVERY") != "1"),
         )
         processed = int(res.get("processed") or 0)
@@ -2444,7 +2550,7 @@ def main() -> int:
         total_processed += updated_cnt
         rem = max(0, int(res.get("totalPending") or 0) - processed)
         print(f"=== 第 {rounds} 轮完成：扫描 {processed} 条，提交更新 {updated_cnt} 条，预计剩余待处理 {rem} 条 ===")
-        if not args.loop or processed == 0 or updated_cnt == 0 or rem == 0 or rounds >= 20:
+        if not args.loop or processed == 0 or updated_cnt == 0 or rem == 0 or rounds >= max(1, args.max_rounds):
             break
     print(json.dumps({"ok": True, "rounds": rounds, "totalProcessed": total_processed}, ensure_ascii=False))
     return 0

@@ -18,9 +18,9 @@ import {
 import { topicDecisions } from './src/model.js'
 import {
   MAX_TOPIC_VIDEO_BYTES, buildSavedThumbPreviewMeta, buildThumbPreviewMeta,
-  cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
+  cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs, clearStaleTopicThumbIndex,
   copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
-  imageType, isSafePublicUrl, listLocalTopicThumbIds, normalizeAndStoreTopicVideoFile,
+  imageType, isSafePublicUrl, listLocalTopicThumbIds, listTosTopicThumbKeys, normalizeAndStoreTopicVideoFile,
   parseTopicMetadata, promoteTopicVideoProtection, readLocalTopicThumbBytes, readPersistedTopicThumbBytes,
   removeCorruptLocalTopicThumb, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
@@ -3484,26 +3484,41 @@ export async function applyBatchTopicEnrichments(input = {}) {
 }
 
 export async function healTopicCoversAndPreviews(input = {}) {
-  if (cloud) return { ok: true, scanned: 0, updated: 0, migratedToTos: 0, healedHasThumb: 0, previewsGenerated: 0, remaining: 0 }
+  if (cloud) return { ok: true, scanned: 0, updated: 0, migratedToTos: 0, healedHasThumb: 0, clearedGhostThumbs: 0, previewsGenerated: 0, remaining: 0 }
   const limit = Math.max(1, Math.min(500, Math.trunc(Number(input?.limit)) || 150))
   const migrateLocalToTos = input?.migrateLocalToTos !== false
   const generatePreviews = input?.generatePreviews !== false
   const tosActive = isTosEnabled()
 
-  const [{ data }, localThumbIds] = await Promise.all([
+  const [{ data }, localThumbIds, actualTosKeys] = await Promise.all([
     readJson(path, empty),
     listLocalTopicThumbIds(),
+    tosActive ? listTosTopicThumbKeys() : Promise.resolve(null),
   ])
   const active = (data.items || []).filter(it => it && !it.deletedAt)
 
-  function classifyHealNeed(it, localSet) {
+  function classifyHealNeed(it, localSet, tosSet) {
     const hasLocalFile = Boolean(it?.id && localSet.has(it.id))
     const hasInlineData = typeof it?.thumbnail === 'string' && it.thumbnail.startsWith('data:image/')
+    const expectedTosKey = it?.id ? topicThumbObjectKey(it.id) : ''
+    const isGhostInTos = Boolean(
+      tosActive &&
+      tosSet &&
+      !hasLocalFile &&
+      !hasInlineData &&
+      (it.hasThumb || it.thumbKey) &&
+      !tosSet.has(expectedTosKey)
+    )
+    if (isGhostInTos) return { item: it, priority: 0 }
     const needsMigration = migrateLocalToTos && (
-      (hasLocalFile && (!it.hasThumb || (tosActive && !it.thumbKey))) ||
+      (hasLocalFile && (!it.hasThumb || (tosActive && (!it.thumbKey || (tosSet && !tosSet.has(expectedTosKey)))))) ||
       hasInlineData
     )
-    const hasPotentialCover = Boolean(it.hasThumb || it.thumbKey || hasLocalFile || hasInlineData)
+    const hasPotentialCover = Boolean(
+      (tosActive && tosSet ? tosSet.has(expectedTosKey) : (it.hasThumb || it.thumbKey)) ||
+      hasLocalFile ||
+      hasInlineData
+    )
     const needsPreview = generatePreviews &&
       hasPotentialCover &&
       !it.thumbPreviewUnrecoverable &&
@@ -3514,7 +3529,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
 
   const candidates = []
   for (const it of active) {
-    const entry = classifyHealNeed(it, localThumbIds)
+    const entry = classifyHealNeed(it, localThumbIds, actualTosKeys)
     if (entry) candidates.push(entry)
   }
   candidates.sort((a, b) => a.priority - b.priority || String(b.item.createdAt || '').localeCompare(String(a.item.createdAt || '')))
@@ -3523,11 +3538,13 @@ export async function healTopicCoversAndPreviews(input = {}) {
   const patches = new Map()
   let migratedToTos = 0
   let healedHasThumb = 0
+  let clearedGhostThumbs = 0
   let previewsGenerated = 0
 
   for (let i = 0; i < slice.length; i += 6) {
     await Promise.all(slice.slice(i, i + 6).map(async it => {
       const id = it.id
+      const expectedTosKey = topicThumbObjectKey(id)
       let bytes = null
       let migratedNow = false
       let confirmedPersisted = false
@@ -3542,11 +3559,12 @@ export async function healTopicCoversAndPreviews(input = {}) {
       if (localBytes) {
         bytes = localBytes
         if (tosActive) {
-          const alreadyInTos = await hasPersistedTopicThumb(id)
+          const alreadyInTos = actualTosKeys ? actualTosKeys.has(expectedTosKey) : await hasPersistedTopicThumb(id)
           if (!alreadyInTos || !it.thumbKey) {
             try {
               await saveFavoriteCover(id, localBytes)
               if (await hasPersistedTopicThumb(id)) {
+                actualTosKeys?.add(expectedTosKey)
                 migratedNow = true
                 confirmedPersisted = true
               }
@@ -3566,6 +3584,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
               await saveFavoriteCover(id, cov.bytes)
               confirmedPersisted = await hasPersistedTopicThumb(id)
               if (confirmedPersisted) {
+                actualTosKeys?.add(expectedTosKey)
                 stripInlineData = true
                 if (tosActive && !it.thumbKey) migratedNow = true
               }
@@ -3576,16 +3595,29 @@ export async function healTopicCoversAndPreviews(input = {}) {
           }
         }
         if (!bytes && (it.hasThumb || it.thumbKey)) {
-          confirmedPersisted = await hasPersistedTopicThumb(id)
-          if (confirmedPersisted && generatePreviews && (!it.thumbPreview || !it.thumbAspect)) {
+          if (tosActive && actualTosKeys && !actualTosKeys.has(expectedTosKey)) {
+            confirmedPersisted = false
+          } else {
             bytes = await readPersistedTopicThumbBytes(id)
+            if (bytes) {
+              confirmedPersisted = true
+            } else {
+              confirmedPersisted = !tosActive && await hasPersistedTopicThumb(id)
+            }
           }
         }
       }
 
       if (!confirmedPersisted && !bytes) {
         if (it.hasThumb || it.thumbKey) {
-          patches.set(id, { hasThumb: false, _deleteThumbKey: true })
+          clearStaleTopicThumbIndex(id)
+          clearedGhostThumbs++
+          patches.set(id, {
+            hasThumb: false,
+            _deleteThumbKey: true,
+            _deleteThumbPreview: true,
+            _resetCoverAttempts: true,
+          })
         }
         return
       }
@@ -3603,8 +3635,8 @@ export async function healTopicCoversAndPreviews(input = {}) {
         patch.hasThumb = true
         healedHasThumb++
       }
-      if (confirmedPersisted && tosActive && it.thumbKey !== topicThumbObjectKey(id)) {
-        patch.thumbKey = topicThumbObjectKey(id)
+      if (confirmedPersisted && tosActive && it.thumbKey !== expectedTosKey) {
+        patch.thumbKey = expectedTosKey
       }
       if (migratedNow) {
         patch.thumbUpdatedAt = Date.now()
@@ -3633,9 +3665,22 @@ export async function healTopicCoversAndPreviews(input = {}) {
       for (const [id, patch] of patches.entries()) {
         const target = latest.data.items.find(r => r.id === id && !r.deletedAt)
         if (!target) continue
-        const { _deleteInlineThumb, _deleteThumbKey, _clearUnrecoverable, ...restPatch } = patch
+        const {
+          _deleteInlineThumb,
+          _deleteThumbKey,
+          _deleteThumbPreview,
+          _resetCoverAttempts,
+          _clearUnrecoverable,
+          ...restPatch
+        } = patch
         Object.assign(target, restPatch)
         if (_deleteThumbKey) delete target.thumbKey
+        if (_deleteThumbPreview) {
+          delete target.thumbPreview
+          delete target.thumbAspect
+          delete target.thumbPreviewUnrecoverable
+        }
+        if (_resetCoverAttempts) delete target.coverFetchAttempts
         if (_clearUnrecoverable) delete target.thumbPreviewUnrecoverable
         if (_deleteInlineThumb && typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
           delete target.thumbnail
@@ -3666,7 +3711,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
   ])
   for (const it of (afterData.items || [])) {
     if (!it || it.deletedAt) continue
-    if (classifyHealNeed(it, afterLocalIds)) remaining++
+    if (classifyHealNeed(it, afterLocalIds, actualTosKeys)) remaining++
   }
 
   return {
@@ -3675,6 +3720,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
     updated: patches.size,
     migratedToTos,
     healedHasThumb,
+    clearedGhostThumbs,
     previewsGenerated,
     remaining,
   }

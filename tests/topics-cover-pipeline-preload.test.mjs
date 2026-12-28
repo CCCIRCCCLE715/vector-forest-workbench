@@ -653,6 +653,89 @@ with tempfile.TemporaryDirectory() as runs_td:
         os.environ.pop("VF_XHS_SLOT_STATE_FILE", None)
         os.environ.pop("VF_PLATFORM_STATE_FILE", None)
 
+with tempfile.TemporaryDirectory() as kb_td:
+    kb_root = Path(kb_td) / "kb"
+    (kb_root / "covers").mkdir(parents=True)
+    (kb_root / "data").mkdir(parents=True)
+    outside_secret = Path(kb_td) / "outside.jpg"
+    valid_jpeg_bytes = b"\\xff\\xd8\\xff\\xe0" + b"\\x00" * 512
+    outside_secret.write_bytes(valid_jpeg_bytes)
+
+    # 准备合法的 app_<id>.jpg 与 web_<postId>.jpg，以及尝试目录穿越的恶意条目
+    ffmpeg_bin = az.resolve_ffmpeg_bin()
+    if ffmpeg_bin:
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x16a34a:s=320x240", "-frames:v", "1", str(kb_root / "covers" / "app_uuid_local_1.jpg")],
+            check=True,
+            timeout=10,
+        )
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x2563eb:s=240x360", "-frames:v", "1", str(kb_root / "covers" / "web_ig_local_2.jpg")],
+            check=True,
+            timeout=10,
+        )
+        (kb_root / "data" / "reference_library.json").write_text(
+            json.dumps([
+                {"id": "instagram:LocalArch02", "cover_path": "covers/web_ig_local_2.jpg"},
+                {"id": "x:TraversalAttack", "cover_path": "../outside.jpg"},
+                {"id": "x:AbsoluteAttack", "cover_path": str(outside_secret)},
+            ]),
+            encoding="utf-8",
+        )
+        kb_map = az.load_kb_local_covers(str(kb_root))
+        assert "id:uuid_local_1" in kb_map, kb_map
+        assert "instagram:LocalArch02" in kb_map, kb_map
+        assert "x:TraversalAttack" not in kb_map, "严禁读取 kb_root_dir 之外的相对路径文件"
+        assert "x:AbsoluteAttack" not in kb_map, "严禁读取 kb_root_dir 之外的绝对路径文件"
+
+        # 验证 run_backfill_once(..., kb_root_dir=..., only_missing_cover=True) 零网络毫秒级恢复本机归档封面（即便原条目 needSummary=True 也不调用远端下载或 Gemini）
+        submitted_batches = []
+        orig_post3 = az._post_workbench_https
+        orig_ext3 = az.extract_media_cover_and_frames
+        def forbid_extract(**kw):
+            raise AssertionError("命中本机归档封面的条目绝不应触发远端媒体拉取")
+        def fake_wb_kb(base_url, api_key, action, payload, timeout_s=45):
+            if action == "topics.listPendingEnrichment":
+                assert payload.get("onlyMissingCover") is True
+                assert payload.get("maxAttempts") == 6
+                return {
+                    "ok": True,
+                    "totalPending": 2,
+                    "items": [
+                        {"id": "uuid_local_1", "platform": "xiaohongshu", "sourcePostId": "xiaohongshu:dead0001", "title": "旧归档作品一", "needCover": True, "needSummary": True, "needChineseTitle": False},
+                        {"id": "uuid_other_2", "platform": "instagram", "sourcePostId": "instagram:LocalArch02", "title": "English archive title", "needCover": True, "needSummary": True, "needChineseTitle": True},
+                    ],
+                }
+            if action == "topics.applyBatchEnrichment":
+                submitted_batches.extend(payload.get("items") or [])
+                return {
+                    "ok": True,
+                    "updated": len(payload.get("items") or []),
+                    "coversSaved": len(payload.get("items") or []),
+                    "savedCoverIds": [r["id"] for r in (payload.get("items") or [])],
+                    "savedCoverPostIds": [r["sourcePostId"] for r in (payload.get("items") or [])],
+                    "failedCoverIds": [],
+                    "failedCoverPostIds": [],
+                }
+            return {"ok": True}
+        az._post_workbench_https = fake_wb_kb
+        az.extract_media_cover_and_frames = forbid_extract
+        try:
+            res_kb = az.run_backfill_once(
+                "https://127.0.0.1:4173",
+                "k",
+                limit=10,
+                kb_root_dir=str(kb_root),
+                max_attempts=6,
+                only_missing_cover=True,
+                log_fn=lambda *a: None,
+            )
+            assert res_kb["updated"] == 2 and len(submitted_batches) == 2, (res_kb, submitted_batches)
+            assert all(str(r.get("cover") or "").startswith("data:image/jpeg;base64,") for r in submitted_batches)
+        finally:
+            az._post_workbench_https = orig_post3
+            az.extract_media_cover_and_frames = orig_ext3
+
 print("PY_COVER_PIPELINE_OK")
 `
     const { stdout } = await runFile('python3', ['-c', pyScript], {
@@ -666,5 +749,212 @@ print("PY_COVER_PIPELINE_OK")
     assert.match(stdout, /PY_COVER_PIPELINE_OK/)
   } finally {
     await rm(tmpQueueDir, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+test('TOS 远端临时目录防误删熔断、百图大面积误删拦截与桶内 404 幽灵封面索引自动对账清理', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'vf-tos-ghost-reconcile-'))
+  const objects = new Map()
+  let deleteCalls = 0
+  let listCalls = 0
+
+  const mockTos = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const pathParts = u.pathname.replace(/^\/+/, '').split('/')
+    const key = pathParts.slice(1).join('/') // strip bucket prefix in path-style
+
+    if (req.method === 'GET' && u.searchParams.get('list-type') === '2') {
+      listCalls++
+      const prefix = u.searchParams.get('prefix') || ''
+      const maxKeys = Math.max(1, Number(u.searchParams.get('max-keys') || 1000))
+      const matched = [...objects.entries()]
+        .filter(([k]) => k.startsWith(prefix))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .slice(0, maxKeys)
+      const contentsXml = matched.map(([k, buf]) => (
+        `<Contents><Key>${k}</Key><LastModified>2026-12-28T00:00:00.000Z</LastModified><Size>${buf.length}</Size></Contents>`
+      )).join('')
+      const xml = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>${matched.length}</KeyCount>${contentsXml}</ListBucketResult>`
+      res.writeHead(200, { 'Content-Type': 'application/xml' })
+      res.end(xml)
+      return
+    }
+    if (req.method === 'PUT') {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        objects.set(key, Buffer.concat(chunks))
+        res.writeHead(200, { ETag: '"mock-etag"' })
+        res.end()
+      })
+      return
+    }
+    if (req.method === 'HEAD') {
+      const buf = objects.get(key)
+      if (!buf) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"mock-etag"' })
+      res.end()
+      return
+    }
+    if (req.method === 'GET') {
+      const buf = objects.get(key)
+      if (!buf) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"mock-etag"' })
+      res.end(buf)
+      return
+    }
+    if (req.method === 'DELETE') {
+      deleteCalls++
+      objects.delete(key)
+      res.writeHead(204)
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(resolve => mockTos.listen(0, '127.0.0.1', resolve))
+  const tosPort = mockTos.address().port
+  const localTosEndpoint = `http://127.0.0.1:${tosPort}`
+
+  const prevEnv = {
+    WORKBENCH_DATA: process.env.WORKBENCH_DATA,
+    VF_AUTOMATION_API_KEY: process.env.VF_AUTOMATION_API_KEY,
+    VF_DISABLE_ASYNC_ENRICH: process.env.VF_DISABLE_ASYNC_ENRICH,
+    VOLC_TOS_BUCKET: process.env.VOLC_TOS_BUCKET,
+    VOLC_TOS_ACCESS_KEY_ID: process.env.VOLC_TOS_ACCESS_KEY_ID,
+    VOLC_TOS_SECRET_ACCESS_KEY: process.env.VOLC_TOS_SECRET_ACCESS_KEY,
+    VOLC_TOS_PUBLIC_ENDPOINT: process.env.VOLC_TOS_PUBLIC_ENDPOINT,
+    VOLC_TOS_INTERNAL_ENDPOINT: process.env.VOLC_TOS_INTERNAL_ENDPOINT,
+    VOLC_TOS_FORCE_PATH_STYLE: process.env.VOLC_TOS_FORCE_PATH_STYLE,
+  }
+
+  process.env.WORKBENCH_DATA = dataDir
+  process.env.VF_AUTOMATION_API_KEY = 'ghost-tos-api-key'
+  process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+  process.env.VOLC_TOS_BUCKET = 'vf-test-bucket'
+  process.env.VOLC_TOS_ACCESS_KEY_ID = 'test-ak'
+  process.env.VOLC_TOS_SECRET_ACCESS_KEY = 'test-sk'
+  process.env.VOLC_TOS_FORCE_PATH_STYLE = '1'
+
+  const { closeDatabase, getIndexedTopicThumbKey } = await import('../db.mjs')
+  const { cleanupOrphanTopicThumbs } = await import('../topic-parser.mjs')
+  const { api } = await import('../server.mjs')
+
+  let appServer = null
+  try {
+    // 1) 当未显式配置本地回环 endpoint（即默认指向火山云线上 endpoint）且 WORKBENCH_DATA 位于临时目录时，必须 100% 拦截远端清理（0 次请求）
+    delete process.env.VOLC_TOS_PUBLIC_ENDPOINT
+    delete process.env.VOLC_TOS_INTERNAL_ENDPOINT
+    const origFetch = globalThis.fetch
+    let remoteFetchAttempted = 0
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('volces.com')) {
+        remoteFetchAttempted++
+        throw new Error('绝不允许从临时测试目录访问线上火山云 TOS')
+      }
+      return origFetch(url, opts)
+    }
+    try {
+      const blockedRes = await cleanupOrphanTopicThumbs(new Set(['only-one']), { detailed: true })
+      assert.equal(remoteFetchAttempted, 0, '临时数据目录下不得向线上默认火山云 TOS 发起任何列举或删除请求')
+      assert.equal(blockedRes.cleanedCount, 0)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+
+    // 2) 切换到本机回环 mock TOS：当桶内 >=100 张封面而 keep 仅 2 条时，自动触发大面积误删熔断（0 次 DELETE）
+    process.env.VOLC_TOS_PUBLIC_ENDPOINT = localTosEndpoint
+    process.env.VOLC_TOS_INTERNAL_ENDPOINT = localTosEndpoint
+    const sampleJpg = await generateRealJpegBuffer(320, 240, '0x0ea5e9')
+    for (let i = 0; i < 120; i++) {
+      objects.set(`topic-media/thumbs/bulk-${i}.jpg`, sampleJpg)
+    }
+    const massBlocked = await cleanupOrphanTopicThumbs(new Set(['bulk-0', 'bulk-1']), { detailed: true })
+    assert.equal(deleteCalls, 0, '百图以上且保留集过小时必须熔断大面积删除')
+    assert.equal(objects.size, 120)
+    assert.ok(massBlocked.errors.some(e => e.includes('安全熔断')))
+    objects.clear()
+
+    // 3) 启动真实服务：入库 2 条带封面视频到 TOS，然后模拟其中 1 条在 TOS 桶内被外部误删（幽灵索引），验证 healCovers 自动对账纠偏并重新进入待补封面队列
+    appServer = createServer((req, res) => api(req, res))
+    await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve))
+    const appPort = appServer.address().port
+    const apiReq = async (action, input = {}) => {
+      const r = await fetch(`http://127.0.0.1:${appPort}/api/workbench`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'ghost-tos-api-key' },
+        body: JSON.stringify({ action, input }),
+      })
+      return { status: r.status, body: await r.json() }
+    }
+
+    const jpgDataUrl = `data:image/jpeg;base64,${sampleJpg.toString('base64')}`
+    const imp = await apiReq('topics.importWeeklyHot', {
+      runId: 'tos-ghost-run-1',
+      includeCoverReceipts: true,
+      items: [
+        {
+          platform: 'instagram',
+          postId: 'RealInTos01',
+          url: 'https://www.instagram.com/reel/RealInTos01/',
+          title: '桶内真实存在的封面卡片',
+          author: 'a1',
+          likes: 30000,
+          thumbnail: jpgDataUrl,
+        },
+        {
+          platform: 'instagram',
+          postId: 'Ghost404InTos02',
+          url: 'https://www.instagram.com/reel/Ghost404InTos02/',
+          title: '桶内被误删但本地索引残留的幽灵封面卡片',
+          author: 'a2',
+          likes: 45000,
+          thumbnail: jpgDataUrl,
+        },
+      ],
+    })
+    assert.equal(imp.status, 200)
+    assert.equal(imp.body.savedCoverIds.length, 2)
+    assert.equal(objects.size, 2)
+
+    const [id1, id2] = imp.body.savedCoverIds
+    const ghostId = objects.has(`topic-media/thumbs/${id2}.jpg`) ? id2 : id1
+    // 模拟 TOS 桶中该对象丢失，但 SQLite media_objects 与 topics.json 仍记录 hasThumb=true
+    objects.delete(`topic-media/thumbs/${ghostId}.jpg`)
+    assert.equal(getIndexedTopicThumbKey(ghostId), `topic-media/thumbs/${ghostId}.jpg`)
+
+    const healGhost = await apiReq('topics.healCovers', { limit: 50 })
+    assert.equal(healGhost.status, 200)
+    assert.equal(healGhost.body.clearedGhostThumbs, 1, '应精确识别并清理 1 条 TOS 桶内 404 的幽灵封面标记')
+    assert.equal(healGhost.body.remaining, 0)
+    assert.equal(getIndexedTopicThumbKey(ghostId), '', 'SQLite media_objects 中的过期幽灵索引必须同步清除')
+
+    const pendingAfterHeal = await apiReq('topics.listPendingEnrichment', { onlyMissingCover: true, limit: 20 })
+    assert.equal(pendingAfterHeal.status, 200)
+    assert.equal(
+      pendingAfterHeal.body.items.some(x => x.id === ghostId && x.needCover === true),
+      true,
+      '清理幽灵标记后该条目必须立即进入待补封面队列',
+    )
+    assert.ok(listCalls >= 1)
+  } finally {
+    if (appServer) await new Promise(resolve => appServer.close(resolve))
+    await new Promise(resolve => mockTos.close(resolve))
+    closeDatabase(dataDir)
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    await rm(dataDir, { recursive: true, force: true }).catch(() => {})
   }
 })

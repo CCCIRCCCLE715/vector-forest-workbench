@@ -15,10 +15,12 @@ import {
   getObjectStream,
   headObject,
   isTosEnabled,
+  listAllObjects,
   listObjects,
   presignDailyCachedThumbUrl,
   presignGetUrl,
   putObject,
+  tosConfig,
   uploadFileToObject,
 } from './volc-tos.mjs'
 import { favoriteKey, normalizeDouyinModalUrl } from './src/favorite-rules.js'
@@ -734,6 +736,55 @@ export async function removeCorruptLocalTopicThumb(id) {
   }
 }
 
+export async function listTosTopicThumbKeys() {
+  if (cloud || !isTosEnabled()) return null
+  try {
+    const res = await listAllObjects('topic-media/thumbs/', { safetyCap: 100_000 })
+    if (!res?.complete || !Array.isArray(res.items)) return null
+    const keys = new Set()
+    for (const obj of res.items) {
+      const k = typeof obj === 'string' ? obj : String(obj?.key || '')
+      if (k) keys.add(k)
+    }
+    return keys
+  } catch {
+    return null
+  }
+}
+
+export function clearStaleTopicThumbIndex(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return
+  recentSavedThumbBytes.delete(id)
+  removeMediaObjects([topicThumbObjectKey(id), `topic-thumbs/${id}.jpg`])
+}
+
+function isLoopbackOrigin(originStr) {
+  if (!originStr) return false
+  try {
+    const host = new URL(originStr).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+function isRemoteProductionTosEndpoint() {
+  const cfg = tosConfig()
+  if (!cfg) return false
+  return !isLoopbackOrigin(cfg.internalEndpoint?.origin) || !isLoopbackOrigin(cfg.publicEndpoint?.origin)
+}
+
+function isEphemeralTestDataDir(dirPath) {
+  const d = String(dirPath || '').replace(/\\/g, '/')
+  const sysTmp = String(tmpdir() || '').replace(/\\/g, '/')
+  return Boolean(
+    (sysTmp && d.startsWith(sysTmp)) ||
+    d.startsWith('/tmp/') ||
+    d.startsWith('/private/tmp/') ||
+    d.includes('/var/folders/')
+  )
+}
+
 export async function readPersistedTopicThumbBytes(id) {
   if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return null
   const mem = recentSavedThumbBytes.get(id)
@@ -1300,7 +1351,7 @@ export async function resolveTopicSignedMediaInfo(item, requestOrigin = '') {
   }
 }
 
-export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null, detailed = false } = {}) {
+export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null, detailed = false, allowMassDelete = false } = {}) {
   if (cloud) return detailed ? { cleanedCount: 0, failedCount: 0, errors: [] } : 0
   const keep = validIds instanceof Set ? validIds : new Set(validIds)
   const keepVideos = activeVideoKeepIds instanceof Set ? activeVideoKeepIds : keep
@@ -1308,31 +1359,70 @@ export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = 
   let failedCount = 0
   const errors = []
 
-  if (isTosEnabled()) {
+  const blockRemoteTosFromTempDir =
+    isTosEnabled() &&
+    isRemoteProductionTosEndpoint() &&
+    isEphemeralTestDataDir(getDataDirectory()) &&
+    process.env.VF_ALLOW_REMOTE_TOS_TEST_CLEANUP !== '1'
+
+  if (isTosEnabled() && !blockRemoteTosFromTempDir) {
     const [thumbsSettled, videosSettled] = await Promise.allSettled([
-      listObjects('topic-media/thumbs/'),
-      listObjects('topic-media/videos/'),
+      listAllObjects('topic-media/thumbs/', { safetyCap: 100_000 }),
+      listAllObjects('topic-media/videos/', { safetyCap: 100_000 }),
     ])
-    const toDelete = []
-    if (thumbsSettled.status === 'fulfilled') {
-      for (const obj of Array.isArray(thumbsSettled.value) ? thumbsSettled.value : []) {
+    const thumbCandidatesToDelete = []
+    let totalCloudThumbs = 0
+    let thumbsComplete = false
+    if (thumbsSettled.status === 'fulfilled' && thumbsSettled.value?.complete) {
+      thumbsComplete = true
+      const thumbArr = Array.isArray(thumbsSettled.value.items) ? thumbsSettled.value.items : []
+      totalCloudThumbs = thumbArr.length
+      for (const obj of thumbArr) {
         const key = typeof obj === 'string' ? obj : String(obj?.key || '')
         const m = /^topic-media\/thumbs\/([\w-]+)\.jpg$/.exec(key)
-        if (m && !keep.has(m[1])) toDelete.push(key)
+        if (m && !keep.has(m[1])) thumbCandidatesToDelete.push(key)
       }
-    } else {
+    } else if (thumbsSettled.status === 'rejected') {
       failedCount++
       errors.push(`列举云端缩略图失败：${String(thumbsSettled.reason?.message || thumbsSettled.reason || '未知错误').slice(0, 140)}`)
-    }
-    if (videosSettled.status === 'fulfilled') {
-      for (const obj of Array.isArray(videosSettled.value) ? videosSettled.value : []) {
-        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
-        const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(key)
-        if (m && !keepVideos.has(m[1])) toDelete.push(key)
-      }
     } else {
       failedCount++
+      errors.push('列举云端缩略图未完整返回，已跳过清理')
+    }
+    const videoCandidatesToDelete = []
+    if (videosSettled.status === 'fulfilled' && videosSettled.value?.complete) {
+      for (const obj of Array.isArray(videosSettled.value.items) ? videosSettled.value.items : []) {
+        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
+        const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(key)
+        if (m && !keepVideos.has(m[1])) videoCandidatesToDelete.push(key)
+      }
+    } else if (videosSettled.status === 'rejected') {
+      failedCount++
       errors.push(`列举云端选题视频失败：${String(videosSettled.reason?.message || videosSettled.reason || '未知错误').slice(0, 140)}`)
+    } else {
+      failedCount++
+      errors.push('列举云端选题视频未完整返回，已跳过清理')
+    }
+
+    const massThumbWipeBlocked =
+      !allowMassDelete &&
+      thumbsComplete &&
+      totalCloudThumbs >= 100 &&
+      keep.size < Math.max(20, Math.floor(totalCloudThumbs * 0.25)) &&
+      thumbCandidatesToDelete.length > Math.floor(totalCloudThumbs * 0.5)
+
+    const toDelete = []
+    if (massThumbWipeBlocked) {
+      failedCount++
+      errors.push(`安全熔断：云端现有 ${totalCloudThumbs} 张缩略图但保留集仅 ${keep.size} 条，已拦截大面积误删`)
+    } else if (thumbsComplete) {
+      toDelete.push(...thumbCandidatesToDelete)
+    }
+    if (!allowMassDelete && videoCandidatesToDelete.length >= 50 && keepVideos.size < 10) {
+      failedCount++
+      errors.push(`安全熔断：已拦截大面积删除 ${videoCandidatesToDelete.length} 条云端选题视频`)
+    } else {
+      toDelete.push(...videoCandidatesToDelete)
     }
     if (toDelete.length) {
       const delRes = await removeTopicVideoKeys(toDelete, { detailed: true })
