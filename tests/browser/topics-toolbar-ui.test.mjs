@@ -11,7 +11,7 @@ import { promisify } from 'node:util'
 import { build } from 'vite'
 
 const run = promisify(execFile)
-const user = { id: 'u1', name: '黄白', username: 'hb@example.org' }
+const user = { id: 'u1', name: '黄白', username: 'hb@example.org', role: 'admin', isSuperAdmin: true }
 const now = new Date().toISOString()
 const items = [
   {

@@ -1,0 +1,534 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+
+const runExec = promisify(execFile)
+
+// 1x1 PNG Base64 测试截图
+const TINY_PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+test('身份与模块权限隔离（黄白超管、运维监控仅超管可见、自定义身份动态生效）与问题反馈全流程', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vf-roles-feedback-'))
+  const prevData = process.env.WORKBENCH_DATA
+  const prevTeam = process.env.WORKBENCH_TEAM_ACCOUNTS
+  const prevInvite = process.env.WORKBENCH_INVITE_ONLY
+  const prevOpsAdmin = process.env.VF_OPS_ADMIN_EMAILS
+
+  process.env.WORKBENCH_DATA = dir
+  process.env.WORKBENCH_INVITE_ONLY = '0'
+  delete process.env.VF_OPS_ADMIN_EMAILS
+  process.env.WORKBENCH_TEAM_ACCOUNTS = JSON.stringify([
+    ['huangbai@vf.test', '黄白', 'super-pass-2026', 'admin'],
+    ['yiling@vf.test', '奕伶', 'member-pass-2026', 'member'],
+    ['zhengyuan@vf.test', '正源', 'member-pass-2026', 'member'],
+  ])
+
+  const { api } = await import('../server.mjs')
+  const server = createServer(api)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+
+  t.after(async () => {
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+    if (prevData === undefined) delete process.env.WORKBENCH_DATA; else process.env.WORKBENCH_DATA = prevData
+    if (prevTeam === undefined) delete process.env.WORKBENCH_TEAM_ACCOUNTS; else process.env.WORKBENCH_TEAM_ACCOUNTS = prevTeam
+    if (prevInvite === undefined) delete process.env.WORKBENCH_INVITE_ONLY; else process.env.WORKBENCH_INVITE_ONLY = prevInvite
+    if (prevOpsAdmin === undefined) delete process.env.VF_OPS_ADMIN_EMAILS; else process.env.VF_OPS_ADMIN_EMAILS = prevOpsAdmin
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  async function req(urlPath, { method = 'GET', cookie = '', body = null } = {}) {
+    const res = await fetch(`${base}${urlPath}`, {
+      method,
+      headers: {
+        ...(body !== null ? { 'Content-Type': 'application/json' } : {}),
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      ...(body !== null ? { body: JSON.stringify(body) } : {}),
+    })
+    const setCookie = res.headers.get('set-cookie')?.split(';')[0] || ''
+    const ct = res.headers.get('content-type') || ''
+    const data = ct.includes('application/json') ? await res.json().catch(() => null) : await res.arrayBuffer()
+    return { status: res.status, data, cookie: setCookie, contentType: ct }
+  }
+
+  // 1. 超级管理员与普通成员登录，校验默认可见模块与运维严格隔离
+  const adminSign = await req('/api/workbench', {
+    method: 'POST',
+    body: { action: 'account.signIn', input: { email: 'huangbai@vf.test', password: 'super-pass-2026' } },
+  })
+  assert.equal(adminSign.status, 200)
+  assert.equal(adminSign.data.user.isSuperAdmin, true)
+  assert.equal(adminSign.data.user.roleName, '超级管理员')
+  assert.ok(adminSign.data.user.visibleModules.includes('monitor'))
+  assert.ok(adminSign.data.user.visibleModules.includes('feedback'))
+
+  const memberSign = await req('/api/workbench', {
+    method: 'POST',
+    body: { action: 'account.signIn', input: { email: 'yiling@vf.test', password: 'member-pass-2026' } },
+  })
+  assert.equal(memberSign.status, 200)
+  assert.equal(memberSign.data.user.isSuperAdmin, false)
+  assert.equal(memberSign.data.user.roleName, '团队成员')
+  assert.equal(memberSign.data.user.visibleModules.includes('monitor'), false)
+  assert.equal(memberSign.data.user.visibleModules.includes('feedback'), true)
+
+  const member2Sign = await req('/api/workbench', {
+    method: 'POST',
+    body: { action: 'account.signIn', input: { email: 'zhengyuan@vf.test', password: 'member-pass-2026' } },
+  })
+  assert.equal(member2Sign.status, 200)
+
+  // 普通成员访问首页不泄露 opsAlert，访问运维监控和身份配置全部 403
+  const memHome = await req('/api/workbench', { cookie: memberSign.cookie })
+  assert.equal(memHome.status, 200)
+  assert.equal(memHome.data.opsAlert, null)
+  assert.equal((await req('/api/workbench?opsMonitor=1', { cookie: memberSign.cookie })).status, 403)
+  assert.equal((await req('/api/workbench?opsAlert=1', { cookie: memberSign.cookie })).status, 403)
+  assert.equal((await req('/api/workbench?roleConfig=1', { cookie: memberSign.cookie })).status, 403)
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'ops.acknowledgeErrors', input: { all: true } },
+  })).status, 403)
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'account.saveRole', input: { name: '非法身份', visibleModules: ['overview'] } },
+  })).status, 403)
+
+  // 超级管理员正常访问运维监控、首页 opsAlert 与身份配置
+  const admHome = await req('/api/workbench', { cookie: adminSign.cookie })
+  assert.equal(admHome.status, 200)
+  assert.ok(admHome.data.opsAlert && typeof admHome.data.opsAlert === 'object')
+  assert.equal((await req('/api/workbench?opsMonitor=1', { cookie: adminSign.cookie })).status, 200)
+
+  const cfgRes = await req('/api/workbench?roleConfig=1', { cookie: adminSign.cookie })
+  assert.equal(cfgRes.status, 200)
+  assert.ok(cfgRes.data.roles.some(r => r.id === 'admin' && r.isSuperAdmin))
+  assert.ok(cfgRes.data.roles.some(r => r.id === 'member' && !r.isSuperAdmin))
+  assert.ok(cfgRes.data.modules.some(m => m.id === 'feedback' && !m.superAdminOnly))
+  assert.ok(cfgRes.data.modules.some(m => m.id === 'monitor' && m.superAdminOnly))
+
+  // 2. 身份配置规则校验：禁止修改超管、禁止给非超管开运维、禁止空模块、禁止降级最后一个超管
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.saveRole', input: { id: 'admin', name: '改超管', visibleModules: ['overview'] } },
+  })).status, 400)
+
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.saveRole', input: { name: '想看运维', visibleModules: ['overview', 'monitor'] } },
+  })).status, 400)
+
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.saveRole', input: { name: '零模块', visibleModules: [] } },
+  })).status, 400)
+
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.assignRole', input: { accountId: adminSign.data.user.id, roleId: 'member' } },
+  })).status, 400)
+
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.deleteRole', input: { id: 'member' } },
+  })).status, 400)
+
+  // 3. 新建自定义身份「剪辑师」（仅开放总览、协作、审片、问题反馈），并分配给奕伶 -> 实时生效
+  const createRoleRes = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: {
+      action: 'account.saveRole',
+      input: {
+        name: '剪辑师',
+        description: '专注项目协作、审片与问题反馈',
+        visibleModules: ['overview', 'studio', 'review', 'feedback'],
+      },
+    },
+  })
+  assert.equal(createRoleRes.status, 200)
+  const editorRoleId = createRoleRes.data.role.id
+  assert.ok(editorRoleId)
+
+  const assignRes = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.assignRole', input: { accountId: memberSign.data.user.id, roleId: editorRoleId } },
+  })
+  assert.equal(assignRes.status, 200)
+  assert.equal(assignRes.data.member.roleName, '剪辑师')
+  assert.deepEqual(assignRes.data.member.visibleModules, ['overview', 'studio', 'review', 'feedback'])
+
+  // 奕伶无需重登，立即读取最新可见模块；被隐藏的选题中台/Skill 库/数据看板/报销全部 403
+  const memAccountAfter = await req('/api/workbench?account=1', { cookie: memberSign.cookie })
+  assert.equal(memAccountAfter.data.user.roleName, '剪辑师')
+  assert.deepEqual(memAccountAfter.data.user.visibleModules, ['overview', 'studio', 'review', 'feedback'])
+  assert.equal((await req('/api/workbench?topics=1', { cookie: memberSign.cookie })).status, 403)
+  assert.equal((await req('/api/workbench?skills=1', { cookie: memberSign.cookie })).status, 403)
+  assert.equal((await req('/api/workbench?ops=1', { cookie: memberSign.cookie })).status, 403)
+  // 开放的问题反馈模块正常 200
+  assert.equal((await req('/api/workbench?feedback=1', { cookie: memberSign.cookie })).status, 200)
+
+  // 4. 问题反馈完整流程：提交（含截图）-> 预览图片 -> 回复 -> 状态变更权限 -> 删除权限
+  const submitFb = await req('/api/workbench?feedbackSubmit=1', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: {
+      type: '问题报错',
+      priority: '紧急',
+      moduleId: 'review',
+      moduleLabel: '审片中台',
+      title: '审片页面拖动进度条偶发跳回开头',
+      detail: '在 Safari 播放 4K 成片时拖动时间轴容易复现',
+      attachments: [{ name: 'bug-shot.png', dataUrl: TINY_PNG_DATA_URL }],
+    },
+  })
+  assert.equal(submitFb.status, 200)
+  const fbItem = submitFb.data.item
+  assert.equal(fbItem.status, '待处理')
+  assert.equal(fbItem.submitter.name, '奕伶')
+  assert.equal(fbItem.attachments.length, 1)
+
+  // 截图附件可读
+  const imgRes = await req(fbItem.attachments[0].url, { cookie: memberSign.cookie })
+  assert.equal(imgRes.status, 200)
+  assert.equal(imgRes.contentType, 'image/png')
+
+  // 普通成员不能改处理状态（403），其他成员不能删除奕伶的反馈（403）
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'feedback.status', input: { id: fbItem.id, status: '已解决' } },
+  })).status, 403)
+
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: member2Sign.cookie,
+    body: { action: 'feedback.delete', input: { id: fbItem.id } },
+  })).status, 403)
+
+  // 其他成员与超级管理员均可回复，超管回复带 isSuperAdmin 标记并可更新状态
+  const reply1 = await req('/api/workbench', {
+    method: 'POST',
+    cookie: member2Sign.cookie,
+    body: { action: 'feedback.reply', input: { id: fbItem.id, text: '我这边也复现了同样的问题' } },
+  })
+  assert.equal(reply1.status, 200)
+  assert.equal(reply1.data.reply.author.isSuperAdmin, false)
+
+  const reply2 = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'feedback.reply', input: { id: fbItem.id, text: '收到，今晚修复上线' } },
+  })
+  assert.equal(reply2.status, 200)
+  assert.equal(reply2.data.reply.author.isSuperAdmin, true)
+
+  const statusRes = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'feedback.status', input: { id: fbItem.id, status: '处理中' } },
+  })
+  assert.equal(statusRes.status, 200)
+  assert.equal(statusRes.data.item.status, '处理中')
+
+  // 本人可以删除自己提交的反馈，删除后截图附件一并清理
+  const delOwn = await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'feedback.delete', input: { id: fbItem.id } },
+  })
+  assert.equal(delOwn.status, 200)
+  assert.equal((await req(fbItem.attachments[0].url, { cookie: adminSign.cookie })).status, 404)
+
+  // 5. 删除自定义身份「剪辑师」-> 奕伶自动迁回「团队成员」，恢复全部业务模块（仍不可见运维）
+  const delRoleRes = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.deleteRole', input: { id: editorRoleId } },
+  })
+  assert.equal(delRoleRes.status, 200)
+  assert.equal(delRoleRes.data.migratedUsers, 1)
+
+  const memAfterDeleteRole = await req('/api/workbench?account=1', { cookie: memberSign.cookie })
+  assert.equal(memAfterDeleteRole.data.user.roleId, 'member')
+  assert.equal(memAfterDeleteRole.data.user.roleName, '团队成员')
+  assert.equal(memAfterDeleteRole.data.user.visibleModules.includes('topics'), true)
+  assert.equal(memAfterDeleteRole.data.user.visibleModules.includes('monitor'), false)
+  assert.equal((await req('/api/workbench?topics=1', { cookie: memberSign.cookie })).status, 200)
+  assert.equal((await req('/api/workbench?opsMonitor=1', { cookie: memberSign.cookie })).status, 403)
+
+  // 6. QA 深度安全回归：运维设备写保护、AI 工具隔离、改名防提权、假截图与 HTML 拦截、nosniff 头、报销/请假隔离
+  // 6a. 普通成员不得改值班机开关、不得向超管电脑派单
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'ops.updateDeviceConfig', input: { targetId: 'macmini', toggles: { scraperWorker: false } } },
+  })).status, 403)
+
+  await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'ops.clientDeviceHeartbeat', input: { deviceId: 'dev-hb-mbp', deviceSecret: 'vfs_hb_secret_0123456789abcd', name: '黄白的电脑' } },
+  })
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'ops.createAgentDispatch', input: { targetDeviceId: 'dev-hb-mbp', title: '越权派单', prompt: 'test' } },
+  })).status, 403)
+
+  // 6b. 普通成员本人回传派单不泄露 monitor 和 deviceNodes
+  await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'ops.clientDeviceHeartbeat', input: { deviceId: 'dev-yl-mac', deviceSecret: 'vfs_yl_secret_0123456789abcd', name: '奕伶的电脑' } },
+  })
+  const admDispatch = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'ops.createAgentDispatch', input: { targetDeviceId: 'dev-yl-mac', title: '合法派单', prompt: 'run' } },
+  })
+  assert.equal(admDispatch.status, 200)
+  const memClaim = await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'ops.claimAgentDispatch', input: { dispatchId: admDispatch.data.dispatch.id, deviceId: 'dev-yl-mac' } },
+  })
+  assert.equal(memClaim.status, 200)
+  assert.equal(memClaim.data.monitor, undefined)
+  assert.equal(memClaim.data.deviceNodes, undefined)
+  const memReport = await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'ops.reportAgentDispatch', input: { dispatchId: admDispatch.data.dispatch.id, status: 'succeeded', summary: 'done' } },
+  })
+  assert.equal(memReport.status, 200)
+  assert.equal(memReport.data.monitor, undefined)
+  assert.equal(memReport.data.deviceNodes, undefined)
+
+  // 6c. 仅开放 feedback + attendance 时：/api/topics/*、agent.tool、?ops=1 报销裁剪均严格拦截
+  const restrictedRole = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.saveRole', input: { name: '仅考勤反馈', visibleModules: ['attendance', 'feedback'] } },
+  })
+  await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.assignRole', input: { accountId: member2Sign.data.user.id, roleId: restrictedRole.data.role.id } },
+  })
+  assert.equal((await req('/api/topics/agent-index', { cookie: member2Sign.cookie })).status, 403)
+  assert.equal((await req('/api/topics/traffic-tags', { cookie: member2Sign.cookie })).status, 403)
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: member2Sign.cookie,
+    body: { action: 'topics.getWeeklyHotConfig', input: {} },
+  })).status, 403)
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: member2Sign.cookie,
+    body: { action: 'agent.tool', input: { name: 'list_topics', args: {} } },
+  })).status, 403)
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: member2Sign.cookie,
+    body: { action: 'agent.tool', input: { name: 'create_project', args: { name: '越权项目' } } },
+  })).status, 403)
+  const opsAttendanceOnly = await req('/api/workbench?ops=1', { cookie: member2Sign.cookie })
+  assert.equal(opsAttendanceOnly.status, 200)
+  assert.deepEqual(opsAttendanceOnly.data.expenses, [])
+
+  // 6d. 假 Base64 / HTML 伪装 PNG 拒绝上传；合法图片下载带 nosniff 安全头
+  const fakeHtmlPng = 'data:image/png;base64,' + Buffer.from('<html><script>alert(1)</script></html>').toString('base64')
+  assert.equal((await req('/api/workbench?feedbackSubmit=1', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { type: '问题报错', title: '恶意附件测试', attachments: [{ name: 'x.png', dataUrl: fakeHtmlPng }] },
+  })).status, 400)
+  assert.equal((await req('/api/workbench?feedbackSubmit=1', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { type: '问题报错', title: '损坏Base64', attachments: [{ name: 'bad.png', dataUrl: 'data:image/png;base64,@@@BAD@@@' }] },
+  })).status, 400)
+
+  const okShot = await req('/api/workbench?feedbackSubmit=1', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { type: '问题报错', title: '合法截图安全头测试', attachments: [{ name: 'ok.png', dataUrl: TINY_PNG_DATA_URL }] },
+  })
+  assert.equal(okShot.status, 200)
+  const rawImgRes = await fetch(`${base}${okShot.data.item.attachments[0].url}`, { headers: { Cookie: memberSign.cookie } })
+  assert.equal(rawImgRes.status, 200)
+  assert.equal(rawImgRes.headers.get('x-content-type-options'), 'nosniff')
+})
+
+test('WebKit 真机端到端 UI 验收：黄白在运维监控配置身份可见模块 -> 普通成员侧边栏隐藏且 #monitor 自动重定向 -> 问题反馈提交与超管结单', { skip: process.platform !== 'darwin' }, async t => {
+  const uiDir = await mkdtemp(join(tmpdir(), 'vf-roles-ui-'))
+  const dataDir = join(uiDir, 'data')
+  const prevData = process.env.WORKBENCH_DATA
+  const prevTeam = process.env.WORKBENCH_TEAM_ACCOUNTS
+  const prevInvite = process.env.WORKBENCH_INVITE_ONLY
+  const prevOpsAdmin = process.env.VF_OPS_ADMIN_EMAILS
+
+  process.env.WORKBENCH_DATA = dataDir
+  process.env.WORKBENCH_INVITE_ONLY = '0'
+  delete process.env.VF_OPS_ADMIN_EMAILS
+  process.env.WORKBENCH_TEAM_ACCOUNTS = JSON.stringify([
+    ['huangbai@vf-ui.test', '黄白', 'super-pass-2026', 'admin'],
+    ['yiling@vf-ui.test', '奕伶', 'member-pass-2026', 'member'],
+  ])
+
+  const { api, serveStaticAsset } = await import('../server.mjs')
+  const distDir = join(process.cwd(), 'dist')
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/api/')) return api(req, res)
+    return serveStaticAsset(distDir, req, res)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+
+  t.after(async () => {
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+    if (prevData === undefined) delete process.env.WORKBENCH_DATA; else process.env.WORKBENCH_DATA = prevData
+    if (prevTeam === undefined) delete process.env.WORKBENCH_TEAM_ACCOUNTS; else process.env.WORKBENCH_TEAM_ACCOUNTS = prevTeam
+    if (prevInvite === undefined) delete process.env.WORKBENCH_INVITE_ONLY; else process.env.WORKBENCH_INVITE_ONLY = prevInvite
+    if (prevOpsAdmin === undefined) delete process.env.VF_OPS_ADMIN_EMAILS; else process.env.VF_OPS_ADMIN_EMAILS = prevOpsAdmin
+    await rm(uiDir, { recursive: true, force: true }).catch(() => {})
+  })
+
+  const runner = join(uiDir, 'runner')
+  const runnerSrc = join(uiDir, 'WebKitRunner.m')
+  const scriptFile = join(uiDir, 'verify-roles-feedback.js')
+  const webkitSrc = (await readFile('tests/browser/WebKit.m', 'utf8')).replace(
+    '[window orderBack:nil];',
+    'window.alphaValue = 0.01; window.ignoresMouseEvents = YES; [window orderFront:nil];'
+  )
+  await writeFile(runnerSrc, webkitSrc, 'utf8')
+  const toolsSDK = '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'
+  const sdk = process.env.SDKROOT || (existsSync(toolsSDK) ? toolsSDK : (await runExec('xcrun', ['--show-sdk-path'])).stdout.trim())
+  await runExec('clang', ['-isysroot', sdk, '-fobjc-arc', '-framework', 'Cocoa', '-framework', 'WebKit', runnerSrc, '-o', runner])
+
+  // 真实浏览器全流程：登录黄白 -> 在运维监控调整团队成员可见模块 -> 切换奕伶验证隐藏与重定向 -> 提交问题反馈 -> 黄白标为已解决
+  await writeFile(scriptFile, `
+await (async () => {
+  const until = async (fn, label, timeout = 12000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      const val = fn();
+      if (val) return val;
+      await new Promise(r => setTimeout(r, 60));
+    }
+    throw new Error('Timeout: ' + label);
+  };
+  const setNativeValue = (el, val) => {
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(el, val);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const loginThroughDialog = async (email, password) => {
+    const trigger = await until(() => document.querySelector('.account-trigger'), 'account trigger');
+    trigger.click();
+    const emailInput = await until(() => document.querySelector('.account-form input[name="email"]'), 'email input');
+    const passInput = document.querySelector('.account-form input[name="password"]');
+    setNativeValue(emailInput, email);
+    setNativeValue(passInput, password);
+    document.querySelector('.account-form button[type="submit"], .account-form button[data-slot="button"]').click();
+    await until(() => !document.querySelector('.account-form'), 'login dialog closed');
+  };
+  const logoutThroughDialog = async () => {
+    document.querySelector('.account-trigger').click();
+    const outBtn = await until(() => [...document.querySelectorAll('.account-profile button')].find(b => b.textContent.includes('退出登录')), 'logout btn');
+    outBtn.click();
+    await until(() => document.querySelector('.account-welcome'), 'signed out welcome');
+  };
+
+  // 1. 黄白登录，校验侧边栏含运维监控和问题反馈
+  await loginThroughDialog('huangbai@vf-ui.test', 'super-pass-2026');
+  await until(() => document.querySelector('a.navitem[href="#monitor"]'), 'admin sees monitor nav');
+  const adminNavs = [...document.querySelectorAll('.sidebar a.navitem')].map(a => a.getAttribute('aria-label'));
+
+  // 2. 点击进入运维监控，校验「身份与模块权限」面板，把「团队成员」取消勾选「数据看板」并保存
+  document.querySelector('a.navitem[href="#monitor"]').click();
+  await until(() => document.querySelector('.ops-role-card .ops-role-mod-chip'), 'role card rendered');
+  const analyticsChip = [...document.querySelectorAll('.ops-role-card .ops-role-mod-chip')].find(b => b.textContent.includes('数据看板'));
+  if (!analyticsChip) throw new Error('missing analytics chip');
+  analyticsChip.click();
+  const saveBtn = await until(() => [...document.querySelectorAll('.ops-role-card button')].find(b => b.textContent.includes('保存可见模块') && !b.disabled), 'save role btn enabled');
+  saveBtn.click();
+  await until(() => [...document.querySelectorAll('.ops-role-card button')].find(b => b.textContent.includes('保存可见模块') && b.disabled), 'role saved');
+
+  // 3. 退出黄白，登录普通成员奕伶
+  await logoutThroughDialog();
+  await loginThroughDialog('yiling@vf-ui.test', 'member-pass-2026');
+  await until(() => document.querySelector('.sidebar a.navitem[href="#feedback"]'), 'member sees feedback nav');
+  const memberNavs = [...document.querySelectorAll('.sidebar a.navitem')].map(a => a.getAttribute('aria-label'));
+
+  // 4. 奕伶强行访问 #monitor -> 必须自动重定向离开且绝不渲染运维监控组件
+  location.hash = '#monitor';
+  await until(() => location.hash !== '#monitor', 'member redirected away from #monitor');
+  const memberHashAfterMonitor = location.hash;
+  const memberSeesOpsWorkspace = Boolean(document.querySelector('.ops-monitor-workspace'));
+
+  // 5. 奕伶进入「问题反馈」提交一条反馈
+  document.querySelector('.sidebar a.navitem[href="#feedback"]').click();
+  const titleInput = await until(() => document.querySelector('.feedback-form input'), 'feedback title input');
+  const detailInput = document.querySelector('.feedback-form textarea');
+  setNativeValue(titleInput, '真机验证：审片快捷键盘建议支持空格暂停');
+  setNativeValue(detailInput, '剪辑复核时希望空格能直接控制播放与暂停');
+  document.querySelector('.feedback-form button[type="submit"]').click();
+  await until(() => [...document.querySelectorAll('.feedback-item-title')].some(el => el.textContent.includes('真机验证：审片快捷键盘建议支持空格暂停')), 'feedback submitted visible');
+  const memberHasStatusSelect = Boolean(document.querySelector('.feedback-status-select'));
+
+  // 6. 切回黄白进入「问题反馈」，将状态改为「已解决」
+  await logoutThroughDialog();
+  await loginThroughDialog('huangbai@vf-ui.test', 'super-pass-2026');
+  await until(() => document.querySelector('.sidebar a.navitem[href="#feedback"]'), 'admin feedback nav');
+  document.querySelector('.sidebar a.navitem[href="#feedback"]').click();
+  const statusSelect = await until(() => document.querySelector('.feedback-status-select'), 'admin status select');
+  setNativeValue(statusSelect, '已解决');
+  await until(() => [...document.querySelectorAll('.feedback-status-pill')].some(el => el.textContent.trim() === '已解决'), 'status updated to 已解决');
+
+  window.navigationIssues = {
+    ok: true,
+    adminNavs,
+    memberNavs,
+    memberHashAfterMonitor,
+    memberSeesOpsWorkspace,
+    memberHasStatusSelect,
+  };
+})().catch(err => {
+  window.navigationIssues = { ok: false, error: err?.message || String(err) };
+});
+`, 'utf8')
+
+  const { stdout } = await runExec(runner, [`${base}/#overview`, scriptFile, '1360', '900'])
+  const result = JSON.parse(stdout.trim())
+  assert.equal(result.ok, true, result.error || 'WebKit UI check failed')
+  assert.equal(result.adminNavs.includes('运维监控'), true)
+  assert.equal(result.adminNavs.includes('问题反馈'), true)
+  assert.equal(result.adminNavs.includes('数据看板'), true)
+  assert.equal(result.memberNavs.includes('运维监控'), false)
+  assert.equal(result.memberNavs.includes('数据看板'), false)
+  assert.equal(result.memberNavs.includes('问题反馈'), true)
+  assert.equal(result.memberSeesOpsWorkspace, false)
+  assert.notEqual(result.memberHashAfterMonitor, '#monitor')
+  assert.equal(result.memberHasStatusSelect, false)
+})

@@ -12,7 +12,7 @@ import { promisify } from 'node:util'
 import { build } from 'vite'
 
 const run = promisify(execFile)
-const user = { id: 'u', name: '小林', username: 'lin@example.org' }
+const user = { id: 'u', name: '小林', username: 'lin@example.org', role: 'admin', isSuperAdmin: true }
 const member2 = { id: 'u2', name: '黄白', username: 'hb@example.org' }
 const now = new Date().toISOString()
 const project = { id: 'p', name: '短片', category: 'AIGC 类', categories: ['AIGC 类', '设计类'], status: '已排期', ownerId: 'u', ownerIds: ['u', 'u2'], month: now.slice(0, 7), platforms: [] }

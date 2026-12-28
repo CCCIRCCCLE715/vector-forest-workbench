@@ -100,7 +100,7 @@ export function usePageState(key, initial) {
 
 const timestamp = value => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 
-const roleLabel = role => role === 'admin' ? '管理员' : role === 'reviewer' ? '审核人' : '成员'
+const roleLabel = role => role === 'admin' ? '超级管理员' : role === 'reviewer' ? '审核人' : '团队成员'
 
 async function accountAction(action, input = {}) {
   const response = await fetch('/api/workbench', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, input }) })
@@ -359,6 +359,7 @@ function Profile({ user, theme, setTheme, showEdit, showActivity, showTeam, onSi
       <div className="account-profile-meta">
         <div className="account-profile-name-row">
           <strong>{user.name}</strong>
+          <span className="account-role-pill">{user.roleName || roleLabel(user.role)}</span>
         </div>
         <p>{user.username}</p>
       </div>
@@ -525,7 +526,7 @@ function TeamAccessPanel({ currentUser, onCanManageChange, onBack }) {
         <span className="account-log-icon"><UserRound size={15}/></span>
         <div>
           <p><strong>{member.name}</strong><span>{member.username}</span></p>
-          <small>{member.disabled ? '已停用访问' : '团队成员'}</small>
+          <small>{member.disabled ? '已停用访问' : (member.roleName || roleLabel(member.role))}</small>
         </div>
         {state.canManage && member.id !== currentUser.id && (
           <div className="account-member-actions">

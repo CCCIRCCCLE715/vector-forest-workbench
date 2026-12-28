@@ -19,10 +19,10 @@ async function until(ready) {
   }
 }
 
-await until(() => active() === 'overview')
+await until(() => active() === 'overview' && find('.navitem[href^="#monitor"]'))
 const order = selector => Array.from(document.querySelectorAll(selector), link => link.hash.split('/')[0].slice(1)).join(',')
 for (const selector of ['.navitem', '.mobile-app-tile']) {
-  if (order(selector) !== 'overview,studio,timeline,review,topics,cover,skills,analytics,expenses,attendance,monitor') issues.push(selector + ' order')
+  if (order(selector) !== 'overview,studio,timeline,review,topics,cover,skills,analytics,expenses,attendance,feedback,monitor') issues.push(selector + ' order')
 }
 if (find('a[href^="#deals"]') || find('a[href^="#tasks"]')) issues.push('hidden modules still visible')
 if (order('.mobile-tab[href]') !== 'overview,studio,review,topics') issues.push('mobile tabs')
@@ -47,7 +47,7 @@ sample()
 await click('topics')
 await frame()
 await click('overview')
-await until(() => active() === 'overview')
+await until(() => active() === 'overview' && find('.navitem[href^="#monitor"]'))
 await new Promise(resolve => setTimeout(resolve, 250))
 if (active() !== 'overview') issues.push('late response')
 

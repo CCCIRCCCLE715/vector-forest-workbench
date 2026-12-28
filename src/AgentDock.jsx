@@ -5,6 +5,8 @@ import { callNativeCli, hasNativeCliBridge, setPreferredLocalCli } from './local
 import AgentReply from './AgentReply.jsx'
 import { isTopicSearch, searchTopics, topicIndex, topicPrompt, topicReply } from './agent-topics.js'
 import { stageEnd, stageStart } from './model.js'
+import { useAccount } from './Account.jsx'
+import { canUserViewModule } from './modules.js'
 import './agent.css'
 
 const providerMeta = {
@@ -56,6 +58,7 @@ function ToolChips({ calls }) {
 }
 
 export default function AgentDock({ topicPanel, open, width = 370, onResize, onClose, context, request, onDataChanged }) {
+  const { user } = useAccount()
   const [tab, setTab] = useState('chat')
   const [state, setState] = useState(null)
   const [selectedId, setSelectedId] = useState('')
@@ -220,9 +223,11 @@ export default function AgentDock({ topicPanel, open, width = 370, onResize, onC
   async function runTurn({ message, agent: turnAgent, context: turnCtx }, scopedRuns, signal) {
     const isLocalCli = providerMeta[turnAgent.provider]?.localCli
     if (isLocalCli && hasNativeCliBridge()) {
+      const canSeeTopics = canUserViewModule(user, 'topics')
+      const canSeeProjects = ['overview', 'studio', 'timeline', 'tasks', 'review', 'deals'].some(id => canUserViewModule(user, id))
       const [wb, tp] = await Promise.all([
-        fetch('/api/workbench', { signal }).then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('/api/workbench?topics=1', { signal }).then(r => r.ok ? r.json() : null).catch(() => null),
+        canSeeProjects ? fetch('/api/workbench', { signal }).then(r => r.ok ? r.json() : null).catch(() => null) : Promise.resolve(null),
+        canSeeTopics ? fetch('/api/workbench?topics=1', { signal }).then(r => r.ok ? r.json() : null).catch(() => null) : Promise.resolve(null),
       ])
       if (signal.aborted) return null
       const memberName = id => (wb?.members || []).find(m => m.id === id)?.name || '待分配'

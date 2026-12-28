@@ -58,6 +58,7 @@ const skipMigrationDirs = new Set([
   'backups',
   'cover-images',
   'covers',
+  'feedback-files',
   'ops-files',
   'review-uploads',
   'review-videos',

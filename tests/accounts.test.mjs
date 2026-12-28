@@ -68,7 +68,7 @@ test('个人登录、操作归属与服务端权限', async t => {
     assert.equal(user.name,'成员甲')
     assert.match(result.headers.get('set-cookie'),/HttpOnly/)
     assert.match(result.headers.get('set-cookie'),/SameSite=Strict/)
-    assert.deepEqual(Object.keys(user).sort(),['id','name','username'])
+    assert.deepEqual(Object.keys(user).sort(),['id','isSuperAdmin','name','roleId','roleName','username','visibleModules'])
     const saved=kvReadRaw('accounts.json', directory).payload + (await readFile(join(directory,'workbench.sqlite'),'utf8').catch(()=>''))
     assert.ok(!saved.includes(credentials.password))
     assert.ok(!saved.includes(cookie.split('=')[1]))

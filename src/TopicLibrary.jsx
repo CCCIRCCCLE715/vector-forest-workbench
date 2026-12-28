@@ -15,6 +15,7 @@ import FavoriteSync from './FavoriteSync.jsx'
 import { formatWeeklyHotSchedule } from './WeeklyHotConfigPanel.jsx'
 import { instagramCode } from './favorite-rules.js'
 import { useAccount, usePageState } from './Account.jsx'
+import { canUserViewModule } from './modules.js'
 import { mergeTopicsLibrarySnapshot } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import { topicReferenced, topicReferences } from './studio-links.js'
@@ -1390,13 +1391,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             setQuery('')
             setPlatformFilter('')
           }}/>
-          <Tooltip label={`任务配置：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}（前往运维配置）`}>
-            <Button asChild variant="outline" size="icon" className="topic-ops-rule-link">
-              <a href="#monitor" aria-label={`任务配置：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}，前往运维配置`}>
-                <SlidersHorizontal size={16}/>
-              </a>
-            </Button>
-          </Tooltip>
+          {canUserViewModule(user, 'monitor') && (
+            <Tooltip label={`任务配置：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}（前往运维配置）`}>
+              <Button asChild variant="outline" size="icon" className="topic-ops-rule-link">
+                <a href="#monitor" aria-label={`任务配置：${formatWeeklyHotSchedule(library?.weeklyHotConfig)}，前往运维配置`}>
+                  <SlidersHorizontal size={16}/>
+                </a>
+              </Button>
+            </Tooltip>
+          )}
         </div>
 
         {hasTypedUnrecognizedLink && (

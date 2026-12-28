@@ -1411,7 +1411,7 @@ export function canControlOps(actor) {
     const email = String(actor.username || '').trim().toLowerCase()
     return adminCfg.emails.size > 0 && Boolean(email) && adminCfg.emails.has(email)
   }
-  return true
+  return actor.isSuperAdmin === true || actor.role === 'admin' || actor.role === 'super_admin' || actor.roleId === 'admin'
 }
 
 export function assertOpsControlAccess(actor) {
@@ -1428,7 +1428,7 @@ export function canAccessOpsSystemAdmin(actor) {
     const email = String(actor.username || '').trim().toLowerCase()
     return adminCfg.emails.size > 0 && Boolean(email) && adminCfg.emails.has(email)
   }
-  return actor.role === 'admin'
+  return actor.isSuperAdmin === true || actor.role === 'admin' || actor.role === 'super_admin' || actor.roleId === 'admin'
 }
 
 export function assertOpsSystemAdminAccess(actor) {
