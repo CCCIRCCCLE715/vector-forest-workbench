@@ -4,6 +4,20 @@ export function favoriteStart(today) {
   return new Date(Date.UTC(year, month - 4, 1)).toISOString().slice(0, 10)
 }
 
+export function normalizeDouyinModalUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return rawUrl || ''
+  try {
+    const url = new URL(rawUrl.trim())
+    if (/(^|\.)(?:ies)?douyin\.com$/i.test(url.hostname) && !/\/(?:video|note)\/\d+(?:\/|$)/i.test(url.pathname)) {
+      const modalId = url.searchParams.get('modal_id')
+      if (/^\d{15,21}$/.test(modalId || '')) {
+        return `https://www.douyin.com/video/${modalId}`
+      }
+    }
+  } catch {}
+  return rawUrl.trim()
+}
+
 export function favoriteKey(item) {
   if (!item) return ''
   for (const raw of [item.resolvedUrl, item.url]) {

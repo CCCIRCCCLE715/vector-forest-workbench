@@ -4860,27 +4860,35 @@ _IDLE_TOPIC_ENRICH_LOCK = threading.Lock()
 
 
 def _maybe_run_idle_topic_enrichment(base_url: str, api_key: str) -> None:
-    """在空闲轮询间隙以独立后台线程低频补齐新收录或历史缺失的封面、中文标题与一段话 AI 总结（不阻塞指令轮询，不触碰浏览器）。"""
+    """在空闲轮询间隙以独立后台线程持续重传待确认封面，并低频补齐新收录缺失的封面、中文标题与一段话 AI 总结。"""
     global _LAST_IDLE_TOPIC_ENRICH_MONO
     if os.environ.get("VF_DISABLE_IDLE_TOPIC_ENRICH") == "1":
         return
     if _IDLE_TOPIC_ENRICH_LOCK.locked():
-        return
-    now_m = time.monotonic()
-    if now_m - _LAST_IDLE_TOPIC_ENRICH_MONO < 65.0:
         return
 
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     try:
-        from vf_topic_ai_analyzer import resolve_gemini_api_key, run_backfill_once  # type: ignore
+        from vf_topic_ai_analyzer import (  # type: ignore
+            flush_pending_cover_uploads,
+            has_pending_cover_uploads,
+            resolve_gemini_api_key,
+            run_backfill_once,
+        )
     except Exception:
+        return
+
+    has_due_covers = has_pending_cover_uploads(due_only=True)
+    now_m = time.monotonic()
+    min_interval = 25.0 if has_due_covers else 65.0
+    if now_m - _LAST_IDLE_TOPIC_ENRICH_MONO < min_interval:
         return
 
     enabled_explicit = os.environ.get("VF_ENABLE_IDLE_TOPIC_ENRICH") == "1"
     has_gkey = bool(resolve_gemini_api_key())
-    if not enabled_explicit and not has_gkey:
+    if not has_due_covers and not enabled_explicit and not has_gkey:
         return
 
     if not _IDLE_TOPIC_ENRICH_LOCK.acquire(blocking=False):
@@ -4889,16 +4897,27 @@ def _maybe_run_idle_topic_enrichment(base_url: str, api_key: str) -> None:
 
     def _bg_enrich_worker() -> None:
         try:
-            res = run_backfill_once(
+            flush_res = flush_pending_cover_uploads(
                 base_url=base_url,
                 workbench_api_key=api_key,
-                limit=2,
                 log_fn=log,
             )
-            processed_cnt = int(res.get("processed") or 0)
-            if processed_cnt > 0:
-                rem_cnt = max(0, int(res.get("totalPending") or 0) - processed_cnt)
-                log(f"空闲补齐完成 {processed_cnt} 条选题封面/AI总结（剩余待补齐约 {rem_cnt} 条）")
+            if int(flush_res.get("confirmed") or 0) > 0:
+                log(f"空闲封面重传确认落盘 {flush_res['confirmed']} 张（剩余待重试 {flush_res.get('remaining', 0)} 张）")
+            if enabled_explicit or has_gkey:
+                allow_idle_ego = os.environ.get("VF_IDLE_EGO_COVER_RECOVERY", "1") == "1" and os.environ.get("VF_DISABLE_EGO_COVER_RECOVERY") != "1"
+                res = run_backfill_once(
+                    base_url=base_url,
+                    workbench_api_key=api_key,
+                    limit=2,
+                    allow_ego_cover_recovery=allow_idle_ego,
+                    max_ego_recoveries=1,
+                    log_fn=log,
+                )
+                processed_cnt = int(res.get("processed") or 0)
+                if processed_cnt > 0:
+                    rem_cnt = max(0, int(res.get("totalPending") or 0) - processed_cnt)
+                    log(f"空闲补齐完成 {processed_cnt} 条选题封面/AI总结（剩余待补齐约 {rem_cnt} 条）")
         except Exception as exc:
             log(f"空闲选题 AI 补齐略过: {sanitize_log_text(exc, 120)}")
         finally:

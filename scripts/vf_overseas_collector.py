@@ -266,17 +266,54 @@ def fetch_cover_as_data_url(cover_url: str, platform: str) -> str:
         src_p = Path(td) / "in.img"
         out_p = Path(td) / "out.jpg"
         src_p.write_bytes(raw)
-        try:
-            proc = subprocess.run(
-                ["/usr/bin/sips", "-Z", "480", "-s", "format", "jpeg", "-s", "formatOptions", "62", str(src_p), "--out", str(out_p)],
-                capture_output=True,
-                timeout=8,
-            )
-            if proc.returncode == 0 and out_p.is_file() and 512 <= out_p.stat().st_size <= 140_000:
-                b64 = base64.b64encode(out_p.read_bytes()).decode("ascii")
-                return f"data:image/jpeg;base64,{b64}"
-        except Exception:
-            pass
+        if Path("/usr/bin/sips").is_file():
+            for max_dim, qual in ((480, 62), (400, 52), (320, 44), (260, 38)):
+                try:
+                    if out_p.exists():
+                        out_p.unlink()
+                    proc = subprocess.run(
+                        ["/usr/bin/sips", "-Z", str(max_dim), "-s", "format", "jpeg", "-s", "formatOptions", str(qual), str(src_p), "--out", str(out_p)],
+                        capture_output=True,
+                        timeout=8,
+                    )
+                    if proc.returncode == 0 and out_p.is_file() and 320 <= out_p.stat().st_size <= 140_000:
+                        b64 = base64.b64encode(out_p.read_bytes()).decode("ascii")
+                        return f"data:image/jpeg;base64,{b64}"
+                except Exception:
+                    continue
+        ffmpeg_bin = next(
+            (p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", shutil.which("ffmpeg") or "") if p and Path(p).is_file()),
+            "",
+        )
+        if ffmpeg_bin:
+            for max_dim, qv in ((480, "5"), (360, "8"), (280, "11")):
+                try:
+                    if out_p.exists():
+                        out_p.unlink()
+                    proc = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-v",
+                            "error",
+                            "-i",
+                            str(src_p),
+                            "-vf",
+                            f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease",
+                            "-frames:v",
+                            "1",
+                            "-q:v",
+                            qv,
+                            str(out_p),
+                        ],
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    if proc.returncode == 0 and out_p.is_file() and 320 <= out_p.stat().st_size <= 140_000:
+                        b64 = base64.b64encode(out_p.read_bytes()).decode("ascii")
+                        return f"data:image/jpeg;base64,{b64}"
+                except Exception:
+                    continue
     if raw[:3] == b"\xff\xd8\xff" and len(raw) <= 140_000:
         return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
     return ""

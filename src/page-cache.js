@@ -1,4 +1,6 @@
 // 按登录账号隔离的本机 IndexedDB 栏目快照暂存：重启应用后点选题中台等栏目 0ms 秒出旧快照，后台再用 sinceRevision 极速对账增量。
+import { DEFAULT_COVER_PRELOAD_COUNT, cancelPendingTopicCoverPreloads, preloadTopicCovers } from './topic-cover-preloader.js'
+
 const DB_NAME = 'vf-workbench-page-cache-v1'
 const STORE_NAME = 'snapshots'
 const HYDRATE_TOTAL_TIMEOUT_MS = 250
@@ -14,6 +16,7 @@ function getUserEpoch(userId) {
 }
 
 function bumpUserEpoch(userId) {
+  cancelPendingTopicCoverPreloads({ clearLoaded: true })
   const next = getUserEpoch(userId) + 1
   userCacheEpochs.set(userId, next)
   return next
@@ -154,6 +157,9 @@ export async function hydratePageStore(userId, store) {
         entry.fromCache = true
         if (needsFullRefresh) entry.needsFullRefresh = true
         entry.write(hydratedVal)
+        if (key === 'topics' && !needsFullRefresh && Array.isArray(hydratedVal?.items)) {
+          preloadTopicCovers(hydratedVal.items, { maxCount: DEFAULT_COVER_PRELOAD_COUNT })
+        }
         if (key === 'skills' && rec.meta) {
           const metaEntry = store('skills.meta')
           if (metaEntry.read() === null && metaEntry.version === 0) {

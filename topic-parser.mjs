@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -15,13 +15,15 @@ import {
   getObjectStream,
   headObject,
   isTosEnabled,
+  listAllObjects,
   listObjects,
   presignDailyCachedThumbUrl,
   presignGetUrl,
   putObject,
+  tosConfig,
   uploadFileToObject,
 } from './volc-tos.mjs'
-import { favoriteKey } from './src/favorite-rules.js'
+import { favoriteKey, normalizeDouyinModalUrl } from './src/favorite-rules.js'
 import { shanghaiDate } from './src/topic-week.js'
 
 const runFile = promisify(execFile)
@@ -390,10 +392,11 @@ async function runYtDlp(url) {
 
 export async function parseTopicMetadata(rawUrl, skipUrl) {
   if (!isSafePublicUrl(rawUrl)) return { resolvedUrl: rawUrl }
-  let finalUrl = rawUrl
-  if (/xhslink\.com|v\.douyin\.com|b23\.tv|youtu\.be/i.test(rawUrl)) {
-    finalUrl = await resolveRedirect(rawUrl)
+  let finalUrl = normalizeDouyinModalUrl(rawUrl)
+  if (/xhslink\.com|v\.douyin\.com|b23\.tv|youtu\.be/i.test(finalUrl)) {
+    finalUrl = await resolveRedirect(finalUrl)
   }
+  finalUrl = normalizeDouyinModalUrl(finalUrl)
   if (!isSafePublicUrl(finalUrl)) return { resolvedUrl: rawUrl }
   const host = (() => { try { return new URL(finalUrl).hostname.toLowerCase() } catch { return '' } })()
   const result = { resolvedUrl: finalUrl }
@@ -464,6 +467,186 @@ export function imageType(bytes) {
   if (['ftypavif', 'ftypavis'].includes(bytes.toString('ascii', 4, 12))) return 'image/avif'
 }
 
+export function readImageDimensions(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) return null
+  if (bytes[0] === 0x89 && bytes.toString('ascii', 1, 4) === 'PNG' && bytes.length >= 24) {
+    const width = bytes.readUInt32BE(16)
+    const height = bytes.readUInt32BE(20)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' && bytes.length >= 25) {
+    const chunk = bytes.toString('ascii', 12, 16)
+    if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = bytes.readUInt16LE(26) & 0x3fff
+      const height = bytes.readUInt16LE(28) & 0x3fff
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    if (chunk === 'VP8L' && bytes.length >= 25) {
+      const b0 = bytes[21], b1 = bytes[22], b2 = bytes[23], b3 = bytes[24]
+      const width = 1 + (((b1 & 0x3f) << 8) | b0)
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6))
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    if (chunk === 'VP8X' && bytes.length >= 30) {
+      const width = 1 + bytes.readUIntLE(24, 3)
+      const height = 1 + bytes.readUIntLE(27, 3)
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let i = 2
+    while (i + 4 < bytes.length) {
+      if (bytes[i] !== 0xff) {
+        i++
+        continue
+      }
+      while (i < bytes.length && bytes[i] === 0xff) i++
+      if (i >= bytes.length) break
+      const marker = bytes[i++]
+      if (!marker || marker === 0xd9 || marker === 0xda) break
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+      if (i + 2 > bytes.length) break
+      const segLen = bytes.readUInt16BE(i)
+      if (segLen < 2 || i + segLen > bytes.length) break
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc && segLen >= 7) {
+        const height = bytes.readUInt16BE(i + 3)
+        const width = bytes.readUInt16BE(i + 5)
+        if (width > 0 && height > 0) return { width, height }
+      }
+      i += segLen
+    }
+  }
+  return null
+}
+
+export function classifyThumbAspect(width, height) {
+  if (!width || !height || width <= 0 || height <= 0) return ''
+  const ratio = width / height
+  if (ratio >= 1.14) return 'landscape'
+  if (ratio >= 0.88) return 'square'
+  return 'portrait'
+}
+
+function runFfmpegPipeThumbPreview(inputBytes, timeoutMs = 4500) {
+  return new Promise(resolve => {
+    let settled = false
+    const finish = val => {
+      if (settled) return
+      settled = true
+      resolve(val)
+    }
+    let child
+    try {
+      child = spawn(
+        'ffmpeg',
+        ['-v', 'error', '-i', 'pipe:0', '-vf', 'scale=48:-2', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '16', 'pipe:1'],
+        { env: mediaPathEnv(), stdio: ['pipe', 'pipe', 'ignore'] },
+      )
+    } catch {
+      finish(null)
+      return
+    }
+    const chunks = []
+    let total = 0
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+      finish(null)
+    }, timeoutMs)
+    child.stdout.on('data', chunk => {
+      total += chunk.length
+      if (total <= 16384) chunks.push(chunk)
+    })
+    child.on('error', () => {
+      clearTimeout(timer)
+      finish(null)
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      if (code !== 0 || total < 80 || total > 4096) {
+        finish(null)
+        return
+      }
+      const out = Buffer.concat(chunks)
+      finish(imageType(out) === 'image/jpeg' ? out : null)
+    })
+    child.stdin.on('error', () => {})
+    try {
+      child.stdin.end(inputBytes)
+    } catch {
+      clearTimeout(timer)
+      finish(null)
+    }
+  })
+}
+
+export async function buildThumbPreviewMeta(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 32) {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  const mime = imageType(bytes)
+  if (!mime) {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  const dims = readImageDimensions(bytes)
+  // JPEG / PNG / WebP 必须具备合法头部与帧宽高（拦截仅含魔数头但无有效帧数据的损坏/伪造图片）
+  if (!dims && mime !== 'image/avif') {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  const hasRealDims = Boolean(dims && dims.width >= 24 && dims.height >= 24)
+  let thumbAspect = hasRealDims ? classifyThumbAspect(dims.width, dims.height) : ''
+
+  let previewBuf = await runFfmpegPipeThumbPreview(bytes)
+  if (!previewBuf) {
+    const tmpIn = join(tmpdir(), `vf-lqip-in-${randomUUID()}.img`)
+    const tmpOut = join(tmpdir(), `vf-lqip-out-${randomUUID()}.jpg`)
+    try {
+      await writeFile(tmpIn, bytes, { mode: 0o600 })
+      try {
+        await runFile('ffmpeg', ['-y', '-v', 'error', '-i', tmpIn, '-vf', 'scale=48:-2', '-frames:v', '1', '-q:v', '16', tmpOut], {
+          timeout: 5000,
+          env: mediaPathEnv(),
+        })
+      } catch {
+        await runFile('/usr/bin/sips', ['-Z', '48', '-s', 'format', 'jpeg', '-s', 'formatOptions', '38', tmpIn, '--out', tmpOut], {
+          timeout: 5000,
+        }).catch(() => {})
+      }
+      const cand = await readFile(tmpOut).catch(() => null)
+      if (cand && cand.length >= 80 && cand.length <= 4096 && imageType(cand) === 'image/jpeg') {
+        previewBuf = cand
+      }
+    } finally {
+      await unlink(tmpIn).catch(() => {})
+      await unlink(tmpOut).catch(() => {})
+    }
+  }
+  if (!previewBuf) {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  if (!thumbAspect) {
+    const pDims = readImageDimensions(previewBuf)
+    if (pDims && pDims.width >= 24 && pDims.height >= 24) {
+      thumbAspect = classifyThumbAspect(pDims.width, pDims.height)
+    }
+  }
+  return {
+    thumbPreview: `data:image/jpeg;base64,${previewBuf.toString('base64')}`,
+    thumbAspect,
+  }
+}
+
+const recentSavedThumbBytes = new Map()
+function rememberSavedThumbBytes(id, bytes) {
+  if (!id || !Buffer.isBuffer(bytes)) return
+  if (recentSavedThumbBytes.has(id)) recentSavedThumbBytes.delete(id)
+  recentSavedThumbBytes.set(id, bytes)
+  while (recentSavedThumbBytes.size > 64) {
+    const oldest = recentSavedThumbBytes.keys().next().value
+    if (oldest === undefined) break
+    recentSavedThumbBytes.delete(oldest)
+  }
+}
+
 async function readBoundedImageBytes(res, limit = MAX_IMAGE_BYTES, invalidMsg = '无效的封面图片') {
   if (!res.body) fail(invalidMsg)
   const chunks = []
@@ -500,6 +683,7 @@ export async function saveFavoriteCover(id, bytes) {
   if (isTosEnabled()) {
     const key = topicThumbObjectKey(id)
     await putObject(key, bytes, imageType(bytes) || 'image/jpeg')
+    rememberSavedThumbBytes(id, bytes)
     upsertMediaObject({
       objectKey: key,
       category: 'topic-thumb',
@@ -510,6 +694,7 @@ export async function saveFavoriteCover(id, bytes) {
   }
   await mkdir(thumbDir(), { recursive: true, mode: 0o700 })
   await writeFile(thumbFile(id), bytes, { mode: 0o600 })
+  rememberSavedThumbBytes(id, bytes)
   upsertMediaObject({
     objectKey: `topic-thumbs/${id}.jpg`,
     category: 'topic-thumb',
@@ -517,6 +702,181 @@ export async function saveFavoriteCover(id, bytes) {
     sizeBytes: bytes.length,
   })
   return `topic-thumbs/${id}.jpg`
+}
+
+export async function listLocalTopicThumbIds() {
+  if (cloud) return new Set()
+  try {
+    const files = await readdir(thumbDir())
+    const ids = new Set()
+    for (const name of files) {
+      if (typeof name === 'string' && name.endsWith('.jpg') && name.length > 4) {
+        ids.add(name.slice(0, -4))
+      }
+    }
+    return ids
+  } catch {
+    return new Set()
+  }
+}
+
+export async function readLocalTopicThumbBytes(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return null
+  try {
+    const buf = await readFile(thumbFile(id))
+    return buf && buf.length >= 32 && imageType(buf) ? buf : null
+  } catch {
+    return null
+  }
+}
+
+export async function removeCorruptLocalTopicThumb(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return false
+  const valid = await readLocalTopicThumbBytes(id)
+  if (valid) return false
+  try {
+    await unlink(thumbFile(id))
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function listTosTopicThumbKeys() {
+  if (cloud || !isTosEnabled()) return null
+  try {
+    const res = await listAllObjects('topic-media/thumbs/', { safetyCap: 100_000 })
+    if (!res?.complete || !Array.isArray(res.items)) return null
+    const keys = new Set()
+    for (const obj of res.items) {
+      const k = typeof obj === 'string' ? obj : String(obj?.key || '')
+      if (k) keys.add(k)
+    }
+    return keys
+  } catch {
+    return null
+  }
+}
+
+export function clearStaleTopicThumbIndex(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return
+  recentSavedThumbBytes.delete(id)
+  removeMediaObjects([topicThumbObjectKey(id), `topic-thumbs/${id}.jpg`])
+}
+
+export function ensureTosTopicThumbIndexed(id, sizeBytes = 0) {
+  if (cloud || !isTosEnabled() || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return
+  const key = topicThumbObjectKey(id)
+  const cleanSize = Math.max(0, Number(sizeBytes) || 0)
+  if (getIndexedTopicThumbKey(id) !== key || cleanSize > 0) {
+    upsertMediaObject({
+      objectKey: key,
+      category: 'topic-thumb',
+      ownerId: id,
+      sizeBytes: cleanSize,
+    })
+  }
+}
+
+export async function probeTosTopicThumbBytes(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) {
+    return { status: 'transient_error', bytes: null }
+  }
+  const mem = recentSavedThumbBytes.get(id)
+  if (mem && mem.length >= 32 && imageType(mem)) {
+    return { status: 'ok', bytes: mem }
+  }
+  if (!isTosEnabled()) {
+    const local = await readLocalTopicThumbBytes(id)
+    return local ? { status: 'ok', bytes: local } : { status: 'missing', bytes: null }
+  }
+  let obj
+  try {
+    obj = await getObjectStream(topicThumbObjectKey(id), { signal: AbortSignal.timeout(12000) })
+  } catch {
+    return { status: 'transient_error', bytes: null }
+  }
+  if (!obj?.stream) {
+    return { status: 'missing', bytes: null }
+  }
+  try {
+    const chunks = []
+    let size = 0
+    for await (const chunk of obj.stream) {
+      size += chunk.length
+      if (size > MAX_IMAGE_BYTES) {
+        obj.stream.destroy()
+        return { status: 'corrupt', bytes: null }
+      }
+      chunks.push(chunk)
+    }
+    const buf = Buffer.concat(chunks)
+    if (Number(obj.contentLength) > 0 && buf.length < Number(obj.contentLength)) {
+      return { status: 'transient_error', bytes: null }
+    }
+    if (buf.length >= 32 && imageType(buf)) {
+      return { status: 'ok', bytes: buf }
+    }
+    return { status: 'corrupt', bytes: null }
+  } catch {
+    return { status: 'transient_error', bytes: null }
+  }
+}
+
+function isLoopbackOrigin(originStr) {
+  if (!originStr) return false
+  try {
+    const host = new URL(originStr).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+function isRemoteProductionTosEndpoint() {
+  const cfg = tosConfig()
+  if (!cfg) return false
+  return !isLoopbackOrigin(cfg.internalEndpoint?.origin) || !isLoopbackOrigin(cfg.publicEndpoint?.origin)
+}
+
+function isEphemeralTestDataDir(dirPath) {
+  const d = String(dirPath || '').replace(/\\/g, '/')
+  const sysTmp = String(tmpdir() || '').replace(/\\/g, '/')
+  return Boolean(
+    (sysTmp && d.startsWith(sysTmp)) ||
+    d.startsWith('/tmp/') ||
+    d.startsWith('/private/tmp/') ||
+    d.includes('/var/folders/')
+  )
+}
+
+export async function readPersistedTopicThumbBytes(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return null
+  const mem = recentSavedThumbBytes.get(id)
+  if (mem && mem.length >= 32 && imageType(mem)) return mem
+  if (isTosEnabled()) {
+    try {
+      const obj = await getObjectStream(topicThumbObjectKey(id), { signal: AbortSignal.timeout(12000) })
+      if (obj?.stream) {
+        const chunks = []
+        let size = 0
+        for await (const chunk of obj.stream) {
+          size += chunk.length
+          if (size > MAX_IMAGE_BYTES) return null
+          chunks.push(chunk)
+        }
+        const buf = Buffer.concat(chunks)
+        if (buf.length >= 32 && imageType(buf)) return buf
+      }
+    } catch {}
+  }
+  return await readLocalTopicThumbBytes(id)
+}
+
+export async function buildSavedThumbPreviewMeta(id, explicitBytes = null) {
+  const bytes = Buffer.isBuffer(explicitBytes) ? explicitBytes : await readPersistedTopicThumbBytes(id)
+  if (!bytes) return { thumbPreview: '', thumbAspect: '' }
+  return await buildThumbPreviewMeta(bytes)
 }
 
 export async function hasPersistedTopicThumb(id) {
@@ -654,6 +1014,9 @@ export async function sendCachedTopicThumbById(id, response, method = 'GET', ver
   }
   try {
     const buf = await readFile(thumbFile(id))
+    if (isTosEnabled() && buf.length >= 32 && imageType(buf)) {
+      void saveFavoriteCover(id, buf).catch(() => {})
+    }
     response.writeHead(200, {
       'Content-Type': imageType(buf) || 'image/jpeg',
       'Content-Length': buf.length,
@@ -1053,7 +1416,7 @@ export async function resolveTopicSignedMediaInfo(item, requestOrigin = '') {
   }
 }
 
-export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null, detailed = false } = {}) {
+export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = null, detailed = false, allowMassDelete = false } = {}) {
   if (cloud) return detailed ? { cleanedCount: 0, failedCount: 0, errors: [] } : 0
   const keep = validIds instanceof Set ? validIds : new Set(validIds)
   const keepVideos = activeVideoKeepIds instanceof Set ? activeVideoKeepIds : keep
@@ -1061,31 +1424,70 @@ export async function cleanupOrphanTopicThumbs(validIds, { activeVideoKeepIds = 
   let failedCount = 0
   const errors = []
 
-  if (isTosEnabled()) {
+  const blockRemoteTosFromTempDir =
+    isTosEnabled() &&
+    isRemoteProductionTosEndpoint() &&
+    isEphemeralTestDataDir(getDataDirectory()) &&
+    process.env.VF_ALLOW_REMOTE_TOS_TEST_CLEANUP !== '1'
+
+  if (isTosEnabled() && !blockRemoteTosFromTempDir) {
     const [thumbsSettled, videosSettled] = await Promise.allSettled([
-      listObjects('topic-media/thumbs/'),
-      listObjects('topic-media/videos/'),
+      listAllObjects('topic-media/thumbs/', { safetyCap: 100_000 }),
+      listAllObjects('topic-media/videos/', { safetyCap: 100_000 }),
     ])
-    const toDelete = []
-    if (thumbsSettled.status === 'fulfilled') {
-      for (const obj of Array.isArray(thumbsSettled.value) ? thumbsSettled.value : []) {
+    const thumbCandidatesToDelete = []
+    let totalCloudThumbs = 0
+    let thumbsComplete = false
+    if (thumbsSettled.status === 'fulfilled' && thumbsSettled.value?.complete) {
+      thumbsComplete = true
+      const thumbArr = Array.isArray(thumbsSettled.value.items) ? thumbsSettled.value.items : []
+      totalCloudThumbs = thumbArr.length
+      for (const obj of thumbArr) {
         const key = typeof obj === 'string' ? obj : String(obj?.key || '')
         const m = /^topic-media\/thumbs\/([\w-]+)\.jpg$/.exec(key)
-        if (m && !keep.has(m[1])) toDelete.push(key)
+        if (m && !keep.has(m[1])) thumbCandidatesToDelete.push(key)
       }
-    } else {
+    } else if (thumbsSettled.status === 'rejected') {
       failedCount++
       errors.push(`列举云端缩略图失败：${String(thumbsSettled.reason?.message || thumbsSettled.reason || '未知错误').slice(0, 140)}`)
-    }
-    if (videosSettled.status === 'fulfilled') {
-      for (const obj of Array.isArray(videosSettled.value) ? videosSettled.value : []) {
-        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
-        const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(key)
-        if (m && !keepVideos.has(m[1])) toDelete.push(key)
-      }
     } else {
       failedCount++
+      errors.push('列举云端缩略图未完整返回，已跳过清理')
+    }
+    const videoCandidatesToDelete = []
+    if (videosSettled.status === 'fulfilled' && videosSettled.value?.complete) {
+      for (const obj of Array.isArray(videosSettled.value.items) ? videosSettled.value.items : []) {
+        const key = typeof obj === 'string' ? obj : String(obj?.key || '')
+        const m = /^topic-media\/videos\/([\w-]+)\.mp4$/.exec(key)
+        if (m && !keepVideos.has(m[1])) videoCandidatesToDelete.push(key)
+      }
+    } else if (videosSettled.status === 'rejected') {
+      failedCount++
       errors.push(`列举云端选题视频失败：${String(videosSettled.reason?.message || videosSettled.reason || '未知错误').slice(0, 140)}`)
+    } else {
+      failedCount++
+      errors.push('列举云端选题视频未完整返回，已跳过清理')
+    }
+
+    const massThumbWipeBlocked =
+      !allowMassDelete &&
+      thumbsComplete &&
+      totalCloudThumbs >= 100 &&
+      keep.size < Math.max(20, Math.floor(totalCloudThumbs * 0.25)) &&
+      thumbCandidatesToDelete.length > Math.floor(totalCloudThumbs * 0.5)
+
+    const toDelete = []
+    if (massThumbWipeBlocked) {
+      failedCount++
+      errors.push(`安全熔断：云端现有 ${totalCloudThumbs} 张缩略图但保留集仅 ${keep.size} 条，已拦截大面积误删`)
+    } else if (thumbsComplete) {
+      toDelete.push(...thumbCandidatesToDelete)
+    }
+    if (!allowMassDelete && videoCandidatesToDelete.length >= 50 && keepVideos.size < 10) {
+      failedCount++
+      errors.push(`安全熔断：已拦截大面积删除 ${videoCandidatesToDelete.length} 条云端选题视频`)
+    } else {
+      toDelete.push(...videoCandidatesToDelete)
     }
     if (toDelete.length) {
       const delRes = await removeTopicVideoKeys(toDelete, { detailed: true })

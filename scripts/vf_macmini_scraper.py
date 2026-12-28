@@ -126,7 +126,11 @@ try:
     from vf_topic_ai_analyzer import (  # type: ignore
         clean_title_noise as _clean_scraped_title_noise,
         curate_and_rank_items as curate_scraped_items_with_ai,
+        enqueue_pending_cover_uploads,
         enrich_scraped_items_in_place as enrich_scraped_items_with_ai,
+        flush_pending_cover_uploads,
+        mark_pending_cover_uploads_confirmed,
+        normalize_douyin_modal_url,
     )
 except Exception:
     _FB_TITLE_NOISE_ONLY_RE = re.compile(
@@ -151,6 +155,18 @@ except Exception:
                 break
             s = nxt
         return s
+
+    def normalize_douyin_modal_url(raw_u: str) -> str:
+        return (raw_u or "").strip()
+
+    def enqueue_pending_cover_uploads(entries: list[dict[str, Any]], error_reason: str = "") -> int:
+        return 0
+
+    def mark_pending_cover_uploads_confirmed(saved_ids=None, saved_post_ids=None) -> int:
+        return 0
+
+    def flush_pending_cover_uploads(base_url: str, workbench_api_key: str, **kwargs) -> dict[str, int]:
+        return {"due": 0, "confirmed": 0, "remaining": 0}
 
     enrich_scraped_items_with_ai = None  # type: ignore
     curate_scraped_items_with_ai = None  # type: ignore
@@ -537,11 +553,16 @@ def _enforce_structural_search_risk_guards(js_code: str) -> str:
             '/验证码中间页/.test(document.title) ||',
             '!/\\/search\\//i.test(location.pathname || "") || /验证码|安全验证/.test(document.title || "") || !!document.querySelector("#captcha_container, .captcha_verify_container, [id*=\'captcha\' i], iframe[src*=\'captcha\' i], iframe[src*=\'verify\' i]") ||',
         )
-    # 结构化补齐小红书搜索卡片封面提取（无需额外点开详情页，直接读取首屏卡片图片并排除底部作者小头像）
+    # 结构化补齐小红书与抖音搜索卡片封面提取（无需额外点开详情页，直接读取首屏卡片图片并排除底部作者小头像）
     if "return { title, author, published_label: timeText, likes_label: likeText, url: href };" in js_code:
         js_code = js_code.replace(
             "return { title, author, published_label: timeText, likes_label: likeText, url: href };",
-            'const isAvatarImg = im => !im || !!im.closest(".author, .author-wrapper, .user-info, .footer") || /avatar|profile|icon/i.test(`${im.className || ""} ${im.alt || ""} ${im.src || ""}`) || ((im.width > 0 && im.width <= 64) || (im.height > 0 && im.height <= 64)); const coverImg = [sec.querySelector("a.cover img"), ...sec.querySelectorAll("img")].find(im => im && !isAvatarImg(im)); const cover_url = (coverImg?.currentSrc || coverImg?.src || coverImg?.getAttribute("src") || "").trim(); return { title, author, published_label: timeText, likes_label: likeText, url: href, cover_url };',
+            'const isAvatarImg = im => !im || !!im.closest(".author, .author-wrapper, .user-info, .footer") || /avatar|profile|icon|emoji/i.test(`${im.className || ""} ${im.alt || ""} ${im.src || ""}`) || ((im.width > 0 && im.width <= 64) || (im.height > 0 && im.height <= 64)); const coverImg = [sec.querySelector("a.cover img"), ...sec.querySelectorAll("img")].find(im => im && !isAvatarImg(im)); const rawCov = (coverImg?.currentSrc || coverImg?.src || coverImg?.dataset?.src || coverImg?.getAttribute("data-src") || coverImg?.getAttribute("src") || "").trim(); const cover_url = rawCov.startsWith("//") ? ("https:" + rawCov) : rawCov; return { title, author, published_label: timeText, likes_label: likeText, url: href, cover_url };',
+        )
+    if 'return { url: a.href.split("?")[0], title, author, likes_label, published_label };' in js_code:
+        js_code = js_code.replace(
+            'return { url: a.href.split("?")[0], title, author, likes_label, published_label };',
+            'const cleanHref = a.href.split("?")[0]; const vid = (cleanHref.match(/\\/video\\/(\\d+)/)?.[1] || ""); const isDyAv = im => !im || !!im.closest("[class*=\'avatar\' i], [class*=\'author\' i], [class*=\'user-info\' i]") || /avatar|emoji|icon|profile|badge/i.test(`${im.className || ""} ${im.alt || ""} ${im.src || ""}`) || ((im.width > 0 && im.width <= 64) || (im.height > 0 && im.height <= 64)); let cover_url = ""; let cur = a; for (let d = 0; d < 4 && cur; d++, cur = cur.parentElement) { const lks = [...cur.querySelectorAll("a[href*=\'/video/\']")]; if (d > 0 && !lks.every(lk => (lk.href.match(/\\/video\\/(\\d+)/)?.[1] || "") === vid)) break; const im = [...cur.querySelectorAll("img")].find(x => !isDyAv(x)); const rawU = (im?.currentSrc || im?.src || im?.dataset?.src || im?.getAttribute("data-src") || im?.getAttribute("src") || "").trim(); if (rawU && !rawU.startsWith("data:image/svg")) { cover_url = rawU.startsWith("//") ? ("https:" + rawU) : rawU; break; } } return { url: cleanHref, title, author, likes_label, published_label, cover_url };',
         )
     return js_code
 
@@ -675,6 +696,7 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
     if ("xiaohongshu.com" in url.lower() or raw_plat_hint in ("xhs", "xiaohongshu")) and "/search_result/" in url:
         url = url.replace("/search_result/", "/explore/")
         url = re.sub(r"xsec_source=(&|$)", r"xsec_source=pc_search\1", url)
+    url = normalize_douyin_modal_url(url)
     if raw.get("sourcePostId") and str(raw.get("sourcePostId")).startswith(("youtube:", "github:", "hellogithub:")):
         cid = str(raw["sourcePostId"]).strip()
         plat = cid.split(":", 1)[0]
@@ -2435,8 +2457,11 @@ def main() -> int:
 
         batch_prefix = attempt_id or task_id
         total_ingested_added = 0
+        active_batch_idx = 0
+        newly_queued_cover_count = 0
         try:
             for b_idx, batch_items in enumerate(batches):
+                active_batch_idx = b_idx
                 ing_res = post_workbench(
                     base_url,
                     api_key,
@@ -2452,6 +2477,7 @@ def main() -> int:
                         "platforms": platforms,
                         "items": batch_items,
                         "includeAddedKeys": True,
+                        "includeCoverReceipts": True,
                         "platformLogs": effective_platform_logs if b_idx == 0 else [],
                         "xhsAccounts": slots_meta_now,
                         "source": "macmini_worker",
@@ -2471,9 +2497,11 @@ def main() -> int:
                 total_ingested_skipped += b_skips
                 if not is_dup_batch:
                     acknowledged_items.extend(batch_items)
+                batch_added_rows: list[dict[str, Any]] = []
                 if "addedIndices" in ing_res:
                     for raw_idx in ing_res["addedIndices"]:
                         confirmed_added_items.append(batch_items[raw_idx])
+                        batch_added_rows.append(batch_items[raw_idx])
                 elif "addedKeys" in ing_res:
                     key_set = {str(k) for k in ing_res["addedKeys"] if k}
                     matched_batch = [
@@ -2482,17 +2510,44 @@ def main() -> int:
                     ]
                     if len(matched_batch) == b_added:
                         confirmed_added_items.extend(matched_batch)
+                        batch_added_rows.extend(matched_batch)
                     else:
                         added_items_exact = False
                 elif b_added == 0:
                     pass
                 elif b_added == len(batch_items):
                     confirmed_added_items.extend(batch_items)
+                    batch_added_rows.extend(batch_items)
                 else:
                     added_items_exact = False
+
+                if not is_dup_batch and any(k in ing_res for k in ("savedCoverIds", "savedCoverPostIds", "failedCoverIds", "failedCoverPostIds")):
+                    saved_cov_ids = {str(x) for x in (ing_res.get("savedCoverIds") or []) if x}
+                    saved_cov_posts = {str(x) for x in (ing_res.get("savedCoverPostIds") or []) if x}
+                    failed_cov_posts = {str(x) for x in (ing_res.get("failedCoverPostIds") or []) if x}
+                    mark_pending_cover_uploads_confirmed(saved_cov_ids, saved_cov_posts)
+                    added_post_keys = {str(r.get("sourcePostId") or "") for r in batch_added_rows if r.get("sourcePostId")}
+                    unconfirmed_cov_rows = []
+                    for bit in batch_items:
+                        cov_s = str(bit.get("thumbnail") or bit.get("cover") or "")
+                        if not cov_s.startswith("data:image/"):
+                            continue
+                        bpid = str(bit.get("sourcePostId") or "")
+                        if bpid and bpid in saved_cov_posts:
+                            continue
+                        if (bpid and bpid in failed_cov_posts) or (bpid and bpid in added_post_keys):
+                            unconfirmed_cov_rows.append(bit)
+                    if unconfirmed_cov_rows:
+                        newly_queued_cover_count += enqueue_pending_cover_uploads(
+                            unconfirmed_cov_rows,
+                            error_reason=f"importWeeklyHot cover receipt unconfirmed (run={task_id}, batch={b_idx})",
+                        )
                 log(f"中台入库 ({args.ingest_action} 批次 {b_idx + 1}/{len(batches)}) 响应: {json.dumps(ing_res, ensure_ascii=False)[:240]}")
             ingested_run_recorded = True
             _persist_local_run_file(total_ingested_added)
+            if newly_queued_cover_count > 0:
+                time.sleep(1.2)
+                flush_pending_cover_uploads(base_url, api_key, max_batches=2, ignore_backoff=True, log_fn=log)
         except Exception as exc:
             err_s = str(exc)
             is_inactive_reject = "BATCH_CONTENT_CONFLICT" not in err_s and (
@@ -2506,6 +2561,17 @@ def main() -> int:
                 _persist_local_run_file(total_ingested_added)
                 log(f"入库中途任务已终止或切入新尝试 ({err_s[:160]})，已保留终止前已确认新增 {total_ingested_added} 条并停止上传剩余批次")
                 return _emit_canceled_exit()
+            if "BATCH_CONTENT_CONFLICT" not in err_s and "HTTP 400" not in err_s and "HTTP 401" not in err_s and "HTTP 403" not in err_s:
+                uncommitted_covs = [
+                    bit
+                    for rem_b in batches[active_batch_idx:]
+                    for bit in rem_b
+                    if isinstance(bit, dict) and str(bit.get("thumbnail") or bit.get("cover") or "").startswith("data:image/")
+                ]
+                if uncommitted_covs:
+                    q_cnt = enqueue_pending_cover_uploads(uncommitted_covs, error_reason=f"importWeeklyHot error: {err_s[:140]}")
+                    if q_cnt > 0:
+                        log(f"⚠️ 入库网络/服务异常，已将 {q_cnt} 张已抓到的封面写入本地持续重传队列")
             _persist_local_run_file(total_ingested_added)
             ingest_failed_err = f"中台入库接口 ({args.ingest_action}) 调用失败: {err_s[:180]}"
             log("❌ " + ingest_failed_err)

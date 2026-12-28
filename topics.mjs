@@ -1,4 +1,4 @@
-import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, favoriteTheme, instagramCode, isOwnAuthor, openSourceRepoSlug, screenFavorite } from './src/favorite-rules.js'
+import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, favoriteTheme, instagramCode, isOwnAuthor, normalizeDouyinModalUrl, openSourceRepoSlug, screenFavorite } from './src/favorite-rules.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
@@ -17,11 +17,13 @@ import {
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
-  MAX_TOPIC_VIDEO_BYTES, cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs,
-  copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
-  imageType, isSafePublicUrl, normalizeAndStoreTopicVideoFile,
-  parseTopicMetadata, promoteTopicVideoProtection, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
-  resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
+  MAX_TOPIC_VIDEO_BYTES, buildSavedThumbPreviewMeta, buildThumbPreviewMeta,
+  cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs, clearStaleTopicThumbIndex,
+  copyPersistedTopicThumb, ensureTosTopicThumbIndexed, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher,
+  hasPersistedTopicThumb, imageType, isSafePublicUrl, listLocalTopicThumbIds, listTosTopicThumbKeys,
+  normalizeAndStoreTopicVideoFile, parseTopicMetadata, probeTosTopicThumbBytes, promoteTopicVideoProtection,
+  readLocalTopicThumbBytes, readPersistedTopicThumbBytes, removeCorruptLocalTopicThumb, removeTopicMediaArtifacts,
+  removeTopicVideoKeys, resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey, topicVideoKey,
 } from './topic-parser.mjs'
 import { assertTaskAttemptActive, commitJobRunAtomic, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig } from './ops-monitor.mjs'
 
@@ -227,12 +229,10 @@ function sanitizeStaleParsing(items = []) {
   return { items: healed ? next : items, healed }
 }
 
-// 对各分库前 120 条直接内联按天恒定（且随封面更新时间戳自动刷新）的 TOS 封面直链，首屏与前 3 页 0 跳转秒出；同时剥离已有落盘封面条目上的冗余内嵌 base64 图。
+// 对全量已入桶封面直接内联按天恒定（且随封面更新时间戳自动刷新）的 TOS 封面直链，配合低清预览 thumbPreview 实现打开即 0ms 出图与百张封面并发预加载；同时剥离已有落盘封面条目上的冗余大体积内嵌 base64 图。
 function attachDirectThumbUrls(items = []) {
   if (cloud || !Array.isArray(items) || !items.length) return items
   const tosActive = isTosEnabled()
-  let topicSigned = 0
-  let refSigned = 0
   return items.map(item => {
     if (!item) return item
     let out = item
@@ -243,12 +243,8 @@ function attachDirectThumbUrls(items = []) {
     if (!tosActive || out.deletedAt || typeof out.thumbKey !== 'string' || !out.thumbKey.startsWith('topic-media/thumbs/')) {
       return out
     }
-    const isTopic = out.category === '选题'
-    if (isTopic ? topicSigned >= 120 : refSigned >= 120) return out
     const url = presignDailyCachedThumbUrl(out.thumbKey, out.thumbUpdatedAt)
     if (!url) return out
-    if (isTopic) topicSigned++
-    else refSigned++
     return { ...out, thumbUrl: url }
   })
 }
@@ -510,7 +506,7 @@ function resolveWeeklyHotUrl(row, platform) {
       return ''
     }
     stripTrackingSearchParams(parsed)
-    return parsed.href
+    return normalizeDouyinModalUrl(parsed.href)
   }
   const key = canonicalPostKey({ platform, sourcePostId: row?.sourcePostId, postId: row?.postId || row?.post_id })
   if (!key) return ''
@@ -686,6 +682,8 @@ export async function importWeeklyHot(input = {}) {
   const pendingEnrichIds = []
   const addedVideoIds = []
   const acceptedRowsForAutoStats = []
+  const confirmedExistingCoverIds = new Set()
+  const postKeyByTopicId = new Map()
 
   const txResult = await runWrite(async () => {
     // P0 #5：在同一串行写锁内完成任务活跃校验、批次幂等/冲突查重、选题写盘与批次凭据登记，彻底阻断并发同批号竞态双写
@@ -1299,10 +1297,15 @@ export async function importWeeklyHot(input = {}) {
             existing.captureMode = captureMode
             mutatedExisting = true
           }
+          const existingPostKey = existing.sourcePostId || key || canonicalPostKey(existing) || ''
+          if (existingPostKey) postKeyByTopicId.set(existing.id, existingPostKey)
           // 若历史卡片尚未真正持久化出可读的本地/桶内封面，允许用新传入的内嵌或外链封面刷新重试（写盘成功后再标 hasThumb 与 done）
           const hasReadableExistingThumb = cloud
             ? Boolean(existing.hasThumb)
             : (Boolean(existing.hasThumb) && await hasPersistedTopicThumb(existing.id))
+          if (hasReadableExistingThumb && coverInfo.bytes) {
+            confirmedExistingCoverIds.add(existing.id)
+          }
           if (!hasReadableExistingThumb) {
             if (existing.hasThumb && !cloud) {
               existing.hasThumb = false
@@ -1315,11 +1318,12 @@ export async function importWeeklyHot(input = {}) {
                 existing.hasThumb = true
                 delete existing.fallbackThumbOwnerId
                 if (isTosEnabled()) existing.thumbKey = topicThumbObjectKey(existing.id)
+                confirmedExistingCoverIds.add(existing.id)
                 const hasCoreExisting = Boolean(existing.title && existing.sourceAuthor && (existing.likes != null || existing.publishedAt || existing.publishedLabel))
                 if (hasCoreExisting && existing.parseStatus === 'partial') existing.parseStatus = 'done'
                 mutatedExisting = true
               } else {
-                pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes })
+                pendingBase64Covers.push({ id: existing.id, bytes: coverInfo.bytes, postKey: existingPostKey })
               }
             } else if (coverInfo.coverUrl) {
               existing.thumbnail = coverInfo.coverUrl
@@ -1470,13 +1474,15 @@ export async function importWeeklyHot(input = {}) {
         comments: [],
       }
 
+      if (key) postKeyByTopicId.set(id, key)
       if (coverInfo.bytes) {
         if (cloud) {
           item.thumbnail = coverInfo.dataUrl
           item.hasThumb = true
           if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
+          confirmedExistingCoverIds.add(id)
         } else {
-          pendingBase64Covers.push({ id, bytes: coverInfo.bytes })
+          pendingBase64Covers.push({ id, bytes: coverInfo.bytes, postKey: key || '' })
         }
       } else if (coverInfo.coverUrl) {
         item.thumbnail = coverInfo.coverUrl
@@ -1624,6 +1630,7 @@ export async function importWeeklyHot(input = {}) {
   })
 
   const wantAddedKeys = Boolean(input?.includeAddedKeys)
+  const wantCoverReceipts = Boolean(input?.includeCoverReceipts || input?.includeAddedKeys)
   if (txResult.duplicateBatch) {
     return {
       ok: true,
@@ -1633,46 +1640,64 @@ export async function importWeeklyHot(input = {}) {
       duplicates: 0,
       skipped: 0,
       ...(wantAddedKeys ? { addedIndices: [], addedKeys: [] } : {}),
+      ...(wantCoverReceipts ? { savedCoverIds: [], savedCoverPostIds: [], failedCoverIds: [], failedCoverPostIds: [] } : {}),
       hasError: Boolean(txResult.runRecord?.hasError),
     }
   }
 
   const counts = { added: txResult.added, duplicates: txResult.duplicates, skipped: txResult.skipped }
   const runRecord = txResult.runRecord
+  const finalSavedCoverIds = new Set(confirmedExistingCoverIds)
+  const attemptedBase64CoverIds = new Set(pendingBase64Covers.map(c => c.id))
 
   if (!cloud && (pendingBase64Covers.length > 0 || pendingThumbCopies.length > 0)) {
-    const savedCoverIds = []
+    const savedCoverMetaById = new Map()
     await Promise.all([
-      ...pendingBase64Covers.map(async ({ id, bytes }) => {
+      ...pendingBase64Covers.map(async ({ id, bytes, postKey: pk }) => {
+        if (pk) postKeyByTopicId.set(id, pk)
         try {
           await saveFavoriteCover(id, bytes)
-          if (await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+          if (await hasPersistedTopicThumb(id)) {
+            const meta = await buildSavedThumbPreviewMeta(id, bytes)
+            savedCoverMetaById.set(id, meta)
+          }
         } catch {}
       }),
       ...pendingThumbCopies.map(async ({ fromId, toId }) => {
         try {
           if (await hasPersistedTopicThumb(toId)) {
-            savedCoverIds.push(toId)
+            const meta = await buildSavedThumbPreviewMeta(toId)
+            savedCoverMetaById.set(toId, meta)
             return
           }
           if (await copyPersistedTopicThumb(fromId, toId)) {
-            savedCoverIds.push(toId)
+            const meta = await buildSavedThumbPreviewMeta(toId)
+            savedCoverMetaById.set(toId, meta)
           }
         } catch {}
       }),
     ])
-    if (savedCoverIds.length > 0) {
-      const uniqueSavedIds = [...new Set(savedCoverIds)]
+    if (savedCoverMetaById.size > 0) {
+      for (const sid of savedCoverMetaById.keys()) finalSavedCoverIds.add(sid)
       await runWrite(async () => {
         const latest = await readJson(path, empty, true)
         let changed = false
-        for (const id of uniqueSavedIds) {
+        for (const [id, meta] of savedCoverMetaById.entries()) {
           const target = latest.data.items.find(row => row.id === id)
           if (target) {
             if (!target.hasThumb) {
               target.hasThumb = true
               if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
               target.thumbUpdatedAt = Date.now()
+              changed = true
+            }
+            if (meta?.thumbPreview && target.thumbPreview !== meta.thumbPreview) {
+              target.thumbPreview = meta.thumbPreview
+              delete target.thumbPreviewUnrecoverable
+              changed = true
+            }
+            if (meta?.thumbAspect && target.thumbAspect !== meta.thumbAspect) {
+              target.thumbAspect = meta.thumbAspect
               changed = true
             }
             if (target.fallbackThumbOwnerId) {
@@ -1705,26 +1730,37 @@ export async function importWeeklyHot(input = {}) {
 
   if (!cloud && ((allowAsyncCoverFetch && pendingUrlCovers.length > 0) || (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && (pendingEnrichIds.length > 0 || isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1')))) {
     void (async () => {
-      const downloadedIds = []
+      const downloadedMetaById = new Map()
       if (allowAsyncCoverFetch) {
         for (let i = 0; i < pendingUrlCovers.length; i += 4) {
           await Promise.all(pendingUrlCovers.slice(i, i + 4).map(async ({ id, coverUrl }) => {
             const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' }).catch(() => false)
-            if (ok) downloadedIds.push(id)
+            if (ok && await hasPersistedTopicThumb(id)) {
+              downloadedMetaById.set(id, await buildSavedThumbPreviewMeta(id))
+            }
           }))
         }
       }
-      if (downloadedIds.length > 0) {
+      if (downloadedMetaById.size > 0) {
         await runWrite(async () => {
           const latest = await readJson(path, empty, true)
           let changed = false
-          for (const id of downloadedIds) {
+          for (const [id, meta] of downloadedMetaById.entries()) {
             const target = latest.data.items.find(row => row.id === id)
             if (target) {
               if (!target.hasThumb) {
                 target.hasThumb = true
                 if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
                 target.thumbUpdatedAt = Date.now()
+                changed = true
+              }
+              if (meta?.thumbPreview && target.thumbPreview !== meta.thumbPreview) {
+                target.thumbPreview = meta.thumbPreview
+                delete target.thumbPreviewUnrecoverable
+                changed = true
+              }
+              if (meta?.thumbAspect && target.thumbAspect !== meta.thumbAspect) {
+                target.thumbAspect = meta.thumbAspect
                 changed = true
               }
               if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
@@ -1757,6 +1793,11 @@ export async function importWeeklyHot(input = {}) {
     })().catch(() => {})
   }
 
+  const savedCoverIdsList = [...finalSavedCoverIds]
+  const savedCoverPostIdsList = [...new Set(savedCoverIdsList.map(id => postKeyByTopicId.get(id)).filter(Boolean))]
+  const failedCoverIdsList = [...attemptedBase64CoverIds].filter(id => !finalSavedCoverIds.has(id))
+  const failedCoverPostIdsList = [...new Set(failedCoverIdsList.map(id => postKeyByTopicId.get(id)).filter(Boolean))]
+
   return {
     ok: true,
     runId: runRecord.runId,
@@ -1764,6 +1805,14 @@ export async function importWeeklyHot(input = {}) {
     duplicates: counts.duplicates,
     skipped: counts.skipped,
     ...(wantAddedKeys ? { addedIndices: txResult.addedIndices || [], addedKeys: txResult.addedKeys || [] } : {}),
+    ...(wantCoverReceipts
+      ? {
+          savedCoverIds: savedCoverIdsList,
+          savedCoverPostIds: savedCoverPostIdsList,
+          failedCoverIds: failedCoverIdsList,
+          failedCoverPostIds: failedCoverPostIdsList,
+        }
+      : {}),
     hasError: runRecord.hasError,
   }
 }
@@ -1859,48 +1908,49 @@ async function collectFavorites(rows, actor, options = {}) {
   // 网络读取不阻塞团队对选题的编辑。保存失败的封面在首次查看时再从原站取。
   if (!cloud) {
     const covers = added.filter(item => item.thumbnail)
-    const savedFavCoverIds = []
+    const favSavedMeta = new Map()
     for (let i = 0; i < covers.length; i += 4) {
       await Promise.all(covers.slice(i, i + 4).map(async item => {
         try {
-          if (typeof item.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')) {
-            const parsed = normalizeWeeklyCover(item.thumbnail)
-            if (parsed.bytes) {
-              await saveFavoriteCover(item.id, parsed.bytes)
-              savedFavCoverIds.push(item.id)
-            }
-          } else {
-            await saveFavoriteCover(item.id, await fetchFavoriteCover(item.thumbnail))
-            savedFavCoverIds.push(item.id)
+          const bytes = (typeof item.thumbnail === 'string' && item.thumbnail.startsWith('data:image/'))
+            ? normalizeWeeklyCover(item.thumbnail).bytes
+            : await fetchFavoriteCover(item.thumbnail)
+          if (!bytes) return
+          await saveFavoriteCover(item.id, bytes)
+          if (await hasPersistedTopicThumb(item.id)) {
+            favSavedMeta.set(item.id, await buildSavedThumbPreviewMeta(item.id, bytes))
           }
         } catch (error) {
           console.warn('收藏封面暂未保存', item.id, error.message)
         }
       }))
     }
-    if (savedFavCoverIds.length > 0) {
-      const savedSet = new Set(savedFavCoverIds)
+    if (favSavedMeta.size > 0) {
       await runWrite(async () => {
         const latest = await readJson(path, empty, true)
         let changed = false
-        for (const target of latest.data.items || []) {
-          if (!target || !savedSet.has(target.id)) continue
-          if (!target.hasThumb) {
-            target.hasThumb = true
-            if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(target.id)
-            target.thumbUpdatedAt = Date.now()
-            changed = true
+        const nowMs = Date.now()
+        for (const [id, meta] of favSavedMeta.entries()) {
+          const target = latest.data.items.find(row => row.id === id)
+          if (!target) continue
+          target.hasThumb = true
+          if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
+          target.thumbUpdatedAt = nowMs
+          if (meta?.thumbPreview) {
+            target.thumbPreview = meta.thumbPreview
+            delete target.thumbPreviewUnrecoverable
           }
-          if (typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:image/')) {
+          if (meta?.thumbAspect) target.thumbAspect = meta.thumbAspect
+          if (typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
             delete target.thumbnail
-            changed = true
           }
+          changed = true
         }
         if (changed) {
           latest.data.revision++
           await writeJson(path, latest.data, latest.etag)
         }
-      })
+      }).catch(() => {})
     }
     if (isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1') {
       for (const item of added) {
@@ -2157,6 +2207,11 @@ export function addTopic(input, actor) {
     }
   }
   url.hash = ''
+  const preNormalizedHref = url.href
+  const normalizedModalHref = normalizeDouyinModalUrl(preNormalizedHref)
+  if (normalizedModalHref !== preNormalizedHref) {
+    try { url = new URL(normalizedModalHref) } catch {}
+  }
   const userProvidedTitle = cleanText(input.title, 300)
   const title = userProvidedTitle && !isPlaceholderShareTitle(userProvidedTitle) ? userProvidedTitle : extracted.title
   const shareAuthor = extracted.sourceAuthor || String(input.url).match(/看看【([^【】]+?)的作品】/)?.[1]
@@ -2219,6 +2274,7 @@ export function addTopic(input, actor) {
       data.items.unshift({
         id: targetId,
         url: url.href,
+        ...(preNormalizedHref !== url.href ? { aliasUrls: [preNormalizedHref] } : {}),
         ...(key ? { sourcePostId: key } : {}),
         ...(preIsRepo ? { mediaType: 'repo' } : {}),
         ...(preIsRepo && /^https?:\/\/(?:www\.)?hellogithub\.com\//i.test(url.href) ? { permanentSearchUrl: `https://github.com/${incomingRepoSlug}` } : {}),
@@ -2294,6 +2350,7 @@ export async function enrichTopic(input) {
   } catch {
     meta = {}
   }
+  const enrichedThumbMeta = (!cloud && hasThumb) ? await buildSavedThumbPreviewMeta(id).catch(() => null) : null
 
   let shouldQueueVideoCache = false
   let cleanupArtifactsForId = ''
@@ -2388,7 +2445,12 @@ export async function enrichTopic(input) {
     if (hasThumb) {
       item.hasThumb = true
       if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(id)
-      if (force) item.thumbUpdatedAt = Date.now()
+      if (force || !item.thumbUpdatedAt) item.thumbUpdatedAt = Date.now()
+      if (enrichedThumbMeta?.thumbPreview) {
+        item.thumbPreview = enrichedThumbMeta.thumbPreview
+        delete item.thumbPreviewUnrecoverable
+      }
+      if (enrichedThumbMeta?.thumbAspect) item.thumbAspect = enrichedThumbMeta.thumbAspect
     }
     if (meta.videoUrl && (!preserveVerified || !item.videoUrl)) {
       item.videoUrl = meta.videoUrl
@@ -2459,6 +2521,13 @@ async function applyInstagramPost(data, item, post) {
     } else {
       await saveFavoriteCover(item.id, bytes)
       item.hasThumb = true
+      if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(item.id)
+      const igMeta = await buildSavedThumbPreviewMeta(item.id, bytes).catch(() => null)
+      if (igMeta?.thumbPreview) {
+        item.thumbPreview = igMeta.thumbPreview
+        delete item.thumbPreviewUnrecoverable
+      }
+      if (igMeta?.thumbAspect) item.thumbAspect = igMeta.thumbAspect
     }
   }
   item.parseStatus = 'done'
@@ -3014,9 +3083,13 @@ export async function listPendingTopicEnrichments(input = {}) {
     if (!includeUnavailable && item.analysisStatus === 'unavailable') continue
 
     const platform = inferTopicPlatform(item)
-    const effectiveUrl = item.resolvedUrl || item.url || ''
+    const rawEffectiveUrl = item.resolvedUrl || item.url || ''
+    const effectiveUrl = normalizeDouyinModalUrl(rawEffectiveUrl)
     const isNoTokenXhs = platform === 'xiaohongshu' && !hasValidXsecToken(effectiveUrl)
     const isLegacyParkedXhs = isNoTokenXhs && item.analysisStatus === 'pending' && item.topicSource !== 'weekly_hot'
+    const canRecoverNoTokenXhsCover = isNoTokenXhs &&
+      Boolean(cleanScrapedTitleNoise(item.title || '')) &&
+      (item.topicSource === 'weekly_hot' || String(item.collectedOn || '') >= '2026-11-01' || Boolean(input?.includeNoTokenXhs))
 
     const hasReadableThumb = cloud
       ? Boolean(item.hasThumb || (typeof item.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')))
@@ -3024,7 +3097,7 @@ export async function listPendingTopicEnrichments(input = {}) {
 
     const needCover = !hasReadableThumb &&
       Boolean(effectiveUrl) &&
-      !isNoTokenXhs &&
+      (!isNoTokenXhs || canRecoverNoTokenXhsCover) &&
       (Number(item.coverFetchAttempts) || 0) < maxAttempts
 
     const needSummary = (includeTopics || item.category !== '选题') &&
@@ -3059,7 +3132,9 @@ export async function listPendingTopicEnrichments(input = {}) {
       category: item.category,
       topicSource: item.topicSource || '',
       url: item.url || '',
-      resolvedUrl: item.resolvedUrl || '',
+      resolvedUrl: effectiveUrl !== (item.url || '') ? effectiveUrl : (item.resolvedUrl || ''),
+      permanentSearchUrl: item.permanentSearchUrl || '',
+      collectedOn: item.collectedOn || '',
       title: item.title || '',
       aiTitle: item.aiTitle || '',
       author: item.sourceAuthor || '',
@@ -3101,6 +3176,9 @@ export async function applyBatchTopicEnrichments(input = {}) {
 
   const pendingDiskCovers = []
   const pendingUrlFetches = []
+  const postKeyByTopicId = new Map()
+  const alreadyConfirmedCoverIds = new Set()
+  const unmatchedKeys = []
 
   const writeRes = await runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
@@ -3127,8 +3205,15 @@ export async function applyBatchTopicEnrichments(input = {}) {
       const rowId = cleanText(row.id, 80)
       const rowKey = cleanText(row.sourcePostId || row.source_post_id, 160)
       const item = (rowId && byId.get(rowId)) || (rowKey && byPostKey.get(rowKey)) || null
-      if (!item || item.deletedAt) { skipped++; continue }
+      if (!item || item.deletedAt) {
+        if (rowId) unmatchedKeys.push(rowId)
+        if (rowKey) unmatchedKeys.push(rowKey)
+        skipped++
+        continue
+      }
       matchedIds.add(item.id)
+      const itemPostKey = item.sourcePostId || canonicalPostKey(item) || rowKey || ''
+      if (itemPostKey) postKeyByTopicId.set(item.id, itemPostKey)
 
       let itemChanged = false
       const forceTitle = Boolean(row.forceTitle)
@@ -3137,6 +3222,21 @@ export async function applyBatchTopicEnrichments(input = {}) {
       const isManuallyEdited = Boolean(item.manuallyEditedBy) || Boolean(item.manuallyEditedAt)
       const isProtectedTitle = isFormalTopic || isManuallyEdited
       const allowTopicEnrichment = Boolean(row.allowTopicEnrichment)
+
+      const candResolved = normalizeDouyinModalUrl(cleanText(row.resolvedUrl || row.resolved_url, 2048))
+      if (candResolved && isSafePublicUrl(candResolved) && candResolved !== item.resolvedUrl) {
+        const candKey = canonicalPostKey({ url: candResolved })
+        const curKey = item.sourcePostId || canonicalPostKey(item)
+        const curHostPlat = inferPlatformFromUrlHost(item.resolvedUrl || item.url || '') || inferTopicPlatform(item)
+        const candHostPlat = inferPlatformFromUrlHost(candResolved)
+        const keyMatchesStrictly = curKey
+          ? (Boolean(candKey) && candKey === curKey)
+          : (Boolean(candHostPlat) && Boolean(curHostPlat) && candHostPlat === curHostPlat)
+        if (keyMatchesStrictly) {
+          item.resolvedUrl = candResolved
+          itemChanged = true
+        }
+      }
 
       // 1) 始终清理非受保护参考卡片标题尾部的“查看翻译”等采集噪音
       if (typeof item.title === 'string' && !isProtectedTitle) {
@@ -3280,6 +3380,9 @@ export async function applyBatchTopicEnrichments(input = {}) {
         ? Boolean(item.hasThumb)
         : (Boolean(item.hasThumb) && await hasPersistedTopicThumb(item.id))
       let scheduledAsyncCover = false
+      if (cov && hasReadableNow && !forceCover) {
+        alreadyConfirmedCoverIds.add(item.id)
+      }
       if (cov && (forceCover || !hasReadableNow)) {
         if (cov.bytes) {
           if (cloud) {
@@ -3288,6 +3391,7 @@ export async function applyBatchTopicEnrichments(input = {}) {
             item.thumbUpdatedAt = Date.now()
             delete item.coverFetchAttempts
             if (isTosEnabled()) item.thumbKey = topicThumbObjectKey(item.id)
+            alreadyConfirmedCoverIds.add(item.id)
             cloudCoversSaved++
             itemChanged = true
           } else {
@@ -3297,6 +3401,7 @@ export async function applyBatchTopicEnrichments(input = {}) {
         } else if (cov.coverUrl) {
           if (cloud) {
             item.thumbnail = cov.coverUrl
+            alreadyConfirmedCoverIds.add(item.id)
             cloudCoversSaved++
             itemChanged = true
           } else {
@@ -3327,17 +3432,20 @@ export async function applyBatchTopicEnrichments(input = {}) {
   let coversSaved = 0
   let asyncCoverOnlyFailures = 0
   const finalUpdatedIds = new Set(writeRes.updatedIds)
+  const finalSavedCoverIds = new Set(alreadyConfirmedCoverIds)
+  const finalFailedCoverIds = []
   if (!cloud && (pendingDiskCovers.length > 0 || pendingUrlFetches.length > 0)) {
-    const savedCoverIds = []
-    const attemptedCoverIds = new Set([
-      ...pendingDiskCovers.map(x => x.id),
-      ...pendingUrlFetches.map(x => x.id),
-    ])
+    const savedCoverMetaById = new Map()
+    const attemptedDiskIds = new Set(pendingDiskCovers.map(x => x.id))
+    const attemptedUrlIds = new Set(pendingUrlFetches.map(x => x.id))
+    const attemptedCoverIds = new Set([...attemptedDiskIds, ...attemptedUrlIds])
     for (let i = 0; i < pendingDiskCovers.length; i += 6) {
       await Promise.all(pendingDiskCovers.slice(i, i + 6).map(async ({ id, bytes }) => {
         try {
           await saveFavoriteCover(id, bytes)
-          if (await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+          if (await hasPersistedTopicThumb(id)) {
+            savedCoverMetaById.set(id, await buildSavedThumbPreviewMeta(id, bytes))
+          }
         } catch {}
       }))
     }
@@ -3345,18 +3453,23 @@ export async function applyBatchTopicEnrichments(input = {}) {
       await Promise.all(pendingUrlFetches.slice(i, i + 4).map(async ({ id, coverUrl }) => {
         try {
           const ok = await captureTopicThumbnail(id, { thumbnail: coverUrl, videoUrl: '' })
-          if (ok && await hasPersistedTopicThumb(id)) savedCoverIds.push(id)
+          if (ok && await hasPersistedTopicThumb(id)) {
+            savedCoverMetaById.set(id, await buildSavedThumbPreviewMeta(id))
+          }
         } catch {}
       }))
     }
-    const uniqueIds = [...new Set(savedCoverIds)]
+    const uniqueIds = [...savedCoverMetaById.keys()]
     const savedSet = new Set(uniqueIds)
+    for (const id of uniqueIds) finalSavedCoverIds.add(id)
     const failedCoverIds = [...attemptedCoverIds].filter(id => !savedSet.has(id))
+    finalFailedCoverIds.push(...failedCoverIds)
+    const failedUrlOnlyIds = [...attemptedUrlIds].filter(id => !savedSet.has(id) && !attemptedDiskIds.has(id))
     asyncCoverOnlyFailures = failedCoverIds.filter(id => !finalUpdatedIds.has(id)).length
     coversSaved = uniqueIds.length
     for (const id of uniqueIds) finalUpdatedIds.add(id)
 
-    if (uniqueIds.length > 0 || failedCoverIds.length > 0) {
+    if (uniqueIds.length > 0 || failedUrlOnlyIds.length > 0) {
       await runWrite(async () => {
         const latest = await readJson(path, empty, true)
         let changed = false
@@ -3364,9 +3477,15 @@ export async function applyBatchTopicEnrichments(input = {}) {
         for (const id of uniqueIds) {
           const target = latest.data.items.find(r => r.id === id && !r.deletedAt)
           if (!target) continue
+          const meta = savedCoverMetaById.get(id)
           target.hasThumb = true
           if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(id)
           target.thumbUpdatedAt = nowMs
+          if (meta?.thumbPreview) {
+            target.thumbPreview = meta.thumbPreview
+            delete target.thumbPreviewUnrecoverable
+          }
+          if (meta?.thumbAspect) target.thumbAspect = meta.thumbAspect
           delete target.fallbackThumbOwnerId
           delete target.coverFetchAttempts
           if (typeof target.thumbnail === 'string' && !target.thumbnail.startsWith('data:')) {
@@ -3378,7 +3497,8 @@ export async function applyBatchTopicEnrichments(input = {}) {
           }
           changed = true
         }
-        for (const failId of failedCoverIds) {
+        // 仅外链下载失败计入 coverFetchAttempts；客户端已抓到 DataURL 但服务端存储瞬断时不扣减重试额度，交由重传队列持续回传
+        for (const failId of failedUrlOnlyIds) {
           const target = latest.data.items.find(r => r.id === failId && !r.deletedAt)
           if (!target || target.hasThumb) continue
           target.coverFetchAttempts = (Number(target.coverFetchAttempts) || 0) + 1
@@ -3392,6 +3512,10 @@ export async function applyBatchTopicEnrichments(input = {}) {
     }
   }
 
+  const savedCoverIdsList = [...finalSavedCoverIds]
+  const savedCoverPostIdsList = [...new Set(savedCoverIdsList.map(id => postKeyByTopicId.get(id)).filter(Boolean))]
+  const failedCoverPostIdsList = [...new Set(finalFailedCoverIds.map(id => postKeyByTopicId.get(id)).filter(Boolean))]
+
   return {
     ok: true,
     updated: finalUpdatedIds.size,
@@ -3399,5 +3523,293 @@ export async function applyBatchTopicEnrichments(input = {}) {
     summariesUpdated: writeRes.summariesUpdated,
     coversSaved: writeRes.cloudCoversSaved + coversSaved,
     skipped: writeRes.skipped + asyncCoverOnlyFailures,
+    savedCoverIds: savedCoverIdsList,
+    savedCoverPostIds: savedCoverPostIdsList,
+    failedCoverIds: finalFailedCoverIds,
+    failedCoverPostIds: failedCoverPostIdsList,
+    ...(unmatchedKeys.length > 0 ? { unmatchedKeys: [...new Set(unmatchedKeys)] } : {}),
+  }
+}
+
+export async function healTopicCoversAndPreviews(input = {}) {
+  if (cloud) return { ok: true, scanned: 0, updated: 0, migratedToTos: 0, healedHasThumb: 0, clearedGhostThumbs: 0, previewsGenerated: 0, remaining: 0 }
+  const limit = Math.max(1, Math.min(500, Math.trunc(Number(input?.limit)) || 150))
+  const migrateLocalToTos = input?.migrateLocalToTos !== false
+  const generatePreviews = input?.generatePreviews !== false
+  const tosActive = isTosEnabled()
+
+  const [{ data }, localThumbIds, actualTosKeys] = await Promise.all([
+    readJson(path, empty),
+    listLocalTopicThumbIds(),
+    tosActive ? listTosTopicThumbKeys() : Promise.resolve(null),
+  ])
+  const active = (data.items || []).filter(it => it && !it.deletedAt)
+
+  function classifyHealNeed(it, localSet, tosSet) {
+    const hasLocalFile = Boolean(it?.id && localSet.has(it.id))
+    const hasInlineData = typeof it?.thumbnail === 'string' && it.thumbnail.startsWith('data:image/')
+    const expectedTosKey = it?.id ? topicThumbObjectKey(it.id) : ''
+    const existsInTosNow = Boolean(tosActive && tosSet && expectedTosKey && tosSet.has(expectedTosKey))
+    const isGhostInTos = Boolean(
+      tosActive &&
+      tosSet &&
+      !hasLocalFile &&
+      !hasInlineData &&
+      (it.hasThumb || it.thumbKey) &&
+      !existsInTosNow
+    )
+    if (isGhostInTos) return { item: it, priority: 0 }
+    const needsTosFlagHeal = Boolean(
+      existsInTosNow && (!it.hasThumb || it.thumbKey !== expectedTosKey)
+    )
+    const needsMigration = migrateLocalToTos && (
+      (hasLocalFile && (!it.hasThumb || (tosActive && (!it.thumbKey || (tosSet && !existsInTosNow))))) ||
+      hasInlineData
+    )
+    const hasPotentialCover = Boolean(
+      (tosActive && tosSet ? existsInTosNow : (it.hasThumb || it.thumbKey)) ||
+      hasLocalFile ||
+      hasInlineData
+    )
+    const needsPreview = generatePreviews &&
+      hasPotentialCover &&
+      !it.thumbPreviewUnrecoverable &&
+      (!it.thumbPreview || !it.thumbAspect)
+    if (!needsTosFlagHeal && !needsMigration && !needsPreview) return null
+    return { item: it, priority: (needsMigration || needsTosFlagHeal) ? 0 : 1 }
+  }
+
+  const candidates = []
+  for (const it of active) {
+    const entry = classifyHealNeed(it, localThumbIds, actualTosKeys)
+    if (entry) candidates.push(entry)
+  }
+  candidates.sort((a, b) => a.priority - b.priority || String(b.item.createdAt || '').localeCompare(String(a.item.createdAt || '')))
+  const slice = candidates.slice(0, limit).map(x => x.item)
+
+  const patches = new Map()
+  let migratedToTos = 0
+  let healedHasThumb = 0
+  let clearedGhostThumbs = 0
+  let previewsGenerated = 0
+
+  for (let i = 0; i < slice.length; i += 6) {
+    await Promise.all(slice.slice(i, i + 6).map(async it => {
+      const id = it.id
+      const expectedTosKey = topicThumbObjectKey(id)
+      const existsInTosNow = Boolean(tosActive && actualTosKeys && actualTosKeys.has(expectedTosKey))
+      const needsPreviewNow = Boolean(
+        generatePreviews && (!it.thumbPreview || !it.thumbAspect) && !it.thumbPreviewUnrecoverable
+      )
+      let bytes = null
+      let migratedNow = false
+      let confirmedPersisted = false
+      let authoritativeGhost = false
+      let forcePreviewUnrecoverable = false
+      let stripInlineData = false
+
+      const hadLocalFileEntry = localThumbIds.has(id)
+      const localBytes = hadLocalFileEntry ? await readLocalTopicThumbBytes(id) : null
+      if (hadLocalFileEntry && !localBytes) {
+        await removeCorruptLocalTopicThumb(id)
+        localThumbIds.delete(id)
+      }
+      if (localBytes) {
+        bytes = localBytes
+        if (tosActive) {
+          const alreadyInTos = actualTosKeys ? actualTosKeys.has(expectedTosKey) : await hasPersistedTopicThumb(id)
+          if (!alreadyInTos || !it.thumbKey) {
+            try {
+              await saveFavoriteCover(id, localBytes)
+              if (await hasPersistedTopicThumb(id)) {
+                actualTosKeys?.add(expectedTosKey)
+                migratedNow = true
+                confirmedPersisted = true
+              }
+            } catch {}
+          } else {
+            ensureTosTopicThumbIndexed(id, localBytes.length)
+            confirmedPersisted = true
+          }
+        } else {
+          confirmedPersisted = true
+        }
+      } else {
+        if (typeof it.thumbnail === 'string' && it.thumbnail.startsWith('data:image/')) {
+          const cov = normalizeWeeklyCover(it.thumbnail)
+          if (cov.bytes) {
+            bytes = cov.bytes
+            try {
+              await saveFavoriteCover(id, cov.bytes)
+              confirmedPersisted = await hasPersistedTopicThumb(id)
+              if (confirmedPersisted) {
+                actualTosKeys?.add(expectedTosKey)
+                stripInlineData = true
+                if (tosActive && !it.thumbKey) migratedNow = true
+              }
+            } catch {}
+          } else {
+            patches.set(id, { _deleteInlineThumb: true, thumbPreviewUnrecoverable: true })
+            return
+          }
+        }
+        if (!bytes && (it.hasThumb || it.thumbKey || existsInTosNow)) {
+          if (tosActive) {
+            if (actualTosKeys) {
+              if (!existsInTosNow) {
+                // 仅当完整列举成功且权威确认桶内不存在该对象、同时无本地文件与内联图时，才判定为幽灵封面
+                confirmedPersisted = false
+                authoritativeGhost = true
+              } else {
+                confirmedPersisted = true
+                ensureTosTopicThumbIndexed(id)
+                if (needsPreviewNow) {
+                  const probe = await probeTosTopicThumbBytes(id)
+                  if (probe.status === 'ok') {
+                    bytes = probe.bytes
+                    ensureTosTopicThumbIndexed(id, bytes.length)
+                  } else if (probe.status === 'corrupt') {
+                    forcePreviewUnrecoverable = true
+                  }
+                }
+              }
+            } else {
+              // 列举失败/503/截断降级模式下保守保护现有 hasThumb/thumbKey，绝不因网络瞬断误清正常封面
+              confirmedPersisted = Boolean(it.hasThumb || it.thumbKey)
+              if (needsPreviewNow) {
+                const probe = await probeTosTopicThumbBytes(id)
+                if (probe.status === 'ok') {
+                  bytes = probe.bytes
+                  confirmedPersisted = true
+                  ensureTosTopicThumbIndexed(id, bytes.length)
+                } else if (probe.status === 'corrupt') {
+                  forcePreviewUnrecoverable = true
+                }
+              }
+            }
+          } else {
+            // 纯本地磁盘模式：上方已确认无合法本地缩略图文件，属于悬空标记
+            confirmedPersisted = false
+            authoritativeGhost = true
+          }
+        }
+      }
+
+      if (authoritativeGhost && !confirmedPersisted && !bytes) {
+        if (it.hasThumb || it.thumbKey) {
+          clearStaleTopicThumbIndex(id)
+          clearedGhostThumbs++
+          patches.set(id, {
+            hasThumb: false,
+            _deleteThumbKey: true,
+            _deleteThumbPreview: true,
+            _resetCoverAttempts: true,
+          })
+        }
+        return
+      }
+
+      let meta = null
+      let previewAttempted = false
+      if (generatePreviews && bytes && (!it.thumbPreview || !it.thumbAspect)) {
+        previewAttempted = true
+        meta = await buildThumbPreviewMeta(bytes).catch(() => null)
+      }
+
+      const patch = {}
+      if (stripInlineData) patch._deleteInlineThumb = true
+      if (confirmedPersisted && !it.hasThumb) {
+        patch.hasThumb = true
+        if (!it.thumbUpdatedAt) patch.thumbUpdatedAt = Date.now()
+        healedHasThumb++
+      }
+      if (confirmedPersisted && tosActive && it.thumbKey !== expectedTosKey) {
+        patch.thumbKey = expectedTosKey
+      }
+      if (migratedNow) {
+        patch.thumbUpdatedAt = Date.now()
+        migratedToTos++
+      }
+      if (meta?.thumbPreview && it.thumbPreview !== meta.thumbPreview) {
+        patch.thumbPreview = meta.thumbPreview
+        patch._clearUnrecoverable = true
+        previewsGenerated++
+      } else if ((previewAttempted || forcePreviewUnrecoverable) && !it.thumbPreview && !meta?.thumbPreview) {
+        patch.thumbPreviewUnrecoverable = true
+      }
+      if (meta?.thumbAspect && it.thumbAspect !== meta.thumbAspect) {
+        patch.thumbAspect = meta.thumbAspect
+      }
+      if (Object.keys(patch).length > 0) {
+        patches.set(id, patch)
+      }
+    }))
+  }
+
+  if (patches.size > 0) {
+    await runWrite(async () => {
+      const latest = await readJson(path, empty, true)
+      let changed = false
+      for (const [id, patch] of patches.entries()) {
+        const target = latest.data.items.find(r => r.id === id && !r.deletedAt)
+        if (!target) continue
+        const {
+          _deleteInlineThumb,
+          _deleteThumbKey,
+          _deleteThumbPreview,
+          _resetCoverAttempts,
+          _clearUnrecoverable,
+          ...restPatch
+        } = patch
+        Object.assign(target, restPatch)
+        if (_deleteThumbKey) delete target.thumbKey
+        if (_deleteThumbPreview) {
+          delete target.thumbPreview
+          delete target.thumbAspect
+          delete target.thumbPreviewUnrecoverable
+        }
+        if (_resetCoverAttempts) delete target.coverFetchAttempts
+        if (_clearUnrecoverable) delete target.thumbPreviewUnrecoverable
+        if (_deleteInlineThumb && typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
+          delete target.thumbnail
+        }
+        if (target.hasThumb) {
+          delete target.coverFetchAttempts
+          if (typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:')) {
+            delete target.thumbnail
+          }
+          const hasCoreNow = Boolean(target.title && target.sourceAuthor && (target.likes != null || target.publishedAt || target.publishedLabel))
+          if (hasCoreNow && target.parseStatus === 'partial') {
+            target.parseStatus = 'done'
+          }
+        }
+        changed = true
+      }
+      if (changed) {
+        latest.data.revision++
+        await writeJson(path, latest.data, latest.etag)
+      }
+    })
+  }
+
+  let remaining = 0
+  const [{ data: afterData }, afterLocalIds] = await Promise.all([
+    readJson(path, empty),
+    listLocalTopicThumbIds(),
+  ])
+  for (const it of (afterData.items || [])) {
+    if (!it || it.deletedAt) continue
+    if (classifyHealNeed(it, afterLocalIds, actualTosKeys)) remaining++
+  }
+
+  return {
+    ok: true,
+    scanned: slice.length,
+    updated: patches.size,
+    migratedToTos,
+    healedHasThumb,
+    clearedGhostThumbs,
+    previewsGenerated,
+    remaining,
   }
 }

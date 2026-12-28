@@ -37,7 +37,7 @@ import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, analyzeStageImpact, categories, defaultStageKinds, projectOwnerIds, projectStates, shiftStageSlots, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import {
-  applyBatchTopicEnrichments, cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic,
+  applyBatchTopicEnrichments, cleanupTopicMedia, healTopicCoversAndPreviews, importFavorites, importWeeklyHot, addTopic,
   addTopicComment, enrichTopic, findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex,
   listPendingTopicEnrichments, markTopicPromoted, readTopics, readTopicsRevision,
   readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
@@ -79,6 +79,13 @@ import {
   readSkillDetail, readSkills, restoreBuiltinSkills, saveSkill, sendSkillPackage,
 } from './skills.mjs'
 import { handleLoopbackLocalSkills } from './local-skills.mjs'
+import {
+  buildDesktopReleaseFeedPayload,
+  completeDesktopReleaseUpload,
+  initDesktopReleaseUpload,
+  receiveLocalDesktopReleasePart,
+  serveDesktopReleaseDownload,
+} from './orca-desktop-updates.mjs'
 import {
   chatWithAgent, clearAgentRuns, decideAgentAction, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
@@ -498,6 +505,32 @@ export async function api(request, response) {
         downloadUrl: process.env.WORKBENCH_APP_DOWNLOAD_URL?.trim() || '',
         notes: process.env.WORKBENCH_APP_NOTES?.trim() || '优化审片、选题与封面生成体验',
       })
+    }
+    if (request.method === 'GET' && url.pathname === '/api/orca-desktop-release') {
+      const payload = await buildDesktopReleaseFeedPayload({
+        arch: url.searchParams.get('arch') || 'arm64',
+        currentVersion: url.searchParams.get('currentVersion') || '',
+        currentPatch: Number(url.searchParams.get('currentPatch') || 0),
+        origin: computeOrigin(),
+      })
+      return json(response, 200, payload)
+    }
+    if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/api/orca-desktop-release/download') {
+      return await serveDesktopReleaseDownload(request, response, url)
+    }
+    if (request.method === 'POST' && url.pathname === '/api/orca-desktop-release/upload-init') {
+      verifyAutomationKey(request)
+      const payload = await bodyJson(request, 65536)
+      return json(response, 200, await initDesktopReleaseUpload(payload))
+    }
+    if (request.method === 'PUT' && url.pathname === '/api/orca-desktop-release/upload-part') {
+      verifyAutomationKey(request)
+      return json(response, 200, await receiveLocalDesktopReleasePart(request, url))
+    }
+    if (request.method === 'POST' && url.pathname === '/api/orca-desktop-release/upload-complete') {
+      verifyAutomationKey(request)
+      const payload = await bodyJson(request, 512 * 1024)
+      return json(response, 200, await completeDesktopReleaseUpload(payload))
     }
     if (request.method === 'GET' && url.pathname === '/api/topics/traffic-tags') {
       await authenticateTopicsAgentRequest(request)
@@ -1059,12 +1092,16 @@ export async function api(request, response) {
       body?.action === 'topics.importWeeklyHot' ||
       body?.action === 'topics.listPendingEnrichment' ||
       body?.action === 'topics.applyBatchEnrichment' ||
+      body?.action === 'topics.healCovers' ||
       body?.action === 'ops.reportJobRun'
     ) {
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
       if (body.action === 'topics.listPendingEnrichment') {
         return json(response, 200, await listPendingTopicEnrichments(payload))
+      }
+      if (body.action === 'topics.healCovers') {
+        return json(response, 200, await healTopicCoversAndPreviews(payload))
       }
       activityAction = body.action
       if (body.action === 'topics.applyBatchEnrichment') {

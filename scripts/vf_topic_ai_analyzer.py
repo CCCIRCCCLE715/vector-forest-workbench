@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import glob
 import json
 import os
@@ -33,6 +34,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -566,6 +568,26 @@ def resolve_ffprobe_bin() -> str:
     )
 
 
+def normalize_douyin_modal_url(raw_url: str) -> str:
+    s = (raw_url or "").strip()
+    if not s.startswith(("http://", "https://")):
+        return s
+    try:
+        parsed = urllib.parse.urlparse(s)
+        host = (parsed.hostname or "").lower()
+        if (host == "douyin.com" or host.endswith(".douyin.com") or host == "iesdouyin.com" or host.endswith(".iesdouyin.com")) and not re.search(
+            r"/(?:video|note)/\d+(?:/|$)", parsed.path or ""
+        ):
+            qs = urllib.parse.parse_qs(parsed.query or "")
+            modal_vals = qs.get("modal_id") or []
+            modal_id = (modal_vals[0] if modal_vals else "").strip()
+            if re.fullmatch(r"\d{15,21}", modal_id):
+                return f"https://www.douyin.com/video/{modal_id}"
+    except Exception:
+        pass
+    return s
+
+
 def compress_image_bytes_to_jpeg_data_url(
     raw_bytes: bytes,
     max_dim: int = 540,
@@ -574,60 +596,68 @@ def compress_image_bytes_to_jpeg_data_url(
 ) -> str:
     if not raw_bytes or len(raw_bytes) < 256:
         return ""
+    sips_steps = [(max_dim, quality), (440, min(quality, 56)), (360, min(quality, 46)), (280, min(quality, 38))]
+    ffmpeg_steps = [(max_dim, "5"), (400, "8"), (300, "11")]
     with tempfile.TemporaryDirectory(prefix="vf_img_") as td:
         src = Path(td) / "in.img"
         out = Path(td) / "out.jpg"
         src.write_bytes(raw_bytes)
         if Path("/usr/bin/sips").is_file():
-            try:
-                proc = subprocess.run(
-                    [
-                        "/usr/bin/sips",
-                        "-Z",
-                        str(max_dim),
-                        "-s",
-                        "format",
-                        "jpeg",
-                        "-s",
-                        "formatOptions",
-                        str(quality),
-                        str(src),
-                        "--out",
-                        str(out),
-                    ],
-                    capture_output=True,
-                    timeout=8,
-                )
-                if proc.returncode == 0 and out.is_file() and 300 <= out.stat().st_size <= max_bytes:
-                    return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode("ascii")
-            except Exception:
-                pass
+            for step_dim, step_q in sips_steps:
+                try:
+                    if out.exists():
+                        out.unlink()
+                    proc = subprocess.run(
+                        [
+                            "/usr/bin/sips",
+                            "-Z",
+                            str(step_dim),
+                            "-s",
+                            "format",
+                            "jpeg",
+                            "-s",
+                            "formatOptions",
+                            str(step_q),
+                            str(src),
+                            "--out",
+                            str(out),
+                        ],
+                        capture_output=True,
+                        timeout=8,
+                    )
+                    if proc.returncode == 0 and out.is_file() and 300 <= out.stat().st_size <= max_bytes:
+                        return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode("ascii")
+                except Exception:
+                    continue
         ffmpeg_bin = resolve_ffmpeg_bin()
         if ffmpeg_bin:
-            try:
-                proc = subprocess.run(
-                    [
-                        ffmpeg_bin,
-                        "-y",
-                        "-v",
-                        "error",
-                        "-i",
-                        str(src),
-                        "-vf",
-                        f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease",
-                        "-frames:v",
-                        "1",
-                        "-q:v",
-                        "5",
-                        str(out),
-                    ],
-                    capture_output=True,
-                    timeout=10,
-                )
-                if proc.returncode == 0 and out.is_file() and 300 <= out.stat().st_size <= max_bytes:
-                    return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode("ascii")
-            except Exception:
-                pass
+            for step_dim, step_qv in ffmpeg_steps:
+                try:
+                    if out.exists():
+                        out.unlink()
+                    proc = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-v",
+                            "error",
+                            "-i",
+                            str(src),
+                            "-vf",
+                            f"scale='min({step_dim},iw)':'min({step_dim},ih)':force_original_aspect_ratio=decrease",
+                            "-frames:v",
+                            "1",
+                            "-q:v",
+                            step_qv,
+                            str(out),
+                        ],
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    if proc.returncode == 0 and out.is_file() and 300 <= out.stat().st_size <= max_bytes:
+                        return "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode("ascii")
+                except Exception:
+                    continue
     if raw_bytes[:3] == b"\xff\xd8\xff" and len(raw_bytes) <= max_bytes:
         return "data:image/jpeg;base64," + base64.b64encode(raw_bytes).decode("ascii")
     return ""
@@ -691,6 +721,434 @@ def _parse_data_url_base64(data_url: str) -> str:
     return parts[1].strip() if len(parts) == 2 else ""
 
 
+def _try_fetch_douyin_share_page_cover(clean_url: str, proxy_url: str = "") -> dict[str, Any]:
+    m = re.search(r"/(?:video|note)/(\d{15,21})", clean_url)
+    if not m:
+        return {}
+    vid = m.group(1)
+    share_url = f"https://www.iesdouyin.com/share/video/{vid}/"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "Referer": "https://www.douyin.com/",
+    }
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(share_url, headers=headers)
+        with opener.open(req, timeout=8) as resp:
+            html = resp.read(1024 * 1024).decode("utf-8", errors="ignore")
+        router_m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*</script>", html)
+        out: dict[str, Any] = {}
+        if router_m:
+            data = json.loads(router_m.group(1))
+            loader = data.get("loaderData") or {}
+            item_info = None
+            for val in loader.values():
+                if isinstance(val, dict):
+                    res_list = ((val.get("videoInfoRes") or {}).get("item_list")) or []
+                    if res_list and isinstance(res_list[0], dict):
+                        item_info = res_list[0]
+                        break
+            if item_info:
+                desc = str(item_info.get("desc") or "").strip()
+                author_nick = str(((item_info.get("author") or {}).get("nickname")) or "").strip()
+                if desc:
+                    out["fetchedTitle"] = desc.splitlines()[0].strip()[:200]
+                    out["fetchedDescription"] = desc[:1000]
+                if author_nick:
+                    out["fetchedAuthor"] = author_nick
+                vid_obj = item_info.get("video") or {}
+                dur_ms = vid_obj.get("duration")
+                if isinstance(dur_ms, (int, float)) and dur_ms > 0:
+                    out["duration"] = int(round(dur_ms / 1000.0)) if dur_ms > 1000 else int(round(dur_ms))
+                for cov_key in ("origin_cover", "cover", "dynamic_cover"):
+                    url_list = ((vid_obj.get(cov_key) or {}).get("url_list")) or []
+                    for cu in url_list:
+                        if isinstance(cu, str) and cu.startswith(("http://", "https://")):
+                            d_url = download_image_as_data_url(cu, "douyin", proxy_url)
+                            if d_url:
+                                out["coverDataUrl"] = d_url
+                                return out
+        og_m = re.search(r'<meta\s+(?:property|name)=["\']og:image["\']\s+content=["\'](https?://[^"\']+)["\']', html, re.IGNORECASE)
+        if og_m:
+            d_url = download_image_as_data_url(og_m.group(1), "douyin", proxy_url)
+            if d_url:
+                out["coverDataUrl"] = d_url
+        return out
+    except Exception:
+        return {}
+
+
+EGO_COVER_BACKFILL_SPACE = "vf-cover-backfill"
+
+_AUTO_RECOVERY_FIELDS = (
+    "autoRecovered",
+    "recoveredAt",
+    "recoveredFromBlockedAt",
+    "recoveredKeyword",
+    "recoveredReason",
+    "verifiedAt",
+)
+
+
+def _resolve_xhs_slot_state_file() -> Path:
+    custom = os.environ.get("VF_XHS_SLOT_STATE_FILE", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-xhs-accounts-state.json")
+
+
+def _resolve_platform_state_file() -> Path:
+    custom = os.environ.get("VF_PLATFORM_STATE_FILE", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-platform-accounts-state.json")
+
+
+def _resolve_browser_lock_path() -> Path:
+    custom = os.environ.get("VF_BROWSER_LOCK_FILE", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-macmini-browser.lock")
+
+
+def _locked_update_state_json_file(target_file: Path, mutator_fn) -> None:
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(str(target_file) + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        cur: dict[str, Any] = {}
+        if target_file.is_file():
+            try:
+                loaded = json.loads(target_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                if isinstance(loaded, dict):
+                    cur = loaded
+            except Exception:
+                cur = {}
+        updated = mutator_fn(cur)
+        if isinstance(updated, dict):
+            tmp_f = target_file.parent / f".{target_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tfd = os.open(str(tmp_f), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(tfd, "w", encoding="utf-8") as wf:
+                wf.write(json.dumps(updated, ensure_ascii=False))
+            os.replace(str(tmp_f), str(target_file))
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def _strip_auto_recovery_fields(obj: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in obj.items() if k not in _AUTO_RECOVERY_FIELDS}
+
+
+def _record_ego_recovery_blocked(plat: str, slot_name: str, reason: str = "Ego Lite 封面补抓检测到登录或安全验证") -> None:
+    try:
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        eff_slot = "xhs-backup" if slot_name == "xhs-backup" else "default"
+        if plat == "xiaohongshu":
+            xhs_file = _resolve_xhs_slot_state_file()
+
+            def _mut_xhs(cur: dict[str, Any]) -> dict[str, Any]:
+                slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+                prev_raw = slots.get(eff_slot) if isinstance(slots.get(eff_slot), dict) else {}
+                prev = _strip_auto_recovery_fields(prev_raw)
+                slots[eff_slot] = {**prev, "status": "blocked", "reason": reason, "blockedAt": now_iso}
+                cur["slots"] = slots
+                return cur
+
+            _locked_update_state_json_file(xhs_file, _mut_xhs)
+        elif plat == "douyin":
+            plat_file = _resolve_platform_state_file()
+
+            def _mut_plat(cur: dict[str, Any]) -> dict[str, Any]:
+                prev_raw = cur.get("douyin") if isinstance(cur.get("douyin"), dict) else {}
+                prev = _strip_auto_recovery_fields(prev_raw)
+                cur["douyin"] = {**prev, "status": "blocked", "slot": eff_slot, "reason": reason, "blockedAt": now_iso}
+                return cur
+
+            _locked_update_state_json_file(plat_file, _mut_plat)
+    except Exception:
+        pass
+
+
+def _is_platform_healthy_for_ego_recovery(plat: str) -> tuple[bool, str]:
+    backup_srv_name = (
+        os.environ.get("VF_EGO_SERVER_NAME", "").strip()
+        or os.environ.get("VF_EGO_BACKUP_SERVER_NAME", "").strip()
+        or "xhs-backup"
+    )
+    if plat == "xiaohongshu":
+        xhs_file = _resolve_xhs_slot_state_file()
+        slot_order = ["default", "xhs-backup"]
+        if xhs_file.is_file():
+            try:
+                raw = json.loads(xhs_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                slots = (raw.get("slots") if isinstance(raw.get("slots"), dict) else raw) if isinstance(raw, dict) else {}
+                healthy_slots = [
+                    sl
+                    for sl in slot_order
+                    if not (isinstance(slots.get(sl), dict) and slots[sl].get("status") in ("blocked", "pending_verify", "offline"))
+                ]
+                if not healthy_slots:
+                    return False, ""
+                return True, (backup_srv_name if healthy_slots[0] == "xhs-backup" else "")
+            except Exception:
+                pass
+        return True, ""
+    if plat == "douyin":
+        plat_file = _resolve_platform_state_file()
+        if plat_file.is_file():
+            try:
+                st = json.loads(plat_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                dy_st = st.get("douyin") if isinstance(st, dict) and isinstance(st.get("douyin"), dict) else {}
+                if dy_st.get("status") in ("blocked", "pending_verify", "offline"):
+                    return False, ""
+            except Exception:
+                pass
+        return True, ""
+    return False, ""
+
+
+def recover_cover_via_egolite(
+    item: dict[str, Any],
+    proxy_url: str = "",
+    log_fn=None,
+) -> dict[str, Any]:
+    """当常规接口/yt-dlp 无法获取小红书无 token 或抖音封面时，通过本机 Ego Lite 临时任务空间低频补抓封面并强制关闭空间。"""
+    if os.environ.get("VF_DISABLE_EGO_COVER_RECOVERY") == "1":
+        return {}
+    plat = str(item.get("platform") or item.get("sourcePlatform") or "").lower().strip()
+    if plat not in ("xiaohongshu", "douyin"):
+        return {}
+    ego_bin = _resolve_bin("ego-browser", [str(Path.home() / ".local" / "bin" / "ego-browser"), "/usr/local/bin/ego-browser"])
+    if not ego_bin:
+        return {}
+    healthy, ego_srv = _is_platform_healthy_for_ego_recovery(plat)
+    if not healthy:
+        return {"blocked": True, "platform": plat}
+
+    raw_url = normalize_douyin_modal_url(str(item.get("resolvedUrl") or item.get("url") or "").strip())
+    source_post_id = str(item.get("sourcePostId") or "").strip()
+    post_id = str(item.get("postId") or "").strip()
+    if not post_id and ":" in source_post_id:
+        post_id = source_post_id.split(":", 1)[1].strip()
+    if not post_id:
+        m_xhs = re.search(r"/(?:explore|discovery/item|search_result)/([0-9a-f]{24})", raw_url, re.IGNORECASE)
+        m_dy = re.search(r"/(?:video|note)/(\d{15,21})", raw_url)
+        post_id = (m_xhs.group(1).lower() if m_xhs else (m_dy.group(1) if m_dy else ""))
+
+    title_clean = clean_title_noise(str(item.get("title") or "")).strip()
+    author_clean = str(item.get("author") or item.get("sourceAuthor") or "").strip().lstrip("@")
+    if plat == "xiaohongshu" and not title_clean:
+        return {}
+    if plat == "douyin" and not re.fullmatch(r"\d{15,21}", post_id):
+        return {}
+
+    lock_path = _resolve_browser_lock_path()
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fp = open(lock_path, "a+", encoding="utf-8")
+    except Exception:
+        return {"skipped": "lock_open_failed"}
+
+    try:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"skipped": "browser_locked"}
+
+        cfg = {
+            "space": EGO_COVER_BACKFILL_SPACE,
+            "platform": plat,
+            "postId": post_id,
+            "url": f"https://www.douyin.com/video/{post_id}" if plat == "douyin" else raw_url,
+            "title": title_clean[:60],
+            "author": author_clean[:40],
+        }
+
+        ego_js = r"""
+(async () => {
+  const cfg = __CFG__;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const spaces = await listTaskSpaces();
+  if (spaces.some(s => s && typeof s.name === "string" && s.name !== cfg.space && s.name.startsWith("vf-"))) {
+    console.log("EGOCOVER:" + JSON.stringify({ skipped: "active_vf_space" }));
+    return;
+  }
+  const existing = spaces.find(s => s && s.name === cfg.space);
+  if (existing && existing.ownership === "user") {
+    console.log("EGOCOVER:" + JSON.stringify({ skipped: "user_owned_space" }));
+    return;
+  }
+  const task = existing ? await useTaskSpace(cfg.space) : await createTaskSpace(cfg.space);
+  let out = { ok: false };
+  try {
+    const page = task.page("cov1");
+    if (cfg.platform === "douyin") {
+      await page.goto(cfg.url);
+      await sleep(2600);
+      out = await page.evaluate(() => {
+        const bodyTxt = (document.body?.innerText || "").slice(0, 900);
+        if (
+          /验证码|安全验证/.test(document.title || "") ||
+          !!document.querySelector("#captcha_container, .captcha_verify_container, [id*='captcha' i], iframe[src*='captcha' i], iframe[src*='verify' i]") ||
+          /请完成下列验证|拖动完成上方拼图|安全验证|访问太频繁/.test(bodyTxt)
+        ) {
+          return { blocked: true };
+        }
+        const norm = u => {
+          const s = String(u || "").trim();
+          if (!s || s.startsWith("data:image/svg")) return "";
+          return s.startsWith("//") ? "https:" + s : s;
+        };
+        const vid = document.querySelector("video");
+        if (vid && vid.poster) {
+          const p = norm(vid.poster);
+          if (p.startsWith("http")) return { ok: true, coverUrl: p };
+        }
+        if (vid && vid.videoWidth >= 120 && vid.videoHeight >= 120 && vid.readyState >= 2) {
+          try {
+            const scale = Math.min(1, 520 / Math.max(vid.videoWidth, vid.videoHeight));
+            const cv = document.createElement("canvas");
+            cv.width = Math.max(64, Math.round(vid.videoWidth * scale));
+            cv.height = Math.max(64, Math.round(vid.videoHeight * scale));
+            cv.getContext("2d").drawImage(vid, 0, 0, cv.width, cv.height);
+            const dUrl = cv.toDataURL("image/jpeg", 0.72);
+            if (dUrl && dUrl.length > 800) return { ok: true, coverDataUrl: dUrl };
+          } catch {}
+        }
+        const og = document.querySelector("meta[property='og:image'], meta[name='og:image']")?.content || "";
+        if (norm(og).startsWith("http")) return { ok: true, coverUrl: norm(og) };
+        const bgImgs = [...document.querySelectorAll("[class*='poster' i] img, [class*='cover' i] img, xg-poster")];
+        for (const el of bgImgs) {
+          const u = norm(el.currentSrc || el.src || "");
+          if (u.startsWith("http")) return { ok: true, coverUrl: u };
+          const bg = el.style?.backgroundImage || getComputedStyle(el).backgroundImage || "";
+          const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+          if (m && norm(m[1]).startsWith("http")) return { ok: true, coverUrl: norm(m[1]) };
+        }
+        return { ok: false };
+      });
+    } else if (cfg.platform === "xiaohongshu") {
+      const kw = [cfg.title, cfg.author].filter(Boolean).join(" ").slice(0, 56);
+      await page.goto("https://www.xiaohongshu.com/search_result?keyword=" + encodeURIComponent(kw) + "&source=web_search_result_notes");
+      await sleep(2800);
+      out = await page.evaluate(target => {
+        const bodyTxt = (document.body?.innerText || "").slice(0, 900);
+        if (
+          !/\/search_result/i.test(location.pathname || "") ||
+          /安全验证/.test(document.title || "") ||
+          !!document.querySelector(".login-container, .captcha-container, [class*='captcha' i], iframe[src*='captcha' i]") ||
+          /扫码验证身份|为保护账号安全/.test(bodyTxt)
+        ) {
+          return { blocked: true };
+        }
+        const norm = u => {
+          const s = String(u || "").trim();
+          if (!s || s.startsWith("data:image/svg")) return "";
+          return s.startsWith("//") ? "https:" + s : s;
+        };
+        const normTxt = s => String(s || "").toLowerCase().replace(/\s+/g, "");
+        const wantId = /^[0-9a-f]{24}$/i.test(String(target.postId || "")) ? String(target.postId).toLowerCase() : "";
+        const wantTitle = normTxt(target.title).slice(0, 24);
+        const wantAuthor = normTxt(target.author);
+        const secs = [...document.querySelectorAll("section.note-item")];
+        let matched = null;
+        for (const sec of secs) {
+          const href = sec.querySelector("a.cover, a[href*='/search_result/'], a[href*='/explore/']")?.href || "";
+          const cardId = (href.match(/\/(?:explore|discovery\/item|search_result)\/([0-9a-f]{24})/i)?.[1] || "").toLowerCase();
+          if (wantId) {
+            // 已知明确 24 位笔记 ID 时，只允许严格 ID 一致命中，绝不模糊匹配其他作品防串图
+            if (cardId === wantId) {
+              matched = { sec, href };
+              break;
+            }
+            continue;
+          }
+          const t = normTxt(sec.querySelector("a.title span, .title")?.innerText || "");
+          const a = normTxt(sec.querySelector(".author .name, .name")?.innerText || "");
+          if (wantTitle.length >= 10 && t && t.includes(wantTitle) && wantAuthor && a && a === wantAuthor) {
+            matched = { sec, href };
+            break;
+          }
+        }
+        if (!matched) return { ok: false };
+        const isAvatar = im =>
+          !im ||
+          !!im.closest(".author, .author-wrapper, .user-info, .footer") ||
+          /avatar|profile|icon|emoji/i.test(`${im.className || ""} ${im.alt || ""} ${im.src || ""}`) ||
+          ((im.width > 0 && im.width <= 64) || (im.height > 0 && im.height <= 64));
+        const img = [matched.sec.querySelector("a.cover img"), ...matched.sec.querySelectorAll("img")].find(im => im && !isAvatar(im));
+        const coverUrl = norm(img?.currentSrc || img?.src || img?.dataset?.src || img?.getAttribute("data-src") || img?.getAttribute("src") || "");
+        let resolvedUrl = matched.href || "";
+        if (resolvedUrl.includes("/search_result/")) {
+          resolvedUrl = resolvedUrl.replace("/search_result/", "/explore/");
+        }
+        return { ok: Boolean(coverUrl), coverUrl, resolvedUrl };
+      }, cfg);
+    }
+  } finally {
+    const fin = await task.finish({ keep: [] }).catch(() => ({ closedSpace: false }));
+    out.closedSpace = Boolean(fin && fin.closedSpace);
+  }
+  console.log("EGOCOVER:" + JSON.stringify(out));
+})();
+""".replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+
+        cmd = [ego_bin]
+        if ego_srv:
+            cmd.append(f"--ego-server-name={ego_srv}")
+        cmd.append("nodejs")
+        try:
+            proc = subprocess.run(cmd, input=ego_js, capture_output=True, text=True, encoding="utf-8", timeout=45)
+            parsed: dict[str, Any] = {}
+            for line in reversed(((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()):
+                s = line.strip()
+                if s.startswith("EGOCOVER:"):
+                    parsed = json.loads(s[len("EGOCOVER:") :])
+                    break
+            if not parsed:
+                return {}
+            if parsed.get("skipped"):
+                return {"skipped": str(parsed["skipped"])}
+            if parsed.get("blocked"):
+                slot_used = "xhs-backup" if ego_srv else "default"
+                _record_ego_recovery_blocked(plat, slot_used)
+                if callable(log_fn):
+                    log_fn(f"🛑 [Ego Lite 封面补抓触发风控熔断] {plat}:{slot_used}，已 0 重试停止该平台补抓")
+                return {"blocked": True, "platform": plat}
+            if not parsed.get("ok"):
+                return {}
+            cov_data = str(parsed.get("coverDataUrl") or "").strip()
+            if cov_data.startswith("data:image/"):
+                raw_b64 = _parse_data_url_base64(cov_data)
+                if raw_b64:
+                    compressed = compress_image_bytes_to_jpeg_data_url(base64.b64decode(raw_b64))
+                    cov_data = compressed or cov_data
+            elif parsed.get("coverUrl"):
+                cov_data = download_image_as_data_url(str(parsed["coverUrl"]), plat, proxy_url)
+            if not cov_data.startswith("data:image/"):
+                return {}
+            res_out: dict[str, Any] = {"coverDataUrl": cov_data}
+            res_u = str(parsed.get("resolvedUrl") or "").strip()
+            if res_u.startswith("https://") and "xsec_token=" in res_u:
+                res_out["resolvedUrl"] = res_u
+            if callable(log_fn):
+                log_fn(f"🖼️ [Ego Lite 封面补抓成功] {source_post_id or raw_url} (spaceClosed={parsed.get('closedSpace')})")
+            return res_out
+        except Exception:
+            return {}
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
+
+
 def extract_media_cover_and_frames(
     url: str,
     platform: str = "",
@@ -701,7 +1159,7 @@ def extract_media_cover_and_frames(
 ) -> dict[str, Any]:
     """安全提取封面 DataURL、4 张代表帧 base64、时长与原帖补充文案；临时文件退出即删。"""
     plat = (platform or "").lower().strip()
-    clean_url = (url or "").strip()
+    clean_url = normalize_douyin_modal_url((url or "").strip())
     eff_proxy = proxy_url or detect_local_proxy()
 
     cover_data_url = ""
@@ -769,6 +1227,17 @@ def extract_media_cover_and_frames(
                         result["coverDataUrl"] = download_image_as_data_url(pic_u, "bilibili", eff_proxy)
             except Exception:
                 pass
+
+    if plat == "douyin" and (not result["coverDataUrl"] or not result["fetchedDescription"]):
+        dy_share = _try_fetch_douyin_share_page_cover(clean_url, eff_proxy)
+        if dy_share.get("coverDataUrl") and not result["coverDataUrl"]:
+            result["coverDataUrl"] = dy_share["coverDataUrl"]
+        for k in ("fetchedTitle", "fetchedDescription", "fetchedAuthor", "duration"):
+            if dy_share.get(k) and not result.get(k):
+                result[k] = dy_share[k]
+
+    if not need_frames and (not need_cover or bool(result["coverDataUrl"])):
+        return result
 
     if not ytdlp_bin:
         return result
@@ -1129,11 +1598,15 @@ def analyze_single_topic_item(
     need_chinese_title: bool = True,
     curation_config: dict[str, Any] | None = None,
     active_deals: list[dict[str, Any]] | None = None,
+    allow_ego_cover_recovery: bool = False,
+    log_fn=None,
 ) -> dict[str, Any]:
     """对单条视频执行封面提取 + AI 看片分析，返回可直接合并或提交 applyBatchEnrichment 的字段字典。"""
     plat = str(item.get("platform") or item.get("sourcePlatform") or "").lower().strip()
-    url = str(item.get("resolvedUrl") or item.get("url") or "").strip()
-    existing_cov = str(item.get("thumbnail") or item.get("cover") or "").strip()
+    url = normalize_douyin_modal_url(str(item.get("resolvedUrl") or item.get("url") or "").strip())
+    raw_cov_field = str(item.get("cover") or "").strip()
+    raw_thumb_field = str(item.get("thumbnail") or "").strip()
+    existing_cov = raw_cov_field if raw_cov_field.startswith("data:image/") else (raw_thumb_field or raw_cov_field)
     raw_title = clean_title_noise(str(item.get("title") or ""))
     raw_desc = str(item.get("sourceDescription") or item.get("description") or "").strip()
     eff_gkey = (api_key or resolve_gemini_api_key()).strip()
@@ -1149,6 +1622,22 @@ def analyze_single_topic_item(
     )
 
     cover_data_url = media_res.get("coverDataUrl") or ""
+    recovered_resolved_url = ""
+    ego_blocked_plat = ""
+    ego_deferred = False
+    if need_cover and not cover_data_url and allow_ego_cover_recovery and plat in ("xiaohongshu", "douyin"):
+        ego_cov = recover_cover_via_egolite(item, proxy_url=proxy_url, log_fn=log_fn)
+        if ego_cov.get("blocked"):
+            ego_blocked_plat = str(ego_cov.get("platform") or plat)
+            ego_deferred = True
+        elif ego_cov.get("skipped"):
+            ego_deferred = True
+        else:
+            if ego_cov.get("coverDataUrl"):
+                cover_data_url = str(ego_cov["coverDataUrl"])
+            if ego_cov.get("resolvedUrl"):
+                recovered_resolved_url = str(ego_cov["resolvedUrl"])
+
     frames_b64 = list(media_res.get("framesBase64") or [])
     if not frames_b64 and cover_data_url.startswith("data:image/"):
         cov_b64 = _parse_data_url_base64(cover_data_url)
@@ -1167,8 +1656,12 @@ def analyze_single_topic_item(
 
     if cover_data_url:
         out["cover"] = cover_data_url
-    elif need_cover:
+    elif need_cover and not ego_deferred:
         out["coverFetchFailed"] = True
+    if recovered_resolved_url:
+        out["resolvedUrl"] = recovered_resolved_url
+    if ego_blocked_plat:
+        out["_egoBlockedPlatform"] = ego_blocked_plat
 
     if media_res.get("duration") and not item.get("duration"):
         out["duration"] = int(media_res["duration"])
@@ -1417,8 +1910,448 @@ def load_kb_chinese_titles(kb_results_dir: str) -> dict[str, str]:
     return out
 
 
+PENDING_COVER_MAX_ENTRIES = 300
+PENDING_COVER_MAX_ATTEMPTS = 24
+PENDING_COVER_MAX_UNMATCHED = 6
+
+
+def resolve_pending_cover_queue_path() -> Path:
+    custom = os.environ.get("VF_PENDING_COVER_QUEUE_PATH", "").strip()
+    if custom:
+        return Path(custom)
+    return Path.home() / ".vf-scraper-runs" / "pending-cover-uploads.json"
+
+
+def _compute_cover_retry_backoff_sec(attempts: int) -> float:
+    step = max(0, min(int(attempts), 6))
+    return float(min(1800, 20 * (2 ** step)))
+
+
+def _with_pending_cover_queue_lock(mutator_fn):
+    qpath = resolve_pending_cover_queue_path()
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = qpath.parent / (qpath.name + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            current: dict[str, dict[str, Any]] = {}
+            if qpath.is_file():
+                try:
+                    loaded = json.loads(qpath.read_text(encoding="utf-8", errors="replace") or "{}")
+                    if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
+                        current = {
+                            str(k): v
+                            for k, v in loaded["entries"].items()
+                            if isinstance(v, dict) and str(v.get("cover") or "").startswith("data:image/")
+                        }
+                except Exception:
+                    current = {}
+            result, dirty = mutator_fn(current)
+            if dirty:
+                if len(current) > PENDING_COVER_MAX_ENTRIES:
+                    ordered_keys = sorted(
+                        current.keys(),
+                        key=lambda k: float(current[k].get("firstQueuedAt") or 0.0),
+                    )
+                    for drop_k in ordered_keys[: len(current) - PENDING_COVER_MAX_ENTRIES]:
+                        current.pop(drop_k, None)
+                tmp_path = qpath.parent / f".{qpath.name}.{os.getpid()}.{threading.get_ident()}.{int(time.time() * 1000000)}.tmp"
+                payload_txt = json.dumps({"version": 1, "updatedAt": time.time(), "entries": current}, ensure_ascii=False)
+                fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as wf:
+                    wf.write(payload_txt)
+                os.replace(str(tmp_path), str(qpath))
+            return result
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+
+
+def load_pending_cover_uploads() -> dict[str, dict[str, Any]]:
+    qpath = resolve_pending_cover_queue_path()
+    if not qpath.is_file():
+        return {}
+    try:
+        loaded = json.loads(qpath.read_text(encoding="utf-8", errors="replace") or "{}")
+        if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
+            return {
+                str(k): v
+                for k, v in loaded["entries"].items()
+                if isinstance(v, dict) and str(v.get("cover") or "").startswith("data:image/")
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def has_pending_cover_uploads(due_only: bool = False) -> bool:
+    entries = load_pending_cover_uploads()
+    if not entries:
+        return False
+    if not due_only:
+        return True
+    now_ts = time.time()
+    return any(now_ts >= float(v.get("nextRetryAt") or 0.0) for v in entries.values())
+
+
+def _extract_canonical_post_key_from_url(raw_url: str) -> str:
+    u = normalize_douyin_modal_url(str(raw_url or "").strip())
+    if not u.startswith(("http://", "https://")):
+        return ""
+    patterns = (
+        (r"/(?:explore|discovery/item|search_result)/([0-9a-f]{24})(?:[/?#]|$)", lambda m: f"xiaohongshu:{m.group(1).lower()}"),
+        (r"(?:douyin\.com|iesdouyin\.com)/video/(\d{15,21})(?:[/?#]|$)", lambda m: f"douyin:{m.group(1)}"),
+        (r"bilibili\.com/video/(BV[A-Za-z0-9]{10})(?:[/?#]|$)", lambda m: f"bilibili:{m.group(1)}"),
+        (r"(?:x\.com|twitter\.com)/(?:[^/]+/)?status/(\d{10,24})(?:[/?#]|$)", lambda m: f"x:{m.group(1)}"),
+        (r"tiktok\.com/(?:@[^/]+/)?(?:video|photo)/(\d{15,24})(?:[/?#]|$)", lambda m: f"tiktok:{m.group(1)}"),
+        (r"instagram\.com/(?:[^/]+/)?(?:reels?|p|tv)/([\w-]{5,24})(?:[/?#]|$)", lambda m: f"instagram:{m.group(1)}"),
+        (r"(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})(?:[/?#&]|$)", lambda m: f"youtube:{m.group(1)}"),
+    )
+    for pat, fmt in patterns:
+        m = re.search(pat, u, re.IGNORECASE)
+        if m:
+            return fmt(m)
+    return ""
+
+
+def _normalize_pending_cover_identifiers(entry: dict[str, Any]) -> tuple[str, str, str]:
+    tid = str(entry.get("id") or "").strip()
+    sid = str(entry.get("sourcePostId") or "").strip()
+    url = str(entry.get("url") or "").strip()
+    if not sid and url:
+        sid = _extract_canonical_post_key_from_url(url)
+    if not sid and not tid:
+        return "", "", ""
+    key = sid or f"id:{tid}"
+    return key, tid, sid
+
+
+def enqueue_pending_cover_uploads(entries: list[dict[str, Any]], error_reason: str = "") -> int:
+    valid_rows: list[dict[str, Any]] = []
+    for raw in entries or []:
+        if not isinstance(raw, dict):
+            continue
+        cov = str(raw.get("cover") or raw.get("thumbnail") or "").strip()
+        if not cov.startswith("data:image/"):
+            continue
+        ekey, tid, sid = _normalize_pending_cover_identifiers(raw)
+        if not ekey:
+            continue
+        valid_rows.append(
+            {
+                "key": ekey,
+                "id": tid,
+                "sourcePostId": sid,
+                "url": str(raw.get("url") or "").strip(),
+                "cover": cov,
+            }
+        )
+    if not valid_rows:
+        return 0
+
+    now_ts = time.time()
+
+    def _mutate(cur: dict[str, dict[str, Any]]):
+        queued = 0
+        for row in valid_rows:
+            k = row["key"]
+            prev = cur.get(k)
+            prev_attempts = int((prev or {}).get("attempts") or 0)
+            next_attempts = prev_attempts + (1 if prev else 0)
+            cur[k] = {
+                "key": k,
+                "id": row["id"] or str((prev or {}).get("id") or ""),
+                "sourcePostId": row["sourcePostId"] or str((prev or {}).get("sourcePostId") or ""),
+                "url": row["url"] or str((prev or {}).get("url") or ""),
+                "cover": row["cover"],
+                "attempts": next_attempts,
+                "unmatchedAttempts": int((prev or {}).get("unmatchedAttempts") or 0),
+                "firstQueuedAt": float((prev or {}).get("firstQueuedAt") or now_ts),
+                "lastAttemptAt": now_ts,
+                "nextRetryAt": now_ts + _compute_cover_retry_backoff_sec(next_attempts),
+                "lastError": str(error_reason or "")[:200],
+            }
+            queued += 1
+        return queued, queued > 0
+
+    return int(_with_pending_cover_queue_lock(_mutate) or 0)
+
+
+def mark_pending_cover_uploads_confirmed(
+    saved_ids: list[str] | set[str] | None = None,
+    saved_post_ids: list[str] | set[str] | None = None,
+) -> int:
+    id_set = {str(x).strip() for x in (saved_ids or []) if str(x or "").strip()}
+    post_set = {str(x).strip() for x in (saved_post_ids or []) if str(x or "").strip()}
+    if not id_set and not post_set:
+        return 0
+    if not resolve_pending_cover_queue_path().is_file():
+        return 0
+
+    def _mutate(cur: dict[str, dict[str, Any]]):
+        removed = 0
+        for k in list(cur.keys()):
+            v = cur[k]
+            if (v.get("id") and v["id"] in id_set) or (v.get("sourcePostId") and v["sourcePostId"] in post_set) or (k in post_set):
+                cur.pop(k, None)
+                removed += 1
+        return removed, removed > 0
+
+    return int(_with_pending_cover_queue_lock(_mutate) or 0)
+
+
+def flush_pending_cover_uploads(
+    base_url: str,
+    workbench_api_key: str,
+    batch_size: int = 8,
+    max_batches: int = 4,
+    ignore_backoff: bool = False,
+    log_fn=None,
+) -> dict[str, int]:
+    qpath = resolve_pending_cover_queue_path()
+    if not base_url or not workbench_api_key or not qpath.is_file():
+        return {"due": 0, "confirmed": 0, "remaining": 0}
+    flush_lock_path = qpath.parent / (qpath.name + ".flush.lock")
+    try:
+        flush_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flush_lf = open(flush_lock_path, "a+", encoding="utf-8")
+    except Exception:
+        return {"due": 0, "confirmed": 0, "remaining": 0}
+
+    try:
+        try:
+            fcntl.flock(flush_lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"due": 0, "confirmed": 0, "remaining": len(load_pending_cover_uploads())}
+
+        entries_map = load_pending_cover_uploads()
+        if not entries_map:
+            return {"due": 0, "confirmed": 0, "remaining": 0}
+
+        now_ts = time.time()
+        due_entries = [
+            v
+            for v in sorted(entries_map.values(), key=lambda x: float(x.get("nextRetryAt") or 0.0))
+            if ignore_backoff or now_ts >= float(v.get("nextRetryAt") or 0.0)
+        ]
+        if not due_entries:
+            return {"due": 0, "confirmed": 0, "remaining": len(entries_map)}
+
+        safe_batch = max(1, min(20, int(batch_size)))
+        selected = due_entries[: safe_batch * max(1, int(max_batches))]
+        confirmed_keys: set[str] = set()
+        dropped_keys: set[str] = set()
+        failed_updates: dict[str, tuple[str, bool]] = {}
+
+        for start in range(0, len(selected), safe_batch):
+            chunk = []
+            req_items = []
+            for ent in selected[start : start + safe_batch]:
+                eid = str(ent.get("id") or "").strip()
+                epid = str(ent.get("sourcePostId") or "").strip() or _extract_canonical_post_key_from_url(str(ent.get("url") or ""))
+                if not eid and not epid:
+                    dropped_keys.add(ent["key"])
+                    continue
+                row_payload: dict[str, Any] = {"cover": ent["cover"]}
+                if eid:
+                    row_payload["id"] = eid
+                if epid:
+                    row_payload["sourcePostId"] = epid
+                chunk.append((ent, eid, epid))
+                req_items.append(row_payload)
+            if not req_items:
+                continue
+            try:
+                resp = _post_workbench_https(
+                    base_url,
+                    workbench_api_key,
+                    "topics.applyBatchEnrichment",
+                    {"items": req_items, "includeCoverReceipts": True},
+                )
+                has_receipt_fields = any(
+                    rk in resp for rk in ("savedCoverIds", "savedCoverPostIds", "failedCoverIds", "failedCoverPostIds")
+                )
+                saved_ids = {str(x) for x in (resp.get("savedCoverIds") or []) if x}
+                saved_posts = {str(x) for x in (resp.get("savedCoverPostIds") or []) if x}
+                unmatched_keys = {str(x) for x in (resp.get("unmatchedKeys") or []) if x}
+                for ent, eid, epid in chunk:
+                    ek = ent["key"]
+                    if (
+                        (eid and eid in saved_ids)
+                        or (epid and epid in saved_posts)
+                        or (not has_receipt_fields and int(resp.get("coversSaved") or 0) == len(chunk))
+                    ):
+                        confirmed_keys.add(ek)
+                    else:
+                        is_unmatched = bool((eid and eid in unmatched_keys) or (epid and epid in unmatched_keys))
+                        failed_updates[ek] = ("unmatched_on_server" if is_unmatched else "cover_not_confirmed", is_unmatched)
+            except Exception as exc:
+                err_msg = str(exc)[:180]
+                for ent, _eid, _epid in chunk:
+                    failed_updates[ent["key"]] = (err_msg, False)
+
+        done_ts = time.time()
+
+        def _commit(cur: dict[str, dict[str, Any]]):
+            dirty = False
+            for dk in dropped_keys:
+                if dk in cur:
+                    cur.pop(dk, None)
+                    dirty = True
+            for ck in confirmed_keys:
+                if ck in cur:
+                    cur.pop(ck, None)
+                    dirty = True
+            for fk, (err_txt, is_unmatched) in failed_updates.items():
+                ent = cur.get(fk)
+                if not ent:
+                    continue
+                att = int(ent.get("attempts") or 0) + 1
+                unm = int(ent.get("unmatchedAttempts") or 0) + (1 if is_unmatched else 0)
+                if att >= PENDING_COVER_MAX_ATTEMPTS or unm >= PENDING_COVER_MAX_UNMATCHED:
+                    cur.pop(fk, None)
+                    dropped_keys.add(fk)
+                    dirty = True
+                else:
+                    ent["attempts"] = att
+                    ent["unmatchedAttempts"] = unm
+                    ent["lastAttemptAt"] = done_ts
+                    ent["nextRetryAt"] = done_ts + _compute_cover_retry_backoff_sec(att)
+                    ent["lastError"] = err_txt
+                    dirty = True
+            return len(cur), dirty
+
+        rem_cnt = int(_with_pending_cover_queue_lock(_commit) or 0)
+        if callable(log_fn) and (confirmed_keys or failed_updates or dropped_keys):
+            log_fn(
+                f"🔄 [封面重传队列] 本轮到期 {len(selected)} 条 -> 确认落盘 {len(confirmed_keys)} 条 | "
+                f"待继续重试 {rem_cnt} 条"
+                + (f" | 超限淘汰 {len(dropped_keys)} 条" if dropped_keys else "")
+            )
+        return {"due": len(selected), "confirmed": len(confirmed_keys), "remaining": rem_cnt}
+    finally:
+        try:
+            fcntl.flock(flush_lf.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            flush_lf.close()
+        except Exception:
+            pass
+
+
 def _flush_print(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _submit_backfill_batch_with_cover_retry(
+    base_url: str,
+    workbench_api_key: str,
+    batch_updates: list[dict[str, Any]],
+    log_fn=None,
+) -> int:
+    cover_candidates = [u for u in batch_updates if str(u.get("cover") or "").startswith("data:image/")]
+    try:
+        batch_resp = _post_workbench_https(
+            base_url,
+            workbench_api_key,
+            "topics.applyBatchEnrichment",
+            {"items": batch_updates, "includeCoverReceipts": True},
+        )
+    except Exception as exc:
+        if cover_candidates:
+            enqueue_pending_cover_uploads(cover_candidates, error_reason=f"applyBatchEnrichment failed: {str(exc)[:140]}")
+            if callable(log_fn):
+                log_fn(f"⚠️ [封面入队待重传] 提交异常，已暂存 {len(cover_candidates)} 张封面持续重传: {str(exc)[:120]}")
+        raise
+
+    if cover_candidates and isinstance(batch_resp, dict):
+        has_receipt = any(k in batch_resp for k in ("savedCoverIds", "savedCoverPostIds", "failedCoverIds", "failedCoverPostIds"))
+        if has_receipt:
+            saved_ids = {str(x) for x in (batch_resp.get("savedCoverIds") or []) if x}
+            saved_posts = {str(x) for x in (batch_resp.get("savedCoverPostIds") or []) if x}
+            unmatched = {str(x) for x in (batch_resp.get("unmatchedKeys") or []) if x}
+            mark_pending_cover_uploads_confirmed(saved_ids, saved_posts)
+            unconfirmed = []
+            for u in cover_candidates:
+                uid = str(u.get("id") or "")
+                upid = str(u.get("sourcePostId") or "")
+                if (uid and uid in saved_ids) or (upid and upid in saved_posts):
+                    continue
+                if (uid and uid in unmatched) or (upid and upid in unmatched):
+                    continue
+                unconfirmed.append(u)
+            if unconfirmed:
+                enqueue_pending_cover_uploads(unconfirmed, error_reason="server cover receipt unconfirmed")
+                if callable(log_fn):
+                    log_fn(f"⚠️ [封面回执未确认] 已将 {len(unconfirmed)} 张未确认落盘封面加入持续重传队列")
+    return int((batch_resp or {}).get("updated") or 0)
+
+
+MAX_LOCAL_ARCHIVE_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def _is_safe_archive_image_inside_root(cand: Path, root_resolved: Path) -> Path | None:
+    try:
+        resolved = cand.resolve(strict=True)
+        if not resolved.is_file():
+            return None
+        if resolved.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+            return None
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            return None
+        st_size = resolved.stat().st_size
+        if st_size < 320 or st_size > MAX_LOCAL_ARCHIVE_IMAGE_BYTES:
+            return None
+        return resolved
+    except Exception:
+        return None
+
+
+def load_kb_local_covers(kb_root_dir: str) -> dict[str, str]:
+    """从本机历史参考库归档目录（covers/ 与 data/reference_library.json）建立零网络请求的毫秒级本地封面索引。"""
+    out: dict[str, str] = {}
+    if not kb_root_dir:
+        return out
+    root = Path(kb_root_dir)
+    if not root.is_dir():
+        return out
+    try:
+        root_resolved = root.resolve(strict=True)
+    except Exception:
+        return out
+    covers_dir = root_resolved / "covers"
+    if covers_dir.is_dir():
+        try:
+            for p in covers_dir.iterdir():
+                if p.name.startswith("app_"):
+                    safe_p = _is_safe_archive_image_inside_root(p, root_resolved)
+                    app_id = p.stem[4:]
+                    if safe_p and app_id:
+                        out[f"id:{app_id}"] = str(safe_p)
+        except Exception:
+            pass
+    ref_json = root_resolved / "data" / "reference_library.json"
+    if ref_json.is_file():
+        try:
+            raw = json.loads(ref_json.read_text(encoding="utf-8", errors="replace") or "[]")
+            rows = raw if isinstance(raw, list) else (raw.get("items") or [])
+            for rec in rows:
+                if not isinstance(rec, dict):
+                    continue
+                cid = str(rec.get("id") or rec.get("sourcePostId") or "").strip()
+                cpath = str(rec.get("cover_path") or "").strip()
+                if not cid or not cpath:
+                    continue
+                cand = Path(cpath) if Path(cpath).is_absolute() else (root_resolved / cpath)
+                safe_cand = _is_safe_archive_image_inside_root(cand, root_resolved)
+                if safe_cand:
+                    out[cid] = str(safe_cand)
+        except Exception:
+            pass
+    return out
 
 
 def run_backfill_once(
@@ -1426,15 +2359,34 @@ def run_backfill_once(
     workbench_api_key: str,
     limit: int = 50,
     kb_results_dir: str = "",
+    kb_root_dir: str = "",
     gemini_api_key: str = "",
+    allow_ego_cover_recovery: bool = False,
+    max_ego_recoveries: int = 3,
+    max_attempts: int = 3,
+    only_missing_cover: bool = False,
     log_fn=_flush_print,
 ) -> dict[str, Any]:
+    flush_res = flush_pending_cover_uploads(
+        base_url=base_url,
+        workbench_api_key=workbench_api_key,
+        log_fn=log_fn,
+    )
     gkey = (gemini_api_key or resolve_gemini_api_key()).strip()
     proxy_url = detect_local_proxy()
     kb_titles = load_kb_chinese_titles(kb_results_dir) if kb_results_dir else {}
+    eff_kb_root = kb_root_dir
+    if not eff_kb_root and kb_results_dir:
+        cand_root = Path(kb_results_dir).resolve().parent.parent
+        if (cand_root / "covers").is_dir():
+            eff_kb_root = str(cand_root)
+    kb_covers = load_kb_local_covers(eff_kb_root) if eff_kb_root else {}
 
-    pending_query: dict[str, Any] = {"limit": max(1, min(200, limit))}
-    if not gkey and not kb_titles:
+    pending_query: dict[str, Any] = {
+        "limit": max(1, min(200, limit)),
+        "maxAttempts": max(1, min(10, int(max_attempts) or 3)),
+    }
+    if only_missing_cover or (not gkey and not kb_titles):
         pending_query["onlyMissingCover"] = True
     pending_resp = _post_workbench_https(
         base_url,
@@ -1445,20 +2397,49 @@ def run_backfill_once(
     pending_items = pending_resp.get("items") or []
     total_pending = int(pending_resp.get("totalPending") or len(pending_items))
     if not pending_items:
-        return {"ok": True, "totalPending": 0, "processed": 0, "updated": 0}
+        return {
+            "ok": True,
+            "totalPending": 0,
+            "processed": 0,
+            "updated": int(flush_res.get("confirmed") or 0),
+            "flushedCovers": int(flush_res.get("confirmed") or 0),
+        }
 
     updates: list[dict[str, Any]] = []
-    actual_updated = 0
+    actual_updated = int(flush_res.get("confirmed") or 0)
+    ego_recovery_used = 0
+    ego_blocked_platforms: set[str] = set()
     for idx, item in enumerate(pending_items):
         cid = str(item.get("sourcePostId") or "").strip()
+        tid = str(item.get("id") or "").strip()
         need_cov = bool(item.get("needCover"))
-        need_sum = bool(item.get("needSummary"))
-        need_cn = bool(item.get("needChineseTitle"))
+        need_sum = False if only_missing_cover else bool(item.get("needSummary"))
+        need_cn = False if only_missing_cover else bool(item.get("needChineseTitle"))
         raw_t = str(item.get("title") or "")
-        has_title_noise = clean_title_noise(raw_t) != raw_t
+        has_title_noise = (not only_missing_cover) and (clean_title_noise(raw_t) != raw_t)
 
+        local_cov_data_url = ""
+        if need_cov and kb_covers:
+            local_cov_file = kb_covers.get(cid) or (kb_covers.get(f"id:{tid}") if tid else "")
+            if local_cov_file and Path(local_cov_file).is_file():
+                try:
+                    local_cov_data_url = compress_image_bytes_to_jpeg_data_url(Path(local_cov_file).read_bytes())
+                except Exception:
+                    local_cov_data_url = ""
+
+        # 若本地历史库已有现成封面（且不缺总结），直接毫秒级零网络请求恢复封面与历史中文标题
+        if need_cov and local_cov_data_url and not need_sum and (not need_cn or cid in kb_titles):
+            fast_patch: dict[str, Any] = {"id": tid, "sourcePostId": cid, "cover": local_cov_data_url}
+            if need_cn and cid in kb_titles:
+                fast_patch["title"] = kb_titles[cid]
+                fast_patch["aiTitle"] = kb_titles[cid]
+            elif has_title_noise:
+                fast_patch["title"] = clean_title_noise(raw_t)
+            updates.append(fast_patch)
+            if callable(log_fn):
+                log_fn(f"[{idx + 1}/{len(pending_items)}] 从本机归档秒级恢复封面 {cid or tid}")
         # 若仅缺中文标题且历史拆解结果 jsonl 已有中文标题，直接毫秒级零成本恢复
-        if not need_cov and not need_sum and need_cn and cid in kb_titles:
+        elif not need_cov and not need_sum and need_cn and cid in kb_titles:
             updates.append(
                 {
                     "id": item["id"],
@@ -1473,14 +2454,35 @@ def run_backfill_once(
             # 未配置 Gemini Key 且既不缺封面、也不在历史 KB 标题映射中、也无标题尾部噪音时直接跳过，绝不白下视频或空转
             continue
         else:
+            item_for_analyze = (
+                {**item, "cover": local_cov_data_url, "thumbnail": local_cov_data_url}
+                if local_cov_data_url
+                else item
+            )
+            eff_need_cov_remote = need_cov and not bool(local_cov_data_url)
+            plat_low = str(item.get("platform") or "").lower().strip()
+            can_try_ego = (
+                allow_ego_cover_recovery
+                and eff_need_cov_remote
+                and plat_low in ("xiaohongshu", "douyin")
+                and plat_low not in ego_blocked_platforms
+                and ego_recovery_used < max(0, int(max_ego_recoveries))
+            )
             patch = analyze_single_topic_item(
-                item,
+                item_for_analyze,
                 api_key=gkey,
                 proxy_url=proxy_url,
                 need_cover=need_cov,
                 need_summary=need_sum,
                 need_chinese_title=need_cn,
+                allow_ego_cover_recovery=can_try_ego,
+                log_fn=log_fn,
             )
+            blocked_plat = str(patch.pop("_egoBlockedPlatform", "") or "").strip()
+            if blocked_plat:
+                ego_blocked_platforms.add(blocked_plat)
+            elif can_try_ego and (patch.get("cover") or patch.get("resolvedUrl") or patch.get("coverFetchFailed")):
+                ego_recovery_used += 1
             if cid in kb_titles and need_cn and not has_meaningful_chinese_title(str(patch.get("title") or "")):
                 patch["title"] = kb_titles[cid]
                 patch["aiTitle"] = kb_titles[cid]
@@ -1498,19 +2500,18 @@ def run_backfill_once(
 
         # 每满 8 条分批提交一次（控制请求体体积在 1MB 以内，断点安全）
         if len(updates) >= 8:
-            batch_resp = _post_workbench_https(base_url, workbench_api_key, "topics.applyBatchEnrichment", {"items": updates})
-            actual_updated += int(batch_resp.get("updated") or 0)
+            actual_updated += _submit_backfill_batch_with_cover_retry(base_url, workbench_api_key, updates, log_fn=log_fn)
             updates.clear()
 
     if updates:
-        batch_resp = _post_workbench_https(base_url, workbench_api_key, "topics.applyBatchEnrichment", {"items": updates})
-        actual_updated += int(batch_resp.get("updated") or 0)
+        actual_updated += _submit_backfill_batch_with_cover_retry(base_url, workbench_api_key, updates, log_fn=log_fn)
 
     return {
         "ok": True,
         "totalPending": total_pending,
         "processed": len(pending_items),
         "updated": actual_updated,
+        "flushedCovers": int(flush_res.get("confirmed") or 0),
     }
 
 
@@ -1523,7 +2524,16 @@ def main() -> int:
         default=str(Path.home() / "orca/projects/Home/topic-reference-kb/batches/results"),
         help="历史 AI 拆解结果目录（可选，用于直接恢复被英文覆盖的历史中文标题）",
     )
+    parser.add_argument(
+        "--kb-root-dir",
+        default=str(Path.home() / "orca/projects/Home/topic-reference-kb"),
+        help="本机历史参考库根目录（含 covers/ 与 data/reference_library.json，用于毫秒级零网络恢复历史封面）",
+    )
+    parser.add_argument("--max-attempts", type=int, default=3, help="单条最大补抓尝试上限")
+    parser.add_argument("--max-rounds", type=int, default=45, help="循环模式最大轮数")
+    parser.add_argument("--only-missing-cover", action="store_true", help="仅处理缺封面条目")
     parser.add_argument("--loop", action="store_true", help="循环处理直至待补全队列清空")
+    parser.add_argument("--no-ego-cover-recovery", action="store_true", help="禁用 Ego Lite 封面兜底补抓")
     args = parser.parse_args()
 
     wb_key = os.environ.get("VF_AUTOMATION_API_KEY", "").strip()
@@ -1540,13 +2550,17 @@ def main() -> int:
             workbench_api_key=wb_key,
             limit=args.limit,
             kb_results_dir=args.kb_results_dir,
+            kb_root_dir=args.kb_root_dir,
+            max_attempts=args.max_attempts,
+            only_missing_cover=args.only_missing_cover,
+            allow_ego_cover_recovery=(not args.no_ego_cover_recovery and os.environ.get("VF_DISABLE_EGO_COVER_RECOVERY") != "1"),
         )
         processed = int(res.get("processed") or 0)
         updated_cnt = int(res.get("updated") or 0)
         total_processed += updated_cnt
         rem = max(0, int(res.get("totalPending") or 0) - processed)
         print(f"=== 第 {rounds} 轮完成：扫描 {processed} 条，提交更新 {updated_cnt} 条，预计剩余待处理 {rem} 条 ===")
-        if not args.loop or processed == 0 or updated_cnt == 0 or rem == 0 or rounds >= 20:
+        if not args.loop or processed == 0 or updated_cnt == 0 or rem == 0 or rounds >= max(1, args.max_rounds):
             break
     print(json.dumps({"ok": True, "rounds": rounds, "totalProcessed": total_processed}, ensure_ascii=False))
     return 0

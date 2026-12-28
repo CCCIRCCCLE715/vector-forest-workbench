@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPageStore } from './page-data.js'
 import { bindPageStorePersistence, clearUserPageCache, hydratePageStore } from './page-cache.js'
+import { cancelPendingTopicCoverPreloads } from './topic-cover-preloader.js'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowLeft, ArrowUpRight, Check, ChevronUp, Copy, History, KeyRound, LogIn, LogOut, Monitor, Moon, Pencil, ShieldCheck, Sun, Trash2, UserRound, X } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
@@ -216,7 +217,10 @@ export function AccountProvider({ children }) {
   // 登录账号确认后立即从本机 IndexedDB 恢复各栏目快照（点选题中台 0ms 秒出），并自动持久化后续更新
   useEffect(() => {
     if (!user?.id) {
-      if (user === null) setSessionHint(false)
+      if (user === null) {
+        setSessionHint(false)
+        cancelPendingTopicCoverPreloads({ clearLoaded: true })
+      }
       return
     }
     setSessionHint(true)
