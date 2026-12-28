@@ -1944,7 +1944,7 @@ export async function api(request, response) {
     if (body.action === 'topics.favorite') {
       assertModuleAccess(actor, 'topics')
       const result = await toggleTopicFavorite(body.input, actor)
-      const saved = result.items?.find(i => i.id === body.input.id)
+      const saved = result.item || result.items?.find(i => i.id === body.input?.id)
       activityTarget = saved?.title || ''
       return await success(result)
     }

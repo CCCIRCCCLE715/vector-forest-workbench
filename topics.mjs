@@ -10,10 +10,10 @@ import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson, writ
 import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
-  cleanScrapedTitleNoise, extractVideoShare, hasMeaningfulChineseTitle, isPlaceholderShareTitle,
-  matchesAccount, normalizeTopicMemberName, normalizeTopicTags, normalizeTopicTypeTag,
-  normalizeTopicTypeTags, resolveDisplayTopicTitle, sanitizeTopicWording, shanghaiDate,
-  topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
+  cleanScrapedTitleNoise, computeToggledTopicFavorites, extractVideoShare, hasMeaningfulChineseTitle,
+  isPlaceholderShareTitle, matchesAccount, mergeTopicFavoritePairLists, normalizeTopicMemberName,
+  normalizeTopicTags, normalizeTopicTypeTag, normalizeTopicTypeTags, resolveDisplayTopicTitle,
+  sanitizeTopicWording, shanghaiDate, topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
@@ -2059,11 +2059,10 @@ function mergeDuplicateItems(primary, secondary) {
   if (secondary.promotedProjectIds?.length) {
     primary.promotedProjectIds = [...new Set([...(primary.promotedProjectIds || []), ...secondary.promotedProjectIds])]
   }
-  if (secondary.favorites?.length) {
-    primary.favorites = [...new Set([...(primary.favorites || []), ...secondary.favorites])]
-  }
-  if (secondary.favoriteIds?.length) {
-    primary.favoriteIds = [...new Set([...(primary.favoriteIds || []), ...secondary.favoriteIds])]
+  if (secondary.favorites?.length || secondary.favoriteIds?.length) {
+    const mergedFavs = mergeTopicFavoritePairLists(primary, secondary)
+    primary.favorites = mergedFavs.favorites
+    if (mergedFavs.favoriteIds) primary.favoriteIds = mergedFavs.favoriteIds
   }
   if (!primary.sourcePostId && secondary.sourcePostId) primary.sourcePostId = secondary.sourcePostId
   if (!primary.sourcePlatform && secondary.sourcePlatform) primary.sourcePlatform = secondary.sourcePlatform
@@ -2759,50 +2758,43 @@ export function markTopicPromoted(topicId, projectId, meetingNote = '', actor = 
 }
 
 export function toggleTopicFavorite(input, actor) {
-  const id = cleanText(input.id, 80)
+  const id = cleanText(input?.id, 80)
   if (!id) fail('缺少选题标识')
-  const memberName = actor.name
-  const memberId = actor.id
+  const explicitFavorited = typeof input?.favorited === 'boolean' ? input.favorited : undefined
+  const compact = input?.compact === true
 
   return runWrite(async () => {
     const { data, etag } = await readJson(path, empty, true)
     const item = data.items.find(row => row.id === id && !row.deletedAt)
     if (!item) fail('找不到这条记录', 404)
-    const names = Array.isArray(item.favorites) ? [...item.favorites] : []
-    const ids = Array.isArray(item.favoriteIds) ? [...item.favoriteIds] : null
 
-    if (memberId && ids) {
-      const idx = ids.indexOf(memberId)
-      if (idx >= 0) {
-        ids.splice(idx, 1)
-        if (idx < names.length && names[idx] === memberName) names.splice(idx, 1)
-        else {
-          const nameIdx = names.indexOf(memberName)
-          if (nameIdx >= 0) names.splice(nameIdx, 1)
-        }
-      } else {
-        ids.push(memberId)
-        names.push(memberName)
-      }
-      item.favoriteIds = ids
-      item.favorites = names
-    } else if (memberId) {
-      // 旧数据迁移：保留已有其他人的名字收藏，并为当前操作账号建立精确 ID 映射
-      const existsByName = names.includes(memberName)
-      if (existsByName && !Array.isArray(item.favoriteIds)) {
-        item.favorites = names.filter(name => name !== memberName)
-        item.favoriteIds = item.favorites.map(() => '')
-      } else {
-        item.favorites = [...names, memberName]
-        item.favoriteIds = [...names.map(() => ''), memberId]
-      }
+    const next = computeToggledTopicFavorites(item, actor, explicitFavorited)
+    item.favorites = next.favorites
+    if (next.favoriteIds !== undefined) {
+      item.favoriteIds = next.favoriteIds
     } else {
-      const exists = names.includes(memberName)
-      item.favorites = exists ? names.filter(name => name !== memberName) : [...names, memberName]
+      delete item.favoriteIds
     }
+    item.itemRevision = (item.itemRevision || 1) + 1
     data.revision++
     await writeJson(path, data, etag)
-    return libraryView(data)
+
+    const singleItem = attachDirectThumbUrls(sanitizeStaleParsing([item]).items)[0]
+    if (compact) {
+      return {
+        ok: true,
+        compact: true,
+        id: item.id,
+        favorited: next.favorited,
+        item: singleItem,
+        revision: data.revision,
+      }
+    }
+    return {
+      ...libraryView(data),
+      favorited: next.favorited,
+      item: singleItem,
+    }
   })
 }
 

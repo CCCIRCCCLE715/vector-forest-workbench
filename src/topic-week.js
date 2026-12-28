@@ -213,8 +213,110 @@ export function topicSourceOriginLabel(item) {
   return '人工收录'
 }
 
+export const TOPIC_SOURCE_FILTER_OPTIONS = [
+  { value: 'keyword_search', label: '关键词搜索' },
+  { value: 'feed_browse', label: '推荐流刷流' },
+  { value: 'favorites', label: '点赞与收藏' },
+  { value: 'leaderboard_watch', label: '榜单与定点追更' },
+  { value: 'manual', label: '人工收录' },
+]
+
+export function classifyTopicSourceMethod(item) {
+  if (!item) return 'manual'
+  if (
+    isFavoriteSyncTopic(item) ||
+    item.sourceChannel === 'youtube_favorites' ||
+    item.sourceChannel === 'favorite_sync'
+  ) {
+    return 'favorites'
+  }
+  if (
+    item.captureMode === 'trending_weekly' ||
+    item.captureMode === 'target_watch' ||
+    item.sourceChannel === 'open_source' ||
+    item.sourceChannel === 'youtube_target' ||
+    item.sourceChannel === 'target_watch' ||
+    (isOpenSourceTopic(item) && (isWeeklyHotTopic(item) || Boolean(item.sourceChannel) || Boolean(item.captureMode) || isAiProposedTopic(item))) ||
+    (isWeeklyHotTopic(item) && /^(?:定点(?:追更)?|频道|博主):/i.test(String(item.weeklyHotKeyword || '')))
+  ) {
+    return 'leaderboard_watch'
+  }
+  if (
+    item.captureMode === 'feed_scroll' ||
+    item.captureMode === 'overseas_feed' ||
+    item.sourceChannel === 'youtube_feed' ||
+    item.sourceChannel === 'overseas_feed' ||
+    item.sourceType === 'overseas_feed' ||
+    isYoutubeFeedTopic(item) ||
+    isOverseasFeedTopic(item)
+  ) {
+    return 'feed_browse'
+  }
+  if (
+    isWeeklyHotTopic(item) ||
+    item.captureMode === 'weekly_search' ||
+    item.sourceChannel === 'weekly_hot' ||
+    item.sourceChannel === 'overseas_hot' ||
+    item.sourceChannel === 'domestic_hot' ||
+    item.sourceChannel === 'youtube_search' ||
+    item.sourceType === 'weekly_hot'
+  ) {
+    return 'keyword_search'
+  }
+  return 'manual'
+}
+
+export function normalizeTopicSourceFilterValue(raw) {
+  const clean = typeof raw === 'string' ? raw.trim() : ''
+  if (!clean || clean === 'all') return ''
+  if (
+    clean === 'keyword_search' ||
+    clean === 'weekly_hot' ||
+    clean === 'overseas_hot' ||
+    clean === 'domestic_hot' ||
+    clean === 'youtube_search'
+  ) {
+    return 'keyword_search'
+  }
+  if (
+    clean === 'feed_browse' ||
+    clean === 'overseas_feed' ||
+    clean === 'youtube_feed' ||
+    clean === 'feed_scroll'
+  ) {
+    return 'feed_browse'
+  }
+  if (
+    clean === 'favorites' ||
+    clean === 'favorite_sync' ||
+    clean === 'youtube_favorites'
+  ) {
+    return 'favorites'
+  }
+  if (
+    clean === 'leaderboard_watch' ||
+    clean === 'open_source' ||
+    clean === 'youtube_target' ||
+    clean === 'target_watch' ||
+    clean === 'trending_weekly'
+  ) {
+    return 'leaderboard_watch'
+  }
+  if (clean === 'manual') return 'manual'
+  return ''
+}
+
 export function matchesTopicSourceChannel(item, channel) {
   if (!channel || channel === 'all') return true
+  if (
+    channel === 'keyword_search' ||
+    channel === 'feed_browse' ||
+    channel === 'favorites' ||
+    channel === 'leaderboard_watch' ||
+    channel === 'manual'
+  ) {
+    return classifyTopicSourceMethod(item) === channel
+  }
   if (channel === 'weekly_hot') return isWeeklyHotTopic(item)
   if (channel === 'youtube_all') return isYoutubeTopic(item)
   if (channel === 'youtube_feed') return isYoutubeFeedTopic(item)
@@ -225,7 +327,6 @@ export function matchesTopicSourceChannel(item, channel) {
   if (channel === 'overseas_feed') return (isWeeklyHotTopic(item) && isOverseasFeedTopic(item)) || isYoutubeFeedTopic(item)
   if (channel === 'domestic_hot') return isWeeklyHotTopic(item) && !isOverseasTopic(item) && !isOpenSourceTopic(item)
   if (channel === 'favorite_sync') return isFavoriteSyncTopic(item)
-  if (channel === 'manual') return !isWeeklyHotTopic(item) && !isFavoriteSyncTopic(item)
   return true
 }
 
@@ -342,15 +443,84 @@ export function ownRecommendation(item, user) {
   return ownManualRecommendation(item, user) || item?.recommendations?.find(rec => matchesAccount(rec.accountId, rec.author, user))
 }
 
-export function isTopicFavorited(item, userOrName, explicitId = '') {
-  const name = typeof userOrName === 'object' ? userOrName?.name : userOrName
-  const id = typeof userOrName === 'object' ? userOrName?.id : explicitId
-  if (id && Array.isArray(item?.favoriteIds)) {
-    if (item.favoriteIds.includes(id)) return true
-    // 若同时记录了 favoriteIds，避免同名成员误命中对方的名字收藏
-    if (item.favoriteIds.length === (item.favorites?.length || 0)) return false
+export function normalizeTopicFavoritePairs(item) {
+  const rawNames = Array.isArray(item?.favorites) ? item.favorites : []
+  const hasIds = Array.isArray(item?.favoriteIds)
+  const rawIds = hasIds ? item.favoriteIds : []
+  const len = Math.max(rawNames.length, rawIds.length)
+  const out = []
+  const seen = new Set()
+  for (let i = 0; i < len; i++) {
+    const id = typeof rawIds[i] === 'string' ? rawIds[i].trim() : ''
+    const name = typeof rawNames[i] === 'string' ? rawNames[i].trim() : ''
+    if (!id && !name) continue
+    const dedupeKey = id ? `id:${id}` : `name:${name}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    out.push({ id, name })
   }
-  return Boolean(name && (item?.favorites || []).includes(name))
+  return out
+}
+
+export function isTopicFavorited(item, userOrName, explicitId = '') {
+  const name = typeof userOrName === 'object' ? String(userOrName?.name || '').trim() : String(userOrName || '').trim()
+  const id = typeof userOrName === 'object' ? String(userOrName?.id || '').trim() : String(explicitId || '').trim()
+  if (!id && !name) return false
+  const pairs = normalizeTopicFavoritePairs(item)
+  for (const pair of pairs) {
+    if (pair.id) {
+      if (id && pair.id === id) return true
+    } else if (name && pair.name === name) {
+      return true
+    }
+  }
+  return false
+}
+
+export function computeToggledTopicFavorites(item, actor, explicitFavorited = undefined) {
+  const memberId = typeof actor === 'object' ? String(actor?.id || '').trim() : ''
+  const memberName = typeof actor === 'object' ? String(actor?.name || '').trim() : String(actor || '').trim()
+  const currentlyFavorited = isTopicFavorited(item, { id: memberId, name: memberName })
+  const nextFavorited = typeof explicitFavorited === 'boolean' ? explicitFavorited : !currentlyFavorited
+
+  const pairs = normalizeTopicFavoritePairs(item).filter(pair => {
+    if (memberId && pair.id === memberId) return false
+    if (!pair.id && memberName && pair.name === memberName) return false
+    return true
+  })
+
+  if (nextFavorited && (memberId || memberName)) {
+    pairs.push({ id: memberId, name: memberName || memberId })
+  }
+
+  const favorites = pairs.map(p => p.name)
+  const shouldKeepIds = Boolean(memberId || Array.isArray(item?.favoriteIds) || pairs.some(p => p.id))
+  const favoriteIds = shouldKeepIds ? pairs.map(p => p.id || '') : undefined
+  return {
+    favorited: nextFavorited,
+    favorites,
+    ...(favoriteIds !== undefined ? { favoriteIds } : {}),
+  }
+}
+
+export function mergeTopicFavoritePairLists(primary, secondary) {
+  const combined = [
+    ...normalizeTopicFavoritePairs(primary),
+    ...normalizeTopicFavoritePairs(secondary),
+  ]
+  const out = []
+  const seen = new Set()
+  for (const pair of combined) {
+    const key = pair.id ? `id:${pair.id}` : `name:${pair.name}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(pair)
+  }
+  const hasAnyId = Boolean(Array.isArray(primary?.favoriteIds) || Array.isArray(secondary?.favoriteIds) || out.some(p => p.id))
+  return {
+    favorites: out.map(p => p.name),
+    ...(hasAnyId ? { favoriteIds: out.map(p => p.id || '') } : {}),
+  }
 }
 
 export function normalizeTopicTags(raw) {
@@ -368,9 +538,13 @@ export function normalizeTopicTags(raw) {
 export function topicEditDraft(item, user) {
   const own = ownManualRecommendation(item, user)
   const typeTags = normalizeTopicTypeTags(item.typeTags)
+  const rawTitle = cleanScrapedTitleNoise(item.title || '')
+  const initialTitle = (rawTitle && hasMeaningfulChineseTitle(rawTitle))
+    ? (item.title || '')
+    : (cleanScrapedTitleNoise(item.aiTitle || '') || item.title || '')
   const original = {
     category: item.category,
-    title: item.title || '',
+    title: initialTitle,
     description: item.description || '',
     longDescription: item.longDescription || '',
     typeTagsKey: typeTags.join('|'),
@@ -456,15 +630,73 @@ export function topicCategoryLabel(category) {
   return category === '选题' ? '选题' : '参考视频'
 }
 
+const PLATFORM_FILTER_CANONICAL_ORDER = [
+  '小红书',
+  '抖音',
+  '哔哩哔哩',
+  'YouTube',
+  'X',
+  'TikTok',
+  'Instagram',
+  'GitHub',
+  '原创选题',
+]
+
+export function normalizePlatformFilterValue(raw) {
+  const clean = typeof raw === 'string' ? raw.trim() : ''
+  if (!clean) return ''
+  const lower = clean.toLowerCase()
+  if (lower === 'github' || lower === 'github周榜' || lower === 'github 周榜' || lower === 'hellogithub') {
+    return 'GitHub'
+  }
+  if (
+    lower === '小红书' ||
+    lower === '小红书图文' ||
+    lower === '小红书视频' ||
+    lower === 'xiaohongshu' ||
+    lower === 'xhs'
+  ) {
+    return '小红书'
+  }
+  if (lower === '抖音' || lower === 'douyin') return '抖音'
+  if (lower === '哔哩哔哩' || lower === 'b站' || lower === 'bilibili') return '哔哩哔哩'
+  if (lower === 'youtube') return 'YouTube'
+  if (lower === 'x' || lower === 'twitter') return 'X'
+  if (lower === 'tiktok') return 'TikTok'
+  if (lower === 'instagram' || lower === 'ig') return 'Instagram'
+  return clean
+}
+
+export function sortPlatformFilterOptions(values = []) {
+  const unique = [...new Set(values.map(v => normalizePlatformFilterValue(v)).filter(Boolean))]
+  return unique.sort((a, b) => {
+    const ia = PLATFORM_FILTER_CANONICAL_ORDER.indexOf(a)
+    const ib = PLATFORM_FILTER_CANONICAL_ORDER.indexOf(b)
+    if (ia >= 0 && ib >= 0) return ia - ib
+    if (ia >= 0) return -1
+    if (ib >= 0) return 1
+    return a.localeCompare(b, 'zh-CN')
+  })
+}
+
 export function sourceLabel(link, item = null) {
-  const sp = String(item?.sourcePlatform || '').toLowerCase()
+  const sp = String(item?.sourcePlatform || item?.platform || (item?.sourcePostId || '').split(':')[0] || '').trim().toLowerCase()
   if (sp === 'hellogithub') return 'HelloGitHub'
-  if (sp === 'github') return 'GitHub'
-  if (!link) return '原创选题'
+  if (sp === 'github' || sp === 'github周榜' || sp === 'github 周榜') return 'GitHub'
+  if (!link) {
+    if (sp === 'xiaohongshu' || sp === 'xhs' || sp.startsWith('小红书')) return '小红书'
+    if (sp === 'douyin' || sp === '抖音') return '抖音'
+    if (sp === 'bilibili' || sp === 'b站' || sp === '哔哩哔哩') return '哔哩哔哩'
+    if (sp === 'youtube') return 'YouTube'
+    if (sp === 'instagram' || sp === 'ig') return 'Instagram'
+    if (sp === 'tiktok') return 'TikTok'
+    if (sp === 'x' || sp === 'twitter') return 'X'
+    return '原创选题'
+  }
   try {
     const host = new URL(link).hostname.replace(/^www\./, '').toLowerCase()
     if (/(^|\.)(douyin\.com|iesdouyin\.com)$/.test(host)) return '抖音'
-    if (/(^|\.)(xiaohongshu\.com|xhslink\.com)$/.test(host)) return item?.mediaType === 'image' ? '小红书图文' : '小红书'
+    if (/(^|\.)(xiaohongshu\.com|xhslink\.com)$/.test(host)) return '小红书'
     if (/(^|\.)(bilibili\.com|b23\.tv)$/.test(host)) return '哔哩哔哩'
     if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return 'YouTube'
     if (/(^|\.)hellogithub\.com$/.test(host)) return 'HelloGitHub'
@@ -474,8 +706,14 @@ export function sourceLabel(link, item = null) {
     if (/(^|\.)(x\.com|twitter\.com)$/.test(host)) return 'X'
     return host
   } catch {
-    return '链接'
+    return normalizePlatformFilterValue(sp) || '链接'
   }
+}
+
+export function topicPlatformFilterLabel(item) {
+  if (!item) return ''
+  if (isOpenSourceTopic(item)) return 'GitHub'
+  return normalizePlatformFilterValue(sourceLabel(item.resolvedUrl || item.url, item))
 }
 
 const platformBoilerplateTitles = /^(?:小红书|抖音|哔哩哔哩|bilibili|快手|视频号|YouTube|Instagram|TikTok)(?:App)?$/i
@@ -483,6 +721,7 @@ const platformBoilerplateTitles = /^(?:小红书|抖音|哔哩哔哩|bilibili|�
 export function sanitizeTopicWording(raw) {
   if (typeof raw !== 'string' || !raw) return ''
   return raw
+    .replaceAll('完全接得住', '完全搞得定')
     .replaceAll('接得住', '完全搞得定')
     .replaceAll('不会串', '一直保持一致')
 }

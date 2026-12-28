@@ -248,7 +248,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     const sourceSel = find('select[aria-label="入库来源筛选"]')
     if (!sourceSel) issues.push('missing source channel select')
     else {
-      sourceSel.value = 'weekly_hot'
+      sourceSel.value = 'keyword_search'
       sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
       const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\\n')

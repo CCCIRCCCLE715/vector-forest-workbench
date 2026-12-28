@@ -30,17 +30,19 @@ import { TopicPlan } from './ProjectPlans.jsx'
 import { categories, platforms as allPlatforms, todayDate, topicDecisions } from './model.js'
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
-  TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, displayCardTypeTags, extractVideoShare, formatLikes,
+  TOPIC_SOURCE_FILTER_OPTIONS, TOPIC_TYPE_TAGS, classifyTopicSourceMethod, cleanScrapedTitleNoise,
+  computeToggledTopicFavorites, displayCardTypeTags, extractVideoShare, formatLikes,
   isAiProposedTopic, isAutoSyncedTopic, isFavoriteSyncTopic, isGenericSystemRecommendationText, isOpenSourceTopic,
   isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType, isTopicFavorited,
   isWeeklyHotTopic, isYoutubeFavoritesTopic, isYoutubeFeedTopic, isYoutubeSearchOrTargetTopic,
   itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
   matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
-  meaningfulWeeklyKeywords, normalizeTopicMemberName, normalizeTopicTags, normalizeTopicTypeTag,
+  meaningfulWeeklyKeywords, normalizePlatformFilterValue, normalizeTopicMemberName,
+  normalizeTopicSourceFilterValue, normalizeTopicTags, normalizeTopicTypeTag,
   normalizeTopicTypeTags, orderedMemberNames, ownManualRecommendation, resolveDisplayTopicTitle,
-  resolveTopicAiSummary, sanitizeTopicWording, sourceLabel, topicCategoryLabel, topicDescriptionIssue,
-  topicEditChanges, topicEditDraft, topicMemberNames, topicPrimaryMember, topicReasonIssue,
-  topicSourceOriginLabel, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
+  resolveTopicAiSummary, sanitizeTopicWording, sortPlatformFilterOptions, sourceLabel, topicCategoryLabel,
+  topicDescriptionIssue, topicEditChanges, topicEditDraft, topicMemberNames, topicPlatformFilterLabel,
+  topicPrimaryMember, topicReasonIssue, topicSourceOriginLabel, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
 } from './topic-week.js'
 
 const endpoint = '/api/workbench?topics=1'
@@ -623,8 +625,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [notice, setNotice] = useState('')
 
   const [editItem, setEditItem] = useState(null)
+  const [detailEditMode, setDetailEditMode] = useState(false)
+  const [detailSaveNotice, setDetailSaveNotice] = useState('')
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState('')
+  const favInflightChainsRef = useRef(new Map())
 
   // 本周选题分析总结简报状态（默认展开有待审阅候选的当前周简报，支持折叠、一键采纳与微调后采纳）
   const [briefCollapsed, setBriefCollapsed] = useState(false)
@@ -782,7 +787,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     const result = await response.json()
     if (response.status === 401) await refreshAuth()
     if (!response.ok) throw Object.assign(new Error(result.error || '操作失败，请稍后重试'), { status: response.status })
-    if (result.items && Number.isFinite(result.revision)) {
+    if ((result.items && Number.isFinite(result.revision)) || (result.compact && result.item && Number.isFinite(result.revision))) {
       setLibrary(current => mergeTopicsLibrarySnapshot(current, result))
     } else if (Array.isArray(result.summaries || result.weeklySummaries)) {
       const nextSums = result.summaries || result.weeklySummaries
@@ -919,39 +924,37 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     return memberScoped.filter(item => item.category === activePartition)
   }, [memberScoped, activePartition])
 
-  const weeklyHotInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isWeeklyHotTopic(item)).length,
-  [partitionScoped])
+  const effectivePlatformFilter = normalizePlatformFilterValue(platformFilter)
+  useEffect(() => {
+    if (platformFilter && effectivePlatformFilter !== platformFilter) {
+      setPlatformFilter(effectivePlatformFilter)
+    }
+  }, [platformFilter, effectivePlatformFilter])
 
-  const overseasHotInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isWeeklyHotTopic(item) && isOverseasTopic(item)).length,
-  [partitionScoped])
+  const normalizedSourceChannel = normalizeTopicSourceFilterValue(sourceChannel)
+  useEffect(() => {
+    if (!sourceChannel) return
+    if (sourceChannel === 'youtube_all') {
+      if (!platformFilter) setPlatformFilter('YouTube')
+      setSourceChannel('')
+      return
+    }
+    if (normalizedSourceChannel !== sourceChannel) {
+      setSourceChannel(normalizedSourceChannel)
+    }
+  }, [sourceChannel, normalizedSourceChannel, platformFilter])
 
-  const overseasFeedInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => matchesTopicSourceChannel(item, 'overseas_feed')).length,
-  [partitionScoped])
+  const activeSourceChannel = activePartition === '选题' ? '' : normalizedSourceChannel
 
-  const openSourceInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isOpenSourceTopic(item)).length,
-  [partitionScoped])
-
-  const ytFeedInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isYoutubeFeedTopic(item)).length,
-  [partitionScoped])
-
-  const ytFavInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isYoutubeFavoritesTopic(item)).length,
-  [partitionScoped])
-
-  const ytSearchInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isYoutubeSearchOrTargetTopic(item)).length,
-  [partitionScoped])
-
-  const favSyncInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isFavoriteSyncTopic(item)).length,
-  [partitionScoped])
-
-  const activeSourceChannel = activePartition === '选题' ? '' : sourceChannel
+  const sourceMethodCounts = useMemo(() => {
+    const counts = new Map(TOPIC_SOURCE_FILTER_OPTIONS.map(opt => [opt.value, 0]))
+    for (const item of partitionScoped) {
+      if (effectivePlatformFilter && topicPlatformFilterLabel(item) !== effectivePlatformFilter) continue
+      const method = classifyTopicSourceMethod(item)
+      counts.set(method, (counts.get(method) || 0) + 1)
+    }
+    return counts
+  }, [partitionScoped, effectivePlatformFilter])
 
   // 预聚合各周与各月条数，避免左侧栏每个周按钮重复遍历全库
   const { weeksList, weekCounts } = useMemo(() => {
@@ -998,9 +1001,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     ).length,
   [activeItems, activePartition, selectedMember, members, activeSourceChannel])
 
-  const platformsList = useMemo(() =>
-    [...new Set(partitionScoped.map(item => sourceLabel(item.url, item)))],
-  [partitionScoped])
+  const platformsList = useMemo(
+    () => sortPlatformFilterOptions(partitionScoped.map(item => topicPlatformFilterLabel(item)).filter(Boolean)),
+    [partitionScoped],
+  )
 
   const effectiveTypeTagFilter = normalizeTopicTypeTag(typeTagFilter)
   useEffect(() => {
@@ -1014,12 +1018,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     for (const tag of TOPIC_TYPE_TAGS) counts.set(tag, 0)
     for (const item of partitionScoped) {
       if (!matchesTopicSourceChannel(item, activeSourceChannel)) continue
+      if (effectivePlatformFilter && topicPlatformFilterLabel(item) !== effectivePlatformFilter) continue
       for (const tag of normalizeTopicTypeTags(item.typeTags)) {
         if (counts.has(tag)) counts.set(tag, (counts.get(tag) || 0) + 1)
       }
     }
     return counts
-  }, [partitionScoped, activeSourceChannel])
+  }, [partitionScoped, activeSourceChannel, effectivePlatformFilter])
 
   const hasAnyTypeTags = useMemo(
     () => [...typeTagCounts.values()].some(v => v > 0),
@@ -1027,8 +1032,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   )
 
   useEffect(() => {
-    if (platformFilter && !platformsList.includes(platformFilter)) setPlatformFilter('')
-  }, [platformsList, platformFilter])
+    if (library && effectivePlatformFilter && !platformsList.includes(effectivePlatformFilter)) {
+      setPlatformFilter('')
+    }
+  }, [library, platformsList, effectivePlatformFilter])
 
   // 当切到「参考视频库」且默认停在当前周但本周尚无新收录（而全库有沉淀参考视频）时，自动展开全部周表免得首屏空白
   const autoExpandedRefWeekRef = useRef(false)
@@ -1052,7 +1059,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     const qTokens = q ? q.split(/\s+/).filter(Boolean) : []
     const filtered = partitionScoped.filter(item => {
       if (!matchesTopicSourceChannel(item, activeSourceChannel)) return false
-      if (platformFilter && sourceLabel(item.url, item) !== platformFilter) return false
+      if (effectivePlatformFilter && topicPlatformFilterLabel(item) !== effectivePlatformFilter) return false
       if (effectiveTypeTagFilter && !normalizeTopicTypeTags(item.typeTags).includes(effectiveTypeTagFilter)) return false
       if (decisionFilter && activePartition !== '参考') {
         if (decisionFilter === 'pending') {
@@ -1086,11 +1093,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       })
     }
     return filtered
-  }, [agentResult, partitionActiveItems, partitionScoped, activeSourceChannel, platformFilter, effectiveTypeTagFilter, decisionFilter, activePartition, query, sortBy])
+  }, [agentResult, partitionActiveItems, partitionScoped, activeSourceChannel, effectivePlatformFilter, effectiveTypeTagFilter, decisionFilter, activePartition, query, sortBy])
 
   useEffect(() => {
     setVisibleLimit(PAGE_BATCH_SIZE)
-  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, effectiveTypeTagFilter, activeSourceChannel, decisionFilter, sortBy, query, agentResult])
+  }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, effectivePlatformFilter, effectiveTypeTagFilter, activeSourceChannel, decisionFilter, sortBy, query, agentResult])
 
   useEffect(() => {
     if (shown.length > 0) {
@@ -1292,13 +1299,94 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     }
   }
 
-  async function toggleFavorite(item, event) {
-    event?.stopPropagation()
-    try {
-      await postAction('topics.favorite', { id: item.id })
-    } catch (error) {
-      setLoadProblem(error.message)
+  function openDetailModal(itemOrId, startInEdit = false) {
+    const target = typeof itemOrId === 'object'
+      ? itemOrId
+      : allItems.find(row => row.id === itemOrId)
+    if (!target) return
+    setSelectedId(target.id)
+    setSupplementErr('')
+    setEditError('')
+    setDetailSaveNotice('')
+    if (startInEdit && !target.deletedAt) {
+      setEditItem(topicEditDraft(target, user))
+      setDetailEditMode(true)
+    } else {
+      setEditItem(null)
+      setDetailEditMode(false)
     }
+  }
+
+  function closeDetailModal() {
+    if (editBusy) return
+    setSelectedId(null)
+    setDetailEditMode(false)
+    setEditItem(null)
+    setEditError('')
+    setDetailSaveNotice('')
+    setSupplementErr('')
+  }
+
+  function toggleFavorite(item, event) {
+    event?.stopPropagation()
+    if (!item?.id || !user) return
+    const latestItem = allItems.find(row => row.id === item.id) || item
+    const prevFavorites = Array.isArray(latestItem.favorites) ? [...latestItem.favorites] : []
+    const hadFavoriteIds = Array.isArray(latestItem.favoriteIds)
+    const prevFavoriteIds = hadFavoriteIds ? [...latestItem.favoriteIds] : undefined
+    const optimistic = computeToggledTopicFavorites(latestItem, user)
+
+    // 0ms 乐观更新本地收藏态与「我的收藏库」计数，确保点击瞬间即有明确视觉反馈
+    setLibrary(current => {
+      if (!current || !Array.isArray(current.items)) return current
+      return {
+        ...current,
+        items: current.items.map(row => {
+          if (!row || row.id !== item.id) return row
+          const nextRow = { ...row, favorites: optimistic.favorites }
+          if (optimistic.favoriteIds !== undefined) nextRow.favoriteIds = optimistic.favoriteIds
+          else delete nextRow.favoriteIds
+          return nextRow
+        }),
+      }
+    })
+
+    const prevChain = favInflightChainsRef.current.get(item.id) || Promise.resolve()
+    const nextChain = prevChain
+      .catch(() => {})
+      .then(async () => {
+        const curRevBefore = Number(revTrackerRef.current.revision) || 0
+        const res = await postAction('topics.favorite', {
+          id: item.id,
+          favorited: optimistic.favorited,
+          compact: true,
+        })
+        if (Number.isFinite(res?.revision) && curRevBefore > 0 && res.revision > curRevBefore + 1) {
+          void refresh()
+        }
+      })
+      .catch(error => {
+        setLibrary(current => {
+          if (!current || !Array.isArray(current.items)) return current
+          return {
+            ...current,
+            items: current.items.map(row => {
+              if (!row || row.id !== item.id) return row
+              const reverted = { ...row, favorites: prevFavorites }
+              if (hadFavoriteIds) reverted.favoriteIds = prevFavoriteIds
+              else delete reverted.favoriteIds
+              return reverted
+            }),
+          }
+        })
+        setLoadProblem(error.message)
+      })
+      .finally(() => {
+        if (favInflightChainsRef.current.get(item.id) === nextChain) {
+          favInflightChainsRef.current.delete(item.id)
+        }
+      })
+    favInflightChainsRef.current.set(item.id, nextChain)
   }
 
   async function toggleDelete(item, restore = false, event) {
@@ -1307,7 +1395,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     try {
       await postAction('topics.delete', { id: item.id, restore })
       if (!restore) {
-        if (selectedId === item.id) setSelectedId(null)
+        if (selectedId === item.id) closeDetailModal()
         if (playingId === item.id) setPlayingId(null)
       }
     } catch (error) {
@@ -1407,7 +1495,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       if (Object.keys(input).length > 1) {
         await postAction('topics.update', { ...input, expectedItemRevision: editItem.itemRevision })
       }
+      setDetailEditMode(false)
       setEditItem(null)
+      setDetailSaveNotice('修改已保存')
     } catch (error) {
       if (error.status === 409) {
         await refresh()
@@ -1696,7 +1786,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <span>全部周表</span><small>{sidebarTotalActiveCount}</small>
             </button>
             {weeksList.map(week => <button key={week} type="button" className="topic-period-item" aria-pressed={selectedWeek === week} onClick={() => setSelectedWeek(week)}>
-              <span><CalendarDays size={13}/>{topicWeekLabel(week)}{week === currentWeek && <em>本周</em>}</span>
+              <span className="topic-period-item-main">
+                <CalendarDays size={13}/>
+                <span className="topic-period-item-label">{topicWeekLabel(week)}</span>
+                {week === currentWeek && <em>本周</em>}
+              </span>
               <small>{weekCounts.get(week) || 0}</small>
             </button>)}
           </div> : periodMode === 'month' ? <div className="topic-period-list">
@@ -1868,7 +1962,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                                   <Button type="button" size="xs" variant="outline"
                                     onClick={() => {
                                       setPartitionPref('选题')
-                                      setSelectedId(adoptedTopic.id)
+                                      openDetailModal(adoptedTopic, false)
                                     }}>
                                     查看正式选题<ArrowRight size={12}/>
                                   </Button>
@@ -1924,7 +2018,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                                       type="button"
                                       className="weekly-brief-ref-pill"
                                       disabled={!refCard}
-                                      onClick={() => { if (refCard) setSelectedId(refCard.id) }}
+                                      onClick={() => { if (refCard) openDetailModal(refCard, false) }}
                                       title={refCard ? '点击查看该条参考素材的完整拆解与原帖' : undefined}
                                     >
                                       <span className="weekly-brief-ref-role">{ref.role || '参考'}</span>
@@ -2002,25 +2096,20 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           )}
 
           {platformsList.length > 0 && (
-            <Select aria-label="平台筛选" className="topic-filter-select" data-active={Boolean(platformFilter) || undefined} value={platformFilter} onChange={event => setPlatformFilter(event.target.value)}>
+            <Select aria-label="平台筛选" className="topic-filter-select" data-active={Boolean(effectivePlatformFilter) || undefined} value={effectivePlatformFilter} onChange={event => setPlatformFilter(event.target.value)}>
               <option value="">全部平台</option>
               {platformsList.map(p => <option key={p} value={p}>{p}</option>)}
             </Select>
           )}
 
           {activePartition !== '选题' && (
-            <Select aria-label="入库来源筛选" className="topic-filter-select" data-active={Boolean(sourceChannel) || undefined} value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
+            <Select aria-label="入库来源筛选" className="topic-filter-select" data-active={Boolean(normalizedSourceChannel) || undefined} value={normalizedSourceChannel} onChange={event => setSourceChannel(event.target.value)}>
               <option value="">全部来源</option>
-              <option value="weekly_hot">每周高赞（全部）{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
-              <option value="youtube_feed">YouTube 首页刷流{ytFeedInScopeCount > 0 ? `（${ytFeedInScopeCount}）` : ''}</option>
-              <option value="youtube_favorites">YouTube 点赞与收藏{ytFavInScopeCount > 0 ? `（${ytFavInScopeCount}）` : ''}</option>
-              <option value="youtube_search">YouTube 搜索与追更{ytSearchInScopeCount > 0 ? `（${ytSearchInScopeCount}）` : ''}</option>
-              <option value="open_source">开源项目榜{openSourceInScopeCount > 0 ? `（${openSourceInScopeCount}）` : ''}</option>
-              <option value="overseas_hot">海外高赞（全部）{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}</option>
-              <option value="overseas_feed">海外刷流推荐（全部）{overseasFeedInScopeCount > 0 ? `（${overseasFeedInScopeCount}）` : ''}</option>
-              <option value="domestic_hot">国内搜索高赞</option>
-              <option value="favorite_sync">收藏夹同步（全部）{favSyncInScopeCount > 0 ? `（${favSyncInScopeCount}）` : ''}</option>
-              <option value="manual">人工收录</option>
+              {TOPIC_SOURCE_FILTER_OPTIONS.map(opt => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}（{sourceMethodCounts.get(opt.value) || 0}）
+                </option>
+              ))}
             </Select>
           )}
 
@@ -2112,7 +2201,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             return <Card key={item.id} id={'topic-' + item.id} className="topic-row panel"
               onClick={() => {
                 if (hasActiveTextSelection()) return
-                setSelectedId(item.id)
+                openDetailModal(item, false)
               }}>
               <TopicThumbBox item={item} index={idx} isTopic={isTopic} isImageNote={isImageNote} isRepoNote={isRepoNote} hasPreview={hasPreview} previewOwner={primaryRefPreviewOwner}/>
 
@@ -2152,7 +2241,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                     {linkedRefCards.slice(0, 3).map(rc => (
                       <button key={rc.id} type="button" className="topic-linked-ref-chip"
                         title={`${sourceLabel(rc.url, rc)} · ${resolveDisplayTopicTitle(rc) || rc.title || '参考'}`}
-                        onClick={() => setSelectedId(rc.id)}>
+                        onClick={() => openDetailModal(rc, false)}>
                         <Film size={11}/>
                         <span>{sourceLabel(rc.url, rc)} · {resolveDisplayTopicTitle(rc) || rc.title || '参考'}</span>
                       </button>
@@ -2197,24 +2286,13 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   </div>
                 )}
 
-                <div className="topic-row-foot" onClick={e => e.stopPropagation()}>
-                  {item.url ? (
+                {item.url && (
+                  <div className="topic-row-foot" onClick={e => e.stopPropagation()}>
                     <OriginalTopicLink className="topic-row-link" item={item}>
                       <Link2 size={12}/><span>打开原帖</span><ArrowUpRight size={12}/>
                     </OriginalTopicLink>
-                  ) : <span/>}
-                  <div className="topic-row-actions">
-                    {!item.deletedAt && <>
-                      <button type="button" className="topic-icon-btn" aria-label="查看完整拆解详情与评论" onClick={() => setSelectedId(item.id)}>
-                        <MessageSquare size={12}/>
-                        <span>详情{item.comments?.length ? ` · ${item.comments.length}` : ''}</span>
-                      </button>
-                      <button type="button" className="topic-icon-btn" onClick={() => { setEditError(''); setEditItem(topicEditDraft(item, user)) }}>
-                        <Pencil size={12}/><span>编辑</span>
-                      </button>
-                    </>}
                   </div>
-                </div>
+                )}
               </div>
 
               <div className="topic-row-side" onClick={e => e.stopPropagation()}>
@@ -2229,10 +2307,28 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                     </button>
                   )
                 )}
-                {!item.deletedAt && <button type="button" title={isFav ? '从我的收藏中移除' : '加入我的收藏'}
-                  className={'topic-side-btn' + (isFav ? ' is-fav' : '')} onClick={e => toggleFavorite(item, e)}>
-                  <Star size={13} fill={isFav ? 'currentColor' : 'none'}/>{isFav ? '已收藏' : '收藏'}
-                </button>}
+                <button
+                  type="button"
+                  className="topic-side-btn is-detail"
+                  aria-label={item.deletedAt ? '查看详情' : '查看详情与编辑'}
+                  title={item.deletedAt ? '查看完整拆解详情' : '查看完整拆解详情，并可在同一弹窗内编辑信息'}
+                  onClick={e => { e.stopPropagation(); openDetailModal(item, false) }}
+                >
+                  {item.deletedAt ? <Eye size={13}/> : <Pencil size={13}/>}
+                  <span>{item.deletedAt ? '详情' : '详情 / 编辑'}</span>
+                  {item.comments?.length ? <small className="topic-side-count">{item.comments.length}</small> : null}
+                </button>
+                {!item.deletedAt && (
+                  <button
+                    type="button"
+                    aria-pressed={isFav}
+                    title={isFav ? '从我的收藏中移除' : '加入我的收藏'}
+                    className={'topic-side-btn' + (isFav ? ' is-fav' : '')}
+                    onClick={e => toggleFavorite(item, e)}
+                  >
+                    <Star size={13} fill={isFav ? 'currentColor' : 'none'}/>{isFav ? '已收藏' : '收藏'}
+                  </button>
+                )}
                 {item.deletedAt
                   ? <button type="button" className="topic-side-btn" onClick={e => toggleDelete(item, true, e)}><RotateCcw size={13}/>恢复</button>
                   : <button type="button" className="topic-side-btn danger" onClick={e => toggleDelete(item, false, e)}><Trash2 size={13}/>删除</button>}
@@ -2322,7 +2418,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 <div className="topic-player-side-toolbar">
                   <OriginalTopicLink item={playingItem} className="topic-player-tool-btn">原帖<ArrowUpRight size={13}/></OriginalTopicLink>
                   {!playingItem.deletedAt && (
-                    <button type="button" className="topic-player-tool-btn" onClick={() => { setEditError(''); setEditItem(topicEditDraft(playingItem, user)) }}>
+                    <button type="button" className="topic-player-tool-btn" onClick={() => { const target = playingItem; setPlayingId(null); openDetailModal(target, true) }}>
                       <Pencil size={13}/>编辑
                     </button>
                   )}
@@ -2363,15 +2459,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       </Dialog.Portal>
     </Dialog.Root>
 
-    {/* 选题详情弹窗 */}
-    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) { setSelectedId(null); setSupplementErr('') } }}>
+    {/* 合并后的「选题 / 参考素材 · 详情与编辑」统一弹窗 */}
+    <Dialog.Root open={Boolean(selected)} onOpenChange={open => { if (!open) closeDetailModal() }}>
       <Dialog.Portal>
         <Dialog.Overlay className="dialog-overlay"/>
         <Dialog.Content
           className="dialog-content topic-detail"
-          onDragOver={e => { if (selected && !selected.deletedAt && selected.mediaType !== 'image' && !isOpenSourceTopic(selected)) e.preventDefault() }}
+          onDragOver={e => { if (selected && !detailEditMode && !selected.deletedAt && selected.mediaType !== 'image' && !isOpenSourceTopic(selected)) e.preventDefault() }}
           onDrop={e => {
-            if (!selected || selected.deletedAt || selected.mediaType === 'image' || isOpenSourceTopic(selected)) return
+            if (!selected || detailEditMode || selected.deletedAt || selected.mediaType === 'image' || isOpenSourceTopic(selected)) return
             const f = e.dataTransfer?.files?.[0]
             if (f) {
               e.preventDefault()
@@ -2379,126 +2475,281 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             }
           }}
         >
-          {selected && <>
-            <div className="dialog-head">
-              <Dialog.Title>{resolveDisplayTopicTitle(selected) || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
-              <Dialog.Description>
-                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : isOpenSourceTopic(selected) ? '开源项目' : '参考库'} · {sourceLabel(selected.url, selected)} · 来源：{topicSourceOriginLabel(selected)} · {itemCollectedDate(selected)}
-                {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
-              </Dialog.Description>
-            </div>
-            <Dialog.Close className="icon-button dialog-close" aria-label="关闭选题详情"><X size={18}/></Dialog.Close>
+          {selected && (() => {
+            const selectedIsFav = isTopicFavorited(selected, user)
+            const selectedIsTopic = selected.category === '选题'
+            const selectedIsImage = selected.mediaType === 'image'
+            const selectedIsRepo = selected.mediaType === 'repo' || isOpenSourceTopic(selected)
+            const selectedHasPreview = Boolean(selected.hasThumb || selected.thumbnail || selected.thumbUrl || selected.thumbPreview)
+            const selectedLinkedRefCards = Array.isArray(selected.referenceTopicIds)
+              ? selected.referenceTopicIds.map(rid => activeItemById.get(rid)).filter(Boolean)
+              : []
+            const selectedRefPreviewOwner = (!selectedHasPreview && selectedLinkedRefCards.length > 0)
+              ? (selectedLinkedRefCards.find(rc => rc.hasThumb || rc.thumbnail || rc.thumbUrl || rc.thumbPreview) || null)
+              : null
 
-            <div className="topic-detail-top-actions">
-              <OriginalTopicLink className="topic-detail-source" item={selected}>
-                <Link2 size={15}/><span>{(selected.url || '无外链原创选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={15}/>}
-              </OriginalTopicLink>
-              {isOpenSourceTopic(selected) && selected.permanentSearchUrl && selected.permanentSearchUrl !== selected.url && (
-                <Button asChild size="sm" variant="outline">
-                  <a href={selected.permanentSearchUrl} target="_blank" rel="noopener noreferrer">
-                    GitHub 仓库<ArrowUpRight size={13}/>
-                  </a>
-                </Button>
-              )}
-              {(selected.mediaStatus === 'ready' || Boolean(selected.mediaKey) || Boolean(selected.embedUrl && !isOpenSourceTopic(selected))) && (
-                <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; setSelectedId(null); setPlayingId(id) }}>
-                  <Play size={13}/>{selected.mediaStatus === 'ready' || selected.mediaKey ? '播放已存视频' : '站内预览播放'}
-                </Button>
-              )}
-              {!selected.deletedAt && selected.mediaType !== 'image' && !isOpenSourceTopic(selected) && (
-                <>
-                  <input
-                    ref={detailVideoInputRef}
-                    type="file"
-                    accept="video/*,.mp4,.mov,.m4v,.webm"
-                    className="sr-only"
-                    tabIndex={-1}
-                    onChange={e => {
-                      const f = e.target.files?.[0]
-                      e.target.value = ''
-                      if (f) void handleDetailVideoSupplement(selected, f)
-                    }}
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={supplementBusyId === selected.id}
-                    title="遇到需登录态无法自动抓取的原帖，可直接拖入或选择本地视频补档"
-                    onClick={() => detailVideoInputRef.current?.click()}
-                  >
-                    <Upload size={13}/>
-                    {supplementBusyId === selected.id
-                      ? `补档中 ${supplementPct}%`
-                      : (selected.mediaStatus === 'ready' ? '替换补档视频' : '本地视频补档')}
-                  </Button>
-                </>
-              )}
+            return <>
+              <div className="dialog-head">
+                <Dialog.Title>{resolveDisplayTopicTitle(selected) || (selectedIsTopic ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
+                <Dialog.Description>
+                  {primaryOwner(selected)} · {selectedIsTopic ? '选题库' : selectedIsImage ? '参考图文' : selectedIsRepo ? '开源项目' : '参考库'} · {sourceLabel(selected.url, selected)} · 来源：{topicSourceOriginLabel(selected)} · {itemCollectedDate(selected)}
+                  {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
+                </Dialog.Description>
+              </div>
+              <Dialog.Close className="icon-button dialog-close" aria-label="关闭选题详情"><X size={18}/></Dialog.Close>
+
               {!selected.deletedAt && (
-                <Button type="button" size="sm" variant="outline" onClick={() => { setEditError(''); setEditItem(topicEditDraft(selected, user)) }}>
-                  <Pencil size={13}/>编辑信息
-                </Button>
-              )}
-            </div>
-            {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}
+                <div className="topic-detail-mode-bar">
+                  <div className="topic-detail-mode-tabs" role="tablist" aria-label="详情或编辑模式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!detailEditMode}
+                      onClick={() => {
+                        if (editBusy) return
+                        setDetailEditMode(false)
+                        setEditError('')
+                      }}
+                    >
+                      <Eye size={13}/>查看详情
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailEditMode}
+                      onClick={() => {
+                        setEditError('')
+                        setDetailSaveNotice('')
+                        setEditItem(cur => (cur && cur.id === selected.id ? cur : topicEditDraft(selected, user)))
+                        setDetailEditMode(true)
+                      }}
+                    >
+                      <Pencil size={13}/>编辑信息
+                    </button>
+                  </div>
 
-            {(isWeeklyHotTopic(selected) || isFavoriteSyncTopic(selected)) && (
-              <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
-                <span className="topic-stat-chip">入库来源：{topicSourceOriginLabel(selected)}</span>
-                {meaningfulWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
-                {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
-                {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
-              </div>
-            )}
-
-            {selected.description && (
-              <div className="topic-detail-box">
-                <strong>选题描述</strong>
-                <p>{sanitizeTopicWording(selected.description)}</p>
-              </div>
-            )}
-
-            {Array.isArray(selected.referenceTopicIds) && selected.referenceTopicIds.length > 0 && (
-              <div className="topic-detail-box">
-                <strong>组合参考素材（{selected.referenceTopicIds.length}）</strong>
-                <div className="weekly-brief-refs" style={{ marginTop: 8 }}>
-                  {selected.referenceTopicIds.map(rid => {
-                    const rc = activeItemById.get(rid)
-                    const note = Array.isArray(selected.referenceNotes)
-                      ? selected.referenceNotes.find(n => n && n.topicId === rid)
-                      : null
-                    if (!rc) return null
-                    return (
-                      <button key={rid} type="button" className="weekly-brief-ref-pill"
-                        onClick={() => setSelectedId(rc.id)}>
-                        <span className="weekly-brief-ref-role">{note?.role || '参考'}</span>
-                        <strong>{sourceLabel(rc.url, rc)} · {resolveDisplayTopicTitle(rc) || rc.title}</strong>
-                        {note?.borrowPoint && <span className="weekly-brief-ref-borrow">— {sanitizeTopicWording(note.borrowPoint)}</span>}
-                      </button>
-                    )
-                  })}
+                  <div className="topic-detail-mode-quick">
+                    {detailSaveNotice && (
+                      <span className="topic-detail-saved-pill" role="status"><Check size={12}/>{detailSaveNotice}</span>
+                    )}
+                    <button
+                      type="button"
+                      aria-pressed={selectedIsFav}
+                      className={'topic-side-btn is-compact' + (selectedIsFav ? ' is-fav' : '')}
+                      onClick={e => toggleFavorite(selected, e)}
+                    >
+                      <Star size={12} fill={selectedIsFav ? 'currentColor' : 'none'}/>{selectedIsFav ? '已收藏' : '收藏'}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            <TopicBreakdownBlock
-              item={selected}
-              onSelectTag={(val, mode) => { setSelectedId(null); handleTagClick(val, mode) }}
-            />
+              {detailEditMode && editItem && !selected.deletedAt ? (
+                <form className="topic-edit-form" onSubmit={submitEdit}>
+                  <label>所属分区
+                    <Select value={editItem.category} disabled={!editItem.url}
+                      onChange={e => setEditItem(prev => ({ ...prev, category: e.target.value }))}>
+                      {editItem.url && <option value="参考">参考库</option>}
+                      <option value="选题">选题库（正式选题）</option>
+                    </Select>
+                  </label>
+                  <label>标题{!editItem.url ? '（必填）' : '（可选）'}
+                    <Input value={editItem.title} required={!editItem.url} maxLength={300}
+                      onChange={e => setEditItem(prev => ({ ...prev, title: e.target.value }))}/>
+                  </label>
+                  {editTitleIssue && <p className="form-error" role="status">{editTitleIssue}</p>}
 
-            {(selected.tags?.length > 0 || selected.angle || selected.meetingDecision || selected.meetingNote) && (
-              <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
-                {selected.meetingDecision && <strong>选题会结论：{selected.meetingDecision}</strong>}
-                {selected.angle && <span>切入角度：{sanitizeTopicWording(selected.angle)}</span>}
-                {selected.tags?.map(t => <span key={t} className="topic-platform-chip">#{t}</span>)}
-                {selected.meetingNote && <p style={{ width: '100%', margin: 0, fontSize: '13px' }}>会议备注：{sanitizeTopicWording(selected.meetingNote)}</p>}
-              </div>
-            )}
+                  {editItem.category === '选题' && (
+                    <label>选题描述（必填）
+                      <Textarea rows={3} required maxLength={3000} value={editItem.description || ''}
+                        placeholder="写明这期准备拍什么、核心看点与切入方向"
+                        onChange={e => setEditItem(prev => ({ ...prev, description: e.target.value }))}/>
+                    </label>
+                  )}
+                  {editDescIssue && <p className="form-error" role="status">{editDescIssue}</p>}
 
-            {renderPromotedProjectsBox(selected, false)}
-            <TopicRecommendationsPanel item={selected} user={user} postAction={postAction}/>
-            <TopicCommentsPanel item={selected} user={user} postAction={postAction}/>
-          </>}
+                  <div className="topic-type-checks-field">
+                    <span>内容类型标签（可多选）</span>
+                    <div className="topic-type-checks">
+                      {TOPIC_TYPE_TAGS.map(tag => {
+                        const checked = (editItem.typeTags || []).includes(tag)
+                        return <button key={tag} type="button"
+                          className={'topic-type-pill' + (checked ? ' is-active' : '')}
+                          onClick={() => setEditItem(prev => {
+                            const cur = prev.typeTags || []
+                            const next = cur.includes(tag) ? cur.filter(t => t !== tag) : [...cur, tag]
+                            return { ...prev, typeTags: normalizeTopicTypeTags(next) }
+                          })}>
+                          {checked && <Check size={11}/>}{tag}
+                        </button>
+                      })}
+                    </div>
+                  </div>
+
+                  <label>深度看片拆解（可选）
+                    <Textarea rows={3} maxLength={3000} value={editItem.longDescription || ''}
+                      placeholder="记录视频前3秒钩子、核心工具方法与可借鉴点"
+                      onChange={e => setEditItem(prev => ({ ...prev, longDescription: e.target.value }))}/>
+                  </label>
+
+                  <label>标签（顿号或逗号分隔）
+                    <Input value={editItem.tagsText || ''} maxLength={200} placeholder="例如：实测、对比、AI编程"
+                      onChange={e => setEditItem(prev => ({ ...prev, tagsText: e.target.value }))}/>
+                  </label>
+                  {editItem.category === '选题' && (
+                    <label>切入角度（可选）
+                      <Input value={editItem.angle || ''} maxLength={300}
+                        onChange={e => setEditItem(prev => ({ ...prev, angle: e.target.value }))}/>
+                    </label>
+                  )}
+                  <label>选题会决定
+                    <Select value={editItem.meetingDecision || ''} onChange={e => setEditItem(prev => ({ ...prev, meetingDecision: e.target.value }))}>
+                      <option value="">待上会</option>
+                      {options(topicDecisions)}
+                    </Select>
+                  </label>
+                  <label>会议结论与决定理由（可选）
+                    <Textarea rows={2} maxLength={2000} value={editItem.meetingNote || ''}
+                      onChange={e => setEditItem(prev => ({ ...prev, meetingNote: e.target.value }))}
+                      placeholder="记录为什么定题、暂缓或放弃"/>
+                  </label>
+                  {editItem.recommendation !== undefined && (
+                    <label>我的推荐理由
+                      <Textarea rows={2} required maxLength={2000} value={editItem.recommendation}
+                        onChange={e => setEditItem(prev => ({ ...prev, recommendation: e.target.value }))}/>
+                    </label>
+                  )}
+                  {editReasonIssue && <p className="form-error" role="status">{editReasonIssue}</p>}
+                  {editError && <p className="form-error" role="alert">{editError}</p>}
+                  <div className="topic-edit-actions">
+                    <Button type="button" variant="ghost" size="sm" disabled={editBusy} onClick={() => { setDetailEditMode(false); setEditError('') }}>返回详情</Button>
+                    <Button type="submit" size="sm" disabled={editBusy || Boolean(editReasonIssue || editDescIssue || editTitleIssue)}>
+                      <Check size={14}/>{editBusy ? '保存中…' : '保存修改'}
+                    </Button>
+                  </div>
+                </form>
+              ) : <>
+                <div className="topic-detail-hero">
+                  {(selectedHasPreview || selectedRefPreviewOwner) && (
+                    <TopicThumbBox
+                      item={selected}
+                      index={0}
+                      isTopic={selectedIsTopic}
+                      isImageNote={selectedIsImage}
+                      isRepoNote={selectedIsRepo}
+                      hasPreview={selectedHasPreview}
+                      previewOwner={selectedRefPreviewOwner}
+                    />
+                  )}
+                  <div className="topic-detail-hero-body">
+                    <div className="topic-detail-top-actions">
+                      <OriginalTopicLink className="topic-detail-source" item={selected}>
+                        <Link2 size={15}/><span>{(selected.url || '无外链原创选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={15}/>}
+                      </OriginalTopicLink>
+                      {selectedIsRepo && selected.permanentSearchUrl && selected.permanentSearchUrl !== selected.url && (
+                        <Button asChild size="sm" variant="outline">
+                          <a href={selected.permanentSearchUrl} target="_blank" rel="noopener noreferrer">
+                            GitHub 仓库<ArrowUpRight size={13}/>
+                          </a>
+                        </Button>
+                      )}
+                      {(selected.mediaStatus === 'ready' || Boolean(selected.mediaKey) || Boolean(selected.embedUrl && !selectedIsRepo)) && (
+                        <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; closeDetailModal(); setPlayingId(id) }}>
+                          <Play size={13}/>{selected.mediaStatus === 'ready' || selected.mediaKey ? '播放已存视频' : '站内预览播放'}
+                        </Button>
+                      )}
+                      {!selected.deletedAt && !selectedIsImage && !selectedIsRepo && (
+                        <>
+                          <input
+                            ref={detailVideoInputRef}
+                            type="file"
+                            accept="video/*,.mp4,.mov,.m4v,.webm"
+                            className="sr-only"
+                            tabIndex={-1}
+                            onChange={e => {
+                              const f = e.target.files?.[0]
+                              e.target.value = ''
+                              if (f) void handleDetailVideoSupplement(selected, f)
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={supplementBusyId === selected.id}
+                            title="遇到需登录态无法自动抓取的原帖，可直接拖入或选择本地视频补档"
+                            onClick={() => detailVideoInputRef.current?.click()}
+                          >
+                            <Upload size={13}/>
+                            {supplementBusyId === selected.id
+                              ? `补档中 ${supplementPct}%`
+                              : (selected.mediaStatus === 'ready' ? '替换补档视频' : '本地视频补档')}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="topic-detail-meta-chips">
+                      <span className="topic-stat-chip">入库来源：{topicSourceOriginLabel(selected)}</span>
+                      {selected.sourceAuthor && <span className="topic-stat-chip">作者：@{String(selected.sourceAuthor).replace(/^@+/, '')}</span>}
+                      {meaningfulWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
+                      {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
+                      {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
+                    </div>
+                  </div>
+                </div>
+                {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}
+
+                {selected.description && (
+                  <div className="topic-detail-box">
+                    <strong>选题描述</strong>
+                    <p>{sanitizeTopicWording(selected.description)}</p>
+                  </div>
+                )}
+
+                {Array.isArray(selected.referenceTopicIds) && selected.referenceTopicIds.length > 0 && (
+                  <div className="topic-detail-box">
+                    <strong>组合参考素材（{selected.referenceTopicIds.length}）</strong>
+                    <div className="weekly-brief-refs" style={{ marginTop: 8 }}>
+                      {selected.referenceTopicIds.map(rid => {
+                        const rc = activeItemById.get(rid)
+                        const note = Array.isArray(selected.referenceNotes)
+                          ? selected.referenceNotes.find(n => n && n.topicId === rid)
+                          : null
+                        if (!rc) return null
+                        return (
+                          <button key={rid} type="button" className="weekly-brief-ref-pill"
+                            onClick={() => openDetailModal(rc, false)}>
+                            <span className="weekly-brief-ref-role">{note?.role || '参考'}</span>
+                            <strong>{sourceLabel(rc.url, rc)} · {resolveDisplayTopicTitle(rc) || rc.title}</strong>
+                            {note?.borrowPoint && <span className="weekly-brief-ref-borrow">— {sanitizeTopicWording(note.borrowPoint)}</span>}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <TopicBreakdownBlock
+                  item={selected}
+                  onSelectTag={(val, mode) => { closeDetailModal(); handleTagClick(val, mode) }}
+                />
+
+                {(selected.tags?.length > 0 || selected.angle || selected.meetingDecision || selected.meetingNote) && (
+                  <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                    {selected.meetingDecision && <strong>选题会结论：{selected.meetingDecision}</strong>}
+                    {selected.angle && <span>切入角度：{sanitizeTopicWording(selected.angle)}</span>}
+                    {selected.tags?.map(t => <span key={t} className="topic-platform-chip">#{t}</span>)}
+                    {selected.meetingNote && <p style={{ width: '100%', margin: 0, fontSize: '13px' }}>会议备注：{sanitizeTopicWording(selected.meetingNote)}</p>}
+                  </div>
+                )}
+
+                {renderPromotedProjectsBox(selected, false)}
+                <TopicRecommendationsPanel item={selected} user={user} postAction={postAction}/>
+                <TopicCommentsPanel item={selected} user={user} postAction={postAction}/>
+              </>}
+            </>
+          })()}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -2596,104 +2847,6 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <Button type="button" variant="ghost" size="sm" disabled={convertBusy} onClick={() => setConvertDraft(null)}>取消</Button>
               <Button type="submit" size="sm" disabled={convertBusy || Boolean(convertDescIssue)}>
                 <Check size={14}/>{convertBusy ? '提交中…' : '确认转入选题库'}
-              </Button>
-            </div>
-          </form>}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-
-    {/* 编辑弹窗（带并发版本核对与弹窗内报错） */}
-    <Dialog.Root open={Boolean(editItem)} onOpenChange={open => { if (!open && !editBusy) setEditItem(null) }}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay"/>
-        <Dialog.Content className="dialog-content">
-          {editItem && <form className="topic-edit-form" onSubmit={submitEdit}>
-            <div className="dialog-head">
-              <Dialog.Title>编辑{editItem.category === '选题' ? '选题' : '参考素材'}信息</Dialog.Title>
-              <Dialog.Description>转为正式选题时须填写选题描述；多人同时编辑会自动检测冲突。</Dialog.Description>
-            </div>
-            <Dialog.Close className="icon-button dialog-close" aria-label="关闭编辑窗口"><X size={18}/></Dialog.Close>
-
-            <label>所属分区
-              <Select value={editItem.category} disabled={!editItem.url}
-                onChange={e => setEditItem(prev => ({ ...prev, category: e.target.value }))}>
-                {editItem.url && <option value="参考">参考库</option>}
-                <option value="选题">选题库（正式选题）</option>
-              </Select>
-            </label>
-            <label>标题{!editItem.url ? '（必填）' : '（可选）'}
-              <Input value={editItem.title} required={!editItem.url} maxLength={300}
-                onChange={e => setEditItem(prev => ({ ...prev, title: e.target.value }))}/>
-            </label>
-            {editTitleIssue && <p className="form-error" role="status">{editTitleIssue}</p>}
-
-            {editItem.category === '选题' && (
-              <label>选题描述（必填）
-                <Textarea rows={3} required maxLength={3000} value={editItem.description || ''}
-                  placeholder="写明这期准备拍什么、核心看点与切入方向"
-                  onChange={e => setEditItem(prev => ({ ...prev, description: e.target.value }))}/>
-              </label>
-            )}
-            {editDescIssue && <p className="form-error" role="status">{editDescIssue}</p>}
-
-            <div className="topic-type-checks-field">
-              <span>内容类型标签（可多选）</span>
-              <div className="topic-type-checks">
-                {TOPIC_TYPE_TAGS.map(tag => {
-                  const checked = (editItem.typeTags || []).includes(tag)
-                  return <button key={tag} type="button"
-                    className={'topic-type-pill' + (checked ? ' is-active' : '')}
-                    onClick={() => setEditItem(prev => {
-                      const cur = prev.typeTags || []
-                      const next = cur.includes(tag) ? cur.filter(t => t !== tag) : [...cur, tag]
-                      return { ...prev, typeTags: normalizeTopicTypeTags(next) }
-                    })}>
-                    {checked && <Check size={11}/>}{tag}
-                  </button>
-                })}
-              </div>
-            </div>
-
-            <label>深度看片拆解（可选）
-              <Textarea rows={3} maxLength={3000} value={editItem.longDescription || ''}
-                placeholder="记录视频前3秒钩子、核心工具方法与可借鉴点"
-                onChange={e => setEditItem(prev => ({ ...prev, longDescription: e.target.value }))}/>
-            </label>
-
-            <label>标签（顿号或逗号分隔）
-              <Input value={editItem.tagsText || ''} maxLength={200} placeholder="例如：实测、对比、AI编程"
-                onChange={e => setEditItem(prev => ({ ...prev, tagsText: e.target.value }))}/>
-            </label>
-            {editItem.category === '选题' && (
-              <label>切入角度（可选）
-                <Input value={editItem.angle || ''} maxLength={300}
-                  onChange={e => setEditItem(prev => ({ ...prev, angle: e.target.value }))}/>
-              </label>
-            )}
-            <label>选题会决定
-              <Select value={editItem.meetingDecision || ''} onChange={e => setEditItem(prev => ({ ...prev, meetingDecision: e.target.value }))}>
-                <option value="">待上会</option>
-                {options(topicDecisions)}
-              </Select>
-            </label>
-            <label>会议结论与决定理由（可选）
-              <Textarea rows={2} maxLength={2000} value={editItem.meetingNote || ''}
-                onChange={e => setEditItem(prev => ({ ...prev, meetingNote: e.target.value }))}
-                placeholder="记录为什么定题、暂缓或放弃"/>
-            </label>
-            {editItem.recommendation !== undefined && (
-              <label>我的推荐理由
-                <Textarea rows={2} required maxLength={2000} value={editItem.recommendation}
-                  onChange={e => setEditItem(prev => ({ ...prev, recommendation: e.target.value }))}/>
-              </label>
-            )}
-            {editReasonIssue && <p className="form-error" role="status">{editReasonIssue}</p>}
-            {editError && <p className="form-error" role="alert">{editError}</p>}
-            <div className="topic-edit-actions">
-              <Button type="button" variant="ghost" size="sm" disabled={editBusy} onClick={() => setEditItem(null)}>取消</Button>
-              <Button type="submit" size="sm" disabled={editBusy || Boolean(editReasonIssue || editDescIssue || editTitleIssue)}>
-                <Check size={14}/>{editBusy ? '保存中…' : '保存'}
               </Button>
             </div>
           </form>}
