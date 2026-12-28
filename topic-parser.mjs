@@ -612,6 +612,18 @@ export async function readLocalTopicThumbBytes(id) {
   }
 }
 
+export async function removeCorruptLocalTopicThumb(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return false
+  const valid = await readLocalTopicThumbBytes(id)
+  if (valid) return false
+  try {
+    await unlink(thumbFile(id))
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function readPersistedTopicThumbBytes(id) {
   if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return null
   const mem = recentSavedThumbBytes.get(id)

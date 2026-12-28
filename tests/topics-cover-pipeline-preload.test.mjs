@@ -438,6 +438,22 @@ test('服务端封面回执确认、48px 低清预览直出、比例识别与 he
     const healSmallLimit = await req('topics.healCovers', { limit: 1 }, true)
     assert.equal(healSmallLimit.status, 200)
     assert.equal(healSmallLimit.body.remaining, 0)
+
+    // 8. 红队回归（Round 2 P2-1）：本地磁盘存在损坏非图片孤儿 .jpg 文件时自动清理损坏文件并使 remaining 严格收敛为 0
+    const corruptTarget = listAfterAttack.find(x => !x.hasThumb) || listAfterAttack[0]
+    const corruptItemRes = await req('topics.add', {
+      category: '参考',
+      url: 'https://x.com/demo_corrupt/status/1900000000000009999',
+      title: '损坏本地孤儿封面收敛测试',
+      recommendation: '用于验证损坏本地 jpg 自动清理收敛',
+    })
+    assert.equal(corruptItemRes.status, 200)
+    const corruptId = corruptItemRes.body.collectedId
+    await writeFile(join(dataDir, 'topic-thumbs', `${corruptId}.jpg`), Buffer.from('not-an-image-at-all'))
+    const healCorrupt1 = await req('topics.healCovers', { limit: 50 }, true)
+    assert.equal(healCorrupt1.status, 200)
+    assert.equal(healCorrupt1.body.remaining, 0, '损坏的孤儿本地封面应被安全清理，remaining 必须收敛为 0')
+    assert.ok(corruptTarget)
   } finally {
     await new Promise(resolve => server.close(resolve))
     closeDatabase(dataDir)
@@ -574,11 +590,34 @@ finally:
     az._post_workbench_https = orig_post
 
 with tempfile.TemporaryDirectory() as runs_td:
-    os.environ["VF_SCRAPER_RUNS_DIR"] = runs_td
-    xhs_st_path = Path(runs_td) / "xhs-slots-state.json"
-    xhs_st_path.write_text(json.dumps({"default": {"status": "blocked"}, "xhs-backup": {"status": "ok"}}), encoding="utf-8")
+    xhs_st_path = Path(runs_td) / ".vf-xhs-accounts-state.json"
+    plat_st_path = Path(runs_td) / ".vf-platform-accounts-state.json"
+    os.environ["VF_XHS_SLOT_STATE_FILE"] = str(xhs_st_path)
+    os.environ["VF_PLATFORM_STATE_FILE"] = str(plat_st_path)
+
+    # 验证与 vf-macmini-worker.py / vf_macmini_scraper.py 完全一致的 {"slots": {...}} 结构与状态文件路径联动
+    xhs_st_path.write_text(json.dumps({"slots": {"default": {"status": "blocked"}, "xhs-backup": {"status": "ok"}}}), encoding="utf-8")
     healthy_ok, backup_srv = az._is_platform_healthy_for_ego_recovery("xiaohongshu")
     assert healthy_ok is True and backup_srv == "xhs-backup", (healthy_ok, backup_srv)
+
+    # 双槽均 blocked 时必须拒绝访问
+    xhs_st_path.write_text(json.dumps({"slots": {"default": {"status": "blocked"}, "xhs-backup": {"status": "pending_verify"}}}), encoding="utf-8")
+    assert az._is_platform_healthy_for_ego_recovery("xiaohongshu") == (False, "")
+
+    # 验证 _record_ego_recovery_blocked 写入真实 {"slots": {...}} 结构并剥离旧自动恢复字段，同时抖音写入 VF_PLATFORM_STATE_FILE
+    xhs_st_path.write_text(json.dumps({"slots": {"default": {"status": "ok", "autoRecovered": True, "recoveredAt": "2026-12-20"}}}), encoding="utf-8")
+    az._record_ego_recovery_blocked("xiaohongshu", "default", "测试风控拦截")
+    saved_xhs = json.loads(xhs_st_path.read_text(encoding="utf-8"))
+    assert saved_xhs["slots"]["default"]["status"] == "blocked", saved_xhs
+    assert "autoRecovered" not in saved_xhs["slots"]["default"], saved_xhs
+    assert az._is_platform_healthy_for_ego_recovery("xiaohongshu")[0] is True  # 自动切换到未封锁的 xhs-backup
+    assert az._is_platform_healthy_for_ego_recovery("xiaohongshu")[1] == "xhs-backup"
+
+    plat_st_path.write_text(json.dumps({"douyin": {"status": "ok", "verifiedAt": "2026-12-20"}}), encoding="utf-8")
+    az._record_ego_recovery_blocked("douyin", "default", "抖音滑块拦截")
+    saved_plat = json.loads(plat_st_path.read_text(encoding="utf-8"))
+    assert saved_plat["douyin"]["status"] == "blocked" and "verifiedAt" not in saved_plat["douyin"], saved_plat
+    assert az._is_platform_healthy_for_ego_recovery("douyin") == (False, "")
 
     # 模拟第 1 条小红书补抓触发风控 blocked，验证 run_backfill_once 立即 0 重试熔断第 2、3 条小红书补抓
     ego_attempted_ids = []
@@ -611,7 +650,8 @@ with tempfile.TemporaryDirectory() as runs_td:
         az.recover_cover_via_egolite = orig_ego
         az._post_workbench_https = orig_post2
         az.extract_media_cover_and_frames = orig_ext
-        os.environ.pop("VF_SCRAPER_RUNS_DIR", None)
+        os.environ.pop("VF_XHS_SLOT_STATE_FILE", None)
+        os.environ.pop("VF_PLATFORM_STATE_FILE", None)
 
 print("PY_COVER_PIPELINE_OK")
 `

@@ -778,10 +778,24 @@ def _try_fetch_douyin_share_page_cover(clean_url: str, proxy_url: str = "") -> d
 
 EGO_COVER_BACKFILL_SPACE = "vf-cover-backfill"
 
+_AUTO_RECOVERY_FIELDS = (
+    "autoRecovered",
+    "recoveredAt",
+    "recoveredFromBlockedAt",
+    "recoveredKeyword",
+    "recoveredReason",
+    "verifiedAt",
+)
 
-def _resolve_scraper_runs_dir() -> Path:
-    custom = os.environ.get("VF_SCRAPER_RUNS_DIR", "").strip()
-    return Path(custom) if custom else (Path.home() / ".vf-scraper-runs")
+
+def _resolve_xhs_slot_state_file() -> Path:
+    custom = os.environ.get("VF_XHS_SLOT_STATE_FILE", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-xhs-accounts-state.json")
+
+
+def _resolve_platform_state_file() -> Path:
+    custom = os.environ.get("VF_PLATFORM_STATE_FILE", "").strip()
+    return Path(custom) if custom else (Path.home() / ".vf-platform-accounts-state.json")
 
 
 def _resolve_browser_lock_path() -> Path:
@@ -789,58 +803,89 @@ def _resolve_browser_lock_path() -> Path:
     return Path(custom) if custom else (Path.home() / ".vf-macmini-browser.lock")
 
 
-def _record_ego_recovery_blocked(plat: str, slot_name: str, reason: str = "Ego Lite 封面补抓检测到登录或安全验证") -> None:
-    runs_dir = _resolve_scraper_runs_dir()
+def _locked_update_state_json_file(target_file: Path, mutator_fn) -> None:
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(str(target_file) + ".lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        runs_dir.mkdir(parents=True, exist_ok=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        cur: dict[str, Any] = {}
+        if target_file.is_file():
+            try:
+                loaded = json.loads(target_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                if isinstance(loaded, dict):
+                    cur = loaded
+            except Exception:
+                cur = {}
+        updated = mutator_fn(cur)
+        if isinstance(updated, dict):
+            tmp_f = target_file.parent / f".{target_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tfd = os.open(str(tmp_f), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(tfd, "w", encoding="utf-8") as wf:
+                wf.write(json.dumps(updated, ensure_ascii=False))
+            os.replace(str(tmp_f), str(target_file))
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def _strip_auto_recovery_fields(obj: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in obj.items() if k not in _AUTO_RECOVERY_FIELDS}
+
+
+def _record_ego_recovery_blocked(plat: str, slot_name: str, reason: str = "Ego Lite 封面补抓检测到登录或安全验证") -> None:
+    try:
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        eff_slot = "xhs-backup" if slot_name == "xhs-backup" else "default"
         if plat == "xiaohongshu":
-            xhs_file = runs_dir / "xhs-slots-state.json"
-            st: dict[str, Any] = {}
-            if xhs_file.is_file():
-                try:
-                    loaded = json.loads(xhs_file.read_text(encoding="utf-8", errors="ignore") or "{}")
-                    if isinstance(loaded, dict):
-                        st = loaded
-                except Exception:
-                    st = {}
-            eff_slot = "xhs-backup" if slot_name == "xhs-backup" else "default"
-            prev_slot = st.get(eff_slot) if isinstance(st.get(eff_slot), dict) else {}
-            st[eff_slot] = {**prev_slot, "status": "blocked", "reason": reason, "blockedAt": now_iso}
-            tmp_f = runs_dir / f".xhs-slots-state.{os.getpid()}.{threading.get_ident()}.tmp"
-            tmp_f.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
-            os.replace(str(tmp_f), str(xhs_file))
+            xhs_file = _resolve_xhs_slot_state_file()
+
+            def _mut_xhs(cur: dict[str, Any]) -> dict[str, Any]:
+                slots = cur.get("slots") if isinstance(cur.get("slots"), dict) else {}
+                prev_raw = slots.get(eff_slot) if isinstance(slots.get(eff_slot), dict) else {}
+                prev = _strip_auto_recovery_fields(prev_raw)
+                slots[eff_slot] = {**prev, "status": "blocked", "reason": reason, "blockedAt": now_iso}
+                cur["slots"] = slots
+                return cur
+
+            _locked_update_state_json_file(xhs_file, _mut_xhs)
         elif plat == "douyin":
-            plat_file = runs_dir / "platform-health-state.json"
-            st_p: dict[str, Any] = {}
-            if plat_file.is_file():
-                try:
-                    loaded = json.loads(plat_file.read_text(encoding="utf-8", errors="ignore") or "{}")
-                    if isinstance(loaded, dict):
-                        st_p = loaded
-                except Exception:
-                    st_p = {}
-            prev_dy = st_p.get("douyin") if isinstance(st_p.get("douyin"), dict) else {}
-            st_p["douyin"] = {**prev_dy, "status": "blocked", "reason": reason, "blockedAt": now_iso}
-            tmp_f = runs_dir / f".platform-health-state.{os.getpid()}.{threading.get_ident()}.tmp"
-            tmp_f.write_text(json.dumps(st_p, ensure_ascii=False), encoding="utf-8")
-            os.replace(str(tmp_f), str(plat_file))
+            plat_file = _resolve_platform_state_file()
+
+            def _mut_plat(cur: dict[str, Any]) -> dict[str, Any]:
+                prev_raw = cur.get("douyin") if isinstance(cur.get("douyin"), dict) else {}
+                prev = _strip_auto_recovery_fields(prev_raw)
+                cur["douyin"] = {**prev, "status": "blocked", "slot": eff_slot, "reason": reason, "blockedAt": now_iso}
+                return cur
+
+            _locked_update_state_json_file(plat_file, _mut_plat)
     except Exception:
         pass
 
 
 def _is_platform_healthy_for_ego_recovery(plat: str) -> tuple[bool, str]:
-    runs_dir = _resolve_scraper_runs_dir()
-    backup_srv_name = os.environ.get("VF_EGO_BACKUP_SERVER_NAME", "xhs-backup").strip() or "xhs-backup"
+    backup_srv_name = (
+        os.environ.get("VF_EGO_SERVER_NAME", "").strip()
+        or os.environ.get("VF_EGO_BACKUP_SERVER_NAME", "").strip()
+        or "xhs-backup"
+    )
     if plat == "xiaohongshu":
-        xhs_file = runs_dir / "xhs-slots-state.json"
+        xhs_file = _resolve_xhs_slot_state_file()
         slot_order = ["default", "xhs-backup"]
         if xhs_file.is_file():
             try:
-                st = json.loads(xhs_file.read_text(encoding="utf-8", errors="ignore"))
+                raw = json.loads(xhs_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                slots = (raw.get("slots") if isinstance(raw.get("slots"), dict) else raw) if isinstance(raw, dict) else {}
                 healthy_slots = [
-                    sl for sl in slot_order
-                    if not (isinstance(st.get(sl), dict) and st[sl].get("status") in ("blocked", "pending_verify", "offline"))
+                    sl
+                    for sl in slot_order
+                    if not (isinstance(slots.get(sl), dict) and slots[sl].get("status") in ("blocked", "pending_verify", "offline"))
                 ]
                 if not healthy_slots:
                     return False, ""
@@ -849,11 +894,11 @@ def _is_platform_healthy_for_ego_recovery(plat: str) -> tuple[bool, str]:
                 pass
         return True, ""
     if plat == "douyin":
-        plat_file = runs_dir / "platform-health-state.json"
+        plat_file = _resolve_platform_state_file()
         if plat_file.is_file():
             try:
-                st = json.loads(plat_file.read_text(encoding="utf-8", errors="ignore"))
-                dy_st = st.get("douyin") if isinstance(st.get("douyin"), dict) else {}
+                st = json.loads(plat_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+                dy_st = st.get("douyin") if isinstance(st, dict) and isinstance(st.get("douyin"), dict) else {}
                 if dy_st.get("status") in ("blocked", "pending_verify", "offline"):
                     return False, ""
             except Exception:

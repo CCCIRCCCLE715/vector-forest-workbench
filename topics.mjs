@@ -22,7 +22,7 @@ import {
   copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
   imageType, isSafePublicUrl, listLocalTopicThumbIds, normalizeAndStoreTopicVideoFile,
   parseTopicMetadata, promoteTopicVideoProtection, readLocalTopicThumbBytes, readPersistedTopicThumbBytes,
-  removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
+  removeCorruptLocalTopicThumb, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
   resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
 } from './topic-parser.mjs'
 import { assertTaskAttemptActive, commitJobRunAtomic, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig } from './ops-monitor.mjs'
@@ -1622,6 +1622,7 @@ export async function importWeeklyHot(input = {}) {
               }
               if (meta?.thumbPreview && target.thumbPreview !== meta.thumbPreview) {
                 target.thumbPreview = meta.thumbPreview
+                delete target.thumbPreviewUnrecoverable
                 changed = true
               }
               if (meta?.thumbAspect && target.thumbAspect !== meta.thumbAspect) {
@@ -3404,7 +3405,12 @@ export async function healTopicCoversAndPreviews(input = {}) {
       let confirmedPersisted = false
       let stripInlineData = false
 
-      const localBytes = localThumbIds.has(id) ? await readLocalTopicThumbBytes(id) : null
+      const hadLocalFileEntry = localThumbIds.has(id)
+      const localBytes = hadLocalFileEntry ? await readLocalTopicThumbBytes(id) : null
+      if (hadLocalFileEntry && !localBytes) {
+        await removeCorruptLocalTopicThumb(id)
+        localThumbIds.delete(id)
+      }
       if (localBytes) {
         bytes = localBytes
         if (tosActive) {
