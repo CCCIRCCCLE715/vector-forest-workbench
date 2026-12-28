@@ -2149,6 +2149,38 @@ export function addTopic(input, actor) {
         username: actor.username,
         createdAt: now,
       }
+      const activeIdSet = new Set(data.items.filter(it => it && !it.deletedAt).map(it => it.id))
+      const validRefIds = Array.isArray(input.referenceTopicIds)
+        ? [...new Set(input.referenceTopicIds.map(v => cleanText(v, 80)).filter(v => v && activeIdSet.has(v)))].slice(0, 20)
+        : []
+      const validRefSet = new Set(validRefIds)
+      const validRefNotes = Array.isArray(input.referenceNotes)
+        ? input.referenceNotes
+          .filter(n => n && typeof n === 'object' && validRefSet.has(cleanText(n.topicId, 80)))
+          .map(n => ({
+            topicId: cleanText(n.topicId, 80),
+            role: cleanText(n.role, 32) || '参考',
+            borrowPoint: sanitizeTopicWording(cleanText(n.borrowPoint, 240)),
+          }))
+          .slice(0, 12)
+        : []
+      const validContributors = Array.isArray(input.contributors)
+        ? [...new Set(input.contributors.map(c => normalizeTopicMemberName(c)).filter(Boolean))].slice(0, 8)
+        : []
+      const matchedDeal = input.matchedDeal && typeof input.matchedDeal === 'object' && (input.matchedDeal.client || input.matchedDeal.dealId)
+        ? {
+          dealId: cleanText(input.matchedDeal.dealId, 80),
+          client: cleanText(input.matchedDeal.client, 80),
+          title: cleanText(input.matchedDeal.title, 120),
+        }
+        : null
+      const aiSummaryId = cleanText(input.aiSummaryId, 80)
+      const aiProposalId = cleanText(input.aiProposalId, 80)
+      const explicitWeek = typeof input.targetWeekStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.targetWeekStart.trim())
+        ? topicWeekStart(input.targetWeekStart.trim())
+        : weekStart
+      const explicitWeekEnd = topicWeekEnd(explicitWeek)
+
       let targetId = existing?.id
       if (existing) {
         if (wasDeleted) delete existing.deletedAt
@@ -2159,6 +2191,18 @@ export function addTopic(input, actor) {
         if (angle && !existing.angle) existing.angle = angle
         if (meetingDecision) existing.meetingDecision = meetingDecision
         if (meetingNote) existing.meetingNote = meetingNote
+        if (validRefIds.length) {
+          existing.referenceTopicIds = [...new Set([...(existing.referenceTopicIds || []), ...validRefIds].filter(rid => rid && rid !== existing.id))].slice(0, 20)
+        }
+        if (validRefNotes.length && !Array.isArray(existing.referenceNotes)) {
+          existing.referenceNotes = validRefNotes
+        }
+        if (validContributors.length) {
+          existing.contributors = [...new Set([...(existing.contributors || []), ...validContributors])].slice(0, 8)
+        }
+        if (matchedDeal && !existing.matchedDeal) existing.matchedDeal = matchedDeal
+        if (aiSummaryId && !existing.aiSummaryId) existing.aiSummaryId = aiSummaryId
+        if (aiProposalId && !existing.aiProposalId) existing.aiProposalId = aiProposalId
         if (existing.itemRevision) existing.itemRevision++
       } else {
         targetId = randomUUID()
@@ -2174,11 +2218,17 @@ export function addTopic(input, actor) {
           ...(angle ? { angle } : {}),
           ...(meetingDecision ? { meetingDecision } : {}),
           ...(meetingNote ? { meetingNote } : {}),
+          ...(validRefIds.length ? { referenceTopicIds: validRefIds } : {}),
+          ...(validRefNotes.length ? { referenceNotes: validRefNotes } : {}),
+          ...(validContributors.length ? { contributors: validContributors } : {}),
+          ...(matchedDeal ? { matchedDeal } : {}),
+          ...(aiSummaryId ? { aiSummaryId } : {}),
+          ...(aiProposalId ? { aiProposalId } : {}),
           owner: { id: actor.id, name: actor.name },
           collectedOn,
-          weekStart,
-          weekEnd,
-          month: collectedOn.slice(0, 7),
+          weekStart: explicitWeek,
+          weekEnd: explicitWeekEnd,
+          month: explicitWeek.slice(0, 7),
           createdAt: now,
           recommendations: [entry],
           favorites: [],

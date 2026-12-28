@@ -14,7 +14,20 @@ export const RULE_MODE_OPTIONS = [
   { value: 'favorites', label: '点赞 / 收藏', hint: '同步 YouTube 点赞与稍后观看' },
   { value: 'trending', label: '开源榜单', hint: 'GitHub 周星标榜与 HelloGitHub 精选' },
   { value: 'target', label: '特定博主 / 网站', hint: '定点追更指定主页或网页' },
+  { value: 'summary', label: '选题分析总结', hint: '汇总本周参考并组合生成候选选题简报' },
 ]
+
+export const SUMMARY_SCOPE_OPTIONS = [
+  { value: 'current_week', label: '本周新增参考（周四～周三）' },
+  { value: 'recent_7d', label: '近 7 天参考' },
+  { value: 'recent_14d', label: '近 14 天参考' },
+]
+
+export const DEFAULT_SUMMARY_CONFIG = {
+  scope: 'current_week',
+  includeHistoryRecall: true,
+  proposalCount: 5,
+}
 
 export const SEARCH_PLATFORM_OPTIONS = [
   { key: 'xiaohongshu', label: '小红书', placeholder: '2000', modeHint: '关键词周高赞' },
@@ -226,7 +239,23 @@ function defaultRuleName(mode) {
   if (mode === 'favorites') return 'YouTube 点赞与稍后观看同步'
   if (mode === 'trending') return '开源榜单周精选'
   if (mode === 'target') return '特定博主与网站追更'
+  if (mode === 'summary') return '本周选题分析总结'
   return '关键词高赞检索'
+}
+
+function normalizeSummaryConfigObj(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const scope = ['current_week', 'recent_7d', 'recent_14d'].includes(src.scope)
+    ? src.scope
+    : DEFAULT_SUMMARY_CONFIG.scope
+  const includeHistoryRecall = src.includeHistoryRecall !== undefined
+    ? Boolean(src.includeHistoryRecall)
+    : DEFAULT_SUMMARY_CONFIG.includeHistoryRecall
+  const n = Number(src.proposalCount)
+  const proposalCount = Number.isFinite(n) && n >= 2 && n <= 12
+    ? Math.floor(n)
+    : DEFAULT_SUMMARY_CONFIG.proposalCount
+  return { scope, includeHistoryRecall, proposalCount }
 }
 
 function normalizeThresholdsObj(raw) {
@@ -277,7 +306,7 @@ function inferTargetMeta(rawVal, explicitPlatform = 'auto') {
 }
 
 function normalizeSingleRule(raw, idx = 0) {
-  const mode = ['search', 'feed', 'favorites', 'trending', 'target'].includes(raw?.mode) ? raw.mode : 'search'
+  const mode = ['search', 'feed', 'favorites', 'trending', 'target', 'summary'].includes(raw?.mode) ? raw.mode : 'search'
   const weekdays = Array.isArray(raw?.weekdays) && raw.weekdays.length > 0
     ? [...new Set(raw.weekdays.map(Number).filter(n => n >= 1 && n <= 7))].sort((a, b) => a - b)
     : [3]
@@ -298,7 +327,9 @@ function normalizeSingleRule(raw, idx = 0) {
         ? ['github', 'hellogithub']
         : mode === 'search'
           ? ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
-          : ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
+          : mode === 'summary'
+            ? []
+            : ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
   const rawPlats = Array.isArray(raw?.platforms) ? raw.platforms.filter(p => allowedKeys.includes(p)) : defaultPlats
   const targets = mode === 'target' && Array.isArray(raw?.targets)
     ? raw.targets
@@ -318,6 +349,9 @@ function normalizeSingleRule(raw, idx = 0) {
       .filter(Boolean)
     : []
 
+  const defaultRunTime = mode === 'summary' ? '20:30' : '09:00'
+  const defaultJitter = mode === 'summary' ? 0 : 30
+
   return {
     id: (typeof raw?.id === 'string' && raw.id.trim()) || `rule-${mode}-${idx + 1}`,
     name: (typeof raw?.name === 'string' && raw.name.trim()) || defaultRuleName(mode),
@@ -325,15 +359,18 @@ function normalizeSingleRule(raw, idx = 0) {
     enabled: raw?.enabled !== undefined ? Boolean(raw.enabled) : true,
     frequency: ALL_FREQUENCY_VALUES.includes(raw?.frequency) ? raw.frequency : 'weekly',
     weekdays,
-    runTime: typeof raw?.runTime === 'string' && /^\d{2}:\d{2}$/.test(raw.runTime) ? raw.runTime : '09:00',
-    scheduleJitterMinutes: Number.isFinite(Number(raw?.scheduleJitterMinutes)) ? Number(raw.scheduleJitterMinutes) : 30,
-    platforms: mode === 'target'
-      ? [...new Set(targets.map(t => t.platform).filter(p => p !== 'website'))]
-      : rawPlats,
+    runTime: typeof raw?.runTime === 'string' && /^\d{2}:\d{2}$/.test(raw.runTime) ? raw.runTime : defaultRunTime,
+    scheduleJitterMinutes: Number.isFinite(Number(raw?.scheduleJitterMinutes)) ? Number(raw.scheduleJitterMinutes) : defaultJitter,
+    platforms: mode === 'summary'
+      ? []
+      : mode === 'target'
+        ? [...new Set(targets.map(t => t.platform).filter(p => p !== 'website'))]
+        : rawPlats,
     keywords: mode === 'search'
       ? (Array.isArray(raw?.keywords) ? raw.keywords : DEFAULT_WEEKLY_HOT_CONFIG.keywords)
       : [],
     targets,
+    summaryConfig: normalizeSummaryConfigObj(raw?.summaryConfig),
     thresholds: normalizeThresholdsObj(raw?.thresholds),
     overseas: {
       autoBookmark: raw?.overseas?.autoBookmark !== undefined ? Boolean(raw.overseas.autoBookmark) : true,
@@ -466,6 +503,11 @@ export function formatWeeklyHotSchedule(cfg) {
 
 export function formatRuleScopeBrief(rule) {
   if (!rule) return ''
+  if (rule.mode === 'summary') {
+    const sc = normalizeSummaryConfigObj(rule.summaryConfig)
+    const scopeTxt = sc.scope === 'recent_14d' ? '近 14 天参考' : sc.scope === 'recent_7d' ? '近 7 天参考' : '本周参考库'
+    return `${scopeTxt}${sc.includeHistoryRecall ? ' + 历史补充' : ''} · 每次 ${sc.proposalCount} 个选题提案`
+  }
   if (rule.mode === 'target') {
     const count = Array.isArray(rule.targets) ? rule.targets.length : 0
     return count > 0 ? `${count} 个博主/网站目标` : '待添加监控目标'
@@ -526,8 +568,8 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
     enabled: true,
     frequency: 'weekly',
     weekdays: [3],
-    runTime: mode === 'feed' ? '14:00' : mode === 'favorites' ? '11:30' : mode === 'trending' ? '10:30' : '09:00',
-    scheduleJitterMinutes: 30,
+    runTime: mode === 'summary' ? '20:30' : mode === 'feed' ? '14:00' : mode === 'favorites' ? '11:30' : mode === 'trending' ? '10:30' : '09:00',
+    scheduleJitterMinutes: mode === 'summary' ? 0 : 30,
     platforms: mode === 'feed'
       ? ['x', 'tiktok', 'instagram', 'youtube']
       : mode === 'favorites'
@@ -539,6 +581,7 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
             : [],
     keywords: mode === 'search' ? (base.keywords?.length ? [...base.keywords] : [...DEFAULT_WEEKLY_HOT_CONFIG.keywords]) : [],
     targets: [],
+    summaryConfig: DEFAULT_SUMMARY_CONFIG,
     thresholds: base.thresholds || DEFAULT_THRESHOLDS,
     overseas: {
       autoBookmark: mode === 'feed' || mode === 'favorites' || mode === 'trending' ? false : true,
@@ -626,6 +669,9 @@ export default function WeeklyHotConfigPanel({
         : SEARCH_PLATFORM_OPTIONS
 
   const activePlatformSummaries = useMemo(() => {
+    if (ruleDraft.mode === 'summary') {
+      return []
+    }
     if (ruleDraft.mode === 'target') {
       return ruleDraft.targets.length > 0 ? [`已配置 ${ruleDraft.targets.length} 个监控目标`] : []
     }
@@ -647,7 +693,7 @@ export default function WeeklyHotConfigPanel({
     setSavedNotice('')
     setError('')
     setRuleDraft(cur => {
-      const isDefaultName = ['关键词高赞检索', '海外慢速刷流', 'YouTube 点赞与稍后观看同步', '开源榜单周精选', '特定博主与网站追更'].includes(cur.name.trim())
+      const isDefaultName = ['关键词高赞检索', '海外慢速刷流', 'YouTube 点赞与稍后观看同步', '开源榜单周精选', '特定博主与网站追更', '本周选题分析总结'].includes(cur.name.trim())
       const allowedKeys = nextMode === 'feed'
         ? ['x', 'tiktok', 'instagram', 'youtube']
         : nextMode === 'favorites'
@@ -658,7 +704,7 @@ export default function WeeklyHotConfigPanel({
               ? ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
               : []
       let nextPlats = cur.platforms.filter(k => allowedKeys.includes(k))
-      if (nextPlats.length === 0 && nextMode !== 'target') {
+      if (nextPlats.length === 0 && nextMode !== 'target' && nextMode !== 'summary') {
         nextPlats = nextMode === 'feed'
           ? ['x', 'tiktok', 'instagram', 'youtube']
           : nextMode === 'favorites'
@@ -667,14 +713,23 @@ export default function WeeklyHotConfigPanel({
               ? ['github', 'hellogithub']
               : ['xiaohongshu', 'douyin', 'bilibili']
       }
+      const nextRunTime = nextMode === 'summary' && cur.runTime === '09:00'
+        ? '20:30'
+        : (cur.mode === 'summary' && cur.runTime === '20:30' ? '09:00' : cur.runTime)
+      const nextJitter = nextMode === 'summary'
+        ? 0
+        : (cur.mode === 'summary' && Number(cur.scheduleJitterMinutes) === 0 ? 30 : cur.scheduleJitterMinutes)
       return {
         ...cur,
         mode: nextMode,
         name: isDefaultName ? defaultRuleName(nextMode) : cur.name,
-        platforms: nextPlats,
+        runTime: nextRunTime,
+        scheduleJitterMinutes: nextJitter,
+        platforms: nextMode === 'summary' ? [] : nextPlats,
         keywords: nextMode === 'search'
           ? (cur.keywords?.length ? cur.keywords : [...DEFAULT_WEEKLY_HOT_CONFIG.keywords])
           : [],
+        summaryConfig: normalizeSummaryConfigObj(cur.summaryConfig),
         overseas: {
           ...cur.overseas,
           xSearchKeywords: nextMode === 'search'
@@ -1038,7 +1093,13 @@ export default function WeeklyHotConfigPanel({
       }
     }
 
-    if (ruleDraft.mode === 'target') {
+    if (ruleDraft.mode === 'summary') {
+      const rawPropCnt = ruleDraft.summaryConfig?.proposalCount
+      if (rawPropCnt !== undefined && rawPropCnt !== '' && (Number(rawPropCnt) < 2 || Number(rawPropCnt) > 12)) {
+        setError('每次生成选题提案数须在 2 ~ 12 个之间')
+        return
+      }
+    } else if (ruleDraft.mode === 'target') {
       if (ruleDraft.enabled && mergedTargets.length === 0) {
         setError('启用特定博主/网站规则时，请至少添加一个博主或网站地址')
         return
@@ -1087,12 +1148,21 @@ export default function WeeklyHotConfigPanel({
       frequency: ruleDraft.frequency,
       weekdays: ruleDraft.weekdays,
       runTime: ruleDraft.runTime || '09:00',
-      scheduleJitterMinutes: clampIntValue(ruleDraft.scheduleJitterMinutes, 0, 240, 30),
-      platforms: ruleDraft.mode === 'target'
-        ? [...new Set(mergedTargets.map(t => t.platform).filter(p => p !== 'website'))]
-        : ruleDraft.platforms,
+      scheduleJitterMinutes: ruleDraft.mode === 'summary' ? 0 : clampIntValue(ruleDraft.scheduleJitterMinutes, 0, 240, 30),
+      platforms: ruleDraft.mode === 'summary'
+        ? []
+        : ruleDraft.mode === 'target'
+          ? [...new Set(mergedTargets.map(t => t.platform).filter(p => p !== 'website'))]
+          : ruleDraft.platforms,
       keywords: hasDomesticSelected ? mergedKeywords : [],
       targets: ruleDraft.mode === 'target' ? mergedTargets : [],
+      summaryConfig: {
+        scope: ['current_week', 'recent_7d', 'recent_14d'].includes(ruleDraft.summaryConfig?.scope)
+          ? ruleDraft.summaryConfig.scope
+          : 'current_week',
+        includeHistoryRecall: Boolean(ruleDraft.summaryConfig?.includeHistoryRecall ?? true),
+        proposalCount: clampIntValue(ruleDraft.summaryConfig?.proposalCount, 2, 12, 5),
+      },
       thresholds: {
         minLikes: {
           xiaohongshu: clampIntValue(ruleDraft.thresholds.minLikes.xiaohongshu, 0, 10000000, 0),
@@ -1131,7 +1201,7 @@ export default function WeeklyHotConfigPanel({
       setKeywordInput('')
       setXKeywordInput('')
       setTargetInput('')
-      setSavedNotice('抓取规则已保存')
+      setSavedNotice(preparedRule.mode === 'summary' ? '任务规则已保存' : '抓取规则已保存')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -1191,8 +1261,10 @@ export default function WeeklyHotConfigPanel({
                       ? '开源榜单'
                       : rule.mode === 'target'
                         ? '特定博主 / 网站'
-                        : '关键词检索'
-                const likeBrief = rule.mode === 'target'
+                        : rule.mode === 'summary'
+                          ? '选题总结'
+                          : '关键词检索'
+                const likeBrief = (rule.mode === 'target' || rule.mode === 'summary')
                   ? ''
                   : (rule.platforms || [])
                     .map(k => {
@@ -1296,8 +1368,8 @@ export default function WeeklyHotConfigPanel({
           <Dialog.Content className="dialog-content weekly-hot-dialog">
             <div className="weekly-hot-dialog-top">
               <div className="dialog-head">
-                <Dialog.Title>{editingIsNew ? '新建抓取任务规则' : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}</Dialog.Title>
-                <Dialog.Description>
+                <Dialog.Title>{editingIsNew ? (ruleDraft.mode === 'summary' ? '新建任务规则' : '新建抓取任务规则') : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}</Dialog.Title>
+                <Dialog.Description className={ruleDraft.mode === 'summary' ? 'sr-only' : undefined}>
                   {formatRuleSchedule(ruleDraft)}
                   {activePlatformSummaries.length > 0 ? ` · ${activePlatformSummaries.join(' · ')}` : ''}
                 </Dialog.Description>
@@ -1308,12 +1380,12 @@ export default function WeeklyHotConfigPanel({
                 <span>{ruleDraft.enabled ? '该规则已启用' : '已暂停'}</span>
               </label>
             </div>
-            <Dialog.Close className="icon-button dialog-close" aria-label="关闭抓取规则弹窗"><X size={18}/></Dialog.Close>
+            <Dialog.Close className="icon-button dialog-close" aria-label={ruleDraft.mode === 'summary' ? '关闭任务规则弹窗' : '关闭抓取规则弹窗'}><X size={18}/></Dialog.Close>
 
-            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="抓取任务规则设置">
-              {/* 0. 规则类型 Tab（关键词检索 / 慢速刷流 / 特定博主与网站）+ 规则名称 */}
+            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="任务规则设置">
+              {/* 0. 规则类型 Tab + 规则名称 */}
               <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-mode-tabs" role="tablist" aria-label="抓取类型切换">
+                <div className="weekly-hot-mode-tabs" role="tablist" aria-label="任务类型切换">
                   {RULE_MODE_OPTIONS.map(tab => (
                     <button
                       key={tab.value}
@@ -1341,9 +1413,9 @@ export default function WeeklyHotConfigPanel({
                 </div>
               </div>
 
-              {/* 1. 抓取时间（每条规则独立设定） */}
+              {/* 1. 运行时间（每条规则独立设定） */}
               <div className={'weekly-hot-clean-group' + (!ruleDraft.enabled ? ' is-muted' : '')}>
-                <div className="weekly-hot-group-title">抓取时间</div>
+                <div className="weekly-hot-group-title">{ruleDraft.mode === 'summary' ? '运行时间' : '抓取时间'}</div>
                 <div className="weekly-hot-inline-schedule">
                   <div className="weekly-hot-seg" role="radiogroup" aria-label="抓取频率">
                     {freqChoices.map(opt => (
@@ -1540,7 +1612,7 @@ export default function WeeklyHotConfigPanel({
                   <div className="weekly-hot-clean-group">
                     <div className="weekly-hot-group-title">刷流与养号动作</div>
                     <div className="weekly-hot-feed-controls">
-                      <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                      <label className="weekly-hot-check-row">
                         <input type="checkbox"
                           checked={Boolean(ruleDraft.overseas?.autoBookmark ?? true)}
                           onChange={e => {
@@ -1739,7 +1811,97 @@ export default function WeeklyHotConfigPanel({
                 </div>
               )}
 
-              {/* 3. 渐进式披露：高级选项默认折叠 */}
+              {/* 2D. 选题分析总结 Tab 专属表单 */}
+              {ruleDraft.mode === 'summary' && (
+                <div className="weekly-hot-clean-group">
+                  <div className="weekly-hot-group-title">选题总结范围与产出</div>
+                  <div className="weekly-hot-feed-controls">
+                    <div className="weekly-hot-adv-row">
+                      <span>分析素材范围</span>
+                      <div className="weekly-hot-seg" role="radiogroup" aria-label="选题总结分析范围">
+                        {SUMMARY_SCOPE_OPTIONS.map(opt => {
+                          const curScope = ruleDraft.summaryConfig?.scope || 'current_week'
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className={'weekly-hot-freq-btn' + (curScope === opt.value ? ' is-active' : '')}
+                              aria-pressed={curScope === opt.value}
+                              onClick={() => {
+                                setSavedNotice('')
+                                setRuleDraft(cur => ({
+                                  ...cur,
+                                  summaryConfig: {
+                                    ...normalizeSummaryConfigObj(cur.summaryConfig),
+                                    scope: opt.value,
+                                  },
+                                }))
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="weekly-hot-adv-row">
+                      <span>每次生成候选选题提案</span>
+                      <label className="weekly-hot-plat-threshold">
+                        <input
+                          type="number"
+                          min={2}
+                          max={12}
+                          aria-label="每次生成选题提案数"
+                          value={ruleDraft.summaryConfig?.proposalCount ?? 5}
+                          onChange={e => {
+                            setSavedNotice('')
+                            const v = sanitizeDigitDraft(e.target.value)
+                            setRuleDraft(cur => ({
+                              ...cur,
+                              summaryConfig: {
+                                ...(cur.summaryConfig || DEFAULT_SUMMARY_CONFIG),
+                                proposalCount: v,
+                              },
+                            }))
+                          }}
+                          onBlur={() => {
+                            setRuleDraft(cur => ({
+                              ...cur,
+                              summaryConfig: {
+                                ...normalizeSummaryConfigObj(cur.summaryConfig),
+                                proposalCount: clampIntValue(cur.summaryConfig?.proposalCount, 2, 12, 5),
+                              },
+                            }))
+                          }}
+                        />
+                        <span>个</span>
+                      </label>
+                    </div>
+
+                    <label className="weekly-hot-check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(ruleDraft.summaryConfig?.includeHistoryRecall ?? true)}
+                        onChange={e => {
+                          setSavedNotice('')
+                          setRuleDraft(cur => ({
+                            ...cur,
+                            summaryConfig: {
+                              ...normalizeSummaryConfigObj(cur.summaryConfig),
+                              includeHistoryRecall: e.target.checked,
+                            },
+                          }))
+                        }}
+                      />
+                      <span>顺带召回半年内高表现老参考做互补组合（自动与正式选题库排重并联动近期商单）</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* 3. 渐进式披露：高级选项仅对外部平台抓取规则显示 */}
+              {ruleDraft.mode !== 'summary' && (
               <div className="weekly-hot-advanced-box">
                 <button type="button" className="weekly-hot-advanced-toggle"
                   aria-expanded={advancedOpen}
@@ -1768,16 +1930,18 @@ export default function WeeklyHotConfigPanel({
                         </div>
                       </div>
                     )}
-                    <div className="weekly-hot-adv-row">
-                      <span>单次最多入库</span>
-                      <label className="weekly-hot-plat-threshold">
-                        <input type="number" min={1} max={500} aria-label="单次总入库上限"
-                          value={ruleDraft.thresholds.maxItemsPerRun}
-                          onChange={e => updateThresholdField('maxItemsPerRun', e.target.value)}
-                          onBlur={() => blurThresholdField('maxItemsPerRun', 1, 500, 50)}/>
-                        <span>条</span>
-                      </label>
-                    </div>
+                    {ruleDraft.mode !== 'summary' && (
+                      <div className="weekly-hot-adv-row">
+                        <span>单次最多入库</span>
+                        <label className="weekly-hot-plat-threshold">
+                          <input type="number" min={1} max={500} aria-label="单次总入库上限"
+                            value={ruleDraft.thresholds.maxItemsPerRun}
+                            onChange={e => updateThresholdField('maxItemsPerRun', e.target.value)}
+                            onBlur={() => blurThresholdField('maxItemsPerRun', 1, 500, 50)}/>
+                          <span>条</span>
+                        </label>
+                      </div>
+                    )}
                     {ruleDraft.mode === 'search' && (
                       <div className="weekly-hot-adv-row">
                         <span>海外单平台刷流条数</span>
@@ -1819,6 +1983,7 @@ export default function WeeklyHotConfigPanel({
                   </div>
                 )}
               </div>
+              )}
 
               {error && <p className="form-error" role="alert">{error}</p>}
 
@@ -1834,9 +1999,7 @@ export default function WeeklyHotConfigPanel({
                   )}
                   {savedNotice ? (
                     <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
-                  ) : variant === 'ops-minimal' ? (
-                    <span className="muted" style={{ fontSize: 12 }}>Mac mini 下次心跳或领单时自动同步最新规则</span>
-                  ) : canViewMonitor ? (
+                  ) : variant !== 'ops-minimal' && canViewMonitor ? (
                     <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
                       查看抓取机状态与队列 →
                     </a>
@@ -1848,7 +2011,7 @@ export default function WeeklyHotConfigPanel({
                     关闭
                   </Button>
                   <Button type="submit" size="sm" disabled={saving || !isDirty}>
-                    <Check size={14}/>{saving ? '保存中…' : '保存抓取规则'}
+                    <Check size={14}/>{saving ? '保存中…' : (ruleDraft.mode === 'summary' ? '保存规则' : '保存抓取规则')}
                   </Button>
                 </div>
               </div>

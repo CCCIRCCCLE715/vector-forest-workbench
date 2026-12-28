@@ -101,7 +101,8 @@ function buildResourceUrl(store, key, allowIncremental = false) {
   if (cur === null || cur === undefined) return base
   if (key === 'topics' && Array.isArray(cur?.items) && Number.isFinite(cur.revision)) {
     const cfgRev = Number(cur.weeklyHotConfig?.revision) || 0
-    return `${base}&sinceRevision=${cur.revision}&sinceConfigRevision=${cfgRev}`
+    const sumRev = Number(cur.summariesRevision) || 0
+    return `${base}&sinceRevision=${cur.revision}&sinceConfigRevision=${cfgRev}&sinceSummariesRevision=${sumRev}`
   }
   if (key === 'deals' && Array.isArray(cur?.items) && Number.isFinite(cur.revision)) {
     return `${base}&sinceRevision=${cur.revision}`
@@ -137,19 +138,41 @@ export function mergeTopicsLibrarySnapshot(current, incoming, { forceFull = fals
   const baseCurCfg = mergeMonotonicWeeklyConfig(current?.weeklyHotConfig, fallbackConfig)
   const bestWeeklyHotConfig = mergeMonotonicWeeklyConfig(baseCurCfg, incoming.weeklyHotConfig)
   const hasFullItems = Array.isArray(incoming.items) && Number.isFinite(incoming.revision)
+  const curSumRev = Number(current?.summariesRevision) || 0
+  const nextSumRev = Number(incoming.summariesRevision) || 0
+  const hasNewerSummaries = Array.isArray(incoming.weeklySummaries) && (
+    nextSumRev > curSumRev || !Array.isArray(current?.weeklySummaries)
+  )
+  const bestSummaries = hasNewerSummaries
+    ? incoming.weeklySummaries
+    : (Array.isArray(current?.weeklySummaries) ? current.weeklySummaries : (Array.isArray(incoming.weeklySummaries) ? incoming.weeklySummaries : []))
+  const bestSumRev = Math.max(curSumRev, nextSumRev)
+
   if (!current) {
-    return bestWeeklyHotConfig ? { ...incoming, weeklyHotConfig: bestWeeklyHotConfig } : incoming
+    return {
+      ...incoming,
+      ...(bestWeeklyHotConfig ? { weeklyHotConfig: bestWeeklyHotConfig } : {}),
+      weeklySummaries: bestSummaries,
+      summariesRevision: bestSumRev,
+    }
   }
   if (hasFullItems) {
-    if (current.revision < incoming.revision || (forceFull && current.revision === incoming.revision)) {
+    if (current.revision < incoming.revision || hasNewerSummaries || (forceFull && current.revision === incoming.revision)) {
       return {
         ...incoming,
         ...(bestWeeklyHotConfig ? { weeklyHotConfig: bestWeeklyHotConfig } : {}),
+        weeklySummaries: bestSummaries,
+        summariesRevision: bestSumRev,
       }
     }
   }
-  if (bestWeeklyHotConfig && bestWeeklyHotConfig !== current.weeklyHotConfig) {
-    return { ...current, weeklyHotConfig: bestWeeklyHotConfig }
+  if ((bestWeeklyHotConfig && bestWeeklyHotConfig !== current.weeklyHotConfig) || hasNewerSummaries) {
+    return {
+      ...current,
+      ...(bestWeeklyHotConfig ? { weeklyHotConfig: bestWeeklyHotConfig } : {}),
+      weeklySummaries: bestSummaries,
+      summariesRevision: bestSumRev,
+    }
   }
   return current
 }
