@@ -1716,6 +1716,38 @@ export async function api(request, response) {
       return await success(await acknowledgeOpsErrors(body.input, actor))
     }
     if (body.action === 'ops.enqueueTask') {
+      const rawInput = body.input && typeof body.input === 'object' ? body.input : null
+      const isYoutubeFavoritesSyncInput = Boolean(
+        rawInput &&
+        rawInput.kind === 'youtube_favorites' &&
+        (rawInput.ruleMode === undefined || rawInput.ruleMode === 'favorites') &&
+        !rawInput.ruleId &&
+        !rawInput.targets &&
+        !rawInput.keywords &&
+        !rawInput.thresholds &&
+        !rawInput.aiCuration &&
+        !rawInput.prioritize &&
+        !rawInput.triggerSource &&
+        (
+          rawInput.platforms === undefined ||
+          (Array.isArray(rawInput.platforms) &&
+            rawInput.platforms.length === 1 &&
+            String(rawInput.platforms[0] || '').trim().toLowerCase() === 'youtube')
+        )
+      )
+      if (!hasModuleAccess(actor, 'monitor') && isYoutubeFavoritesSyncInput) {
+        assertModuleAccess(actor, 'topics')
+        const result = await enqueueWorkerTask({
+          kind: 'youtube_favorites',
+          ruleMode: 'favorites',
+          platforms: ['youtube'],
+          title: 'YouTube 点赞与稍后观看同步',
+          overseas: { skipThemeFilter: Boolean(rawInput.overseas?.skipThemeFilter) },
+        }, actor)
+        activityTarget = result.task?.title || 'YouTube 点赞与稍后观看同步'
+        const { monitor: _dropMonitor, ...safeResult } = result || {}
+        return await success(safeResult)
+      }
       assertModuleAccess(actor, 'monitor')
       const result = await enqueueWorkerTask(body.input, actor)
       activityTarget = result.task?.title || '抓取队列任务'

@@ -5,6 +5,7 @@ import { cpus, freemem, hostname, loadavg, totalmem, uptime as osUptime } from '
 import { join } from 'node:path'
 import { getFastOpsStorageLedger, invalidateStorageSummaryCache, removeMediaObjects, resolveDataDirectory, upsertMediaObject } from './db.mjs'
 import { readDeals } from './deals.mjs'
+import { canonicalPostKey, favoriteKey } from './src/favorite-rules.js'
 import { cloud, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
 import { isTosEnabled, listAllObjects } from './volc-tos.mjs'
 import { readDeviceNodesSnapshot, readDutyDesiredToggles } from './device-nodes.mjs'
@@ -5425,20 +5426,31 @@ function doesTaskRequireYoutubeLogin(taskOrRule) {
   return rm === 'feed' || rm === 'favorites' || kd === 'overseas_feed' || kd === 'youtube_favorites'
 }
 
+function doesTaskUseKnownYoutubeIds(task) {
+  if (!task || typeof task !== 'object') return false
+  const plats = Array.isArray(task.platforms) ? task.platforms : []
+  if (plats.includes('youtube') && doesTaskRequireYoutubeLogin(task)) return true
+  if (task.kind === 'youtube_favorites' || task.ruleMode === 'favorites') return true
+  return Array.isArray(task.knownIds) && task.knownIds.length > 0
+}
+
 async function collectKnownYoutubeVideoIds() {
   try {
-    const { data } = await readJson(storagePrefix + 'topics.json', () => ({ items: [] }))
+    const { data } = await readJson(storagePrefix + 'topics.json', () => ({ items: [], excluded: [] }))
     const ids = []
     const seen = new Set()
-    for (const item of data?.items || []) {
-      if (!item || item.deletedAt) continue
-      const sp = String(item.sourcePostId || '')
-      if (sp.startsWith('youtube:')) {
-        const yid = sp.slice('youtube:'.length).trim()
+    const rows = [
+      ...(Array.isArray(data?.items) ? data.items : []),
+      ...(Array.isArray(data?.excluded) ? data.excluded : []),
+    ]
+    for (const item of rows) {
+      if (!item || typeof item !== 'object') continue
+      const key = favoriteKey(item) || canonicalPostKey(item)
+      if (typeof key === 'string' && key.startsWith('youtube:')) {
+        const yid = key.slice('youtube:'.length).trim()
         if (/^[A-Za-z0-9_-]{11}$/.test(yid) && !seen.has(yid)) {
           seen.add(yid)
           ids.push(yid)
-          if (ids.length >= 400) break
         }
       }
     }
@@ -5826,6 +5838,15 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       : null
 
     const knownYoutubeIds = await collectKnownYoutubeVideoIds()
+    if (deliveredClaimedTask && doesTaskUseKnownYoutubeIds(deliveredClaimedTask)) {
+      const mergedKnownIds = [...new Set([
+        ...(Array.isArray(deliveredClaimedTask.knownIds) ? deliveredClaimedTask.knownIds : []),
+        ...knownYoutubeIds,
+      ])]
+      if (mergedKnownIds.length > 0) {
+        deliveredClaimedTask.knownIds = mergedKnownIds
+      }
+    }
     const view = evaluateWorkerStatus(data, nowMs, config)
     return {
       ok: true,
@@ -6068,6 +6089,16 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
     const deliveredNextTask = nextTask
       ? await attachRuntimeCurationToTask(nextTask, config, nowMs)
       : null
+    if (deliveredNextTask && doesTaskUseKnownYoutubeIds(deliveredNextTask)) {
+      const latestKnownYtIds = await collectKnownYoutubeVideoIds()
+      const mergedNextKnown = [...new Set([
+        ...(Array.isArray(deliveredNextTask.knownIds) ? deliveredNextTask.knownIds : []),
+        ...latestKnownYtIds,
+      ])]
+      if (mergedNextKnown.length > 0) {
+        deliveredNextTask.knownIds = mergedNextKnown
+      }
+    }
 
     return {
       ok: true,

@@ -96,7 +96,16 @@ test('不同链接、多平台分享参数统一为原帖唯一 ID', () => {
   }
   assert.equal(favoriteKey({ url: 'https://www.douyin.com/?modal_id=' + dy }), row.sourcePostId)
   assert.equal(favoriteKey({ resolvedUrl: 'https://www.iesdouyin.com/share/video/' + dy + '/', url: 'https://v.douyin.com/abc' }), row.sourcePostId)
+  assert.equal(favoriteKey({ url: 'https://v.douyin.com/iYShortProbe01/', sourcePostId: 'douyin:' + dy }), row.sourcePostId)
+  assert.equal(favoriteKey({ url: 'http://xhslink.com/a/ShortProbe02', sourcePostId: 'xiaohongshu:' + xhs.toUpperCase() }), 'xiaohongshu:' + xhs)
+  assert.equal(favoriteKey({ url: 'https://v.douyin.com/iYShortProbe01/', postId: dy }), row.sourcePostId)
   assert.equal(favoriteKey({ url: 'https://notdouyin.com/video/' + dy }), '')
+  assert.equal(favoriteKey({ url: 'https://notdouyin.com/video/' + dy, sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(favoriteKey({ url: 'https://x.com/openai/status/1800000000000000001', sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(canonicalPostKey({ url: 'https://notdouyin.com/video/' + dy, sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(canonicalPostKey({ url: 'https://evil-site.example.com/explore/' + xhs, sourcePostId: 'xiaohongshu:' + xhs }), '')
+  assert.equal(canonicalPostKey({ url: 'https://notdouyin.com/video/' + dy, resolvedUrl: 'https://v.douyin.com/abc/', sourcePostId: 'douyin:' + dy }), '')
+  assert.equal(canonicalPostKey({ url: 'https://x.com/openai/status/1800000000000000777', sourcePostId: 'youtube:YtSpoofed77' }), 'x:1800000000000000777')
   assert.equal(favoriteKey({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=LL' }), 'youtube:dQw4w9WgXcQ')
   assert.equal(favoriteKey({ url: 'https://youtu.be/dQw4w9WgXcQ?si=abc' }), 'youtube:dQw4w9WgXcQ')
   assert.equal(canonicalPostKey('https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007'), 'bilibili:BV1xx411c7mD')
@@ -403,4 +412,267 @@ test('收藏夹本机读取防风控与筛选：列表层 0 点击拦截低于 2
   assert.equal(skipModeReports.at(-1).message, '已读完')
   assert.equal(skipModeReports.flatMap(r => r.items || []).length, 1)
   assert.equal(mixedCache.has('theme:xiaohongshu:' + themeSkippedId), false)
+})
+
+test('T05 QA R1 回归：短链先入库跨通道去重、已删/无sourcePostId/超400条YouTube已知ID实时刷新、普通成员网页派发权限隔离与节点12条早停一致性', async t => {
+  const { createServer } = await import('node:http')
+  const { readFile } = await import('node:fs/promises')
+  const { execFileSync } = await import('node:child_process')
+
+  process.env.WORKBENCH_DATA = await mkdtemp(join(tmpdir(), 'vf-t05-r1-'))
+  process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+  process.env.VF_AUTOMATION_API_KEY = 't05-r1-worker-test-key'
+  t.after(async () => {
+    delete process.env.VF_DISABLE_ASYNC_ENRICH
+    delete process.env.VF_AUTOMATION_API_KEY
+    await rm(process.env.WORKBENCH_DATA, { recursive: true, force: true })
+  })
+
+  const { api } = await import('../server.mjs')
+  const { writeJson, readJson } = await import('../storage.mjs')
+  const server = createServer(api)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => {
+    server.closeAllConnections?.()
+    server.close(resolve)
+  }))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+  function makeClient() {
+    let cookie = ''
+    return async (actionOrQuery, input, opts = {}) => {
+      const isGet = actionOrQuery.startsWith('?')
+      const headers = {}
+      if (opts.asWorker) headers['X-VF-Automation-Key'] = 't05-r1-worker-test-key'
+      else if (cookie) headers.Cookie = cookie
+      const res = isGet
+        ? await fetch(`${baseUrl}/api/workbench${actionOrQuery}`, { headers })
+        : await fetch(`${baseUrl}/api/workbench`, {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: actionOrQuery, input }),
+          })
+      const setCookie = res.headers.get('set-cookie')
+      if (setCookie && !opts.asWorker) cookie = setCookie.split(';')[0]
+      const data = await res.json().catch(() => ({}))
+      return { status: res.status, data }
+    }
+  }
+
+  const adminCall = makeClient()
+  const memberCall = makeClient()
+  const noTopicsCall = makeClient()
+
+  const adminReg = await adminCall('account.register', { name: '超管甲', email: 't05-admin@example.org', password: 'password123' })
+  assert.equal(adminReg.status, 200)
+  const adminUser = adminReg.data.user
+
+  const memberReg = await memberCall('account.register', { name: '成员乙', email: 't05-member@example.org', password: 'password123' })
+  assert.equal(memberReg.status, 200)
+  const memberUser = memberReg.data.user
+
+  const noTopicsReg = await noTopicsCall('account.register', { name: '无选题成员丙', email: 't05-notopics@example.org', password: 'password123' })
+  assert.equal(noTopicsReg.status, 200)
+  const noTopicsUser = noTopicsReg.data.user
+
+  // 创建一个不含 topics 权限的自定义角色并赋给丙
+  const roleRes = await adminCall('account.saveRole', {
+    name: '仅项目总览',
+    description: '不含选题中台权限',
+    visibleModules: ['overview'],
+  })
+  assert.equal(roleRes.status, 200)
+  const customRoleId = roleRes.data.role?.id
+  assert.ok(customRoleId)
+  const assignRes = await adminCall('account.assignRole', { accountId: noTopicsUser.id, roleId: customRoleId })
+  assert.equal(assignRes.status, 200)
+
+  const today = shanghaiDate()
+
+  // 1) T05-R1-01：短链携带 sourcePostId 先入库，再同步收藏夹时准确识别重复（added: 0, duplicates: 2）
+  const shortHot = await adminCall('topics.importWeeklyHot', {
+    runId: 't05-shortlink-hot',
+    platforms: ['douyin', 'xiaohongshu'],
+    items: [
+      {
+        platform: 'douyin',
+        url: 'https://v.douyin.com/iYShortProbe01/',
+        sourcePostId: 'douyin:8300000000000000301',
+        postId: '8300000000000000301',
+        title: '短链先入库的 AI 视频工作流教程',
+        author: '创作者G',
+        likes: 4500,
+        publishedAt: today,
+      },
+      {
+        platform: 'xiaohongshu',
+        url: 'http://xhslink.com/a/ShortProbe02',
+        sourcePostId: 'xiaohongshu:67a000000000000000000302',
+        postId: '67a000000000000000000302',
+        title: '短链先入库的小红书 AI 海报设计教程',
+        author: '创作者H',
+        likes: 3800,
+        publishedAt: today,
+      },
+    ],
+  }, { asWorker: true })
+  assert.equal(shortHot.status, 200)
+  assert.equal(shortHot.data.added, 2)
+
+  const favDedup = await memberCall('topics.importFavorites', {
+    accountId: memberUser.id,
+    items: [
+      { sourcePostId: 'douyin:8300000000000000301', type: 'video', likes: 4500, title: '短链先入库的 AI 视频工作流教程', publishedAt: today, author: '创作者G' },
+      { sourcePostId: 'xiaohongshu:67a000000000000000000302', type: 'video', likes: 3800, title: '短链先入库的小红书 AI 海报设计教程', publishedAt: today, author: '创作者H' },
+    ],
+  })
+  assert.equal(favDedup.status, 200)
+  assert.deepEqual(favDedup.data, { added: 0, duplicates: 2, skipped: 0 })
+
+  // 1b) T05-R2-01：外站未知域名配伪造 sourcePostId 及跨站 X 链接配伪造 youtube:ID 绝不污染 known / knownIds，不误拦真实收藏入库
+  const preSpoofDoc = (await readJson('topics.json', () => ({ revision: 1, items: [] }))).data
+  preSpoofDoc.items.push(
+    {
+      id: 'forged-external-xhs',
+      url: 'https://evil-site.example.com/explore/67a000000000000000000999',
+      sourcePostId: 'xiaohongshu:67a000000000000000000999',
+      category: '参考',
+      title: '外站未知域名伪造小红书 sourcePostId',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'forged-x-as-yt',
+      url: 'https://x.com/openai/status/1800000000000000777',
+      sourcePostId: 'youtube:YtSpoofed77',
+      category: '参考',
+      title: 'X 链接伪造 YouTube sourcePostId',
+      createdAt: new Date().toISOString(),
+    },
+  )
+  preSpoofDoc.revision = (preSpoofDoc.revision || 0) + 1
+  await writeJson('topics.json', preSpoofDoc)
+
+  const realAfterSpoof = await memberCall('topics.importFavorites', {
+    accountId: memberUser.id,
+    items: [
+      { sourcePostId: 'xiaohongshu:67a000000000000000000999', type: 'video', likes: 3600, title: '真实小红书 AI 教程不应被外站伪造卡误判重复', publishedAt: today, author: '真实作者' },
+    ],
+  })
+  assert.equal(realAfterSpoof.status, 200)
+  assert.deepEqual(realAfterSpoof.data, { added: 1, duplicates: 0, skipped: 0 })
+
+  // 2) T05-R1-02：超过 400 条历史 YouTube + 无 sourcePostId 仅含 url 的卡片 + 已软删除卡片 + 领单前新入库卡片，全部纳入 claimedTask.knownIds
+  const topicsDoc = (await readJson('topics.json', () => ({ revision: 1, items: [] }))).data
+  const bulkYtItems = Array.from({ length: 420 }, (_, idx) => {
+    const vid = 'YtBulk' + String(idx).padStart(5, '0')
+    return {
+      id: 'bulk-yt-' + idx,
+      url: 'https://www.youtube.com/watch?v=' + vid,
+      sourcePostId: 'youtube:' + vid,
+      category: '参考',
+      title: '历史 YouTube ' + idx,
+      createdAt: new Date().toISOString(),
+    }
+  })
+  bulkYtItems.push(
+    {
+      id: 'deleted-yt-card',
+      url: 'https://www.youtube.com/watch?v=YtDeleted01',
+      sourcePostId: 'youtube:YtDeleted01',
+      category: '参考',
+      title: '已软删除的高赞旧 YouTube 视频',
+      deletedAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'url-only-yt-card',
+      url: 'https://youtu.be/YtUrlOnly02?si=share123',
+      category: '参考',
+      title: '早期无 sourcePostId 的 YouTube 视频',
+      createdAt: new Date().toISOString(),
+    },
+  )
+  topicsDoc.items.push(...bulkYtItems)
+  topicsDoc.revision = (topicsDoc.revision || 0) + 1
+  await writeJson('topics.json', topicsDoc)
+
+  // 3) T05-R1-03：普通成员（拥有 topics 权限）派发 youtube_favorites 成功返回 200 且不泄露 monitor；越权派发其他抓取任务或无 topics 权限成员返回 403
+  const memberYtDispatch = await memberCall('ops.enqueueTask', {
+    kind: 'youtube_favorites',
+    ruleMode: 'favorites',
+    platforms: ['youtube'],
+    title: 'YouTube 点赞与稍后观看同步',
+    overseas: { skipThemeFilter: true },
+  })
+  assert.equal(memberYtDispatch.status, 200)
+  assert.equal(memberYtDispatch.data.ok, true)
+  assert.equal(memberYtDispatch.data.task.kind, 'youtube_favorites')
+  assert.equal(memberYtDispatch.data.task.overseas.skipThemeFilter, true)
+  assert.equal(memberYtDispatch.data.monitor, undefined)
+
+  // 入队时的 knownIds 已完整包含 420 + 已软删除 + 仅 URL 卡片（共 422 条，无 400 硬截断）
+  const enqueuedKnown = memberYtDispatch.data.task.knownIds || []
+  assert.ok(enqueuedKnown.length >= 422, `expected >= 422 knownIds, got ${enqueuedKnown.length}`)
+  assert.ok(enqueuedKnown.includes('YtDeleted01'))
+  assert.ok(enqueuedKnown.includes('YtUrlOnly02'))
+  assert.ok(enqueuedKnown.includes('YtBulk00000'))
+  assert.ok(enqueuedKnown.includes('YtBulk00419'))
+  assert.equal(enqueuedKnown.includes('YtSpoofed77'), false, '跨站伪造 youtube:YtSpoofed77 绝不能进入 task.knownIds')
+
+  // 普通成员尝试派发 weekly_hot 或携带特权参数必须被 403 拒绝
+  const memberForbiddenWeekly = await memberCall('ops.enqueueTask', {
+    kind: 'weekly_hot',
+    platforms: ['xiaohongshu'],
+    keywords: ['AI'],
+  })
+  assert.equal(memberForbiddenWeekly.status, 403)
+
+  const memberForbiddenOverride = await memberCall('ops.enqueueTask', {
+    kind: 'youtube_favorites',
+    ruleMode: 'favorites',
+    platforms: ['youtube'],
+    prioritize: true,
+  })
+  assert.equal(memberForbiddenOverride.status, 403)
+
+  // 无 topics 权限的成员派发 youtube_favorites 也被 403 拒绝
+  const noTopicsForbidden = await noTopicsCall('ops.enqueueTask', {
+    kind: 'youtube_favorites',
+    ruleMode: 'favorites',
+    platforms: ['youtube'],
+  })
+  assert.equal(noTopicsForbidden.status, 403)
+
+  // 任务排队等待期间，库内又新收录并软删除了一条 YouTube 视频 YtQueuedNew -> workerHeartbeat 领单时应实时刷新进 claimedTask.knownIds
+  const addWhileQueued = await adminCall('topics.importFavorites', {
+    accountId: adminUser.id,
+    items: [
+      { sourcePostId: 'youtube:YtQueuedNew', type: 'video', likes: 900, title: 'Claude Code 排队期间新入库教程', publishedAt: '2025-05-01', author: 'CreatorQ' },
+    ],
+  })
+  assert.equal(addWhileQueued.data.added, 1)
+  const snapMid = await adminCall('?topics=1')
+  const queuedCard = snapMid.data.items.find(i => i.sourcePostId === 'youtube:YtQueuedNew')
+  await adminCall('topics.delete', { id: queuedCard.id, deleted: true })
+
+  const hbClaim = await adminCall('ops.workerHeartbeat', {
+    workerId: 'macmini',
+    state: 'idle',
+    youtubeAccount: { status: 'ok', slot: 'default' },
+    claimNext: true,
+  }, { asWorker: true })
+  assert.equal(hbClaim.status, 200)
+  assert.equal(hbClaim.data.claimedTask?.id, memberYtDispatch.data.task.id)
+  assert.ok(hbClaim.data.claimedTask.knownIds.includes('YtDeleted01'))
+  assert.ok(hbClaim.data.claimedTask.knownIds.includes('YtUrlOnly02'))
+  assert.ok(hbClaim.data.claimedTask.knownIds.includes('YtQueuedNew'))
+  assert.equal(hbClaim.data.claimedTask.knownIds.includes('YtSpoofed77'), false)
+
+  // 4) T05-R1-04：校验节点端 vf_overseas_collector.py 连续已知停止阈值全部对齐为 12 条且语法编译通过
+  const pySrc = await readFile(new URL('../scripts/vf_overseas_collector.py', import.meta.url), 'utf8')
+  const streakMatches = [...pySrc.matchAll(/consecutiveKnown\s*>=\s*(\d+)/g)].map(m => Number(m[1]))
+  assert.deepEqual(streakMatches, [12, 12])
+  execFileSync('python3', ['-m', 'py_compile', 'scripts/vf_overseas_collector.py'], {
+    cwd: new URL('..', import.meta.url),
+  })
 })
