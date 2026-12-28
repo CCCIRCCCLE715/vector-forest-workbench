@@ -80,6 +80,13 @@ import {
 } from './skills.mjs'
 import { handleLoopbackLocalSkills } from './local-skills.mjs'
 import {
+  buildDesktopReleaseFeedPayload,
+  completeDesktopReleaseUpload,
+  initDesktopReleaseUpload,
+  receiveLocalDesktopReleasePart,
+  serveDesktopReleaseDownload,
+} from './orca-desktop-updates.mjs'
+import {
   chatWithAgent, clearAgentRuns, decideAgentAction, deleteAgentConfig, executeWorkbenchTool,
   getAgentState, recordLocalAgentRun, resolveScopedToken, saveAgentConfig, setDefaultAgent,
   testAgentConnection, toolSpecsForActor, workbenchToolSpecs,
@@ -498,6 +505,32 @@ export async function api(request, response) {
         downloadUrl: process.env.WORKBENCH_APP_DOWNLOAD_URL?.trim() || '',
         notes: process.env.WORKBENCH_APP_NOTES?.trim() || '优化审片、选题与封面生成体验',
       })
+    }
+    if (request.method === 'GET' && url.pathname === '/api/orca-desktop-release') {
+      const payload = await buildDesktopReleaseFeedPayload({
+        arch: url.searchParams.get('arch') || 'arm64',
+        currentVersion: url.searchParams.get('currentVersion') || '',
+        currentPatch: Number(url.searchParams.get('currentPatch') || 0),
+        origin: computeOrigin(),
+      })
+      return json(response, 200, payload)
+    }
+    if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/api/orca-desktop-release/download') {
+      return await serveDesktopReleaseDownload(request, response, url)
+    }
+    if (request.method === 'POST' && url.pathname === '/api/orca-desktop-release/upload-init') {
+      verifyAutomationKey(request)
+      const payload = await bodyJson(request, 65536)
+      return json(response, 200, await initDesktopReleaseUpload(payload))
+    }
+    if (request.method === 'PUT' && url.pathname === '/api/orca-desktop-release/upload-part') {
+      verifyAutomationKey(request)
+      return json(response, 200, await receiveLocalDesktopReleasePart(request, url))
+    }
+    if (request.method === 'POST' && url.pathname === '/api/orca-desktop-release/upload-complete') {
+      verifyAutomationKey(request)
+      const payload = await bodyJson(request, 512 * 1024)
+      return json(response, 200, await completeDesktopReleaseUpload(payload))
     }
     if (request.method === 'GET' && url.pathname === '/api/topics/traffic-tags') {
       await authenticateTopicsAgentRequest(request)
