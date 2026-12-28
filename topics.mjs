@@ -2715,7 +2715,11 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
     ...(Array.isArray(item.projectIds) ? item.projectIds : []),
   ].filter(Boolean))]
   const reasons = Array.isArray(item.recommendations)
-    ? item.recommendations.map(r => r?.text ? (r.author ? `${r.author}：${r.text}` : r.text) : '').filter(Boolean)
+    ? item.recommendations.map(r => {
+        if (!r?.text) return ''
+        const normalizedAuthor = normalizeTopicMemberName(r.author, { id: r.accountId, sourceType: r.sourceType }) || (typeof r.author === 'string' ? r.author.trim() : '')
+        return normalizedAuthor ? `${normalizedAuthor}：${r.text}` : r.text
+      }).filter(Boolean)
     : []
 
   return {
@@ -2748,7 +2752,7 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
       month: item.month || '',
       months: Array.isArray(item.months) ? item.months : [],
       contributors: Array.isArray(item.contributors)
-        ? [...new Set(item.contributors.map(c => (typeof c === 'string' ? (normalizeTopicMemberName(c) || c.trim()) : '')).filter(Boolean))]
+        ? [...new Set(item.contributors.map(c => (typeof c === 'string' ? normalizeTopicMemberName(c) : '')).filter(Boolean))]
         : [],
       duration: item.duration ?? null,
       mediaType: item.mediaType || (item.url ? 'video' : 'original'),

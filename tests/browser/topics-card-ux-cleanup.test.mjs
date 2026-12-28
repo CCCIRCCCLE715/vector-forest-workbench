@@ -77,6 +77,16 @@ test('AI 统一按成员归一化、多成员归属提取、类型去“（非�
   assert.equal(matchesTopicMember(coRecommendedItem, '正源'), true)
   assert.deepEqual(orderedMemberNames([{ id: 'u1', name: '黄白' }], [coRecommendedItem]), ['黄白', '奕伶', '正源', 'AI'])
 
+  // 同名不同 accountId 成员即使存在字符串 contributors，也不得穿透到另一个同名账号
+  const dupMembers = [{ id: 'u1', name: '张三' }, { id: 'u2', name: '张三' }]
+  const u1BoundCard = {
+    owner: { id: 'u1', name: '张三' },
+    contributors: ['张三'],
+    recommendations: [{ accountId: 'u1', author: '张三', text: '我提报的选题' }],
+  }
+  assert.equal(matchesTopicMember(u1BoundCard, 'u1', dupMembers), true)
+  assert.equal(matchesTopicMember(u1BoundCard, 'u2', dupMembers), false)
+
   assert.deepEqual(
     meaningfulWeeklyKeywords({ weeklyHotKeywords: ['Reels刷流', 'ForYou刷流', 'Seedance实测'] }),
     ['Seedance实测'],
@@ -106,13 +116,34 @@ test('服务端与 SQLite 索引自动归一化“AI内容”标签与“AI”�
           url: 'https://www.instagram.com/reel/LegacyAi1/',
           title: '主播玩恐怖游戏被吓到变形，这反应太真实了',
           owner: { id: 'weekly-hot', name: '海外高赞' },
-          contributors: ['海外高赞', '系统'],
+          contributors: ['海外高赞', '系统', '未知成员'],
           sourceAuthor: 'ttakkunn_',
           likes: 1420000,
           typeTags: ['AI内容（非教程）'],
           createdAt: '2026-12-26T10:00:00.000Z',
           collectedOn: '2026-12-26',
           recommendations: [{ id: 'r1', author: '海外高赞', text: '海外低频刷流收录', sourceType: 'weekly-hot' }],
+        },
+        {
+          id: 'human-with-ai-rec-and-sys-text',
+          category: '参考',
+          url: 'https://www.xiaohongshu.com/explore/66aa00112233445566778899',
+          title: '人工提报正文含系统冒号不误触AI且不篡改owner',
+          owner: { id: 'u1', name: '黄白' },
+          contributors: ['黄白'],
+          createdAt: '2026-12-26T11:00:00.000Z',
+          collectedOn: '2026-12-26',
+          recommendations: [{ id: 'r2', accountId: 'u1', author: '黄白', text: '这套设计系统：非常顺滑' }],
+        },
+        {
+          id: 'bare-weekly-hot-only',
+          category: '参考',
+          topicSource: 'weekly_hot',
+          url: 'https://www.bilibili.com/video/BV1bareWeeklyHot',
+          title: '仅带weekly_hot标记的历史残缺条目',
+          createdAt: '2026-12-26T12:00:00.000Z',
+          collectedOn: '2026-12-26',
+          recommendations: [],
         },
       ],
     }),
@@ -126,9 +157,13 @@ test('服务端与 SQLite 索引自动归一化“AI内容”标签与“AI”�
   assert.deepEqual(card.typeTags, ['AI内容'])
 
   const byAiMember = getTopicsAgentIndex(new URLSearchParams({ libraryKind: 'reference', member: 'AI' }))
-  assert.equal(byAiMember.total, 1)
-  assert.deepEqual(byAiMember.items[0].contributors, ['AI'])
-  assert.deepEqual(byAiMember.items[0].typeTags, ['AI内容'])
+  assert.equal(byAiMember.total, 2)
+  const legacyIndexed = byAiMember.items.find(i => i.id === 'legacy-ai-content-1')
+  assert.deepEqual(legacyIndexed.contributors, ['AI'])
+  assert.deepEqual(legacyIndexed.reasons, ['AI：海外低频刷流收录'])
+  assert.deepEqual(legacyIndexed.typeTags, ['AI内容'])
+  assert.ok(byAiMember.items.some(i => i.id === 'bare-weekly-hot-only'))
+  assert.ok(!byAiMember.items.some(i => i.id === 'human-with-ai-rec-and-sys-text'))
 
   const byLegacyAlias = getTopicsAgentIndex(new URLSearchParams({ libraryKind: 'reference', typeTag: 'AI内容（非教程）' }))
   assert.equal(byLegacyAlias.total, 1)

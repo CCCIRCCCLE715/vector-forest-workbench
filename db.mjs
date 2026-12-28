@@ -23,10 +23,21 @@ function normalizeIndexedContributorsList(list) {
   if (!Array.isArray(list)) return []
   const out = []
   for (const raw of list) {
-    const clean = typeof raw === 'string' ? (normalizeTopicMemberName(raw) || raw.trim()) : ''
+    const clean = typeof raw === 'string' ? normalizeTopicMemberName(raw) : ''
     if (clean && !out.includes(clean)) out.push(clean)
   }
   return out
+}
+
+function normalizeReasonAuthorPrefix(line) {
+  if (typeof line !== 'string' || !line) return ''
+  const sep = line.indexOf('：')
+  if (sep <= 0) return line
+  const rawAuthor = line.slice(0, sep).trim()
+  if (!rawAuthor) return line
+  const normalized = normalizeTopicMemberName(rawAuthor)
+  if (!normalized) return line
+  return `${normalized}：${line.slice(sep + 1)}`
 }
 
 const root = fileURLToPath(new URL('.', import.meta.url))
@@ -183,9 +194,13 @@ function syncTopicsIndexInTx(db, topicsData, nowIso = new Date().toISOString(), 
     const collectedOn = item.collectedOn || (typeof item.createdAt === 'string' ? item.createdAt.slice(0, 10) : '')
     const month = item.month || (collectedOn ? collectedOn.slice(0, 7) : '')
     const monthsList = [...new Set([...(Array.isArray(item.months) ? item.months : []), month].filter(Boolean))]
-    const ownerId = item.owner?.id || item.recommendations?.[0]?.accountId || ''
-    const rawOwnerName = item.owner?.name || item.recommendations?.[0]?.author || ''
-    const ownerName = normalizeTopicMemberName(rawOwnerName, { id: ownerId, sourceType: item.recommendations?.[0]?.sourceType }) || rawOwnerName
+    const hasExplicitOwner = Boolean(item.owner?.id || item.owner?.name)
+    const rawOwnerId = hasExplicitOwner ? (item.owner?.id || '') : (item.recommendations?.[0]?.accountId || '')
+    const rawOwnerName = hasExplicitOwner ? (item.owner?.name || '') : (item.recommendations?.[0]?.author || '')
+    const fallbackSourceType = hasExplicitOwner ? '' : (item.recommendations?.[0]?.sourceType || '')
+    const normalizedOwner = normalizeTopicMemberName(rawOwnerName, { id: rawOwnerId, sourceType: fallbackSourceType })
+    const ownerName = normalizedOwner || (item.topicSource === 'weekly_hot' && !rawOwnerName ? 'AI' : rawOwnerName)
+    const ownerId = rawOwnerId || (item.topicSource === 'weekly_hot' && ownerName === 'AI' ? 'weekly-hot' : '')
     const mediaType = item.mediaType || (item.url ? 'video' : 'original')
     const mediaKey = item.mediaKey || ''
     const thumbKey = item.thumbKey || (item.hasThumb ? `topic-media/thumbs/${item.id}.jpg` : '')
@@ -769,18 +784,24 @@ export function queryTopicsIndex({
       clauses.push(`(
         owner_id = 'weekly-hot'
         OR owner_name IN ('AI', '每周高赞', '海外高赞', '系统')
-        OR reasons_text LIKE '%AI：%'
-        OR reasons_text LIKE '%每周高赞：%'
-        OR reasons_text LIKE '%海外高赞：%'
-        OR reasons_text LIKE '%系统：%'
+        OR reasons_text LIKE 'AI：%' OR reasons_text LIKE '%' || char(10) || 'AI：%'
+        OR reasons_text LIKE '每周高赞：%' OR reasons_text LIKE '%' || char(10) || '每周高赞：%'
+        OR reasons_text LIKE '海外高赞：%' OR reasons_text LIKE '%' || char(10) || '海外高赞：%'
+        OR reasons_text LIKE '系统：%' OR reasons_text LIKE '%' || char(10) || '系统：%'
         OR contributors_json LIKE '%"AI"%'
         OR contributors_json LIKE '%"每周高赞"%'
         OR contributors_json LIKE '%"海外高赞"%'
         OR contributors_json LIKE '%"系统"%'
       )`)
     } else {
-      clauses.push('(owner_id = ? OR owner_name = ? OR reasons_text LIKE ? OR contributors_json LIKE ?)')
-      params.push(normalizedMember, normalizedMember, `%${normalizedMember}：%`, `%"${normalizedMember}"%`)
+      clauses.push(`(
+        owner_id = ?
+        OR owner_name = ?
+        OR reasons_text LIKE ?
+        OR reasons_text LIKE '%' || char(10) || ?
+        OR contributors_json LIKE ?
+      )`)
+      params.push(normalizedMember, normalizedMember, `${normalizedMember}：%`, `${normalizedMember}：%`, `%"${normalizedMember}"%`)
     }
   }
   if (typeof hasCachedVideo === 'boolean') {
@@ -832,7 +853,9 @@ export function queryTopicsIndex({
     const contributors = normalizeIndexedContributorsList(parseJsonList(row.contributors_json))
     const months = parseJsonList(row.months_json)
     const linkedProjectIds = parseJsonList(row.linked_project_ids)
-    const reasons = row.reasons_text ? row.reasons_text.split('\n').filter(Boolean) : []
+    const reasons = row.reasons_text
+      ? row.reasons_text.split('\n').filter(Boolean).map(normalizeReasonAuthorPrefix)
+      : []
     const normalizedOwnerName = normalizeTopicMemberName(row.owner_name, { id: row.owner_id }) || row.owner_name
     return {
       id: row.id,

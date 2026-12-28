@@ -344,15 +344,26 @@ export function matchesTopicMember(item, name, members = []) {
   } else if (normalizeTopicMemberName(item?.owner?.name, { id: item?.owner?.id }) === targetName) {
     return true
   }
-  if (Array.isArray(item?.contributors) && item.contributors.some(c => normalizeTopicMemberName(c) === targetName)) {
-    return true
-  }
-  return Boolean(item?.recommendations?.some(rec => {
+  const matchedRec = Boolean(item?.recommendations?.some(rec => {
     if (!rec) return false
     const recMember = normalizeTopicMemberName(rec.author, { id: rec.accountId, sourceType: rec.sourceType })
     if (recMember === 'AI') return false
     return (targetId && rec.accountId) ? rec.accountId === targetId : recMember === targetName
   }))
+  if (matchedRec) return true
+  if (Array.isArray(item?.contributors) && item.contributors.some(c => normalizeTopicMemberName(c) === targetName)) {
+    if (targetId) {
+      const sameNameBoundToOtherId =
+        (item.owner?.id && item.owner.id !== targetId && normalizeTopicMemberName(item.owner?.name, { id: item.owner.id }) === targetName) ||
+        Boolean(item.recommendations?.some(rec =>
+          rec?.accountId && rec.accountId !== targetId &&
+          normalizeTopicMemberName(rec.author, { id: rec.accountId, sourceType: rec.sourceType }) === targetName
+        ))
+      if (sameNameBoundToOtherId) return false
+    }
+    return true
+  }
+  return false
 }
 
 export function matchesTopicScope(item, period, member, currentUserName, currentUserId = '', members = []) {
