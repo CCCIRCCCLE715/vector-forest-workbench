@@ -86,7 +86,7 @@ import {
 } from './feedback.mjs'
 import {
   acceptSkillPackage, checkGithubSkillUpdates, deleteSkill, discardStagedPackage,
-  readSkillDetail, readSkills, restoreBuiltinSkills, saveSkill, sendSkillPackage,
+  readSkillDetail, readSkills, restoreBuiltinSkills, saveGithubToken, saveSkill, sendSkillPackage,
 } from './skills.mjs'
 import { handleLoopbackLocalSkills } from './local-skills.mjs'
 import {
@@ -1846,6 +1846,12 @@ export async function api(request, response) {
       assertModuleAccess(actor, 'skills')
       const result = await restoreBuiltinSkills(actor)
       if (result.restored > 0) await recordActivity(actor, 'skills.update', `恢复 ${result.restored} 个内置 Skill`).catch(() => {})
+      return json(response, 200, result)
+    }
+    if (body.action === 'skills.setGithubToken') {
+      assertModuleAccess(actor, 'skills')
+      const result = await saveGithubToken(body.input, actor)
+      await recordActivity(actor, 'skills.update', body.input?.clear ? '清除 Skill 库 GitHub 令牌' : '配置 Skill 库 GitHub 令牌').catch(() => {})
       return json(response, 200, result)
     }
     if (body.action === 'skills.checkGithub') {

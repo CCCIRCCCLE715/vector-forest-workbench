@@ -16,7 +16,7 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
 
   const { api } = await import('../server.mjs')
   const {
-    createZipBuffer, getActiveSkillEntryText, getActiveSkillMarkdown,
+    computeGitBlobSha1, createZipBuffer, getActiveSkillEntryText, getActiveSkillMarkdown,
     parseGithubRepoUrl, parseSkillFrontmatter, parseZipBuffer,
   } = await import('../skills.mjs')
 
@@ -413,27 +413,151 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
     assert.equal(dupSave.data.code, 'SKILL_EXISTS')
     await post('skills.discardStage', { packageToken: dupToken }, adminCookie)
 
-    // 2. 内置 Skill（如封面设计与文案）仅更新附属脚本、未改 SKILL.md 用途时，keepDescription 保持 builtin 摘要来源
+    // 2. 内置 Skill（关联 GitHub 仓库）上传新包：未配令牌时绝不静默假成功且保留临时包；配好令牌后真实推送至 GitHub 默认分支（如 master）并保持 builtin 简洁摘要
+    const prevEnvGhToken = process.env.GITHUB_TOKEN
+    delete process.env.GITHUB_TOKEN
+    const realFetch = globalThis.fetch
+
     const listBefore = await get('?skills=1', adminCookie)
+    assert.equal(listBefore.data.githubAuth.configured, false)
     const coverBuiltin = listBefore.data.items.find(i => i.id === 'builtin-huangbai-cover-and-copy')
     assert.equal(coverBuiltin.descriptionSource, 'builtin')
     const sameMdNewScriptZip = createZipBuffer([
       { path: 'huangbai-cover-and-copy/SKILL.md', data: Buffer.from(coverBuiltin.skillMarkdown, 'utf8') },
       { path: 'huangbai-cover-and-copy/scripts/extra.py', data: Buffer.from('print("v2")\n', 'utf8') },
     ])
-    const stagedCover = await fetch(endpoint + '?skillPackage=1&name=cover.zip', {
+    const stagedCover = await realFetch(endpoint + '?skillPackage=1&name=cover.zip', {
       method: 'PUT', headers: { cookie: adminCookie, 'Content-Type': 'application/octet-stream' }, body: sameMdNewScriptZip,
     })
-    const coverSave = await post('skills.save', {
+    const coverPkgToken = (await stagedCover.json()).packageToken
+
+    // 未配置令牌时必须报错 422 GITHUB_TOKEN_MISSING，且不消耗 coverPkgToken
+    const missingTokRes = await post('skills.save', {
       id: coverBuiltin.id,
       name: coverBuiltin.name,
       category: coverBuiltin.category,
       description: '',
       keepDescription: true,
-      packageToken: (await stagedCover.json()).packageToken,
+      packageToken: coverPkgToken,
     }, adminCookie)
-    assert.equal(coverSave.status, 200)
-    assert.equal(coverSave.data.saved.descriptionSource, 'builtin')
+    assert.equal(missingTokRes.status, 422)
+    assert.equal(missingTokRes.data.code, 'GITHUB_TOKEN_MISSING')
+
+    let coverHeadSha = '606df4e000000000000000000000000000000001'
+    const existingMdSha = computeGitBlobSha1(Buffer.from(coverBuiltin.skillMarkdown, 'utf8'))
+    const uploadedBlobPaths = []
+    let patchedRefSha = ''
+
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url)
+      const method = String(init.method || 'GET').toUpperCase()
+      if (target.startsWith('http://127.0.0.1:')) return realFetch(url, init)
+
+      if (target === 'https://api.github.com/user') {
+        const auth = init.headers?.Authorization || ''
+        if (auth !== 'Bearer ghp_valid_team_token_123456') {
+          return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 })
+        }
+        return new Response(JSON.stringify({ login: 'huangbai-AI' }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy' && method === 'GET') {
+        return new Response(JSON.stringify({
+          full_name: 'huangbai-AI/huangbai-cover-and-copy',
+          default_branch: 'master',
+          permissions: { admin: true, push: true, pull: true },
+        }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/ref/heads/master' && method === 'GET') {
+        return new Response(JSON.stringify({ ref: 'refs/heads/master', object: { sha: coverHeadSha } }), { status: 200 })
+      }
+      if (target === `https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/commits/${coverHeadSha}` && method === 'GET') {
+        return new Response(JSON.stringify({ sha: coverHeadSha, tree: { sha: 'base_tree_cover_01' } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/trees/base_tree_cover_01?recursive=1' && method === 'GET') {
+        return new Response(JSON.stringify({
+          sha: 'base_tree_cover_01',
+          truncated: false,
+          tree: [
+            { path: 'SKILL.md', mode: '100644', type: 'blob', sha: existingMdSha },
+            { path: 'old-obsolete.txt', mode: '100644', type: 'blob', sha: 'deadbeef00000000000000000000000000000000' },
+          ],
+        }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/blobs' && method === 'POST') {
+        const payload = JSON.parse(init.body)
+        const raw = Buffer.from(payload.content, 'base64')
+        uploadedBlobPaths.push(raw.toString('utf8'))
+        return new Response(JSON.stringify({ sha: computeGitBlobSha1(raw) }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/trees' && method === 'POST') {
+        const payload = JSON.parse(init.body)
+        assert.equal(payload.base_tree, 'base_tree_cover_01')
+        // SKILL.md 未变化不应重复传，extra.py 应为可执行 100755，old-obsolete.txt 应标 sha: null 删除
+        assert.ok(payload.tree.some(n => n.path === 'scripts/extra.py' && n.mode === '100755' && n.sha))
+        assert.ok(payload.tree.some(n => n.path === 'old-obsolete.txt' && n.sha === null))
+        assert.ok(!payload.tree.some(n => n.path === 'SKILL.md'))
+        return new Response(JSON.stringify({ sha: 'new_tree_cover_02' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/commits' && method === 'POST') {
+        const payload = JSON.parse(init.body)
+        assert.equal(payload.tree, 'new_tree_cover_02')
+        assert.deepEqual(payload.parents, [coverHeadSha])
+        return new Response(JSON.stringify({ sha: 'a8c9d0e11223344556677889900aabbccddeeff2' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/refs/heads/master' && method === 'PATCH') {
+        const payload = JSON.parse(init.body)
+        patchedRefSha = payload.sha
+        coverHeadSha = payload.sha
+        return new Response(JSON.stringify({ ref: 'refs/heads/master', object: { sha: payload.sha } }), { status: 200 })
+      }
+      if (target === 'https://github.com/huangbai-AI/huangbai-cover-and-copy.git/info/refs?service=git-upload-pack') {
+        const body = `001e# service=git-upload-pack\n00000062${coverHeadSha} HEAD\0symref=HEAD:refs/heads/master\n0041${coverHeadSha} refs/heads/master\n0000`
+        return new Response(body, { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: 'unexpected ' + method + ' ' + target }), { status: 500 })
+    }
+
+    try {
+      // 无效令牌保存被拦截
+      const badTok = await post('skills.setGithubToken', { token: 'ghp_wrong_token_000000' }, memberCookie)
+      assert.equal(badTok.status, 422)
+      assert.equal(badTok.data.code, 'GITHUB_AUTH_FAILED')
+
+      // 保存有效团队令牌（且读取接口绝不回传明文 token）
+      const okTok = await post('skills.setGithubToken', { token: 'ghp_valid_team_token_123456' }, memberCookie)
+      assert.equal(okTok.status, 200)
+      assert.equal(okTok.data.githubAuth.configured, true)
+      assert.equal(okTok.data.githubAuth.owner, 'huangbai-AI')
+      assert.equal(okTok.data.githubAuth.token, undefined)
+      assert.doesNotMatch(JSON.stringify(okTok.data), /ghp_valid_team_token_123456/)
+
+      // 直接复用刚才未过期的 coverPkgToken 重试保存：成功推送到 GitHub master 分支！
+      const coverSave = await post('skills.save', {
+        id: coverBuiltin.id,
+        name: coverBuiltin.name,
+        category: coverBuiltin.category,
+        description: '',
+        keepDescription: true,
+        packageToken: coverPkgToken,
+      }, adminCookie)
+      assert.equal(coverSave.status, 200)
+      assert.equal(coverSave.data.saved.descriptionSource, 'builtin')
+      assert.equal(coverSave.data.githubSync?.pushed, true)
+      assert.equal(coverSave.data.githubSync?.branch, 'master')
+      assert.equal(coverSave.data.saved.githubCommit, 'a8c9d0e')
+      assert.equal(patchedRefSha, 'a8c9d0e11223344556677889900aabbccddeeff2')
+      assert.equal(uploadedBlobPaths.length, 1, '未改动的 SKILL.md 应直接复用远端 SHA，仅上传新增的 extra.py')
+
+      // 紧接着触发 checkGithub：对单个已推送仓库核对 commit 一致，绝不反向回滚刚上传的新版本
+      const afterRead = await get('?skills=1', adminCookie)
+      const latestCover = afterRead.data.items.find(i => i.id === coverBuiltin.id)
+      assert.equal(latestCover.githubCommit, 'a8c9d0e')
+      assert.ok(latestCover.files.includes('scripts/extra.py'))
+    } finally {
+      globalThis.fetch = realFetch
+      if (prevEnvGhToken !== undefined) process.env.GITHUB_TOKEN = prevEnvGhToken
+      else delete process.env.GITHUB_TOKEN
+    }
 
     // 3. 本地目录仅含小写 skill.md 时，list 与 packLocal 的 contentHash 完全一致，且 markSynced 忽略纯空白 versionHash
     const lowerDir = join(localCodexDir, 'lower-case-skill')
@@ -446,5 +570,294 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
     const markBlank = await post('skills.localBridge', { op: 'markSynced', slug: 'lower-case-skill', versionHash: '   ' }, adminCookie)
     assert.equal(markBlank.status, 200)
     assert.equal(markBlank.data.syncedHash, packLower.data.contentHash)
+  })
+
+  await t.test('GitHub 双向同步全链路：新建自动建库、子目录隔离推送、无差异免空提交、无权限防假成功与历史未推包一键补推', async () => {
+    const realFetch = globalThis.fetch
+    let repoCreated = false
+    let emptyBootstrapped = false
+    let newRepoHeadSha = ''
+    let headTreeSha = 'tree_empty'
+    const treesBySha = new Map([['tree_empty', []]])
+    let treeSeq = 0
+    let failNextRefUpdate = false
+    let forbidPush = false
+
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url)
+      const method = String(init.method || 'GET').toUpperCase()
+      if (target.startsWith('http://127.0.0.1:')) return realFetch(url, init)
+
+      if (target === 'https://api.github.com/user') {
+        return new Response(JSON.stringify({ login: 'huangbai-AI' }), { status: 200 })
+      }
+      // A. 新仓库 brand-new-skill 生命周期（404 -> POST /user/repos -> 0-commit 409 -> PUT contents -> tree/commit/ref）
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill' && method === 'GET') {
+        if (!repoCreated) return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+        return new Response(JSON.stringify({
+          full_name: 'huangbai-AI/brand-new-skill',
+          default_branch: 'main',
+          permissions: { push: !forbidPush },
+        }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/user/repos' && method === 'POST') {
+        const body = JSON.parse(init.body)
+        assert.equal(body.name, 'brand-new-skill')
+        repoCreated = true
+        return new Response(JSON.stringify({
+          full_name: 'huangbai-AI/brand-new-skill',
+          default_branch: 'main',
+          permissions: { push: true },
+        }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill/git/ref/heads/main' && method === 'GET') {
+        if (!emptyBootstrapped) {
+          return new Response(JSON.stringify({ message: 'Git Repository is empty.' }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ ref: 'refs/heads/main', object: { sha: newRepoHeadSha } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill/contents/SKILL.md' && method === 'PUT') {
+        emptyBootstrapped = true
+        newRepoHeadSha = '1111111000000000000000000000000000000000'
+        headTreeSha = 'tree_boot'
+        treesBySha.set(headTreeSha, [])
+        return new Response(JSON.stringify({ commit: { sha: newRepoHeadSha } }), { status: 201 })
+      }
+      if (target.startsWith('https://api.github.com/repos/huangbai-AI/brand-new-skill/git/commits/') && method === 'GET') {
+        return new Response(JSON.stringify({ sha: newRepoHeadSha, tree: { sha: headTreeSha } }), { status: 200 })
+      }
+      if (target.startsWith('https://api.github.com/repos/huangbai-AI/brand-new-skill/git/trees/') && method === 'GET') {
+        const reqTreeSha = target.split('/git/trees/')[1].split('?')[0]
+        return new Response(JSON.stringify({ sha: reqTreeSha, truncated: false, tree: treesBySha.get(reqTreeSha) || [] }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill/git/blobs' && method === 'POST') {
+        const raw = Buffer.from(JSON.parse(init.body).content, 'base64')
+        return new Response(JSON.stringify({ sha: computeGitBlobSha1(raw) }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill/git/trees' && method === 'POST') {
+        const body = JSON.parse(init.body)
+        const nextSha = `tree_new_repo_${++treeSeq}`
+        if (!body.base_tree) {
+          treesBySha.set(nextSha, body.tree.map(n => ({ ...n })))
+        } else {
+          const baseItems = treesBySha.get(body.base_tree) || []
+          const map = new Map(baseItems.map(n => [n.path, n]))
+          for (const n of body.tree) {
+            if (n.sha === null) map.delete(n.path)
+            else map.set(n.path, n)
+          }
+          treesBySha.set(nextSha, [...map.values()])
+        }
+        return new Response(JSON.stringify({ sha: nextSha }), { status: 201 })
+      }
+      const commitsTreeBySha = globalThis.__testCommitsTree || (globalThis.__testCommitsTree = new Map())
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill/git/commits' && method === 'POST') {
+        const body = JSON.parse(init.body)
+        const cSha = `c3d4e5f000000000000000000000000000000${String(100 + treeSeq)}`
+        commitsTreeBySha.set(cSha, body.tree)
+        return new Response(JSON.stringify({ sha: cSha }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/brand-new-skill/git/refs/heads/main' && method === 'PATCH') {
+        if (failNextRefUpdate) {
+          return new Response(JSON.stringify({ message: 'Internal Server Error' }), { status: 500 })
+        }
+        newRepoHeadSha = JSON.parse(init.body).sha
+        if (commitsTreeBySha.has(newRepoHeadSha)) {
+          headTreeSha = commitsTreeBySha.get(newRepoHeadSha)
+        }
+        return new Response(JSON.stringify({ ref: 'refs/heads/main', object: { sha: newRepoHeadSha } }), { status: 200 })
+      }
+
+      // B. Monorepo 带斜杠分支 + 子目录推送（不误删子目录外的根文件）
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo' && method === 'GET') {
+        return new Response(JSON.stringify({ full_name: 'huangbai-AI/team-monorepo', default_branch: 'main', permissions: { push: true } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/matching-refs/heads/' && method === 'GET') {
+        return new Response(JSON.stringify([{ ref: 'refs/heads/feat/v2', object: { sha: '7777777000000000000000000000000000000000' } }]), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/ref/heads/feat/v2' && method === 'GET') {
+        return new Response(JSON.stringify({ ref: 'refs/heads/feat/v2', object: { sha: '7777777000000000000000000000000000000000' } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/commits/7777777000000000000000000000000000000000' && method === 'GET') {
+        return new Response(JSON.stringify({ sha: '7777777000000000000000000000000000000000', tree: { sha: 'mono_tree_1' } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/trees/mono_tree_1?recursive=1' && method === 'GET') {
+        return new Response(JSON.stringify({
+          sha: 'mono_tree_1',
+          truncated: false,
+          tree: [
+            { path: 'README.md', mode: '100644', type: 'blob', sha: '1111111111111111111111111111111111111111' },
+            { path: 'skills/sub-skill/old.py', mode: '100644', type: 'blob', sha: '2222222222222222222222222222222222222222' },
+          ],
+        }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/blobs' && method === 'POST') {
+        const raw = Buffer.from(JSON.parse(init.body).content, 'base64')
+        return new Response(JSON.stringify({ sha: computeGitBlobSha1(raw) }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/trees' && method === 'POST') {
+        const body = JSON.parse(init.body)
+        assert.equal(body.base_tree, 'mono_tree_1')
+        assert.ok(body.tree.some(n => n.path === 'skills/sub-skill/SKILL.md' && n.sha))
+        assert.ok(body.tree.some(n => n.path === 'skills/sub-skill/old.py' && n.sha === null))
+        assert.ok(!body.tree.some(n => n.path === 'README.md'), '子目录推送绝不能改动或删除仓库根目录其他文件')
+        return new Response(JSON.stringify({ sha: 'mono_tree_2' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/commits' && method === 'POST') {
+        return new Response(JSON.stringify({ sha: '8888888000000000000000000000000000000888' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/team-monorepo/git/refs/heads/feat/v2' && method === 'PATCH') {
+        return new Response(JSON.stringify({ ref: 'refs/heads/feat/v2', object: { sha: '8888888000000000000000000000000000000888' } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: 'unhandled ' + method + ' ' + target }), { status: 500 })
+    }
+
+    try {
+      const newPkgZip = createZipBuffer([
+        { path: 'brand-new-skill/SKILL.md', data: Buffer.from('---\nname: brand-new-skill\ndescription: 全新上传并建库同步技能\n---\n# 全新技能 v1\n') },
+        { path: 'brand-new-skill/scripts/helper.sh', data: Buffer.from('#!/bin/sh\necho ok\n') },
+      ])
+      const stNew = await realFetch(endpoint + '?skillPackage=1&name=new.zip', {
+        method: 'PUT', headers: { cookie: memberCookie, 'Content-Type': 'application/octet-stream' }, body: newPkgZip,
+      })
+      const newPkgToken = (await stNew.json()).packageToken
+
+      // 1. 仓库尚不存在且未传 createGithubRepo 时返回 404 GITHUB_REPO_NOT_FOUND，且保留 newPkgToken
+      const notFoundRes = await post('skills.save', {
+        packageToken: newPkgToken,
+        githubUrl: 'https://github.com/huangbai-AI/brand-new-skill',
+      }, memberCookie)
+      assert.equal(notFoundRes.status, 404)
+      assert.equal(notFoundRes.data.code, 'GITHUB_REPO_NOT_FOUND')
+
+      // 2. 用户确认 createGithubRepo: true -> 自动建库、初始化空仓并一次性推送多文件提交
+      const createdRes = await post('skills.save', {
+        packageToken: newPkgToken,
+        githubUrl: 'https://github.com/huangbai-AI/brand-new-skill',
+        createGithubRepo: true,
+      }, memberCookie)
+      assert.equal(createdRes.status, 200)
+      assert.equal(createdRes.data.githubSync?.pushed, true)
+      assert.equal(createdRes.data.saved.githubCommit, 'c3d4e5f')
+      const newSkillId = createdRes.data.saved.id
+
+      // 3. 完全相同的内容使用 pushToGithub 再次推送 -> 识别树无差异 alreadyUpToDate，不产生空提交
+      const noopPush = await post('skills.save', {
+        id: newSkillId,
+        pushToGithub: true,
+      }, memberCookie)
+      assert.equal(noopPush.status, 200)
+      assert.equal(noopPush.data.githubSync?.pushed, false)
+      assert.equal(noopPush.data.githubSync?.alreadyUpToDate, true)
+      assert.equal(noopPush.data.saved.githubCommit, 'c3d4e5f')
+
+      // 4. GitHub 远端故障或无权限（push=false / 500）时绝不静默假成功，工作台原包与原记录毫发无损
+      const v2Zip = createZipBuffer([
+        { path: 'brand-new-skill/SKILL.md', data: Buffer.from('---\nname: brand-new-skill\ndescription: 全新上传并建库同步技能\n---\n# 故障测试版 v2\n') },
+        { path: 'brand-new-skill/scripts/helper.sh', data: Buffer.from('#!/bin/sh\necho v2\n') },
+      ])
+      const stV2 = await realFetch(endpoint + '?skillPackage=1&name=v2.zip', {
+        method: 'PUT', headers: { cookie: memberCookie, 'Content-Type': 'application/octet-stream' }, body: v2Zip,
+      })
+      const v2Token = (await stV2.json()).packageToken
+
+      forbidPush = true
+      const noPermRes = await post('skills.save', { id: newSkillId, packageToken: v2Token }, memberCookie)
+      assert.equal(noPermRes.status, 422)
+      assert.equal(noPermRes.data.code, 'GITHUB_NO_PUSH_PERMISSION')
+      forbidPush = false
+
+      failNextRefUpdate = true
+      const refErrRes = await post('skills.save', { id: newSkillId, packageToken: v2Token }, memberCookie)
+      assert.equal(refErrRes.status, 502)
+      assert.equal(refErrRes.data.code, 'GITHUB_PUSH_FAILED')
+      failNextRefUpdate = false
+
+      // 核验失败后工作台中的记录仍是 v1（绝未假成功写入 v2）
+      const checkStillV1 = await get(`?skillDetail=${encodeURIComponent(newSkillId)}`, memberCookie)
+      assert.match(checkStillV1.data.item.skillMarkdown, /全新技能 v1/)
+      assert.equal(checkStillV1.data.item.githubCommit, 'c3d4e5f')
+
+      // 故障恢复后复用同一 v2Token 重试立即成功
+      const retryOk = await post('skills.save', { id: newSkillId, packageToken: v2Token }, memberCookie)
+      assert.equal(retryOk.status, 200)
+      assert.equal(retryOk.data.githubSync?.pushed, true)
+      assert.match(retryOk.data.saved.skillMarkdown, /故障测试版 v2/)
+
+      // 5. Monorepo 斜杠分支 + 子目录推送成功且精准清理子目录内旧文件
+      const monoZip = createZipBuffer([
+        { path: 'sub-skill/SKILL.md', data: Buffer.from('---\nname: sub-skill\ndescription: 子目录同步技能说明\n---\n# 子目录技能\n') },
+      ])
+      const stMono = await realFetch(endpoint + '?skillPackage=1&name=mono.zip', {
+        method: 'PUT', headers: { cookie: memberCookie, 'Content-Type': 'application/octet-stream' }, body: monoZip,
+      })
+      const monoSave = await post('skills.save', {
+        packageToken: (await stMono.json()).packageToken,
+        githubUrl: 'https://github.com/huangbai-AI/team-monorepo/tree/feat/v2/skills/sub-skill',
+      }, memberCookie)
+      assert.equal(monoSave.status, 200)
+      assert.equal(monoSave.data.githubSync?.pushed, true)
+      assert.equal(monoSave.data.githubSync?.branch, 'feat/v2')
+      assert.equal(monoSave.data.saved.githubCommit, '8888888')
+      assert.equal(monoSave.data.saved.githubUrl, 'https://github.com/huangbai-AI/team-monorepo/tree/feat/v2/skills/sub-skill')
+
+      // 6. QA-T10-B1 回归：先上传纯本地包（无 githubUrl），之后在本地替换模式下补绑 GitHub 仓库并推送已存包（无需重传 zip）
+      const backfillZip = createZipBuffer([
+        { path: 'backfill-push/SKILL.md', data: Buffer.from('---\nname: backfill-push\ndescription: 已存包补绑仓库同步测试\n---\n# 补推测试正文\n') },
+        { path: 'backfill-push/scripts/go.sh', data: Buffer.from('#!/bin/sh\necho backfill\n') },
+      ])
+      const stBackfill = await realFetch(endpoint + '?skillPackage=1&name=backfill.zip', {
+        method: 'PUT', headers: { cookie: memberCookie, 'Content-Type': 'application/octet-stream' }, body: backfillZip,
+      })
+      const localOnlySave = await post('skills.save', {
+        packageToken: (await stBackfill.json()).packageToken,
+      }, memberCookie)
+      assert.equal(localOnlySave.status, 200)
+      const backfillId = localOnlySave.data.saved.id
+      const origBackfillHash = localOnlySave.data.saved.contentHash
+      assert.ok(origBackfillHash)
+
+      // 重置模拟建库状态用于测试补绑不存在仓库 -> 404 拦截且绝不销毁原包 -> createGithubRepo 推送成功
+      repoCreated = false
+      emptyBootstrapped = false
+      newRepoHeadSha = ''
+      headTreeSha = 'tree_empty'
+      treesBySha.clear()
+      treesBySha.set('tree_empty', [])
+
+      const bind404 = await post('skills.save', {
+        id: backfillId,
+        name: localOnlySave.data.saved.name,
+        category: localOnlySave.data.saved.category,
+        keepDescription: true,
+        pushToGithub: true,
+        githubUrl: 'https://github.com/huangbai-AI/brand-new-skill',
+      }, memberCookie)
+      assert.equal(bind404.status, 404)
+      assert.equal(bind404.data.code, 'GITHUB_REPO_NOT_FOUND')
+
+      const stillIntact = await get(`?skillDetail=${encodeURIComponent(backfillId)}`, memberCookie)
+      assert.equal(stillIntact.data.item.contentHash, origBackfillHash, '404 拦截后原云端包哈希绝不能被清空')
+      assert.match(stillIntact.data.item.skillMarkdown, /补推测试正文/, '原指令正文绝不能被销毁')
+      assert.equal(stillIntact.data.item.fileCount, 2)
+
+      const bindCreateOk = await post('skills.save', {
+        id: backfillId,
+        name: localOnlySave.data.saved.name,
+        category: localOnlySave.data.saved.category,
+        keepDescription: true,
+        pushToGithub: true,
+        createGithubRepo: true,
+        githubUrl: 'https://github.com/huangbai-AI/brand-new-skill',
+      }, memberCookie)
+      assert.equal(bindCreateOk.status, 200)
+      assert.equal(bindCreateOk.data.githubSync?.pushed, true)
+      assert.equal(bindCreateOk.data.saved.githubUrl, 'https://github.com/huangbai-AI/brand-new-skill')
+      assert.ok(bindCreateOk.data.saved.githubCommit)
+      assert.equal(bindCreateOk.data.saved.contentHash, origBackfillHash)
+      assert.match(bindCreateOk.data.saved.skillMarkdown, /补推测试正文/)
+    } finally {
+      globalThis.fetch = realFetch
+    }
   })
 })
