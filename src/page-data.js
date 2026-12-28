@@ -81,6 +81,7 @@ export function pageResult(key, data) {
       config: data?.config || null,
       activeDealsSummary: data?.activeDealsSummary ?? null,
       platforms: Array.isArray(data?.platforms) ? data.platforms : [],
+      publicChannels: Array.isArray(data?.publicChannels) ? data.publicChannels : [],
       jobs: Array.isArray(data?.jobs) ? data.jobs : [],
       runs: Array.isArray(data?.runs) ? data.runs : [],
     }
@@ -158,6 +159,9 @@ const OPS_PLATFORM_LABELS = {
   x: 'X',
   tiktok: 'TikTok',
   instagram: 'Instagram',
+  youtube: 'YouTube',
+  github: 'GitHub 周榜',
+  hellogithub: 'HelloGitHub',
 }
 
 const opsShanghaiPartsFmt = new Intl.DateTimeFormat('en-CA', {

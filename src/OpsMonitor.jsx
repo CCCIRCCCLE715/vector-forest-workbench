@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
   AlertTriangle, ArrowUp, ArrowUpRight, Check, CheckCheck, ChevronRight, Database, ExternalLink,
-  Eye, Film, Flame, Heart, Image as ImageIcon, Link2, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Trash2, X, Zap,
+  Eye, Film, Flame, Globe, Heart, Image as ImageIcon, Layers, Link2, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Star, Trash2, X, Zap,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -15,14 +15,14 @@ import {
 } from './page-data.js'
 import { watchRefresh } from './background-refresh.js'
 import WeeklyHotConfigPanel, {
-  AiCurationMonitorModule, FEED_PLATFORM_OPTIONS, SEARCH_PLATFORM_OPTIONS, formatRuleSchedule, formatRuleScopeBrief, normalizeFrontendRules,
+  AiCurationMonitorModule, FEED_PLATFORM_OPTIONS, SEARCH_PLATFORM_OPTIONS, TRENDING_PLATFORM_OPTIONS, formatRuleSchedule, formatRuleScopeBrief, normalizeFrontendRules,
 } from './WeeklyHotConfigPanel.jsx'
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import TeamDevicesSection from './TeamDevicesSection.jsx'
 import { syncLocalDeviceNow } from './local-device-bridge.js'
 import {
   cleanScrapedTitleNoise, displayCardTypeTags, formatLikes,
-  isGenericSystemRecommendationText, isPlayableTopicMedia,
+  isGenericSystemRecommendationText, isOpenSourceTopic, isPlayableTopicMedia,
   meaningfulWeeklyKeywords, resolveDisplayTopicTitle, resolveTopicAiSummary,
   sanitizeTopicWording, sourceLabel, topicMemberNames, topicPrimaryMember,
 } from './topic-week.js'
@@ -35,8 +35,19 @@ const PLATFORM_NAMES = {
   x: 'X',
   tiktok: 'TikTok',
   instagram: 'Instagram',
+  youtube: 'YouTube',
+  github: 'GitHub 周榜',
+  hellogithub: 'HelloGitHub',
   website: '特定网站',
 }
+
+const PUBLIC_CHANNEL_DEFAULTS = [
+  { platform: 'youtube', label: 'YouTube', url: 'https://www.youtube.com/', desc: '免登录检索每周高赞视频与频道追更' },
+  { platform: 'github', label: 'GitHub 周榜', url: 'https://github.com/trending?since=weekly', desc: '每周新增 Star 最多的开源项目榜' },
+  { platform: 'hellogithub', label: 'HelloGitHub', url: 'https://hellogithub.com/', desc: 'HelloGitHub 中与 AI / 设计 / 编程相关的精选项目' },
+]
+
+const PUBLIC_CHANNEL_KEY_SET = new Set(['website', 'youtube', 'github', 'hellogithub'])
 
 const resolveTopicCardOwnerDisplay = topicPrimaryMember
 
@@ -114,11 +125,12 @@ function aggregateRunChannelRows(pResults, accountMatrix, runErrStr) {
     const slotTargets = resolvePlatformRowSlotTargets(row, accountMatrix, runErrStr)
     const targetAcc = slotTargets.primary
     const basePLabel = PLATFORM_NAMES[row.platform] || row.platform
-    const pLabel = row.platform === 'website'
+    const isPublicChannel = PUBLIC_CHANNEL_KEY_SET.has(row.platform)
+    const pLabel = isPublicChannel
       ? basePLabel
       : (targetAcc ? targetAcc.title : `${basePLabel}（历史未标槽位）`)
-    const channelKey = row.platform === 'website'
-      ? 'website:public'
+    const channelKey = isPublicChannel
+      ? `${row.platform}:public`
       : (targetAcc ? targetAcc.id : `${row.platform}:${row.slot || 'legacy'}`)
     const rowErr = row.status !== 'ok' || Boolean(row.error)
 
@@ -170,9 +182,14 @@ function aggregateRunChannelRows(pResults, accountMatrix, runErrStr) {
 
 function RunTopicThumb({ item, onPlay }) {
   const isImageNote = item?.mediaType === 'image'
+  const isRepoNote = item?.mediaType === 'repo' || isOpenSourceTopic(item)
   const sp = String(item?.sourcePlatform || item?.sourcePostId || '').toLowerCase()
   const u = String(item?.url || '').toLowerCase()
-  const defaultAspect = (sp.startsWith('bilibili') || sp.startsWith('youtube') || u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com'))
+  const defaultAspect = (
+    sp.startsWith('bilibili') || sp.startsWith('youtube') || sp.startsWith('github') || sp.startsWith('hellogithub') ||
+    u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com') || u.includes('youtu.be') ||
+    u.includes('github.com') || u.includes('hellogithub.com')
+  )
     ? 'landscape'
     : 'portrait'
   const [aspect, setAspect] = useState(defaultAspect)
@@ -211,10 +228,10 @@ function RunTopicThumb({ item, onPlay }) {
         />
       ) : (
         <div className="topic-thumb-placeholder">
-          {isImageNote ? <ImageIcon size={18}/> : <Film size={18}/>}
+          {isImageNote ? <ImageIcon size={18}/> : isRepoNote ? <Layers size={18}/> : <Film size={18}/>}
         </div>
       )}
-      <span className="topic-thumb-kind">{isImageNote ? '图文' : '视频'}</span>
+      <span className="topic-thumb-kind">{isImageNote ? '图文' : isRepoNote ? '开源' : '视频'}</span>
     </div>
   )
 }
@@ -258,6 +275,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     config: null,
     activeDealsSummary: null,
     platforms: [],
+    publicChannels: [],
     jobs: [],
     runs: [],
   }
@@ -271,6 +289,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [showFinishedQueueHistory, setShowFinishedQueueHistory] = useState(false)
   const [openRunIds, setOpenRunIds] = useState(() => new Set())
   const [selectedAccountId, setSelectedAccountId] = useState('')
+  const [selectedPublicChannelKey, setSelectedPublicChannelKey] = useState('')
   const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false)
 
   const [loading, setLoading] = useState(!snapshot)
@@ -297,6 +316,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [dispatchModeTab, setDispatchModeTab] = useState('search')
   const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
   const [dispatchFeedPlats, setDispatchFeedPlats] = useState(['x', 'tiktok', 'instagram'])
+  const [dispatchTrendingPlats, setDispatchTrendingPlats] = useState(['github', 'hellogithub'])
   const [dispatchKeywords, setDispatchKeywords] = useState('')
   const [dispatchPrioritize, setDispatchPrioritize] = useState(false)
   const [detailModalRunId, setDetailModalRunId] = useState('')
@@ -734,10 +754,19 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       } else if (mode === 'single' && Array.isArray(customPlatforms) && customPlatforms.length > 0) {
         const p = customPlatforms[0]
         const isOverseasFeed = p === 'tiktok' || p === 'instagram'
+        const isTrendingBoard = p === 'github' || p === 'hellogithub'
         input = {
           kind: isOverseasFeed ? 'overseas_feed' : 'weekly_hot',
+          ...(isTrendingBoard ? { ruleMode: 'trending' } : {}),
           platforms: [p],
           prioritize: true,
+        }
+      } else if (mode === 'custom_trending') {
+        input = {
+          kind: 'weekly_hot',
+          ruleMode: 'trending',
+          platforms: dispatchTrendingPlats,
+          prioritize: dispatchPrioritize,
         }
       } else if (mode === 'custom_feed') {
         input = {
@@ -767,7 +796,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       const json = await res.json().catch(() => ({}))
       if (res.status === 401) {
         await safeRefreshAuthBounded()
-        return
+        return false
       }
       if (!res.ok) throw new Error(json.error || '派发任务失败')
       if (json.monitor) applySnapshot(json.monitor)
@@ -779,8 +808,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       }
       setListTab('queue')
       setCmdNotice(`已加入排队：${json.task?.title || '抓取任务'}`)
+      return true
     } catch (err) {
       setError(err.message)
+      return false
     } finally {
       setQueueBusyKey('')
     }
@@ -1587,6 +1618,40 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const selectedAccountHistory = useMemo(
     () => (selectedAccount ? buildAccountHistory(selectedAccount, runs) : []),
     [selectedAccount, runs]
+  )
+
+  const publicChannelsList = useMemo(() => {
+    const incoming = Array.isArray(data.publicChannels) ? data.publicChannels : []
+    const byPlat = new Map(incoming.filter(c => c && c.platform).map(c => [c.platform, c]))
+    return PUBLIC_CHANNEL_DEFAULTS.map(def => {
+      const live = byPlat.get(def.platform) || null
+      const lamp = live?.lamp || 'idle'
+      const lastAt = live?.lastRunAt || null
+      const statusSummary = lamp === 'red'
+        ? (live?.error || '最近抓取异常')
+        : live?.acknowledged
+          ? '上次异常已处理'
+          : lastAt
+            ? `最近抓取 ${formatMonitorTime(lastAt, true)}`
+            : '免登录直连'
+      return {
+        ...def,
+        ...(live || {}),
+        lamp,
+        lastRunAt: lastAt,
+        statusSummary,
+      }
+    })
+  }, [data.publicChannels])
+
+  const selectedPublicChannel = useMemo(
+    () => publicChannelsList.find(c => c.platform === selectedPublicChannelKey) || null,
+    [publicChannelsList, selectedPublicChannelKey]
+  )
+
+  const selectedPublicChannelHistory = useMemo(
+    () => (selectedPublicChannel ? buildAccountHistory({ id: `${selectedPublicChannel.platform}:public`, platform: selectedPublicChannel.platform, slot: 'default' }, runs) : []),
+    [selectedPublicChannel, runs]
   )
 
   const toggleCatalog = Array.isArray(data.toggleCatalog) ? data.toggleCatalog : []
@@ -2494,6 +2559,34 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
             )
           })}
         </div>
+
+        <div className="ops-clean-pub-section">
+          <div className="ops-clean-pub-head">
+            <span><Globe size={12}/>免登录公开渠道</span>
+            <small>无需扫码 · 零风控直连采集</small>
+          </div>
+          <div className="ops-clean-pub-grid">
+            {publicChannelsList.map(ch => {
+              const dotCls = lampToDotClass(ch.lamp)
+              return (
+                <button
+                  key={ch.platform}
+                  type="button"
+                  title={`${ch.label}：${ch.desc}（${ch.statusSummary}）`}
+                  className={'ops-clean-pub-tile' + (ch.lamp === 'red' ? ' is-err' : '')}
+                  onClick={() => setSelectedPublicChannelKey(ch.platform)}>
+                  <span className="ops-clean-acc-title">
+                    <i className={'ops-lamp-dot ' + dotCls} aria-hidden="true"/>
+                    <strong>{ch.label}</strong>
+                  </span>
+                  <span className="ops-clean-acc-nick numeric">
+                    {ch.statusSummary}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
       </Card>
 
       {/* 3. 自动抓取规则：外层仅保留状态圆点 + 最核心时间 + 配置弹窗按钮 */}
@@ -2872,9 +2965,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
                   <Button type="button" size="sm" variant="outline"
                     disabled={Boolean(queueBusyKey)}
-                    onClick={() => {
-                      void enqueueTask('single', [selectedAccount.platform])
-                      setSelectedAccountId('')
+                    onClick={async () => {
+                      if (await enqueueTask('single', [selectedAccount.platform])) {
+                        setSelectedAccountId('')
+                      }
                     }}>
                     <RefreshCw size={13}/>单独补抓
                   </Button>
@@ -2926,6 +3020,75 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         </Dialog.Portal>
       </Dialog.Root>
 
+      {/* 弹窗 A2：点击免登录公开渠道查看说明、单独抓取与近期记录 */}
+      <Dialog.Root open={Boolean(selectedPublicChannel)} onOpenChange={open => { if (!open) setSelectedPublicChannelKey('') }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dialog-overlay"/>
+          <Dialog.Content className="dialog-content ops-acc-detail-dialog ops-pub-channel-dialog">
+            {selectedPublicChannel && (
+              <>
+                <div className="ops-acc-dialog-head">
+                  <div>
+                    <Dialog.Title className="ops-acc-dialog-title">
+                      <i className={'ops-lamp-dot ' + lampToDotClass(selectedPublicChannel.lamp)} aria-hidden="true"/>
+                      <span>{selectedPublicChannel.label}</span>
+                      <span className="ops-pub-free-badge">免扫码直连</span>
+                    </Dialog.Title>
+                    <Dialog.Description className={'ops-acc-dialog-nick' + (selectedPublicChannel.lamp === 'red' ? ' is-err' : '')}>
+                      {selectedPublicChannel.desc} · {selectedPublicChannel.statusSummary}
+                    </Dialog.Description>
+                  </div>
+                  <Dialog.Close asChild>
+                    <button type="button" className="ops-dialog-close" aria-label="关闭"><X size={16}/></button>
+                  </Dialog.Close>
+                </div>
+
+                <div className="ops-acc-dialog-actions">
+                  <Button type="button" size="sm"
+                    disabled={Boolean(queueBusyKey)}
+                    onClick={async () => {
+                      if (await enqueueTask('single', [selectedPublicChannel.platform])) {
+                        setSelectedPublicChannelKey('')
+                      }
+                    }}>
+                    <RefreshCw size={13}/>单独立即抓取
+                  </Button>
+
+                  {selectedPublicChannel.url && (
+                    <Button asChild size="sm" variant="outline">
+                      <a href={selectedPublicChannel.url} target="_blank" rel="noopener noreferrer">
+                        <ExternalLink size={13}/>打开原站查看
+                      </a>
+                    </Button>
+                  )}
+                </div>
+
+                {error && <p className="ops-monitor-error" role="alert">{error}</p>}
+
+                <div className="ops-acc-history-section">
+                  <span className="ops-acc-history-label">近期记录</span>
+                  {selectedPublicChannelHistory.length === 0 ? (
+                    <div className="ops-acc-history-empty">暂无该公开渠道的抓取记录，点击上方「单独立即抓取」即可运行</div>
+                  ) : (
+                    <div className="ops-acc-history-list">
+                      {selectedPublicChannelHistory.map(item => (
+                        <div key={item.id} className={'ops-acc-history-row' + (item.err ? ' is-err' : '')}>
+                          <span className="ops-acc-history-main">
+                            <i className={'ops-lamp-dot ' + (item.err ? 'is-red' : 'is-green')} aria-hidden="true"/>
+                            <span>{item.text}</span>
+                          </span>
+                          <time className="numeric">{item.time}</time>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       {/* 弹窗 B：派发抓取任务（唯一保留的派发入口，可直接选已配置规则，也可发起临时检索/刷流） */}
       <Dialog.Root open={dispatchDialogOpen} onOpenChange={setDispatchDialogOpen}>
         <Dialog.Portal>
@@ -2947,7 +3110,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               <div className="ops-dispatch-presets">
                 <span className="ops-acc-history-label">按任务配置中的规则派发</span>
                 {configuredRules.map(rule => {
-                  const modeBadge = rule.mode === 'feed' ? '慢速刷流' : rule.mode === 'target' ? '特定博主/网站' : '关键词检索'
+                  const modeBadge = rule.mode === 'feed'
+                    ? '慢速刷流'
+                    : rule.mode === 'trending'
+                      ? '开源榜单'
+                      : rule.mode === 'target'
+                        ? '特定博主/网站'
+                        : '关键词检索'
                   const disabledRule = Boolean(queueBusyKey) ||
                     (rule.mode === 'target' ? (rule.targets || []).length === 0 : (rule.platforms || []).length === 0)
                   return (
@@ -2981,6 +3150,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     onClick={() => setDispatchModeTab('feed')}>
                     慢速刷流
                   </button>
+                  <button type="button" role="tab"
+                    aria-selected={dispatchModeTab === 'trending'}
+                    className={'ops-dispatch-mini-tab' + (dispatchModeTab === 'trending' ? ' is-active' : '')}
+                    onClick={() => setDispatchModeTab('trending')}>
+                    开源榜单
+                  </button>
                 </div>
               </div>
 
@@ -3003,6 +3178,19 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     value={dispatchKeywords}
                     onChange={e => setDispatchKeywords(e.target.value)}/>
                 </>
+              ) : dispatchModeTab === 'trending' ? (
+                <div className="ops-custom-plat-checks">
+                  {TRENDING_PLATFORM_OPTIONS.map(p => {
+                    const checked = dispatchTrendingPlats.includes(p.key)
+                    return (
+                      <label key={p.key} className={'ops-plat-check' + (checked ? ' is-checked' : '')}>
+                        <input type="checkbox" checked={checked}
+                          onChange={() => setDispatchTrendingPlats(cur => checked ? cur.filter(k => k !== p.key) : [...cur, p.key])}/>
+                        <span>{p.label}</span>
+                      </label>
+                    )
+                  })}
+                </div>
               ) : (
                 <div className="ops-custom-plat-checks">
                   {FEED_PLATFORM_OPTIONS.map(p => {
@@ -3025,8 +3213,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   <span>优先插队到第 1 位</span>
                 </label>
                 <Button type="button" size="sm"
-                  disabled={Boolean(queueBusyKey) || (dispatchModeTab === 'search' ? dispatchPlats.length === 0 : dispatchFeedPlats.length === 0)}
-                  onClick={() => enqueueTask(dispatchModeTab === 'feed' ? 'custom_feed' : 'custom')}>
+                  disabled={Boolean(queueBusyKey) || (
+                    dispatchModeTab === 'search'
+                      ? dispatchPlats.length === 0
+                      : dispatchModeTab === 'trending'
+                        ? dispatchTrendingPlats.length === 0
+                        : dispatchFeedPlats.length === 0
+                  )}
+                  onClick={() => enqueueTask(
+                    dispatchModeTab === 'feed'
+                      ? 'custom_feed'
+                      : dispatchModeTab === 'trending'
+                        ? 'custom_trending'
+                        : 'custom'
+                  )}>
                   确认入队
                 </Button>
               </div>
@@ -3075,7 +3275,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     return false
                   }
                   const sp = String(it.sourcePlatform || (it.sourcePostId || '').split(':')[0] || '').toLowerCase()
-                  if (sp && ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'website'].includes(sp)) {
+                  if (sp && ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub', 'website'].includes(sp)) {
                     return sp === filterPlat
                   }
                   const lbl = sourceLabel(it.url, it)
@@ -3085,7 +3285,10 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   if (filterPlat === 'x') return lbl === 'X'
                   if (filterPlat === 'tiktok') return lbl === 'TikTok'
                   if (filterPlat === 'instagram') return lbl === 'Instagram'
-                  if (filterPlat === 'website') return !['小红书', '小红书图文', '抖音', '哔哩哔哩', 'X', 'TikTok', 'Instagram'].includes(lbl)
+                  if (filterPlat === 'youtube') return lbl === 'YouTube'
+                  if (filterPlat === 'github') return lbl === 'GitHub'
+                  if (filterPlat === 'hellogithub') return lbl === 'HelloGitHub'
+                  if (filterPlat === 'website') return !['小红书', '小红书图文', '抖音', '哔哩哔哩', 'X', 'TikTok', 'Instagram', 'YouTube', 'GitHub', 'HelloGitHub'].includes(lbl)
                   return true
                 })
               const addedItemsCount = platScopedItems.filter(it => it.runMatchType !== 'duplicate').length
@@ -3230,7 +3433,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                   />
                                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
-                                  {likesText && <span className="topic-stat-chip is-hot-likes"><Heart size={11}/>{likesText}</span>}
+                                  {likesText && <span className="topic-stat-chip is-hot-likes">{isOpenSourceTopic(item) ? <Star size={11}/> : <Heart size={11}/>}{likesText}</span>}
                                   {cardTypeTags.map(t => <span key={t} className="topic-type-chip">{t}</span>)}
                                   {weeklyKeywords.slice(0, 2).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                                 </div>
@@ -3294,7 +3497,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         <span>{sourceLabel(previewPlayingItem.url, previewPlayingItem)}</span>
                         {previewPlayingItem.sourceAuthor && <span>@{String(previewPlayingItem.sourceAuthor).replace(/^@+/, '')}</span>}
                         {(previewPlayingItem.likesLabel || formatLikes(previewPlayingItem.likes)) && (
-                          <span><Heart size={12}/>{previewPlayingItem.likesLabel || formatLikes(previewPlayingItem.likes)}</span>
+                          <span>{isOpenSourceTopic(previewPlayingItem) ? <Star size={12}/> : <Heart size={12}/>}{previewPlayingItem.likesLabel || formatLikes(previewPlayingItem.likes)}</span>
                         )}
                       </div>
                     </div>

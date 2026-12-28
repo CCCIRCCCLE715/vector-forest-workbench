@@ -54,7 +54,7 @@ LEGACY_TYPE_TAG_ALIASES = {
     "AI内容(非教程)": "AI内容",
 }
 
-OVERSEAS_PLATFORMS = {"x", "tiktok", "instagram", "youtube"}
+OVERSEAS_PLATFORMS = {"x", "tiktok", "instagram", "youtube", "github"}
 HASHTAG_RE = re.compile(r"#([^\s#\[\]，。！？、；：\"'<>]{1,40})(?:\[话题\])?#?")
 HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 LATIN_RE = re.compile(r"[A-Za-z]")
@@ -651,6 +651,8 @@ def download_image_as_data_url(image_url: str, platform: str = "", proxy_url: st
         "xiaohongshu": "https://www.xiaohongshu.com/",
         "douyin": "https://www.douyin.com/",
         "youtube": "https://www.youtube.com/",
+        "github": "https://github.com/",
+        "hellogithub": "https://hellogithub.com/",
     }
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -658,7 +660,7 @@ def download_image_as_data_url(image_url: str, platform: str = "", proxy_url: st
     }
     eff_proxy = proxy_url or detect_local_proxy()
     prefer_proxy = (platform or "").lower() in OVERSEAS_PLATFORMS or any(
-        h in u.lower() for h in ("twimg.com", "cdninstagram.com", "fbcdn.net", "tiktokcdn", "ytimg.com")
+        h in u.lower() for h in ("twimg.com", "cdninstagram.com", "fbcdn.net", "tiktokcdn", "ytimg.com", "githubassets.com", "githubusercontent.com")
     )
     openers: list[urllib.request.OpenerDirector] = []
     if eff_proxy and prefer_proxy:
@@ -721,6 +723,14 @@ def extract_media_cover_and_frames(
         "fetchedAuthor": "",
     }
     if not clean_url.startswith(("http://", "https://")):
+        return result
+    if plat in ("github", "hellogithub") or any(h in clean_url.lower() for h in ("github.com/", "hellogithub.com/")):
+        if need_cover and not result["coverDataUrl"]:
+            gh_m = re.search(r"(?:github\.com|hellogithub\.com/repository)/([^/#?]+/[^/#?]+)", clean_url, re.I)
+            if gh_m:
+                clean_slug = re.sub(r"\.git$", "", gh_m.group(1).rstrip("/"), flags=re.I).rstrip("/")
+                og_u = f"https://opengraph.githubassets.com/1/{clean_slug}"
+                result["coverDataUrl"] = download_image_as_data_url(og_u, "github", eff_proxy)
         return result
     if plat == "xiaohongshu" and "xsec_token=" not in clean_url:
         return result
@@ -1020,15 +1030,22 @@ def call_gemini_topic_analysis(
                 deal_lines.append(f"- dealId={d.get('id', '')} | 品牌={d.get('client', '')} | 项目={d.get('title', '')}{ddate} | 简报要点={brief_snip or '暂无详细文字'}")
             curation_block += "\n【近期待拍商单清单（若该视频很适合作为某商单的灵感或案例，请填入 matchedDeals，否则返回 []）】\n" + "\n".join(deal_lines) + "\n"
 
+        is_repo_source = plat in ("github", "hellogithub")
+        source_noun = "开源项目 / 新工具选题卡片" if is_repo_source else "参考视频"
         system_text = (
-            "你是黄白短视频团队选题中台的资深看片编导与选品官。请结合提供的视频抽帧画面（或封面）与原帖文案信息，"
-            "为这条参考视频生成中文标题、深度看片总结，并对照下方选品手册与当前生效结构化权重配置打分，严格输出 JSON 对象，包含以下键：\n"
+            f"你是黄白短视频团队选题中台的资深看片编导与选品官。请结合提供的画面/预览图与原帖信息，"
+            f"为这条{source_noun}生成中文标题、深度拆解总结，并对照下方选品手册与当前生效结构化权重配置打分，严格输出 JSON 对象，包含以下键：\n"
             "1. \"title\": 简洁自然的中文标题（14～36 字）。若原帖本身已有清晰准确的中文标题，保留核心意思并去掉多余话题标签、表情和“查看翻译”；"
-            "若原帖是英文、纯标签、纯符号或无标题，必须根据画面与内容提炼一句直白好懂的中文标题。\n"
-            "2. \"longDescription\": 一段完整连贯的中文 AI 看片总结（180～340 字，单段话不分点）。自然讲清：视频画面里具体展示了什么、"
-            "开头前 3 秒怎么抓人、核心用了什么工具/方法/创意设定，以及为什么互动表现好、有什么值得我们借鉴的地方。\n"
-            "3. \"whatItDoes\": 画面与开头钩子（45～100 字）。\n"
-            "4. \"whatItTeaches\": 核心方法与信息（45～100 字）。\n"
+            "若原帖是英文、仓库名、纯标签或无标题，必须根据内容提炼一句直白好懂、适合做短视频选题的中文标题。\n"
+            "2. \"longDescription\": 一段完整连贯的中文 AI 拆解总结（180～340 字，单段话不分点）。自然讲清："
+            + (
+                "这个开源项目或工具具体解决什么痛点、有哪些直观可见的界面/效果亮点、如果拍成黄白的短视频前 3 秒可以怎么展示惊艳成果，以及为什么近期星标暴涨或值得我们跟进。\n"
+                if is_repo_source
+                else "视频画面里具体展示了什么、开头前 3 秒怎么抓人、核心用了什么工具/方法/创意设定，以及为什么互动表现好、有什么值得我们借鉴的地方。\n"
+            )
+            + "3. \"whatItDoes\": "
+            + ("界面效果与建议开头钩子（45～100 字）。\n" if is_repo_source else "画面与开头钩子（45～100 字）。\n")
+            + "4. \"whatItTeaches\": 核心方法与信息（45～100 字）。\n"
             "5. \"whyItsGood\": 为什么好·可借鉴点（45～100 字）。\n"
             "6. \"typeTags\": 数组，严格从 [\"AIGC教程\", \"设计教程\", \"VibeCoding教程\", \"AI办公教程\", \"AI内容\", \"其他灵感\"] 中选 1～2 个。\n"
             "7. \"toolsMentioned\": 数组，视频明确展示或提到的具体 AI 模型/软件/工具名（如 [\"Seedance\", \"Claude Code\", \"Blender\"]，不确定或无则填 []）。\n"

@@ -1,7 +1,8 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { ArrowUpRight, Film, Image as ImageIcon, RefreshCw, Upload, Volume2 } from 'lucide-react'
+import { ArrowUpRight, Film, Image as ImageIcon, Layers, RefreshCw, Upload, Volume2 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { playbackPost } from './topic-playback.js'
+import { isOpenSourceTopic } from './topic-week.js'
 
 const MAX_MANUAL_TOPIC_VIDEO_BYTES = 150 * 1024 * 1024
 
@@ -144,9 +145,15 @@ export default function TopicPlayer({ item, cache, onRefreshMedia, onMediaUpload
     ? '/api/workbench?topicMedia=1&id=' + encodeURIComponent(item.id) + '&v=' + attempt + '&t=' + encodeURIComponent(item.mediaCachedAt || item.videoUrlFetchedAt || '')
     : ''
 
+  const isRepoCard = item.mediaType === 'repo' || isOpenSourceTopic(item)
+
   useEffect(() => {
     if (item.mediaType === 'image') {
       setResult({ sources: [], isImageNote: true })
+      return
+    }
+    if (isRepoCard && !hasCachedBucketVideo && !item.videoUrl && !embed) {
+      setResult({ sources: [], isRepoNote: true })
       return
     }
     let closed = false
@@ -241,6 +248,21 @@ export default function TopicPlayer({ item, cache, onRefreshMedia, onMediaUpload
       <p>这是一篇图文笔记，没有视频流，可直接打开原帖查看完整多图与正文。</p>
       <div className="topic-player-fallback-actions">
         <OriginalTopicLink item={item} className="topic-source-btn">打开图文原帖<ArrowUpRight size={14}/></OriginalTopicLink>
+      </div>
+    </div>
+  }
+
+  if (isRepoCard && !hasCachedBucketVideo && !item.videoUrl && !embed) {
+    return <div className="topic-player-fallback">
+      <Layers size={28}/>
+      <p>这是一个开源项目卡片，可直接打开项目主页查看完整功能介绍、在线演示与仓库源码。</p>
+      <div className="topic-player-fallback-actions">
+        <OriginalTopicLink item={item} className="topic-source-btn">打开项目主页<ArrowUpRight size={14}/></OriginalTopicLink>
+        {item.permanentSearchUrl && item.permanentSearchUrl !== item.url && (
+          <a href={item.permanentSearchUrl} target="_blank" rel="noopener noreferrer" className="topic-source-btn">
+            GitHub 仓库<ArrowUpRight size={14}/>
+          </a>
+        )}
       </div>
     </div>
   }

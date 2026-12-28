@@ -81,6 +81,10 @@ export function resolveDataDirectory(customDir) {
 }
 
 export function inferTopicPlatform(item = {}) {
+  const fromPlat = typeof item.sourcePlatform === 'string' ? item.sourcePlatform.trim().toLowerCase() : ''
+  if (fromPlat && ['xiaohongshu', 'douyin', 'bilibili', 'youtube', 'instagram', 'tiktok', 'x', 'github', 'hellogithub'].includes(fromPlat)) {
+    return fromPlat
+  }
   const fromKey = typeof item.sourcePostId === 'string' && item.sourcePostId.includes(':')
     ? item.sourcePostId.split(':')[0].toLowerCase()
     : ''
@@ -93,6 +97,8 @@ export function inferTopicPlatform(item = {}) {
     if (host.includes('douyin') || host.includes('iesdouyin')) return 'douyin'
     if (host.includes('bilibili') || host.includes('b23.tv')) return 'bilibili'
     if (host.includes('youtube') || host.includes('youtu.be')) return 'youtube'
+    if (host.includes('hellogithub')) return 'hellogithub'
+    if (host === 'github.com' || host.endsWith('.github.com')) return 'github'
     if (host.includes('instagram')) return 'instagram'
     if (host.includes('tiktok')) return 'tiktok'
     if (host === 'x.com' || host.endsWith('.x.com') || host.includes('twitter.com')) return 'x'
@@ -103,7 +109,7 @@ export function inferTopicPlatform(item = {}) {
 function deriveTopicMediaStatus(item = {}) {
   if (item.mediaStatus) return String(item.mediaStatus)
   if (item.mediaKey) return 'ready'
-  if (!item.url || item.mediaType === 'image') return 'none'
+  if (!item.url || item.mediaType === 'image' || item.mediaType === 'repo') return 'none'
   if (item.videoUrl || item.embedUrl) return 'link_only'
   return 'pending'
 }
