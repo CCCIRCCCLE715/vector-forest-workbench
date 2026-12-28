@@ -14,7 +14,7 @@ const dy = '8000000000000000002'
 const red = '000000000000000000000003'
 const redUid = '000000000000000000000001'
 const today = shanghaiDate()
-const video = { type: 'video', sourcePostId: 'douyin:' + dy, title: '@黄白 分享 AI 设计', publishedAt: today }
+const video = { type: 'video', sourcePostId: 'douyin:' + dy, likes: 3600, title: '@黄白 分享 AI 设计', publishedAt: today }
 const actor = { id: 'one', name: '黄白', username: 'hb' }
 
 test('D1：采用「平台账号编号 + 昵称清单」双保险排除本人作品，且空作者不会误命中', () => {

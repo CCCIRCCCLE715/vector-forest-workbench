@@ -1088,7 +1088,8 @@ export async function importWeeklyHot(input = {}) {
             existing.sourceAuthor = author
             mutatedExisting = true
           }
-          if (likes !== null && (existing.likes === null || existing.likes === undefined)) {
+          const existingManuallyEdited = Boolean(existing.manuallyEditedBy) || Boolean(existing.manuallyEditedAt)
+          if (likes !== null && (existing.likes === null || existing.likes === undefined || (existing.category !== '选题' && !existingManuallyEdited && likes > existing.likes))) {
             existing.likes = likes
             mutatedExisting = true
           }
@@ -1125,7 +1126,10 @@ export async function importWeeklyHot(input = {}) {
             mutatedExisting = true
           }
           if (existing.category !== '选题') {
-            if (typeTags.length > 0 && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0)) {
+            const hadExistingLong = Boolean(String(existing.longDescription || '').trim())
+            const hasExplicitExistingManualTags = existingManuallyEdited && Array.isArray(existing.typeTags)
+            const canUpgradeExistingSeededTags = Boolean(existing.favoriteTheme && !hadExistingLong && !existingManuallyEdited)
+            if (typeTags.length > 0 && !hasExplicitExistingManualTags && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0 || canUpgradeExistingSeededTags)) {
               existing.typeTags = typeTags
               mutatedExisting = true
             }
@@ -3002,8 +3006,9 @@ export async function applyBatchTopicEnrichments(input = {}) {
           item.spokenAndVisualNotes = nextNotes
           itemChanged = true
         }
-        const canUpgradeSeededFavoriteTags = Boolean(item.favoriteTheme && !hadLongBefore && !item.manuallyEditedBy && !item.manuallyEditedAt)
-        if (nextTypeTags.length > 0 && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0 || canUpgradeSeededFavoriteTags)) {
+        const hasExplicitManualTags = isManuallyEdited && Array.isArray(item.typeTags)
+        const canUpgradeSeededFavoriteTags = Boolean(item.favoriteTheme && !hadLongBefore && !isManuallyEdited)
+        if (nextTypeTags.length > 0 && !hasExplicitManualTags && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0 || canUpgradeSeededFavoriteTags)) {
           item.typeTags = nextTypeTags
           itemChanged = true
         }

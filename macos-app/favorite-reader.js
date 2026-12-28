@@ -144,8 +144,16 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
   const repeatStopStreak = Number.isFinite(options.repeatStopStreak) && options.repeatStopStreak > 0
     ? options.repeatStopStreak
     : REPEAT_STOP_STREAK
-  // 仅将本次启动前就已在库内或本机历史已扫记录中的帖子算作“上次同步已读位置”，避免本轮刚遇到的低赞新帖误触发早停
-  const previouslySynced = new Set([...known, ...(!skipThemeFilter ? cache : [])])
+  // 仅将本次启动前就已在库内或本机历史已扫记录中的帖子算作“上次同步已读位置”；区分硬性跳过（低赞/超期/本人）与仅主题跳过（theme:前缀）
+  const previouslySynced = new Set(known)
+  for (const entry of cache) {
+    if (!entry) continue
+    if (entry.startsWith('theme:')) {
+      if (!skipThemeFilter) previouslySynced.add(entry.slice(6))
+    } else {
+      previouslySynced.add(entry)
+    }
+  }
   const stats = { platform, read: 0, duplicates: 0, unknown: 0, filtered: 0, added: 0, message: '正在打开' + name }
   const seen = new Set()
   const pendingRetries = new Map()
@@ -210,8 +218,13 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
         }
 
         const ownPost = isOwnAuthor(row.author, row.authorId, platform)
-        if (ownPost || (!skipThemeFilter && cache.has(key))) {
-          if (ownPost) cache.add(key)
+        const hardCached = cache.has(key)
+        const themeCached = !skipThemeFilter && cache.has('theme:' + key)
+        if (ownPost || hardCached || themeCached) {
+          if (ownPost) {
+            cache.add(key)
+            cache.delete('theme:' + key)
+          }
           stats.filtered++
           if (previouslySynced.has(key)) {
             consecutiveRepeated++
@@ -220,13 +233,14 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
           continue
         }
 
-        // 这是上次同步之后新收藏的帖子，重置连续历史重复计数
+        // 这是上次同步之后新收藏的帖子（或开启不过滤主题后需重检的旧主题跳过帖），重置连续历史重复计数
         consecutiveRepeated = 0
 
-        // 参考 Mac mini 低频防风控：在列表卡片层直接读取点赞数，< 2000 赞直接在列表层记入已扫记录并跳过，0 次详情点击！
+        // 参考 Mac mini 低频防风控：在列表卡片层直接读取点赞数，< 2000 赞直接在列表层记入硬性已扫记录并跳过，0 次详情点击！
         const listLikes = parseFavoriteLikes(row.likesRaw ?? row.likes)
         if (listLikes !== null && listLikes < minLikes) {
           cache.add(key)
+          cache.delete('theme:' + key)
           stats.filtered++
           continue
         }
@@ -263,11 +277,17 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
           const { skip } = screenFavorite(item, today, { skipThemeFilter, minLikes })
           if (skip === 'unknown' || skip === 'invalid') stats.unknown++
           else if (skip) {
-            // 低赞、日期过早、本人作品或常规模式下的非 AI 主题均写入持久跳过，下次再扫到即识别为已同步历史记录
-            if (skip === 'low_likes' || skip === 'own' || skip === 'old' || !skipThemeFilter) cache.add(key)
+            // 硬性淘汰（低赞/超期/本人）直接存 key（任何模式下均永久跳过）；仅主题未命中存 theme:key（开启不过滤主题时可重检放行）
+            if (skip === 'low_likes' || skip === 'own' || skip === 'old') {
+              cache.add(key)
+              cache.delete('theme:' + key)
+            } else if (skip === 'unrelated' && !skipThemeFilter) {
+              cache.add('theme:' + key)
+            }
             stats.filtered++
           } else {
             known.add(key)
+            cache.delete('theme:' + key)
             batch.push(item)
             stats.added++
           }

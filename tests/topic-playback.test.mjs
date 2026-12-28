@@ -46,7 +46,7 @@ test('收藏同步保留分享链接，补齐旧条目时不改顺序、推荐�
   const {importFavorites,readTopics}=await import('../topics.mjs')
   const actor={id:'one',name:'甲'}
   const insert=items=>importFavorites({accountId:actor.id,items},actor)
-  const old={sourcePostId:'xiaohongshu:'+id,type:'video',title:'AI短片',publishedAt:shanghaiDate()}
+  const old={sourcePostId:'xiaohongshu:'+id,type:'video',likes:3200,title:'AI短片',publishedAt:shanghaiDate()}
   const next={...old,sourcePostId:'xiaohongshu:000000000000000000000009',noteToken:token}
   await insert([old,next])
   const {items}=await readTopics()

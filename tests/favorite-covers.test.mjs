@@ -26,7 +26,7 @@ test('同步收藏持久保存平台封面，跨批次按原帖日期倒序，�
   })
   const actor = { id:'u', name:'甲' }
   const insert = row => importFavorites({accountId:actor.id,items:[row]},actor)
-  const recent = {sourcePostId:'xiaohongshu:000000000000000000000003',type:'video',title:'AI设计',publishedAt:shanghaiDate(),cover:http}
+  const recent = {sourcePostId:'xiaohongshu:000000000000000000000003',type:'video',likes:3200,title:'AI设计',publishedAt:shanghaiDate(),cover:http}
   const older = {...recent,sourcePostId:'douyin:8000000000000000004',publishedAt:shanghaiDate(Date.now()-86400000),cover:''}
   assert.equal((await insert(recent)).added,1)
   assert.equal((await insert(older)).added,1)

@@ -17,7 +17,7 @@ import { shanghaiDate } from '../src/topic-week.js'
 const dy = '8000000000000000004'
 const xhs = '000000000000000000000003'
 const xhsImg = '000000000000000000000008'
-const row = { sourcePostId: 'douyin:' + dy, type: 'video', title: '用 Claude 做一个会动的网页', publishedAt: '2026-07-01' }
+const row = { sourcePostId: 'douyin:' + dy, type: 'video', likes: 3600, title: '用 Claude 做一个会动的网页', publishedAt: '2026-07-01' }
 
 test('D3：按原帖发布日期、6大AI分类与2000赞标准筛选，放开小红书图文笔记并支持“不过滤主题关键词”开关', () => {
   assert.deepEqual(FAVORITE_MIN_LIKES, { douyin: 2000, xiaohongshu: 2000 })
@@ -29,6 +29,9 @@ test('D3：按原帖发布日期、6大AI分类与2000赞标准筛选，放开�
   assert.equal(parseFavoriteLikes('0.2万'), 2000)
   assert.equal(parseFavoriteLikes('1.2万+'), 12000)
   assert.equal(parseFavoriteLikes(-5), null)
+  assert.ok(Object.is(parseFavoriteLikes(-0), 0))
+  assert.equal(parseFavoriteLikes('1'.repeat(308) + '万'), null)
+  assert.equal(parseFavoriteLikes(1e20), null)
   assert.equal(parseFavoriteLikes(NaN), null)
   assert.equal(parseFavoriteLikes('unknown'), null)
 
@@ -36,6 +39,9 @@ test('D3：按原帖发布日期、6大AI分类与2000赞标准筛选，放开�
   assert.equal(favoriteStart('2027-01-01'), '2026-10-01')
   const screen = (changes, opts) => screenFavorite({ ...row, ...changes }, '2026-10-29', opts)
   assert.ok(screen({}).theme)
+  assert.equal(screen({ likes: undefined }).skip, 'unknown')
+  assert.equal(screen({ likes: null }).skip, 'unknown')
+  assert.equal(screen({ likes: '1'.repeat(308) + '万' }).skip, 'unknown')
   assert.ok(screen({ publishedAt: '2026-10-29' }).theme)
   assert.equal(screen({ publishedAt: '2026-06-30' }).skip, 'old')
   for (const publishedAt of ['2026-10-30', '2026-09-31', undefined, '']) {
@@ -93,7 +99,7 @@ test('不同链接、多平台分享参数统一为原帖唯一 ID', () => {
 test('同批和跨账号去重、真实点赞与六大分类落盘、中台默认 2000 赞标准对齐，不复活已删除卡片', async t => {
   process.env.WORKBENCH_DATA = await mkdtemp(join(tmpdir(), 'vf-fav-'))
   t.after(() => rm(process.env.WORKBENCH_DATA, { recursive: true, force: true }))
-  const { applyBatchTopicEnrichments, importFavorites, readTopics, setTopicDeleted } = await import('../topics.mjs')
+  const { applyBatchTopicEnrichments, importFavorites, importWeeklyHot, readTopics, setTopicDeleted, updateTopic } = await import('../topics.mjs')
   const { readWeeklyHotConfig } = await import('../ops-monitor.mjs')
   const { writeJson } = await import('../storage.mjs')
 
@@ -106,10 +112,11 @@ test('同批和跨账号去重、真实点赞与六大分类落盘、中台默�
   const a = { id: 'one', name: '甲' }, b = { id: 'two', name: '乙' }
   const fresh = { ...row, likes: 4200, owner: b, publishedAt: shanghaiDate(), url: 'https://www.douyin.com/?private=secret', cover: 'https://example.com/cover' }
   const lowLikeDy = { ...row, sourcePostId: 'douyin:8000000000000000099', likes: 1500, publishedAt: shanghaiDate() }
+  const missingLikeDy = { sourcePostId: 'douyin:8000000000000000098', type: 'video', title: '缺失点赞不可绕过', publishedAt: shanghaiDate() }
   const redImg = { sourcePostId: 'xiaohongshu:' + xhsImg, type: 'normal', likes: '2.8k', title: '极简杂志排版参考', publishedAt: shanghaiDate() }
-  const input = { accountId: a.id, items: [fresh, fresh, lowLikeDy, { ...fresh, sourcePostId: 'xiaohongshu:' + xhs }, { ...fresh, title: '一日三餐' }, { ...fresh, publishedAt: '' }] }
+  const input = { accountId: a.id, items: [fresh, fresh, lowLikeDy, missingLikeDy, { ...fresh, sourcePostId: 'xiaohongshu:' + xhs }, { ...fresh, title: '一日三餐' }, { ...fresh, publishedAt: '' }] }
   assert.throws(() => importFavorites(input, b), { status: 403 })
-  assert.deepEqual(await importFavorites(input, a), { added: 1, duplicates: 2, skipped: 3 })
+  assert.deepEqual(await importFavorites(input, a), { added: 1, duplicates: 2, skipped: 4 })
 
   // 开启 skipThemeFilter 同步小红书图文笔记，归入参考视频库并标记 mediaType === 'image'、likes 与 typeTags
   const imgRes = await importFavorites({ accountId: a.id, skipThemeFilter: true, items: [redImg] }, a)
@@ -141,6 +148,35 @@ test('同批和跨账号去重、真实点赞与六大分类落盘、中台默�
   })
   const afterAi = (await readTopics()).items.find(i => i.id === savedDy.id)
   assert.deepEqual(afterAi.typeTags, ['VibeCoding教程', '设计教程'])
+
+  // P1-1: 人工编辑清空标签为 [] 或改为其他标签后，即使 forceSummary: true 也绝不被看片回填覆盖
+  await updateTopic({ id: savedImg.id, typeTags: [] }, a)
+  await applyBatchTopicEnrichments({
+    items: [{ id: savedImg.id, longDescription: '测试总结', typeTags: ['AIGC教程'], forceSummary: true }],
+  })
+  assert.deepEqual((await readTopics()).items.find(i => i.id === savedImg.id).typeTags, [])
+
+  // P2-1: importWeeklyHot 交叉命中尚未看片的收藏夹初筛卡片时，同步将初筛单标签升级为多模态看片标签
+  const crossId = '000000000000000000000055'
+  await importFavorites({
+    accountId: a.id,
+    items: [{ sourcePostId: 'xiaohongshu:' + crossId, type: 'video', likes: 2500, title: 'AI 创作案例', publishedAt: shanghaiDate() }],
+  }, a)
+  await importWeeklyHot({
+    runId: 'fav-cross-upgrade',
+    items: [{
+      platform: 'xiaohongshu',
+      url: 'https://www.xiaohongshu.com/explore/' + crossId + '?xsec_token=ValidCrossToken123456',
+      title: 'AI 创作案例',
+      author: '作者甲',
+      likes: 4800,
+      longDescription: '完整多模态看片拆解长总结。',
+      typeTags: ['AIGC教程', '设计教程'],
+    }],
+  })
+  const crossSaved = (await readTopics()).items.find(i => i.sourcePostId === 'xiaohongshu:' + crossId)
+  assert.equal(crossSaved.likes, 4800)
+  assert.deepEqual(crossSaved.typeTags, ['AIGC教程', '设计教程'])
 
   await setTopicDeleted({ id: savedDy.id }, a)
   const before = await readTopics()
@@ -312,4 +348,49 @@ test('收藏夹本机读取防风控与筛选：列表层 0 点击拦截低于 2
   assert.ok(redCache.has('xiaohongshu:' + '2'.padStart(24, 'a')))
   const totalRedWaitMs = redWaits.reduce((acc, v) => acc + v, 0)
   assert.ok(totalRedWaitMs >= 12600, `小红书低频点卡总等待应 >= 12600ms，实际 ${totalRedWaitMs}ms`)
+
+  // 3) P1-2: 开启 skipThemeFilter: true 时，theme: 前缀缓存重新放行，而硬性缓存（低赞/超期）仍 0 点击跳过并正常累计连续历史重复早停
+  let skipModeDetailClicks = 0
+  const themeSkippedId = '9'.padStart(24, 'c')
+  const hardOldIds = [1, 2, 3, 4].map(n => String(n).padStart(24, 'd'))
+  const mixedCache = new Set(['theme:xiaohongshu:' + themeSkippedId, ...hardOldIds.map(id => 'xiaohongshu:' + id)])
+  const skipModeRows = [
+    { id: themeSkippedId, type: 'normal', token: 'xsec_valid_token_123456', likesRaw: '3600', title: '极简空间构图灵感', author: '丁', authorId: 'u4' },
+    ...hardOldIds.map((id, idx) => ({ id, type: 'video', token: 'xsec_valid_token_123456', likesRaw: '8000', title: `半年前老帖 ${idx}`, author: '老', authorId: 'u_old' })),
+  ]
+  const skipModeReports = []
+  const mockSkipModePage = {
+    async goto() {},
+    async waitForFunction() {},
+    async press() {},
+    async waitForTimeout() {},
+    async evaluate(fn, arg) {
+      const src = String(fn)
+      if (src.includes('innerText.trim() === \'我\'')) return '/user/profile/abcdef0123456789abcdef01'
+      if (src.includes('请完成安全验证')) return false
+      if (src.includes('note-detail-mask')) return false
+      if (src.includes('link.click()')) {
+        skipModeDetailClicks++
+        return true
+      }
+      if (typeof arg === 'string' && /^[a-f0-9]{24}$/.test(arg)) {
+        return { id: arg, noteType: 'normal', time: Date.now(), likesRaw: '3600', title: '极简空间构图灵感', description: '纯构图', author: '丁', authorId: 'u4' }
+      }
+      return { rows: skipModeRows, end: false }
+    },
+  }
+  await sandbox.__readList(
+    mockSkipModePage,
+    'xiaohongshu',
+    new Set(),
+    mixedCache,
+    payload => skipModeReports.push(payload),
+    () => false,
+    new Set(),
+    { skipThemeFilter: true, fullScan: false, repeatStopStreak: 4 }
+  )
+  assert.equal(skipModeDetailClicks, 1)
+  assert.equal(skipModeReports.at(-1).message, '已读完')
+  assert.equal(skipModeReports.flatMap(r => r.items || []).length, 1)
+  assert.equal(mixedCache.has('theme:xiaohongshu:' + themeSkippedId), false)
 })

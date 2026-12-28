@@ -252,7 +252,8 @@ export const FAVORITE_MIN_LIKES = {
 export function parseFavoriteLikes(raw) {
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) return null
-    return Math.floor(raw)
+    const out = Math.floor(raw) || 0
+    return Number.isSafeInteger(out) && out <= 1e11 ? out : null
   }
   if (typeof raw !== 'string') return null
   const clean = raw.normalize('NFKC').trim().replace(/,/g, '').replace(/\+$/g, '')
@@ -265,7 +266,9 @@ export function parseFavoriteLikes(raw) {
   const unit = (m[2] || '').toLowerCase()
   if (unit === '万' || unit === 'w') val *= 10000
   else if (unit === '千' || unit === 'k') val *= 1000
-  return Math.round(val)
+  if (!Number.isFinite(val)) return null
+  const out = Math.round(val) || 0
+  return Number.isSafeInteger(out) && out >= 0 && out <= 1e11 ? out : null
 }
 
 // 严格对齐中台 6 大 AI 选题方向（AIGC教程、设计教程、VibeCoding教程、AI办公教程、AI内容、其他灵感），剔除无 AI 关联的泛娱乐与纯影视剧影评。
@@ -293,8 +296,9 @@ export function screenFavorite(row, today, options = {}) {
   if (isOwnAuthor(row.author, row.authorId, platform)) return { skip: 'own' }
   const minLikes = Number.isFinite(options?.minLikes) ? options.minLikes : (FAVORITE_MIN_LIKES[platform] ?? 2000)
   const parsedLikes = parseFavoriteLikes(row.likes)
-  if (row.likes !== undefined) {
-    if (parsedLikes === null || parsedLikes < minLikes) return { skip: 'low_likes' }
+  if (minLikes > 0) {
+    if (parsedLikes === null) return { skip: 'unknown' }
+    if (parsedLikes < minLikes) return { skip: 'low_likes' }
   }
   const day = row.publishedAt
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
