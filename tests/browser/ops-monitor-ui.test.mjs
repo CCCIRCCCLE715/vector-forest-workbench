@@ -1138,8 +1138,19 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       find('.ops-minimal-rule-toggle')?.click()
       await until(() => find('.ops-parallel-rule-row'), 'parallel rules expanded for responsive test')
     }
-    // 回归校验 R1-B1：外层公开频道、采集规则范围列与 AI 选品键值不得因 nowrap 横向溢出
-    for (const sel of ['.ops-clean-pub-tile', '.ops-clean-pub-status', '.ops-parallel-rule-row', '.ops-rule-col-scope', '.ops-curation-module', '.ops-curation-kv dd']) {
+    // 回归校验：监控平台 10 格统一矩阵（8 登录账号 + 2 免登录平台）同高齐平且无溢出，外层采集规则与选品策略无溢出
+    const gridTiles = Array.from(document.querySelectorAll('.ops-clean-acc-grid > button'))
+    if (gridTiles.length !== 10) {
+      issues.push('expected 10 tiles in 监控平台 grid at ' + window.innerWidth + ', got ' + gridTiles.length)
+    } else {
+      const h0 = gridTiles[0].getBoundingClientRect().height
+      for (const tile of gridTiles) {
+        if (Math.abs(tile.getBoundingClientRect().height - h0) > 1.5) {
+          issues.push('监控平台 tile height mismatch at ' + window.innerWidth + ': ' + tile.innerText.trim())
+        }
+      }
+    }
+    for (const sel of ['.ops-clean-pub-tile', '.ops-parallel-rule-row', '.ops-rule-col-scope', '.ops-curation-module', '.ops-curation-kv dd']) {
       for (const el of document.querySelectorAll(sel)) {
         if (el.scrollWidth > el.clientWidth + 1.5) {
           issues.push('outer element overflow at ' + window.innerWidth + ' (' + sel + '): ' + el.scrollWidth + ' > ' + el.clientWidth)

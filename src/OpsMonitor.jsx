@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
   AlertTriangle, ArrowUp, ArrowUpRight, Check, CheckCheck, ChevronRight, Database, ExternalLink,
-  Eye, Film, Flame, Globe, Heart, Image as ImageIcon, Layers, Link2, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Star, Trash2, X, Zap,
+  Eye, Film, Flame, Heart, Image as ImageIcon, Layers, Link2, Pause, Play, Plus, QrCode, RefreshCw, RotateCcw, Star, Trash2, X, Zap,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -2683,11 +2683,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         onRefreshAuth={refreshAuth}
       />
 
-      {/* 2. 平台账号矩阵：外层仅保留「颜色圆点 + 平台名」和「灰色账号名」，点击查看历史与操作 */}
+      {/* 2. 监控平台矩阵：8 个登录账号平台 + 2 个免登录开源渠道统一同款卡片方格 */}
       <Card className="panel ops-clean-accounts-card">
         <div className="ops-clean-section-head">
-          <h3>平台账号</h3>
-          <small className="ops-clean-hint">点击账号查看历史记录或扫码</small>
+          <h3>监控平台</h3>
+          <small className="ops-clean-hint">点击查看记录或管理</small>
         </div>
 
         <div className="ops-clean-acc-grid">
@@ -2714,35 +2714,27 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               </button>
             )
           })}
-        </div>
 
-        <div className="ops-clean-pub-section">
-          <div className="ops-clean-pub-head">
-            <span><Globe size={12}/>免登录公开渠道</span>
-            <small>无需扫码 · 公开直连采集</small>
-          </div>
-          <div className="ops-clean-pub-list">
-            {publicChannelsList.map(ch => {
-              const dotCls = lampToDotClass(ch.lamp)
-              return (
-                <button
-                  key={ch.platform}
-                  type="button"
-                  title={`${ch.label}：${ch.desc}（${ch.statusSummary}）`}
-                  className={'ops-clean-pub-tile' + (ch.lamp === 'red' ? ' is-err' : '')}
-                  onClick={() => setSelectedPublicChannelKey(ch.platform)}>
-                  <span className="ops-clean-pub-name">
-                    <i className={'ops-lamp-dot ' + dotCls} aria-hidden="true"/>
-                    <strong>{ch.label}</strong>
-                  </span>
-                  <span className={'ops-clean-pub-status' + (ch.lamp === 'red' ? ' is-err' : '')}>
-                    {ch.statusSummary}
-                  </span>
-                  <ChevronRight size={15} className="ops-clean-pub-chevron" aria-hidden="true"/>
-                </button>
-              )
-            })}
-          </div>
+          {publicChannelsList.map(ch => {
+            const dotCls = lampToDotClass(ch.lamp)
+            const isErr = ch.lamp === 'red'
+            return (
+              <button
+                key={ch.platform}
+                type="button"
+                title={`${ch.label}：${ch.desc}（${ch.statusSummary}）`}
+                className={'ops-clean-pub-tile' + (isErr ? ' is-err' : '')}
+                onClick={() => setSelectedPublicChannelKey(ch.platform)}>
+                <span className="ops-clean-acc-title">
+                  <i className={'ops-lamp-dot ' + dotCls} aria-hidden="true"/>
+                  <strong>{ch.label}</strong>
+                </span>
+                <span className={'ops-clean-acc-nick' + (isErr ? ' is-err' : '')}>
+                  {isErr ? '无需登录 · 抓取异常' : '无需登录'}
+                </span>
+              </button>
+            )
+          })}
         </div>
       </Card>
 
