@@ -8,6 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpRight, Check, Clock, Copy, Download, FileText, ImagePlus, Receipt, Trash2, Upload, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
+import { MemberAvatar } from './components/MemberAvatar.jsx'
 import { todayDate } from './model.js'
 import { attendanceInterval } from '../team-ops-time.mjs'
 import './team-ops.css'
@@ -294,7 +295,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
           <div key={entry.id} className={'ops-item' + (entry.status === '已报销' ? ' is-done' : '')}>
             <div className="ops-item-top">
               <div className="ops-item-who">
-                <span className="avatar">{(entry.submitter?.name || '成员').slice(-2)}</span>
+                <MemberAvatar name={entry.submitter?.name || '成员'}/>
                 <span className="ops-tag">{entry.mode === 'invoice' ? '有发票' : '无发票'}</span>
                 <span className={'ops-status ' + (entry.status === '已报销' ? 'ok' : entry.status === '已驳回' ? 'err' : '')}>{entry.status}</span>
                 <small>{entry.date}</small>
@@ -512,7 +513,7 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
           <div key={entry.id} className={'ops-item' + (entry.status === '已通过' ? ' is-done' : '')}>
             <div className="ops-item-top">
               <div className="ops-item-who">
-                <span className="avatar">{(entry.submitter?.name || '成员').slice(-2)}</span>
+                <MemberAvatar name={entry.submitter?.name || '成员'}/>
                 <span className="ops-tag">{entry.reportType}</span>
                 <span className={'ops-status ' + (entry.status === '已通过' ? 'ok' : entry.status === '已驳回' ? 'err' : '')}>{entry.status}</span>
               </div>

@@ -1,10 +1,31 @@
 // 由 Mac 安装包与 favorite-rules.js 一起提供。网页只传入账号和库内原帖编号。
 const emit = data => console.log('VF:' + Buffer.from(JSON.stringify(data)).toString('base64'))
 const day = ms => new Date(ms + 28800000).toISOString().slice(0, 10)
+const REPEAT_STOP_STREAK = 12
+
+function jitter(minMs, maxMs) {
+  const lo = Math.max(0, Number(minMs) || 0)
+  const hi = Math.max(lo, Number(maxMs) || lo)
+  return Math.floor(lo + Math.random() * (hi - lo + 1))
+}
+
+async function waitCalm(page, stopped, minMs, maxMs) {
+  const target = jitter(minMs, maxMs)
+  let elapsed = 0
+  while (elapsed < target) {
+    if (stopped()) return false
+    const step = Math.min(450, target - elapsed)
+    await page.waitForTimeout(step)
+    elapsed += step
+  }
+  return !stopped()
+}
 
 function blocked() {
-  return /请完成安全验证|请完成验证|请进行安全验证|访问受限|账号异常|网络环境存在风险|访问过于频繁|操作过于频繁|拖动滑块|验证码登录|登录后查看/.test(document.body.innerText.slice(0, 800)) ||
-    [...document.querySelectorAll('iframe[src*="captcha"], #captcha_container, .login-container .qrcode')].some(n => n.clientWidth && n.clientHeight && n.getClientRects().length)
+  return /\/website-login\/captcha|\/website-login\/|\/login/i.test(location.pathname || '') ||
+    /安全验证/.test(document.title || '') ||
+    /请完成安全验证|请完成验证|请进行安全验证|扫码验证身份|为保护账号安全|访问受限|账号异常|网络环境存在风险|访问过于频繁|操作过于频繁|拖动滑块|验证码登录|登录后查看|请先登录/.test((document.body?.innerText || '').slice(0, 800)) ||
+    [...document.querySelectorAll('iframe[src*="captcha"], #captcha_container, .captcha-container, .login-container .qrcode')].some(n => n.clientWidth && n.clientHeight && n.getClientRects().length)
 }
 
 function douyinPage() {
@@ -22,9 +43,15 @@ function douyinPage() {
     while (fiber && !fiber.memoizedProps?.itemInfo) fiber = fiber.return
     const info = fiber?.memoizedProps?.itemInfo
     if (info?.awemeId !== id || !info.createTime) { rows.push({ id, pending: true }); continue }
+    let rawLikes = info.stats?.diggCount ?? info.statistics?.diggCount ?? info.awemeControl?.diggCount ?? null
+    if (rawLikes === null || rawLikes === undefined) {
+      const firstLine = (li.innerText || '').split('\n').map(s => s.trim()).find(Boolean) || ''
+      if (/^(?:赞|点赞|首赞|抢首赞|\d+(?:\.\d+)?\s*[万w千k]?\+?)$/i.test(firstLine)) rawLikes = firstLine
+    }
     rows.push({
       id,
       time: info.createTime * 1000,
+      likesRaw: rawLikes,
       title: info.itemTitle || info.desc,
       description: info.desc,
       author: info.authorInfo?.nickname,
@@ -53,6 +80,7 @@ function redPage() {
       id: n.noteCard?.noteId || n.id,
       type: n.noteCard?.type,
       token: n.xsecToken,
+      likesRaw: n.noteCard?.interactInfo?.likedCount ?? null,
       title: n.noteCard?.displayTitle || '',
       author: n.noteCard?.user?.nickname || n.noteCard?.user?.nickName,
       authorId: n.noteCard?.user?.userId,
@@ -69,7 +97,7 @@ async function redDetail(page, id) {
     const user = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('user')
     const link = document.querySelector(selector)
     if (!link || !link.pathname.endsWith('/' + id) || user.activeTab.index !== 1 ||
-        !location.pathname.endsWith('/' + user.noteQueries[1].userId)) return false
+        !location.pathname.endsWith('/' + user.noteQueries[1]?.userId)) return false
     link.scrollIntoView({ block: 'center', behavior: 'instant' })
     link.click()
     return true
@@ -90,6 +118,7 @@ async function redDetail(page, id) {
         id,
         noteType: note.type === 'video' ? 'video' : 'normal',
         time: note.time,
+        likesRaw: note.interactInfo?.likedCount ?? card?.interactInfo?.likedCount ?? null,
         title: note.title || card?.displayTitle || note.desc,
         description: [note.desc, ...(note.tagList || []).map(tag => tag.name)].filter(Boolean).join(' '),
         author: note.user?.nickname || note.user?.nickName || card?.user?.nickname || card?.user?.nickName,
@@ -110,6 +139,21 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
   const dy = platform === 'douyin'
   const name = dy ? '抖音' : '小红书'
   const skipThemeFilter = Boolean(options.skipThemeFilter)
+  const fullScan = Boolean(options.fullScan)
+  const minLikes = Number.isFinite(options.minLikes) ? options.minLikes : (FAVORITE_MIN_LIKES[platform] ?? 2000)
+  const repeatStopStreak = Number.isFinite(options.repeatStopStreak) && options.repeatStopStreak > 0
+    ? options.repeatStopStreak
+    : REPEAT_STOP_STREAK
+  // 仅将本次启动前就已在库内或本机历史已扫记录中的帖子算作“上次同步已读位置”；区分硬性跳过（低赞/超期/本人）与仅主题跳过（theme:前缀）
+  const previouslySynced = new Set(known)
+  for (const entry of cache) {
+    if (!entry) continue
+    if (entry.startsWith('theme:')) {
+      if (!skipThemeFilter) previouslySynced.add(entry.slice(6))
+    } else {
+      previouslySynced.add(entry)
+    }
+  }
   const stats = { platform, read: 0, duplicates: 0, unknown: 0, filtered: 0, added: 0, message: '正在打开' + name }
   const seen = new Set()
   const pendingRetries = new Map()
@@ -130,10 +174,11 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
       await page.waitForFunction(ownPath, undefined, { timeout: 12000 })
       const path = await page.evaluate(ownPath)
       if (!/^\/user\/profile\/[a-f\d]{24}$/i.test(path)) return flush(restricted)
+      if (!await waitCalm(page, stopped, 2200, 3400)) return flush('已停止')
       await page.goto('https://www.xiaohongshu.com' + path + '?tab=fav&subTab=note')
     }
     const read = dy ? douyinPage : redPage
-    let idle = 0, missing = 0
+    let idle = 0, missing = 0, detailOpens = 0, consecutiveRepeated = 0
     for (;;) {
       if (stopped()) return flush('已停止')
       if (await page.evaluate(blocked)) return flush(restricted)
@@ -157,30 +202,63 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
         if (!dy && !['video', 'normal'].includes(row.type)) continue
         const key = platform + ':' + row.id
         stats.read++
+
         if (known.has(key)) {
           stats.duplicates++
           if (row.token && repair.has(key)) {
+            repair.delete(key)
+            consecutiveRepeated = 0
             batch.push({ sourcePostId: key, noteToken: row.token, repair: true })
             if (batch.length >= 10) flush('补齐原帖链接')
+          } else if (previouslySynced.has(key)) {
+            consecutiveRepeated++
+            if (!fullScan && consecutiveRepeated >= repeatStopStreak) return flush('已读完')
           }
           continue
         }
-        if (isOwnAuthor(row.author, row.authorId, platform) || (!skipThemeFilter && cache.has(key))) {
+
+        const ownPost = isOwnAuthor(row.author, row.authorId, platform)
+        const hardCached = cache.has(key)
+        const themeCached = !skipThemeFilter && cache.has('theme:' + key)
+        if (ownPost || hardCached || themeCached) {
+          if (ownPost) {
+            cache.add(key)
+            cache.delete('theme:' + key)
+          }
+          stats.filtered++
+          if (previouslySynced.has(key)) {
+            consecutiveRepeated++
+            if (!fullScan && consecutiveRepeated >= repeatStopStreak) return flush('已读完')
+          }
+          continue
+        }
+
+        // 这是上次同步之后新收藏的帖子（或开启不过滤主题后需重检的旧主题跳过帖），重置连续历史重复计数
+        consecutiveRepeated = 0
+
+        // 参考 Mac mini 低频防风控：在列表卡片层直接读取点赞数，< 2000 赞直接在列表层记入硬性已扫记录并跳过，0 次详情点击！
+        const listLikes = parseFavoriteLikes(row.likesRaw ?? row.likes)
+        if (listLikes !== null && listLikes < minLikes) {
+          cache.add(key)
+          cache.delete('theme:' + key)
           stats.filtered++
           continue
         }
+
         const noteToken = row.token
         const cardType = row.type
         if (!dy) {
           if (stopped()) return flush('已停止')
           if (await page.evaluate(blocked)) return flush(restricted)
+          detailOpens++
           row = await redDetail(page, row.id)
           if (row.blocked) return flush(restricted)
-          await page.waitForTimeout(2000)
         }
-        if (!row.time || !Number.isFinite(row.time)) {
+        const finalLikes = parseFavoriteLikes(row.likesRaw ?? row.likes) ?? listLikes
+        if (!row.time || !Number.isFinite(row.time) || finalLikes === null) {
           stats.unknown++
-          missing++
+          if (row.time && Number.isFinite(row.time)) missing = 0
+          else missing++
         } else {
           missing = 0
           const finalType = dy ? 'video' : (row.noteType || (cardType === 'normal' ? 'normal' : 'video'))
@@ -188,6 +266,7 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
             sourcePostId: key,
             noteToken,
             type: finalType,
+            likes: finalLikes,
             publishedAt: day(row.time),
             title: (row.title || '').trim().slice(0, 300),
             description: (row.description || '').slice(0, 1000),
@@ -195,15 +274,30 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
             authorId: row.authorId,
             cover: row.cover?.slice(0, 2048),
           }
-          const { skip } = screenFavorite(item, today, { skipThemeFilter })
+          const { skip } = screenFavorite(item, today, { skipThemeFilter, minLikes })
           if (skip === 'unknown' || skip === 'invalid') stats.unknown++
           else if (skip) {
-            // 仅将日期过早或本人作品写入持久跳过，开启“不过滤主题”时不把主题未命中的卡片锁死
-            if (skip === 'own' || skip === 'old' || !skipThemeFilter) cache.add(key)
+            // 硬性淘汰（低赞/超期/本人）直接存 key（任何模式下均永久跳过）；仅主题未命中存 theme:key（开启不过滤主题时可重检放行）
+            if (skip === 'low_likes' || skip === 'own' || skip === 'old') {
+              cache.add(key)
+              cache.delete('theme:' + key)
+            } else if (skip === 'unrelated' && !skipThemeFilter) {
+              cache.add('theme:' + key)
+            }
             stats.filtered++
           } else {
+            known.add(key)
+            cache.delete('theme:' + key)
             batch.push(item)
             stats.added++
+          }
+        }
+        if (!dy) {
+          options.saveCache?.()
+          if (detailOpens % 8 === 0) {
+            if (!await waitCalm(page, stopped, 18000, 26000)) return flush('已停止')
+          } else if (!await waitCalm(page, stopped, 10000, 16000)) {
+            return flush('已停止')
           }
         }
         if (missing >= 5) return flush(row.missingCard ? '收藏卡片未显示，已暂停' : '未能核实原帖信息，已暂停')
@@ -220,7 +314,7 @@ async function readList(page, platform, known, cache, report, stopped, repair, o
         const cards = document.querySelectorAll('section.note-item a.cover')
         cards[cards.length - 1]?.scrollIntoView({ block: 'start', behavior: 'instant' })
       }, result.rows.length)
-      await page.waitForTimeout(dy ? 2600 : 2200)
+      if (!await waitCalm(page, stopped, 6500, 9500)) return flush('已停止')
     }
   } catch (error) {
     flush(name + '读取中断，请检查登录、验证或网络')
@@ -238,6 +332,7 @@ async function syncFavorites(input) {
     writeFileSync(file, '', { mode: 0o600 })
   }
   const cache = new Set(!input.clearCache && existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [])
+  const saveCache = () => writeFileSync(file, [...cache].join('\n'), { mode: 0o600 })
   const known = new Set(input.known)
   const stopped = () => existsSync(input.stopPath)
   const platforms = Array.isArray(input.platforms) && input.platforms.length
@@ -246,12 +341,16 @@ async function syncFavorites(input) {
   const task = await taskSpace('向量森林 · 同步收藏 ' + Date.now())
   const page = task.page('p1')
   try {
-    for (const platform of platforms) {
+    for (let idx = 0; idx < platforms.length; idx++) {
       if (stopped()) break
-      await readList(page, platform, known, cache, emit, stopped, new Set(input.repair), {
+      // 对齐 Mac mini 低频抓取规则：平台切换之间保持 24~36 秒随机人类冷却
+      if (idx > 0 && !await waitCalm(page, stopped, 24000, 36000)) break
+      await readList(page, platforms[idx], known, cache, emit, stopped, new Set(input.repair), {
         skipThemeFilter: Boolean(input.skipThemeFilter),
+        fullScan: Boolean(input.clearCache),
+        saveCache,
       })
-      writeFileSync(file, [...cache].join('\n'), { mode: 0o600 })
+      saveCache()
     }
   } finally {
     await task.finish({ keep: [] })

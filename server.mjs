@@ -579,7 +579,7 @@ export async function api(request, response) {
       }
       if (query.has('teamAccess')) return json(response, 200, await listTeamAccess(actor))
       if (query.has('deals')) {
-        assertModuleAccess(actor, 'deals')
+        assertAnyModuleAccess(actor, ['overview', 'studio', 'timeline'])
         const sinceDealRev = query.get('sinceRevision')
         if (!cloud && sinceDealRev !== null && sinceDealRev !== '') {
           const dealMeta = kvReadRevision(storagePrefix + 'deals.json')
@@ -1257,7 +1257,7 @@ export async function api(request, response) {
       return await success(decided)
     }
     if (body.action === 'deals.save') {
-      assertModuleAccess(actor, 'deals')
+      assertAnyModuleAccess(actor, ['overview', 'studio', 'timeline'])
       const { data } = await loadData()
       const result = await saveDeal(body.input, actor, data.members)
       let workspace
@@ -1282,7 +1282,7 @@ export async function api(request, response) {
       return await success(workspace ? { ...result, workspace } : result)
     }
     if (body.action === 'deals.delete') {
-      assertModuleAccess(actor, 'deals')
+      assertAnyModuleAccess(actor, ['overview', 'studio', 'timeline'])
       const result = await deleteDeal(body.input, actor)
       let workspace
       const cleanOp = writes.then(async () => {
@@ -1446,7 +1446,7 @@ export async function api(request, response) {
       })
     }
     if (body.action === 'deals.promote') {
-      assertModuleAccess(actor, 'deals')
+      assertAnyModuleAccess(actor, ['overview', 'studio', 'timeline'])
       const deal = await findDealById(body.input.dealId)
       if (!deal) fail('找不到这条商单', 404)
       if (deal.status === '已终止') fail('已终止的商单不能直接立项，请先调整商单状态', 422)

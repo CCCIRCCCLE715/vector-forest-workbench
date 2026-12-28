@@ -244,10 +244,41 @@ export function isOwnAuthor(author, authorId, platform) {
   return false
 }
 
+export const FAVORITE_MIN_LIKES = {
+  douyin: 2000,
+  xiaohongshu: 2000,
+}
+
+export function parseFavoriteLikes(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return null
+    const out = Math.floor(raw) || 0
+    return Number.isSafeInteger(out) && out <= 1e11 ? out : null
+  }
+  if (typeof raw !== 'string') return null
+  const clean = raw.normalize('NFKC').trim().replace(/,/g, '').replace(/\+$/g, '')
+  if (!clean) return null
+  if (/^(?:赞|点赞|首赞|抢首赞)$/.test(clean)) return 0
+  const m = clean.match(/^(\d+(?:\.\d+)?)\s*([万w千k])?$/i)
+  if (!m) return null
+  let val = parseFloat(m[1])
+  if (!Number.isFinite(val) || val < 0) return null
+  const unit = (m[2] || '').toLowerCase()
+  if (unit === '万' || unit === 'w') val *= 10000
+  else if (unit === '千' || unit === 'k') val *= 1000
+  if (!Number.isFinite(val)) return null
+  const out = Math.round(val) || 0
+  return Number.isSafeInteger(out) && out >= 0 && out <= 1e11 ? out : null
+}
+
+// 严格对齐中台 6 大 AI 选题方向（AIGC教程、设计教程、VibeCoding教程、AI办公教程、AI内容、其他灵感），剔除无 AI 关联的泛娱乐与纯影视剧影评。
 const themes = [
-  ['编程开发', /编程|写代码|代码生成|程序开发|开发者工具|网页开发|网站开发|前端开发|后端开发|全栈开发|开发网页|开发网站|做网站|搭建网站|网页设计|交互设计|独立开发|(?:web|网站|网页|小程序|游戏|应用|app)开发|web\s*(?:design|dev)|\b(?:coding|vibecoding|webcoding|programming|javascript|typescript|python|three\.js|webgl|react\.js|vue\.js|next\.js|html5?|css3?|codex|cursor)\b/i],
-  ['影视创作', /影视|电影|电视剧|影评|影像创作|纪录片|短片创作|导演|短剧|分镜|运镜|镜头语言|剪辑|剪映|调色教程|后期制作|视频制作|视频特效|特效合成|拍摄技巧|摄影教程|布光教程|动画制作|三维动画|视效|达芬奇调色|\b(?:cinematography|filmmaking|vfx|after effects|premiere pro|blender)\b/i],
-  ['AI 与 AIGC', /人工智能|生成式|大模型|多模态|智能体|提示词|文生图|图生视频|文生视频|数字人|机器学习|深度学习|即梦|可灵|通义千问|豆包(?:模型|助手|生成|视频)|(?:^|[^a-z])(?:ai(?:gc)?|chatgpt|gpt|openai|claude|gemini|nanobanana|nano banana|midjourney|stable diffusion|comfyui|deepseek|seedance|seedream|sora|qwen|llm|vibe coding|copilot|runwayml|veo|aiagent|aidesign|aivideo|aitutorial|aitools?)(?![a-z])/i],
+  ['VibeCoding教程', /编程|写代码|代码生成|程序开发|开发者工具|网页开发|网站开发|前端开发|后端开发|全栈开发|开发网页|开发网站|做网站|做网页|搭建网站|搭建网页|互动网页|视差网站|网页设计|交互设计|独立开发|(?:做|写|搭|开发)(?:一个|个|出|了)?[^\n，。！？]{0,8}(?:网页|网站|小程序|小游戏|桌面工具|小工具|浏览器插件)|(?:web|网站|网页|小程序|小游戏|游戏|应用|app|桌面工具)开发|web\s*(?:design|dev)|claude\s*code|\b(?:coding|vibecoding|vibe\s*coding|webcoding|programming|javascript|typescript|python|three\.js|webgl|react(?:\.js)?|vue(?:\.js)?|next\.js|html5?|css3?|codex|cursor|trae|qoder|windsurf|lovable|bolt\.new)\b/i],
+  ['AI办公教程', /AI\s*办公|AI\s*效率|自动化工作流|办公自动化|自动开发票|批量发票|会议纪要|录音纪要|录音转写|知识库搭建|智能体工作流|飞书自动化|AI\s*(?:PPT|Excel|表格|文档|笔记|纪要|助理)|扣子|\b(?:coze|dify|n8n|rpa|plaud|zapier|notebooklm)\b/i],
+  ['AIGC教程', /文生图|图生图|图生视频|文生视频|首尾帧|角色一致|分镜生成|数字人|AI\s*(?:教程|配音|音效|音乐|3D|建模|绘画|生图|视频|短剧|动画|特效|换装|修图)|定格动画|实拍转\s*AI|提示词|节点工作流|工作流拆解|即梦|可灵|通义万相|海螺\s*AI|(?:^|[^a-z])aitutorial(?![a-z])|\b(?:seedance|seedream|kling|libtv|comfyui|midjourney|flux|nanobanana|nano\s*banana|stable\s*diffusion|sora|veo|runway(?:ml)?|luma|vidu|hailuo|wan2(?:\.\d+)?|suno|elevenlabs|minimax)\b/i],
+  ['设计教程', /AI\s*设计|海报设计|封面设计|版式设计|排版设计|配色教程|印刷质感|纸张质感|网点质感|字体设计|品牌视觉|MG\s*动画|动效设计|动效包装|UI\s*设计|UX\s*设计|视觉特效|视频特效|特效合成|电影分镜|镜头语言|运镜技巧|调色教程|达芬奇调色|布光教程|三维动画|(?:^|[^a-z])aidesign(?![a-z])|\b(?:figma|blender|c4d|cinema\s*4d|after\s*effects|premiere\s*pro|cinematography|vfx)\b/i],
+  ['其他灵感', /AI\s*(?:灵感|创意|玩法|脑洞)|邪修(?:技巧|玩法|教程)/i],
+  ['AI内容', /人工智能|生成式|大模型|多模态|智能体|机器学习|深度学习|通义千问|豆包(?:模型|助手|生成|视频)|AI\s*(?:工具|短片|电影|广告|实测|硬件|模型|产品)|(?:^|[^a-z])(?:ai(?:gc)?|chatgpt|gpt|openai|claude|gemini|deepseek|qwen|llm|copilot|kimi|grok|aiagent|aivideo|aitools?)(?![a-z])/i],
 ]
 
 export function favoriteTheme(text) {
@@ -263,15 +294,21 @@ export function screenFavorite(row, today, options = {}) {
   const allowedTypes = platform === 'xiaohongshu' ? ['video', 'normal', 'image'] : ['video']
   if (!allowedTypes.includes(row.type)) return { skip: 'invalid' }
   if (isOwnAuthor(row.author, row.authorId, platform)) return { skip: 'own' }
+  const minLikes = Number.isFinite(options?.minLikes) ? options.minLikes : (FAVORITE_MIN_LIKES[platform] ?? 2000)
+  const parsedLikes = parseFavoriteLikes(row.likes)
+  if (minLikes > 0) {
+    if (parsedLikes === null) return { skip: 'unknown' }
+    if (parsedLikes < minLikes) return { skip: 'low_likes' }
+  }
   const day = row.publishedAt
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
       new Date(day).toISOString().slice(0, 10) !== day || day > today) return { skip: 'unknown' }
   if (day < favoriteStart(today)) return { skip: 'old' }
   const matched = favoriteTheme(row.title.slice(0, 300) + ' ' + String(row.description || '').slice(0, 1000))
-  const theme = matched || (options?.skipThemeFilter ? '收藏灵感' : '')
+  const theme = matched || (options?.skipThemeFilter ? '其他灵感' : '')
   if (!theme) return { skip: 'unrelated' }
   const mediaType = row.type === 'video' ? 'video' : 'image'
-  return { theme, mediaType }
+  return { theme, mediaType, ...(parsedLikes !== null ? { likes: parsedLikes } : {}) }
 }
 
 // 只保留笔记本身的分享参数，不保存收藏者主页、追踪参数或浏览器登录信息。

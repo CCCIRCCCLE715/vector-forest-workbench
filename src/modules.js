@@ -4,7 +4,7 @@ export const SUPER_ADMIN_ROLE_ID = 'admin'
 export const DEFAULT_MEMBER_ROLE_ID = 'member'
 
 export const WORKBENCH_SECTIONS = [
-  { id: 'collab', label: '协作', modules: ['overview', 'studio', 'deals', 'timeline', 'tasks'] },
+  { id: 'collab', label: '协作', modules: ['overview', 'studio', 'timeline'] },
   { id: 'tools', label: '内容工具', modules: ['review', 'topics', 'cover', 'skills'] },
   { id: 'review_analytics', label: '复盘', modules: ['analytics'] },
   { id: 'admin_ops', label: '行政', modules: ['expenses', 'attendance'] },
@@ -15,9 +15,7 @@ export const WORKBENCH_SECTIONS = [
 export const WORKBENCH_MODULES = [
   { id: 'overview', label: '项目总览', section: '协作', description: '按月查看项目分布、排期状态与负责人。', superAdminOnly: false },
   { id: 'studio', label: '项目协作', section: '协作', description: '按项目交接选题、脚本、视频、封面和发布资料。', superAdminOnly: false },
-  { id: 'deals', label: '商务排期', section: '协作', description: '记录客户需求、交付日期、提案与反馈，定题后关联项目。', superAdminOnly: false },
   { id: 'timeline', label: '排期甘特图', section: '协作', description: '一条时间条看总排期，菱形标出已安排的阶段。', superAdminOnly: false },
-  { id: 'tasks', label: '任务进展', section: '协作', description: '查看各项目阶段、执行人和完成情况。', superAdminOnly: false },
   { id: 'review', label: '审片中台', section: '内容工具', description: '在线逐帧批注视频版本、核对修改清单与审核状态。', superAdminOnly: false },
   { id: 'topics', label: '选题中台', section: '内容工具', description: '查看团队收集的选题灵感与对标参考视频。', superAdminOnly: false },
   { id: 'cover', label: '封面与文案', section: '内容工具', description: '用脚本生成封面和文案，或上传底图快速排版。', superAdminOnly: false },

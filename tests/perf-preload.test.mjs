@@ -60,11 +60,11 @@ test('scheduleIdlePreload 优先在后台预加载选题中台及后续冷栏目
   scheduleIdlePreload(store, { activePage: 'overview', signal: controller.signal })
 
   const deadline = Date.now() + 2500
-  while (loadedOrder.length < 6 && Date.now() < deadline) {
+  while (loadedOrder.length < 5 && Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 40))
   }
   assert.equal(loadedOrder[0], 'topics')
-  assert.deepEqual(loadedOrder, ['topics', 'deals', 'skills', 'ops', 'analytics', 'opsMonitor'])
+  assert.deepEqual(loadedOrder, ['topics', 'skills', 'ops', 'analytics', 'opsMonitor'])
 })
 
 test('服务端静态资源压缩与缓存头、主接口与商务排期增量跳过、选题库内存压缩缓存及即时失效', async t => {

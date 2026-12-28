@@ -173,7 +173,7 @@ test('topics.importWeeklyHot：三平台入库、canonicalPostKey 跨来源去�
   })
   assert.equal(manualBili.status, 200)
 
-  // 预置 2：通过收藏夹同步写入一条小红书参考视频（尚未带 xsec_token 和 likes）
+  // 预置 2：通过收藏夹同步写入一条小红书达标参考视频（带初筛 >=2000 赞，尚未带 xsec_token，后续每周高赞会刷新更高赞数与 token）
   const me = (await call('/api/workbench')).json.currentAccount
   const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
   const favSync = await call('/api/workbench', {
@@ -185,6 +185,7 @@ test('topics.importWeeklyHot：三平台入库、canonicalPostKey 跨来源去�
         items: [{
           sourcePostId: `xiaohongshu:${xhsDupId}`,
           type: 'video',
+          likes: 2600,
           title: '收藏夹已同步的 AI 分镜教程',
           author: '野生导演阿泽',
           publishedAt: today,

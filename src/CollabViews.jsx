@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowUpRight, CalendarDays, ChevronDown, ChevronRight, C
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { Badge as UIBadge } from './components/ui/badge.jsx'
+import { MemberAvatar } from './components/MemberAvatar.jsx'
 import { VideoDropButton } from './VideoReview.jsx'
 import { ExternalLink, OwnerOptions, options, projectFieldLabels } from './editors.jsx'
 import { linkedStepKey } from './studio-model.js'
@@ -33,9 +34,8 @@ export function CollabBadge({ value }) {
 }
 
 export function CollabAvatar({ member }) {
-  const name = member?.name || ''
-  if (!name || name === '待分配') return <span className="owner"><span aria-hidden className="avatar">—</span>待分配</span>
-  return <span className="owner" title={name}><span className="avatar">{name.slice(-2)}</span>{name.length > 2 && name}</span>
+  const name = typeof member === 'string' ? member : (member?.name || '')
+  return <MemberAvatar name={name} showUnassigned/>
 }
 
 export function CollabOwners({ members }) {

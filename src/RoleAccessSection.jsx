@@ -12,7 +12,7 @@ import {
   isUserSuperAdmin,
 } from './modules.js'
 
-const COLLAB_PRESET = ['overview', 'studio', 'timeline', 'tasks', 'review', 'feedback']
+const COLLAB_PRESET = ['overview', 'studio', 'timeline', 'review', 'feedback']
 
 export default function RoleAccessSection({ currentUser, refreshTick = 0, onNotice, onRefreshAuth }) {
   const canManageRoles = isUserSuperAdmin(currentUser)

@@ -11,7 +11,7 @@ import { coldResource, preloadPage, preparePage, resourceKeyForPage, scheduleIdl
 import { watchRefresh } from './background-refresh.js'
 import { createRoot } from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Activity as MonitorIcon, BarChart3, Bell, Blocks, BookOpen, Bot, Briefcase, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, RefreshCw, Search, Smartphone, Sparkles, UserRound, Users, WandSparkles, X } from 'lucide-react'
+import { Activity as MonitorIcon, BarChart3, Bell, Blocks, BookOpen, Bot, CalendarDays, Check, ChevronDown, ChevronRight, CircleCheck, Clapperboard, Clock, Download, FolderKanban, GitBranch, Layers3, LayoutGrid, List, ListFilter, MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Receipt, RefreshCw, Search, Smartphone, Sparkles, UserRound, Users, WandSparkles, X } from 'lucide-react'
 import { categories, colors, dateRange, kinds, monthLabel, projectCategories, projectOwnerIds, projectStates, shortDate, stageEnd, stagePeriod, stageStart, stageStates, todayDate, reviewKinds, videoReviewLink } from './model.js'
 import { WORKBENCH_SECTIONS, canUserViewModule, getUserVisibleModules, isUserSuperAdmin, sameVisibleModules } from './modules.js'
 import { Editor, ExternalLink, options, OwnerOptions, projectFieldLabels } from './editors.jsx'
@@ -35,11 +35,9 @@ import OpsMonitorWorkspace from './OpsMonitor.jsx'
 import SkillLibrary from './SkillLibrary.jsx'
 import SkillSyncNotifier from './SkillSyncNotifier.jsx'
 import DeviceAgentBridge from './DeviceAgentBridge.jsx'
-import DealsBoard from './DealsBoard.jsx'
 import {
   CollabToolbar,
   OverviewWorkspace,
-  TasksWorkspace,
   countCarryoverProjects,
   filterCollabProjects,
 } from './CollabViews.jsx'
@@ -65,9 +63,7 @@ import {
 const pages = [
   ['overview', '项目总览', LayoutGrid, '按月查看项目分布、排期状态与负责人。'],
   ['studio', '项目协作', FolderKanban, '按项目交接选题、脚本、视频、封面和发布资料。'],
-  ['deals', '商务排期', Briefcase, '记录客户需求、交付日期、提案与反馈，定题后关联项目。'],
   ['timeline', '排期甘特图', GitBranch, '一条时间条看总排期，菱形标出已安排的阶段。'],
-  ['tasks', '任务进展', Layers3, '查看各项目阶段、执行人和完成情况。'],
   ['review', '审片中台', Clapperboard, '在线逐帧批注视频版本、核对修改清单与审核状态。'],
   ['topics', '选题中台', BookOpen, '查看团队收集的选题灵感与对标参考视频。'],
   ['cover', '封面与文案', WandSparkles, '用脚本生成封面和文案，或上传底图快速排版。'],
@@ -93,9 +89,7 @@ const mobilePrimaryTabs = [
   ['topics', '选题', BookOpen],
 ]
 const mobileSecondaryLabels = {
-  deals: '商务',
   timeline: '甘特图',
-  tasks: '任务',
   cover: '封面',
   skills: 'Skill',
   analytics: '看板',
@@ -438,6 +432,7 @@ function App() {
     const before = previousRoute.current
     previousRoute.current = route
     if (currentRoute() !== route) history.pushState(null, '', '#' + route)
+    else if (location.hash && location.hash !== '#' + route) history.replaceState(null, '', '#' + route)
     if (before !== route && !isStudioStepChange(before, route)) {
       window.scrollTo(0, positions.get(route) || 0)
     }
@@ -456,7 +451,11 @@ function App() {
     history.scrollRestoration = 'manual'
     const changePage = () => {
       cancelOpen()
-      showRoute(currentRoute())
+      const next = currentRoute()
+      if (location.hash && location.hash !== '#' + next) {
+        history.replaceState(null, '', '#' + next)
+      }
+      showRoute(next)
     }
     const onPopState = () => {
       if (sheetHistoryPushed.current) {
@@ -493,7 +492,7 @@ function App() {
       }
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        if (['overview', 'timeline', 'tasks'].includes(page) && search.current) {
+        if (['overview', 'timeline'].includes(page) && search.current) {
           search.current.focus()
           search.current.select?.()
         } else if (user) {
@@ -923,7 +922,7 @@ function App() {
       page === 'topics' && topicPanel?.partition ? (topicPanel.partition === '选题' ? '选题库' : '参考库') : '',
       activeContextProject?.name ? `项目「${activeContextProject.name}」` : '',
       page === 'review' && activeReviewCtx?.videoName ? `视频「${activeReviewCtx.videoName}」` : '',
-      month && ['overview', 'timeline', 'tasks'].includes(page) ? `月份 ${month}` : '',
+      month && ['overview', 'timeline'].includes(page) ? `月份 ${month}` : '',
     ].filter(Boolean).join(' · '),
   }
 
@@ -934,7 +933,7 @@ function App() {
     localStorage.setItem('workbench-agent-width', String(clamped))
   }
 
-  const showNewProject = ['studio', 'overview', 'timeline', 'tasks'].includes(page) && (page !== 'studio' || selectedStudio || explicitStudioMissing)
+  const showNewProject = ['studio', 'overview', 'timeline'].includes(page) && (page !== 'studio' || selectedStudio || explicitStudioMissing)
   const navAction = compactNav ? '展开导航' : '收起导航'
   const deviceInfo = useMemo(detectDevicePlatform, [])
   const orderedInstallers = useMemo(() => {
@@ -1077,11 +1076,6 @@ function App() {
               )}
             </WorkspacePage>
           )}
-          {visibleModuleSet.has('deals') && (
-            <WorkspacePage active={page === 'deals'}>
-              <DealsBoard projects={data.projects} members={data.members} onWorkspaceUpdated={updateData} refreshAuth={refresh}/>
-            </WorkspacePage>
-          )}
           {visibleModuleSet.has('topics') && (
             <WorkspacePage active={page === 'topics'}>
               <TopicLibrary onPanel={setTopicPanel} projects={data.projects} members={data.members} refreshAuth={refresh} onWorkspaceUpdated={updateData}/>
@@ -1131,7 +1125,7 @@ function App() {
               }}
             />
           )}
-          {['overview', 'timeline', 'tasks'].includes(page) && visibleModuleSet.has(page) && (
+          {['overview', 'timeline'].includes(page) && visibleModuleSet.has(page) && (
             <CollabToolbar
               month={month}
               setMonth={setMonth}
@@ -1163,23 +1157,6 @@ function App() {
           {visibleModuleSet.has('timeline') && (
             <WorkspacePage active={page === 'timeline'}>
               <Timeline data={data} projects={filtered} month={month} owner={owner} editProject={editProject} editStage={editStage} save={save} notify={notify}/>
-            </WorkspacePage>
-          )}
-          {visibleModuleSet.has('tasks') && (
-            <WorkspacePage active={page === 'tasks'}>
-              <TasksWorkspace
-                allProjects={data.projects}
-                filteredProjects={filtered}
-                data={data}
-                month={month}
-                includeCarryover={includeCarryover}
-                filters={filters}
-                currentUserId={user?.id || ''}
-                owner={owner}
-                edit={editStage}
-                startNew={editStage}
-                onUploaded={updateData}
-              />
             </WorkspacePage>
           )}
         </> : <Card className="panel empty">{problem ? <><p>{problem}</p><Button variant="outline" onClick={() => refresh().catch(error => setProblem(error.message))}>重新读取</Button></> : '正在读取项目…'}</Card>}

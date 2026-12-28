@@ -5332,6 +5332,18 @@ def run_scheduled_scrape_job(
         else "target_watch" if rule_mode == "target"
         else "weekly_hot"
     )
+    busy_cfg = busy_resp.get("config") if isinstance(busy_resp.get("config"), dict) else {}
+    cached_cfg_obj = cached_config if isinstance(cached_config, dict) else {}
+    sched_ai_curation = (
+        busy_cfg.get("aiCuration")
+        if isinstance(busy_cfg.get("aiCuration"), dict)
+        else (cached_cfg_obj.get("aiCuration") if isinstance(cached_cfg_obj.get("aiCuration"), dict) else {})
+    )
+    sched_active_deals = (
+        busy_resp.get("activeDeals")
+        if isinstance(busy_resp.get("activeDeals"), list)
+        else (cached_cfg_obj.get("activeDeals") if isinstance(cached_cfg_obj.get("activeDeals"), list) else [])
+    )
     synthetic_task = {
         "id": run_id,
         "kind": synthetic_kind,
@@ -5343,6 +5355,8 @@ def run_scheduled_scrape_job(
         **({"targets": rule_targets} if rule_targets else {}),
         "thresholds": effective_cfg.get("thresholds") or {},
         "overseas": effective_cfg.get("overseas") or {},
+        **({"aiCuration": sched_ai_curation} if sched_ai_curation else {}),
+        **({"activeDeals": sched_active_deals} if sched_active_deals else {}),
     }
 
     with browser_operation_lock(blocking=True):

@@ -228,7 +228,7 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
       open={modalOpen}
       onOpenChange={setModalOpen}
       title="一键读取收藏夹"
-      description={`读取本机 Ego Lite 中 ${since} 起发布的小红书（视频/图文）与抖音收藏，自动跳过重复与本人作品，并归入「参考库」。`}
+      description={`读取本机 Ego Lite 中 ${since} 起发布、点赞 ≥ 2000 且符合 AI 六大分类的小红书（视频/图文）与抖音收藏，自动去重并在追平上次同步位置后停止。`}
       footer={<>
         <Button type="button" variant="outline" size="sm" onClick={() => setModalOpen(false)}>取消</Button>
         <Button type="button" size="sm" disabled={!hasBridge || Boolean(sync?.running) || !library} onClick={triggerSync}>
@@ -295,7 +295,7 @@ export default function FavoriteSync({ user, library, refresh, showWeek }) {
         {!!own.saved && <button type="button" onClick={() => { refresh(); showWeek() }}>去参考库查看</button>}
         {own.error && <p>{own.error}</p>}
         {own.install && <a href="https://lite.ego.app/" target="_blank" rel="noreferrer">下载 Ego Lite</a>}
-        {!own.error && <p>{since} 起发布 · {own.skipThemeFilter ? '不限主题关键词' : 'AI、影视、编程与网页设计'} · 含小红书图文 · 自动归入参考库</p>}
+        {!own.error && <p>{since} 起发布 · 点赞 ≥ 2000 · {own.skipThemeFilter ? '不限主题关键词' : 'AIGC教程、设计教程、VibeCoding教程、AI办公教程、AI内容与其他AI灵感'} · 自动去重归入参考库</p>}
         {rows.map(row => <p key={row.platform}>{row.platform === 'douyin' ? '抖音' : '小红书'} · 已读 {row.read} 条 · {row.message}</p>)}
         {!!rows.length && <p>已收录 {sum('duplicates') + own.repeated} 条 · 已筛除 {sum('filtered') + own.rejected} 条 · 信息不全 {sum('unknown')} 条</p>}
       </div>

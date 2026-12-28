@@ -33,7 +33,7 @@ export function createPageStore() {
 }
 
 const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops', feedback: 'feedback', monitor: 'opsMonitor' }
-export const PRELOAD_ORDER = ['topics', 'deals', 'skills', 'ops', 'analytics', 'opsMonitor']
+export const PRELOAD_ORDER = ['topics', 'skills', 'ops', 'analytics', 'opsMonitor']
 
 export function resourceKeyForPage(page) {
   return resources[page] || null
@@ -79,6 +79,7 @@ export function pageResult(key, data) {
       controlCommands: Array.isArray(data?.controlCommands) ? data.controlCommands : [],
       activeQrSnapshots: Array.isArray(data?.activeQrSnapshots) ? data.activeQrSnapshots : [],
       config: data?.config || null,
+      activeDealsSummary: data?.activeDealsSummary ?? null,
       platforms: Array.isArray(data?.platforms) ? data.platforms : [],
       jobs: Array.isArray(data?.jobs) ? data.jobs : [],
       runs: Array.isArray(data?.runs) ? data.runs : [],

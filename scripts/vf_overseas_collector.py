@@ -460,16 +460,26 @@ if (cfg.platform === "x") {
     return;
   }
 
-  const maxScrolls = Math.max(1, Math.min(15, Number(cfg.scrollSteps) || 4));
+  const isFeedMode = cfg.mode !== "search";
+  const skipKeywordFilter = isFeedMode && Boolean(cfg.skipKeywordFilter);
+  const rawTargetItems = Number(cfg.targetItems ?? cfg.feedItems ?? 0);
+  const targetItems = isFeedMode && Number.isFinite(rawTargetItems) && rawTargetItems > 0
+    ? Math.max(1, Math.min(120, Math.floor(rawTargetItems)))
+    : 0;
+  const maxScrolls = targetItems > 0
+    ? Math.max(12, Math.min(80, targetItems * 2))
+    : Math.max(1, Math.min(15, Number(cfg.scrollSteps) || 4));
   let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
   let validCards = 0;
   const seenIds = new Set();
   const collected = [];
   let scannedCount = 0;
+  let dryScrollStreak = 0;
   const cutoffMs = Date.now() - publishWindowDays * 86400 * 1000;
 
   for (let step = 0; step < maxScrolls; step++) {
+    const prevScannedCount = scannedCount;
     const stepRisk = await checkXRisk();
     if (stepRisk.blocked) {
       console.log("EGORESULT:" + JSON.stringify({
@@ -571,6 +581,7 @@ if (cfg.platform === "x") {
 
     for (const row of batch) {
       if (seenIds.has(row.statusId)) continue;
+      if (targetItems > 0 && scannedCount >= targetItems) break;
       seenIds.add(row.statusId);
       scannedCount++;
       validCards++;
@@ -581,7 +592,7 @@ if (cfg.platform === "x") {
       if (!Number.isFinite(dtMs) || dtMs < cutoffMs) continue;
 
       const signalMatched = hasTopicSignal(row.text);
-      if (!signalMatched) continue;
+      if (!skipKeywordFilter && !signalMatched) continue;
       if (cfg.requireMedia !== false && !row.hasMedia && !row.poster) continue;
 
       let alreadyBm = Boolean(row.alreadyBookmarked);
@@ -690,6 +701,13 @@ if (cfg.platform === "x") {
     }
 
     if (collected.length >= maxKeep) break;
+    if (targetItems > 0 && scannedCount >= targetItems) break;
+    if (scannedCount === prevScannedCount) {
+      dryScrollStreak++;
+      if (targetItems > 0 && dryScrollStreak >= 4) break;
+    } else {
+      dryScrollStreak = 0;
+    }
     if (step + 1 < maxScrolls) {
       const preScrollRisk = await checkXRisk();
       if (preScrollRisk.blocked) {
@@ -769,14 +787,19 @@ if (cfg.platform === "x") {
     return;
   }
 
-  const steps = Math.max(1, Math.min(60, Number(cfg.feedSteps) || 12));
+  const skipKeywordFilter = Boolean(cfg.skipKeywordFilter);
+  const rawTargetItems = Number(cfg.targetItems ?? cfg.feedItems ?? cfg.feedSteps ?? 0);
+  const targetItems = Math.max(1, Math.min(60, Number.isFinite(rawTargetItems) && rawTargetItems > 0 ? Math.floor(rawTargetItems) : 12));
+  const maxAttempts = Math.min(120, Math.max(targetItems * 2, targetItems + 10));
   let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
   let validCards = 0;
+  let staleStreak = 0;
   const seenIds = new Set();
   const collected = [];
 
-  for (let i = 0; i < steps; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const prevSeenSize = seenIds.size;
     const risk = await checkTtRisk();
     if (risk.blocked) {
       console.log("EGORESULT:" + JSON.stringify({
@@ -893,7 +916,7 @@ if (cfg.platform === "x") {
         const likesPass = likes !== null && likes >= minLikes;
         const signalMatched = hasTopicSignal(cur.desc);
 
-        if (likesPass && signalMatched) {
+        if (likesPass && (skipKeywordFilter || signalMatched)) {
           let alreadyBm = Boolean(cur.alreadyFav);
           let newlyBm = false;
 
@@ -1066,8 +1089,14 @@ if (cfg.platform === "x") {
       }
     }
 
-    if (collected.length >= maxKeep) break;
-    if (i + 1 < steps) {
+    if (collected.length >= maxKeep || seenIds.size >= targetItems) break;
+    if (seenIds.size === prevSeenSize) {
+      staleStreak++;
+      if (staleStreak >= 4) break;
+    } else {
+      staleStreak = 0;
+    }
+    if (i + 1 < maxAttempts) {
       await sleep(rand(4500, 8800));
       const preScrollRisk = await checkTtRisk();
       if (preScrollRisk.blocked) {
@@ -1158,14 +1187,19 @@ if (cfg.platform === "x") {
     return;
   }
 
-  const steps = Math.max(1, Math.min(60, Number(cfg.feedSteps) || 12));
+  const skipKeywordFilter = Boolean(cfg.skipKeywordFilter);
+  const rawTargetItems = Number(cfg.targetItems ?? cfg.feedItems ?? cfg.feedSteps ?? 0);
+  const targetItems = Math.max(1, Math.min(60, Number.isFinite(rawTargetItems) && rawTargetItems > 0 ? Math.floor(rawTargetItems) : 12));
+  const maxAttempts = Math.min(120, Math.max(targetItems * 2, targetItems + 10));
   let bookmarkAttempts = 0;
   let bookmarkedCount = 0;
   let validCards = 0;
+  let staleStreak = 0;
   const seenCodes = new Set();
   const collected = [];
 
-  for (let i = 0; i < steps; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
+    const prevSeenSize = seenCodes.size;
     const risk = await checkIgRisk();
     if (risk.blocked) {
       console.log("EGORESULT:" + JSON.stringify({
@@ -1454,7 +1488,7 @@ if (cfg.platform === "x") {
         const likesPass = likes !== null && likes >= minLikes;
         const signalMatched = hasTopicSignal(cur.caption);
 
-        if (likesPass && signalMatched) {
+        if (likesPass && (skipKeywordFilter || signalMatched)) {
           let alreadyBm = Boolean(cur.alreadySaved);
           let newlyBm = false;
 
@@ -1898,8 +1932,14 @@ if (cfg.platform === "x") {
       }
     }
 
-    if (collected.length >= maxKeep) break;
-    if (i + 1 < steps) {
+    if (collected.length >= maxKeep || seenCodes.size >= targetItems) break;
+    if (seenCodes.size === prevSeenSize) {
+      staleStreak++;
+      if (staleStreak >= 4) break;
+    } else {
+      staleStreak = 0;
+    }
+    if (i + 1 < maxAttempts) {
       await sleep(rand(4800, 9200));
       const preScrollRisk = await checkIgRisk();
       if (preScrollRisk.blocked) {

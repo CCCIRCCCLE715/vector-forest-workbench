@@ -75,6 +75,31 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
   })
   testSessionCookie = (regRes.headers.get('set-cookie') || '').split(';')[0]
 
+  // 预置一条未来 10 天内「已定题」待拍商单，核验运维监控独立模块与弹窗真实展示该商单（防止 pageResult 白名单洗掉 activeDealsSummary）
+  const shNowParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date())
+  const shMap = Object.fromEntries(shNowParts.map(p => [p.type, p.value]))
+  const nearDealDate = new Date(Date.UTC(Number(shMap.year), Number(shMap.month) - 1, Number(shMap.day) + 10)).toISOString().slice(0, 10)
+  const dealSeedRes = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: testSessionCookie },
+    body: JSON.stringify({
+      action: 'deals.save',
+      input: {
+        client: '即梦联名测试',
+        title: '实拍转电影感商单',
+        status: '已定题',
+        deliveryDate: nearDealDate,
+        brief: '主打实拍转超现实与电影画面',
+      },
+    }),
+  })
+  assert.equal(dealSeedRes.status, 200)
+
   const browserScript = `
     const issues = []
     const find = sel => document.querySelector(sel)
@@ -196,8 +221,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
       const allCardsText = Array.from(document.querySelectorAll('.topic-row')).map(el => el.innerText).join('\\n')
-      if (!allCardsText.includes('哔哩哔哩') || !allCardsText.includes('真机UI验证每周高赞视频标题') || !allCardsText.includes('2.9万')) {
-        issues.push('weekly card content mismatch: ' + allCardsText)
+      if (!allCardsText.includes('AI') || !allCardsText.includes('哔哩哔哩') || !allCardsText.includes('真机UI验证每周高赞视频标题') || !allCardsText.includes('2.9万')) {
+        issues.push('weekly card content mismatch (expected AI avatar + card fields): ' + allCardsText)
       }
       if (document.querySelector('.topic-row .topic-weekly-hot-chip, .topic-row .topic-keyword-chip, .topic-row .topic-kind-badge')) {
         issues.push('weekly card still renders redundant tags or dead kind badge')
@@ -273,14 +298,17 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       twiceBtn?.click()
       await frame()
 
+      const setInputVal = (el, val, name) => {
+        if (!el) throw new Error('missing input element: ' + name)
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val)
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+      }
       const kwInput = find('input[aria-label="新增搜索关键词"]')
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(kwInput, '电影感提示词')
-      kwInput.dispatchEvent(new Event('input', { bubbles: true }))
+      setInputVal(kwInput, '电影感提示词', 'kwInput')
       await frame()
 
       const xhsLikesInput = find('input[aria-label="小红书最低点赞门槛"]')
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(xhsLikesInput, '2500')
-      xhsLikesInput.dispatchEvent(new Event('input', { bubbles: true }))
+      setInputVal(xhsLikesInput, '2500', 'xhsLikesInput')
       await frame()
 
       if (document.documentElement.scrollWidth > window.innerWidth + 2) {
@@ -299,13 +327,11 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }
       // 核验渐进式展开后逐键输入 1 -> 2 不会因即时下限钳制变成 32 (QA #4)
       find('.weekly-hot-advanced-toggle')?.click()
-      await until(() => find('input[aria-label="海外单平台滚动步数"]'), 'advanced options expanded')
-      const stepsInput = find('input[aria-label="海外单平台滚动步数"]')
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(stepsInput, '1')
-      stepsInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await until(() => find('input[aria-label="海外单平台刷流条数"]'), 'advanced options expanded')
+      const stepsInput = find('input[aria-label="海外单平台刷流条数"]')
+      setInputVal(stepsInput, '1', 'stepsInput-1')
       await frame()
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(stepsInput, stepsInput.value + '2')
-      stepsInput.dispatchEvent(new Event('input', { bubbles: true }))
+      setInputVal(stepsInput, stepsInput.value + '2', 'stepsInput-2')
       await frame()
       if (stepsInput.value !== '12') {
         issues.push('expected keystroke 1->2 to stay 12, got ' + stepsInput.value)
@@ -313,6 +339,53 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       const closeBtn = find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')
       closeBtn?.click()
       await until(() => !find('.weekly-hot-dialog'), 'weekly hot config dialog closed')
+
+      // 3.7 核验运维监控独立「AI 选品与排序策略」模块完整可见，且可修改 6 大类权重、其他灵感比例与保留条数
+      const modEl = find('.ops-curation-module')
+      if (!modEl) {
+        issues.push('ops-curation-module missing in ops monitor')
+      } else {
+        const modTxt = modEl.innerText || ''
+        if (
+          !modTxt.includes('AI 选品与排序策略') ||
+          !modTxt.includes('仅按赞初筛') ||
+          !modTxt.includes('7 高热 + 3 黑马') ||
+          !modTxt.includes('AIGC教程 · VibeCoding教程') ||
+          !modTxt.includes('其他灵感 ≤20%') ||
+          !modTxt.includes('即梦联名测试') ||
+          !modTxt.includes('选品手册')
+        ) {
+          issues.push('ops-curation-module missing expected config summary: ' + modTxt)
+        }
+      }
+      const openCurationBtn = Array.from(document.querySelectorAll('.ops-curation-module-head button')).find(b => b.textContent.includes('AI 选品标准'))
+      openCurationBtn?.click()
+      await until(() => find('.ops-curation-dialog'), 'curation dialog open')
+      const dealsNoteTxt = find('.ops-curation-deals-note')?.innerText || ''
+      if (!dealsNoteTxt.includes('即梦联名测试')) {
+        issues.push('curation dialog missing active deals note: ' + dealsNoteTxt)
+      }
+      const promptTa = find('textarea[aria-label="黄白账号选品手册提示词"]')
+      if (!promptTa || !promptTa.value.includes('我是黄白')) {
+        issues.push('default huangbai profile prompt missing in curation dialog')
+      }
+      const designHighBtn = Array.from(document.querySelectorAll('[aria-label="设计教程权重"] button')).find(b => b.textContent.includes('高权重'))
+      designHighBtn?.click()
+      await frame()
+      const pctInput = find('input[aria-label="其他灵感占比上限"]')
+      setInputVal(pctInput, '30', 'pctInput')
+      const keepInput = find('input[aria-label="单轮最终保留条数"]')
+      setInputVal(keepInput, '15', 'keepInput')
+      await frame()
+      if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+        issues.push('curation dialog horizontal overflow: ' + document.documentElement.scrollWidth)
+      }
+      const saveCurBtn = Array.from(document.querySelectorAll('.ops-curation-dialog button')).find(b => b.textContent.includes('保存选品策略'))
+      saveCurBtn?.click()
+      await until(() => {
+        const t = find('.ops-curation-module')?.innerText || ''
+        return !find('.ops-curation-dialog') && t.includes('每轮留 15 条') && t.includes('其他灵感 ≤30%') && t.includes('AIGC教程 · VibeCoding教程 · 设计教程')
+      }, 'curation config saved and reflected in ops monitor module')
     }
 
     // 3.8 模拟 Mac mini 上报 1 小时浮动心跳，并在运维页点击「派发抓取」加入队列

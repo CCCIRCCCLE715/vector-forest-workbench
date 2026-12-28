@@ -8,6 +8,7 @@ import {
 import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import { Input, Select, Textarea, Tooltip } from './components/ui/controls.jsx'
+import { MemberAvatar, MemberAvatarGroup } from './components/MemberAvatar.jsx'
 import './topics.css'
 import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
@@ -23,14 +24,15 @@ import { categories, platforms as allPlatforms, todayDate, topicDecisions } from
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
   TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, displayCardTypeTags, extractVideoShare, formatLikes,
-  humanTopicRecommenders, isAiProposedTopic, isAutoSyncedTopic, isGenericSystemRecommendationText,
+  isAiProposedTopic, isAutoSyncedTopic, isGenericSystemRecommendationText,
   isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType, isTopicFavorited,
   isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
   matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
-  meaningfulWeeklyKeywords, normalizeTopicTags, normalizeTopicTypeTag, normalizeTopicTypeTags,
-  orderedMemberNames, ownManualRecommendation, resolveDisplayTopicTitle, resolveTopicAiSummary,
-  sanitizeTopicWording, sourceLabel, topicCategoryLabel, topicDescriptionIssue, topicEditChanges,
-  topicEditDraft, topicReasonIssue, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
+  meaningfulWeeklyKeywords, normalizeTopicMemberName, normalizeTopicTags, normalizeTopicTypeTag,
+  normalizeTopicTypeTags, orderedMemberNames, ownManualRecommendation, resolveDisplayTopicTitle,
+  resolveTopicAiSummary, sanitizeTopicWording, sourceLabel, topicCategoryLabel, topicDescriptionIssue,
+  topicEditChanges, topicEditDraft, topicMemberNames, topicPrimaryMember, topicReasonIssue,
+  topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
 } from './topic-week.js'
 
 const endpoint = '/api/workbench?topics=1'
@@ -41,19 +43,7 @@ const isPlainEnter = event =>
 
 export { mergeTopicsLibrarySnapshot }
 
-const primaryOwner = item => {
-  if (!item) return '未知成员'
-  const rawName = item.owner?.name || ''
-  if (item.owner?.id === 'weekly-hot' || ['AI', '每周高赞', '海外高赞'].includes(rawName) || (!rawName && isAiProposedTopic(item))) {
-    return 'AI'
-  }
-  return (
-    rawName ||
-    (Array.isArray(item.contributors) && item.contributors[0]) ||
-    (item.recommendations?.[0]?.sourceType === 'weekly-hot' ? 'AI' : item.recommendations?.[0]?.author) ||
-    '未知成员'
-  )
-}
+const primaryOwner = topicPrimaryMember
 
 function hasValidXsecInUrl(rawUrl) {
   return typeof rawUrl === 'string' && rawUrl.includes('xsec_token=')
@@ -101,7 +91,7 @@ function TopicPermanentLinks({ item, compact = false }) {
 function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
   if (!item) return null
   const normalizedBreakdownTypeTags = normalizeTopicTypeTags(item.typeTags)
-  const breakdownRecommenders = humanTopicRecommenders(item)
+  const breakdownRecommenders = topicMemberNames(item)
   const hasBreakdown = Boolean(
     item.longDescription || item.whatItDoes || item.whatItTeaches || item.whyItsGood ||
     item.spokenAndVisualNotes || item.toolsMentioned?.length || normalizedBreakdownTypeTags.length ||
@@ -249,7 +239,7 @@ function getTopicSearchHaystack(item) {
     ...(item.toolsMentioned || []),
     ...(item.tags || []),
     ...(item.hashtags || []),
-    ...(item.contributors || []),
+    ...topicMemberNames(item),
     sourceLabel(item.url, item),
     primaryOwner(item),
     ...(item.recommendations || []).flatMap(entry => [entry.text, entry.author]),
@@ -403,13 +393,10 @@ function TopicRecommendationsPanel({ item, user, postAction, dark = false }) {
       {recs.length === 0 ? <p className="topic-comments-empty">暂无推荐理由，点击右上角补充你的看法。</p>
         : recs.map(entry => {
           const isMine = !isSystemTopicSourceType(entry.sourceType) && matchesAccount(entry.accountId, entry.author, user)
-          const rawAuthor = typeof entry.author === 'string' ? entry.author.trim() : ''
-          const isAiRec = entry.sourceType === 'weekly-hot' || ['AI', '每周高赞', '海外高赞', '系统'].includes(rawAuthor)
-          const authorDisplay = isAiRec ? 'AI 自动收录' : (rawAuthor || '未知')
+          const authorDisplay = normalizeTopicMemberName(entry.author, { id: entry.accountId, sourceType: entry.sourceType }) || '未知'
           return <article className="topic-recommendation" key={entry.id}>
             <div>
-              <span className="topic-avatar" title={authorDisplay}>{isAiRec ? <Sparkles size={12}/> : authorDisplay.slice(-2)}</span>
-              <strong>{authorDisplay}</strong>
+              <MemberAvatar name={authorDisplay} avatarClassName="topic-avatar" boldLongName/>
               {entry.sourceType === 'browser-favorite' && <em className="topic-sync-tag">收藏夹同步</em>}
               <time>{itemCollectedDate({ createdAt: entry.createdAt })}</time>
               {isMine && !item.deletedAt && !editing && (
@@ -474,10 +461,10 @@ function TopicCommentsPanel({ item, user, postAction, dark = false }) {
         ? <p className="topic-comments-empty">还没有团队评论，在下方说说你的想法。</p>
         : comments.map(c => {
           const isMine = matchesAccount(c.accountId, c.author, user)
+          const commentAuthor = normalizeTopicMemberName(c.author, { id: c.accountId }) || (typeof c.author === 'string' ? c.author.trim() : '') || '未知'
           return <article className="topic-recommendation" key={c.id}>
             <div>
-              <span className="topic-avatar" title={c.author}>{c.author.slice(-2)}</span>
-              <strong>{c.author}</strong>
+              <MemberAvatar name={commentAuthor} avatarClassName="topic-avatar" boldLongName/>
               <time>{itemCollectedDate({ createdAt: c.createdAt })}</time>
               {isMine && !item.deletedAt && (
                 <span className="topic-entry-inline-btns">
@@ -1607,7 +1594,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             const isImageNote = item.mediaType === 'image'
             const isWeeklyHot = isWeeklyHotTopic(item)
             const isFav = isTopicFavorited(item, user)
-            const humanRecommenders = humanTopicRecommenders(item)
+            const cardMembers = topicMemberNames(item)
             const cardTypeTags = displayCardTypeTags(item.typeTags, effectiveTypeTagFilter)
             const manualRecEntry = (
               selectedMember !== 'all' &&
@@ -1644,14 +1631,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
-                  {humanRecommenders.length > 0 && (
-                    <span className="topic-owner-chip" title={`提报/推荐人：${humanRecommenders.join('、')}`}>
-                      <Users size={11} aria-hidden="true"/>
-                      {humanRecommenders.length > 2
-                        ? `${humanRecommenders.slice(0, 2).join('、')} 等${humanRecommenders.length}人`
-                        : humanRecommenders.join('、')}
-                    </span>
-                  )}
+                  <MemberAvatarGroup
+                    names={cardMembers.length ? cardMembers : ['未知']}
+                    avatarClassName="topic-avatar"
+                    className="topic-owner-chip"
+                    titlePrefix="推荐人："
+                  />
                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                   {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}><Heart size={11}/>{likesText}</span>}

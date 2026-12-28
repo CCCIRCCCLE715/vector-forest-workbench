@@ -174,11 +174,10 @@ test('身份与模块权限隔离（黄白超管、运维监控仅超管可见�
   assert.equal(assignRes.data.member.roleName, '剪辑师')
   assert.deepEqual(assignRes.data.member.visibleModules, ['overview', 'studio', 'review', 'feedback'])
 
-  // 奕伶无需重登，立即读取最新可见模块；被隐藏的商务排期/选题中台/Skill 库/数据看板/报销全部 403
+  // 奕伶无需重登，立即读取最新可见模块；被隐藏的选题中台/Skill 库/数据看板/报销全部 403
   const memAccountAfter = await req('/api/workbench?account=1', { cookie: memberSign.cookie })
   assert.equal(memAccountAfter.data.user.roleName, '剪辑师')
   assert.deepEqual(memAccountAfter.data.user.visibleModules, ['overview', 'studio', 'review', 'feedback'])
-  assert.equal((await req('/api/workbench?deals=1', { cookie: memberSign.cookie })).status, 403)
   assert.equal((await req('/api/workbench?topics=1', { cookie: memberSign.cookie })).status, 403)
   assert.equal((await req('/api/workbench?skills=1', { cookie: memberSign.cookie })).status, 403)
   assert.equal((await req('/api/workbench?ops=1', { cookie: memberSign.cookie })).status, 403)
@@ -269,9 +268,9 @@ test('身份与模块权限隔离（黄白超管、运维监控仅超管可见�
   const memAfterDeleteRole = await req('/api/workbench?account=1', { cookie: memberSign.cookie })
   assert.equal(memAfterDeleteRole.data.user.roleId, 'member')
   assert.equal(memAfterDeleteRole.data.user.roleName, '团队成员')
-  assert.equal(memAfterDeleteRole.data.user.visibleModules.includes('deals'), true)
+  assert.equal(memAfterDeleteRole.data.user.visibleModules.includes('topics'), true)
   assert.equal(memAfterDeleteRole.data.user.visibleModules.includes('monitor'), false)
-  assert.equal((await req('/api/workbench?deals=1', { cookie: memberSign.cookie })).status, 200)
+  assert.equal((await req('/api/workbench?topics=1', { cookie: memberSign.cookie })).status, 200)
   assert.equal((await req('/api/workbench?opsMonitor=1', { cookie: memberSign.cookie })).status, 403)
 
   // 6. QA 深度安全回归：运维设备写保护、AI 工具隔离、改名防提权、假截图与 HTML 拦截、nosniff 头、报销/请假隔离
@@ -466,12 +465,12 @@ await (async () => {
   await until(() => document.querySelector('a.navitem[href="#monitor"]'), 'admin sees monitor nav');
   const adminNavs = [...document.querySelectorAll('.sidebar a.navitem')].map(a => a.getAttribute('aria-label'));
 
-  // 2. 点击进入运维监控，校验「身份与模块权限」面板，把「团队成员」取消勾选「商务排期」并保存
+  // 2. 点击进入运维监控，校验「身份与模块权限」面板，把「团队成员」取消勾选「数据看板」并保存
   document.querySelector('a.navitem[href="#monitor"]').click();
   await until(() => document.querySelector('.ops-role-card .ops-role-mod-chip'), 'role card rendered');
-  const dealsChip = [...document.querySelectorAll('.ops-role-card .ops-role-mod-chip')].find(b => b.textContent.includes('商务排期'));
-  if (!dealsChip) throw new Error('missing deals chip');
-  dealsChip.click();
+  const analyticsChip = [...document.querySelectorAll('.ops-role-card .ops-role-mod-chip')].find(b => b.textContent.includes('数据看板'));
+  if (!analyticsChip) throw new Error('missing analytics chip');
+  analyticsChip.click();
   const saveBtn = await until(() => [...document.querySelectorAll('.ops-role-card button')].find(b => b.textContent.includes('保存可见模块') && !b.disabled), 'save role btn enabled');
   saveBtn.click();
   await until(() => [...document.querySelectorAll('.ops-role-card button')].find(b => b.textContent.includes('保存可见模块') && b.disabled), 'role saved');
@@ -525,9 +524,9 @@ await (async () => {
   assert.equal(result.ok, true, result.error || 'WebKit UI check failed')
   assert.equal(result.adminNavs.includes('运维监控'), true)
   assert.equal(result.adminNavs.includes('问题反馈'), true)
-  assert.equal(result.adminNavs.includes('商务排期'), true)
+  assert.equal(result.adminNavs.includes('数据看板'), true)
   assert.equal(result.memberNavs.includes('运维监控'), false)
-  assert.equal(result.memberNavs.includes('商务排期'), false)
+  assert.equal(result.memberNavs.includes('数据看板'), false)
   assert.equal(result.memberNavs.includes('问题反馈'), true)
   assert.equal(result.memberSeesOpsWorkspace, false)
   assert.notEqual(result.memberHashAfterMonitor, '#monitor')

@@ -11,9 +11,9 @@ import { inferTopicPlatform, kvReadRevision, queryTopicsIndex } from './db.mjs'
 import { isTosEnabled, presignDailyCachedThumbUrl } from './volc-tos.mjs'
 import {
   cleanScrapedTitleNoise, extractVideoShare, hasMeaningfulChineseTitle, isPlaceholderShareTitle,
-  matchesAccount, normalizeTopicTags, normalizeTopicTypeTag, normalizeTopicTypeTags,
-  resolveDisplayTopicTitle, sanitizeTopicWording, shanghaiDate, topicDescriptionIssue,
-  topicReasonIssue, topicWeekEnd, topicWeekStart,
+  matchesAccount, normalizeTopicMemberName, normalizeTopicTags, normalizeTopicTypeTag,
+  normalizeTopicTypeTags, resolveDisplayTopicTitle, sanitizeTopicWording, shanghaiDate,
+  topicDescriptionIssue, topicReasonIssue, topicWeekEnd, topicWeekStart,
 } from './src/topic-week.js'
 import { topicDecisions } from './src/model.js'
 import {
@@ -1088,7 +1088,8 @@ export async function importWeeklyHot(input = {}) {
             existing.sourceAuthor = author
             mutatedExisting = true
           }
-          if (likes !== null && (existing.likes === null || existing.likes === undefined)) {
+          const existingManuallyEdited = Boolean(existing.manuallyEditedBy) || Boolean(existing.manuallyEditedAt)
+          if (likes !== null && (existing.likes === null || existing.likes === undefined || (existing.category !== '选题' && !existingManuallyEdited && likes > existing.likes))) {
             existing.likes = likes
             mutatedExisting = true
           }
@@ -1125,7 +1126,10 @@ export async function importWeeklyHot(input = {}) {
             mutatedExisting = true
           }
           if (existing.category !== '选题') {
-            if (typeTags.length > 0 && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0)) {
+            const hadExistingLong = Boolean(String(existing.longDescription || '').trim())
+            const hasExplicitExistingManualTags = existingManuallyEdited && Array.isArray(existing.typeTags)
+            const canUpgradeExistingSeededTags = Boolean(existing.favoriteTheme && !hadExistingLong && !existingManuallyEdited)
+            if (typeTags.length > 0 && !hasExplicitExistingManualTags && (!Array.isArray(existing.typeTags) || existing.typeTags.length === 0 || canUpgradeExistingSeededTags)) {
               existing.typeTags = typeTags
               mutatedExisting = true
             }
@@ -1243,9 +1247,35 @@ export async function importWeeklyHot(input = {}) {
       const hasCoreFields = Boolean(title && author && (likes !== null || publishedAt || publishedLabel))
 
       const isFeedMode = captureMode === 'feed_scroll' || captureMode === 'overseas_feed'
-      const recBadge = isOverseasPlatform
+      const rawMatchedDeals = Array.isArray(row.matchedDeals) ? row.matchedDeals : []
+      const matchedDeals = rawMatchedDeals
+        .filter(d => d && typeof d === 'object' && (d.client || d.dealId))
+        .slice(0, 5)
+        .map(d => ({
+          dealId: cleanText(d.dealId || '', 80),
+          client: cleanText(d.client || '', 80),
+          angle: cleanText(d.angle || '', 180),
+        }))
+      const parseOptionalScore = v => {
+        const n = Number(v)
+        return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null
+      }
+      const aiMatchScore = parseOptionalScore(row.aiMatchScore)
+      const aiTutorialScore = parseOptionalScore(row.aiTutorialScore)
+      const aiViralScore = parseOptionalScore(row.aiViralScore)
+      const aiCurationSlot = ['deal_match', 'hot', 'dark_horse'].includes(row.aiCurationSlot) ? row.aiCurationSlot : ''
+      const aiCurationReason = cleanText(row.aiCurationReason || '', 240)
+      const dealSuffix = matchedDeals.length > 0
+        ? ` · 适配商单：${matchedDeals.map(d => d.client || d.dealId).filter(Boolean).join(' / ')}`
+        : ''
+      const slotSuffix = aiCurationSlot === 'dark_horse'
+        ? ' · 黑马推荐'
+        : aiCurationSlot === 'hot'
+          ? ' · 高热精选'
+          : ''
+      const recBadge = (isOverseasPlatform
         ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
-        : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')
+        : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')) + slotSuffix + dealSuffix
 
       const item = {
         id,
@@ -1276,6 +1306,12 @@ export async function importWeeklyHot(input = {}) {
         ...(duration !== null ? { duration } : {}),
         ...(analysisStatus ? { analysisStatus } : {}),
         ...(analysisBasis ? { analysisBasis } : {}),
+        ...(aiMatchScore !== null ? { aiMatchScore } : {}),
+        ...(aiTutorialScore !== null ? { aiTutorialScore } : {}),
+        ...(aiViralScore !== null ? { aiViralScore } : {}),
+        ...(aiCurationSlot ? { aiCurationSlot } : {}),
+        ...(aiCurationReason ? { aiCurationReason } : {}),
+        ...(matchedDeals.length > 0 ? { matchedDeals } : {}),
         ...(likes !== null ? { likes } : {}),
         ...(likesLabel ? { likesLabel } : {}),
         ...(publishedAt ? { publishedAt } : {}),
@@ -1623,7 +1659,7 @@ async function collectFavorites(rows, actor, options = {}) {
         continue
       }
       const screened = screenFavorite(row, collectedOn, options)
-      const { theme, mediaType } = screened
+      const { theme, mediaType, likes: screenedLikes } = screened
       if (!theme || excluded.has(row.sourcePostId)) continue
       const { sourcePostId } = row
       if (known.has(sourcePostId)) { duplicates++; continue }
@@ -1636,9 +1672,12 @@ async function collectFavorites(rows, actor, options = {}) {
         sourceAuthor: cleanText(row.author, 100),
         ...(desc ? { sourceDescription: desc } : {}),
         ...(mediaType === 'image' ? { mediaType: 'image' } : {}),
+        ...(Number.isFinite(screenedLikes) && screenedLikes >= 0 ? { likes: screenedLikes } : {}),
+        typeTags: [theme],
         publishedAt: row.publishedAt, favoriteTheme: theme,
         owner: { id: actor.id, name: actor.name }, collectedOn, weekStart, weekEnd: topicWeekEnd(weekStart),
-        month: collectedOn.slice(0, 7), createdAt: now, parseStatus: 'partial',
+        month: collectedOn.slice(0, 7), createdAt: now,
+        parseStatus: Number.isFinite(screenedLikes) ? 'done' : 'partial',
         mediaStatus: mediaType === 'image' ? 'none' : 'pending',
         recommendations: [{
           id: randomUUID(), accountId: actor.id, username: actor.username, author: actor.name,
@@ -2676,7 +2715,11 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
     ...(Array.isArray(item.projectIds) ? item.projectIds : []),
   ].filter(Boolean))]
   const reasons = Array.isArray(item.recommendations)
-    ? item.recommendations.map(r => r?.text ? (r.author ? `${r.author}：${r.text}` : r.text) : '').filter(Boolean)
+    ? item.recommendations.map(r => {
+        if (!r?.text) return ''
+        const normalizedAuthor = normalizeTopicMemberName(r.author, { id: r.accountId, sourceType: r.sourceType }) || (typeof r.author === 'string' ? r.author.trim() : '')
+        return normalizedAuthor ? `${normalizedAuthor}：${r.text}` : r.text
+      }).filter(Boolean)
     : []
 
   return {
@@ -2708,7 +2751,9 @@ export async function getTopicMediaUrlPayload(topicId, requestOrigin = '') {
       collectedOn: item.collectedOn || '',
       month: item.month || '',
       months: Array.isArray(item.months) ? item.months : [],
-      contributors: Array.isArray(item.contributors) ? item.contributors : [],
+      contributors: Array.isArray(item.contributors)
+        ? [...new Set(item.contributors.map(c => (typeof c === 'string' ? normalizeTopicMemberName(c) : '')).filter(Boolean))]
+        : [],
       duration: item.duration ?? null,
       mediaType: item.mediaType || (item.url ? 'video' : 'original'),
       typeTags: Array.isArray(item.typeTags)
@@ -2945,6 +2990,7 @@ export async function applyBatchTopicEnrichments(input = {}) {
           ? [...new Set(rawHashtags.map(h => cleanText(String(h || ''), 60)).filter(Boolean))].slice(0, 20)
           : []
 
+        const hadLongBefore = Boolean(String(item.longDescription || '').trim())
         if (nextLong && (forceSummary || !item.longDescription)) {
           item.longDescription = nextLong
           summariesUpdated++
@@ -2966,7 +3012,9 @@ export async function applyBatchTopicEnrichments(input = {}) {
           item.spokenAndVisualNotes = nextNotes
           itemChanged = true
         }
-        if (nextTypeTags.length > 0 && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0)) {
+        const hasExplicitManualTags = isManuallyEdited && Array.isArray(item.typeTags)
+        const canUpgradeSeededFavoriteTags = Boolean(item.favoriteTheme && !hadLongBefore && !isManuallyEdited)
+        if (nextTypeTags.length > 0 && !hasExplicitManualTags && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0 || canUpgradeSeededFavoriteTags)) {
           item.typeTags = nextTypeTags
           itemChanged = true
         }

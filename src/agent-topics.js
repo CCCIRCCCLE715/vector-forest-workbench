@@ -1,5 +1,8 @@
 import { canonicalPostKey, favoriteKey, instagramCode } from './favorite-rules.js'
-import { normalizeTopicTypeTags, resolveDisplayTopicTitle, sanitizeTopicWording, sourceLabel, topicCategoryLabel } from './topic-week.js'
+import {
+  normalizeTopicTypeTags, resolveDisplayTopicTitle, sanitizeTopicWording,
+  sourceLabel, topicCategoryLabel, topicMemberNames, topicPrimaryMember,
+} from './topic-week.js'
 
 // 比对平台原帖编号，不能依赖会变化的分享参数。
 function postKey(href) {
@@ -52,7 +55,7 @@ export function topicIndex(items, history = []) {
       ...(item.toolsMentioned || []),
       ...(item.tags || []),
       ...(item.hashtags || []),
-      ...(item.contributors || []),
+      ...topicMemberNames(item),
       item.postId,
       item.weeklyHotKeyword,
       ...(item.weeklyHotKeywords || []),
@@ -130,7 +133,7 @@ export function topicPrompt(index, message, { partition = '' } = {}) {
     return {
       id: item.id,
       title: sanitizeTopicWording(resolveDisplayTopicTitle(item) || item.title || ''),
-      author: item.sourceAuthor || item.owner?.name,
+      author: item.sourceAuthor || topicPrimaryMember(item),
       platform: sourceLabel(item.url, item),
       kind: topicCategoryLabel(item.category),
       ...(normalizedTypeTags.length ? { typeTags: normalizedTypeTags } : {}),

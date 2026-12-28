@@ -48,41 +48,63 @@ export function isWeeklyHotTopic(item) {
   return Boolean(item?.topicSource === 'weekly_hot')
 }
 
-const LEGACY_AI_MEMBER_NAMES = new Set(['AI', '每周高赞', '海外高赞', '系统', '未知成员', '未知'])
+const AI_MEMBER_ALIASES = new Set(['AI', '每周高赞', '海外高赞', '系统'])
+const UNKNOWN_MEMBER_PLACEHOLDERS = new Set(['未知成员', '未知'])
 
-export function humanTopicRecommenders(item) {
-  if (!item) return []
-  const out = []
-  const pushName = raw => {
-    const clean = typeof raw === 'string' ? raw.trim() : ''
-    if (!clean || LEGACY_AI_MEMBER_NAMES.has(clean)) return
-    if (!out.includes(clean)) out.push(clean)
-  }
-  if (Array.isArray(item.contributors)) {
-    for (const c of item.contributors) pushName(c)
-  }
-  if (item.owner?.id !== 'weekly-hot') {
-    pushName(item.owner?.name)
-  }
-  if (Array.isArray(item.recommendations)) {
-    for (const rec of item.recommendations) {
-      if (!rec || isSystemTopicSourceType(rec.sourceType)) continue
-      pushName(rec.author)
-    }
-  }
-  return out
-}
-
-export function meaningfulWeeklyKeywords(item) {
-  return topicWeeklyKeywords(item).filter(kw => !/刷流/.test(String(kw || '')))
+export function normalizeTopicMemberName(rawName, { id = '', sourceType = '' } = {}) {
+  const cleanId = typeof id === 'string' ? id.trim() : ''
+  const cleanSource = typeof sourceType === 'string' ? sourceType.trim() : ''
+  if (cleanId === 'weekly-hot' || cleanSource === 'weekly-hot') return 'AI'
+  const clean = typeof rawName === 'string' ? rawName.trim() : ''
+  if (!clean || UNKNOWN_MEMBER_PLACEHOLDERS.has(clean)) return ''
+  if (AI_MEMBER_ALIASES.has(clean)) return 'AI'
+  return clean
 }
 
 export function isAiProposedTopic(item) {
   if (!item) return false
   if (isWeeklyHotTopic(item)) return true
-  if (item.owner?.id === 'weekly-hot') return true
-  if (item.owner?.name && LEGACY_AI_MEMBER_NAMES.has(String(item.owner.name).trim())) return true
-  return Boolean((item.recommendations || []).some(rec => rec && rec.sourceType === 'weekly-hot'))
+  if (normalizeTopicMemberName(item.owner?.name, { id: item.owner?.id }) === 'AI') return true
+  if (Array.isArray(item.contributors) && item.contributors.some(c => normalizeTopicMemberName(c) === 'AI')) return true
+  return Boolean((item.recommendations || []).some(rec =>
+    rec && normalizeTopicMemberName(rec.author, { id: rec.accountId, sourceType: rec.sourceType }) === 'AI'
+  ))
+}
+
+export function topicMemberNames(item) {
+  if (!item) return []
+  const out = []
+  const pushName = name => {
+    if (name && !out.includes(name)) out.push(name)
+  }
+  const ownerMember = normalizeTopicMemberName(item.owner?.name, { id: item.owner?.id })
+  if (ownerMember) pushName(ownerMember)
+  else if (isWeeklyHotTopic(item)) pushName('AI')
+
+  if (Array.isArray(item.contributors)) {
+    for (const c of item.contributors) {
+      pushName(normalizeTopicMemberName(c))
+    }
+  }
+  if (Array.isArray(item.recommendations)) {
+    for (const rec of item.recommendations) {
+      if (!rec) continue
+      pushName(normalizeTopicMemberName(rec.author, { id: rec.accountId, sourceType: rec.sourceType }))
+    }
+  }
+  return out
+}
+
+export function topicPrimaryMember(item) {
+  return topicMemberNames(item)[0] || '未知成员'
+}
+
+export function humanTopicRecommenders(item) {
+  return topicMemberNames(item).filter(name => name !== 'AI')
+}
+
+export function meaningfulWeeklyKeywords(item) {
+  return topicWeeklyKeywords(item).filter(kw => !/刷流/.test(String(kw || '')))
 }
 
 export function topicWeeklyKeywords(item) {
@@ -312,24 +334,36 @@ export function topicEditChanges({ id, url, itemRevision, original, typeTags, ..
 
 export function matchesTopicMember(item, name, members = []) {
   if (!name || name === 'all') return true
-  if (name === 'AI') return isAiProposedTopic(item)
   const targetMember = members.find(m => m?.id === name || m?.name === name)
   const targetId = targetMember?.id || ''
-  const targetName = targetMember?.name || name
-  if (targetName === 'AI') return isAiProposedTopic(item)
-  if (targetId && item.owner?.id) {
+  const rawTargetName = targetMember?.name || name
+  const targetName = normalizeTopicMemberName(rawTargetName, { id: targetId }) || String(rawTargetName).trim()
+  if (targetName === 'AI') return topicMemberNames(item).includes('AI')
+  if (targetId && item?.owner?.id) {
     if (item.owner.id === targetId) return true
-  } else if (item.owner?.id !== 'weekly-hot' && !LEGACY_AI_MEMBER_NAMES.has(item.owner?.name) && item.owner?.name === targetName) {
+  } else if (normalizeTopicMemberName(item?.owner?.name, { id: item?.owner?.id }) === targetName) {
     return true
   }
-  if (Array.isArray(item?.contributors) && targetName && item.contributors.includes(targetName)) {
+  const matchedRec = Boolean(item?.recommendations?.some(rec => {
+    if (!rec) return false
+    const recMember = normalizeTopicMemberName(rec.author, { id: rec.accountId, sourceType: rec.sourceType })
+    if (recMember === 'AI') return false
+    return (targetId && rec.accountId) ? rec.accountId === targetId : recMember === targetName
+  }))
+  if (matchedRec) return true
+  if (Array.isArray(item?.contributors) && item.contributors.some(c => normalizeTopicMemberName(c) === targetName)) {
+    if (targetId) {
+      const sameNameBoundToOtherId =
+        (item.owner?.id && item.owner.id !== targetId && normalizeTopicMemberName(item.owner?.name, { id: item.owner.id }) === targetName) ||
+        Boolean(item.recommendations?.some(rec =>
+          rec?.accountId && rec.accountId !== targetId &&
+          normalizeTopicMemberName(rec.author, { id: rec.accountId, sourceType: rec.sourceType }) === targetName
+        ))
+      if (sameNameBoundToOtherId) return false
+    }
     return true
   }
-  return Boolean(item.recommendations?.some(rec =>
-    rec && rec.sourceType !== 'weekly-hot' && (
-      (targetId && rec.accountId) ? rec.accountId === targetId : rec.author === targetName
-    )
-  ))
+  return false
 }
 
 export function matchesTopicScope(item, period, member, currentUserName, currentUserId = '', members = []) {
@@ -637,26 +671,16 @@ export function formatLikes(value) {
 export function orderedMemberNames(members = [], items = []) {
   const names = new Set()
   for (const member of members) {
-    if (member?.name && !LEGACY_AI_MEMBER_NAMES.has(member.name)) names.add(member.name)
+    const clean = normalizeTopicMemberName(member?.name, { id: member?.id })
+    if (clean && clean !== 'AI') names.add(clean)
   }
-  let hasAiItems = false
+  let hasAiMember = members.some(member => normalizeTopicMemberName(member?.name, { id: member?.id }) === 'AI')
   for (const item of items) {
-    if (isAiProposedTopic(item)) hasAiItems = true
-    if (item.owner?.name && item.owner?.id !== 'weekly-hot' && !LEGACY_AI_MEMBER_NAMES.has(item.owner.name)) {
-      names.add(item.owner.name)
-    }
-    if (Array.isArray(item.contributors)) {
-      for (const c of item.contributors) {
-        const clean = typeof c === 'string' ? c.trim() : ''
-        if (clean && !LEGACY_AI_MEMBER_NAMES.has(clean)) names.add(clean)
-      }
-    }
-    for (const rec of item.recommendations || []) {
-      if (rec?.author && !isSystemTopicSourceType(rec.sourceType) && !LEGACY_AI_MEMBER_NAMES.has(rec.author)) {
-        names.add(rec.author)
-      }
+    for (const memberName of topicMemberNames(item)) {
+      if (memberName === 'AI') hasAiMember = true
+      else names.add(memberName)
     }
   }
-  if (hasAiItems) names.add('AI')
+  if (hasAiMember) names.add('AI')
   return [...names]
 }
