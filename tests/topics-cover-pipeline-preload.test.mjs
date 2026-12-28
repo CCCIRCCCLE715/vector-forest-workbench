@@ -682,11 +682,32 @@ with tempfile.TemporaryDirectory() as kb_td:
             ]),
             encoding="utf-8",
         )
+        # 软链名伪装为 .jpg 但实际指向内部 .json 文件，解析后后缀必须被拒绝
+        os.symlink(str(kb_root / "data" / "reference_library.json"), str(kb_root / "covers" / "app_jsonlink.jpg"))
         kb_map = az.load_kb_local_covers(str(kb_root))
         assert "id:uuid_local_1" in kb_map, kb_map
         assert "instagram:LocalArch02" in kb_map, kb_map
+        assert "id:jsonlink" not in kb_map, "软链指向非图片后缀文件必须被拦截"
         assert "x:TraversalAttack" not in kb_map, "严禁读取 kb_root_dir 之外的相对路径文件"
         assert "x:AbsoluteAttack" not in kb_map, "严禁读取 kb_root_dir 之外的绝对路径文件"
+
+        # 验证 analyze_single_topic_item 在同时带有旧外链 thumbnail 与新注入 data:image/ cover 时优先采用 data:image/ cover
+        ext_seen_cov = []
+        orig_ext_prio = az.extract_media_cover_and_frames
+        def spy_extract(**kw):
+            ext_seen_cov.append(kw.get("existing_cover"))
+            return {"coverDataUrl": kw.get("existing_cover") or "", "framesBase64": [], "duration": None, "fetchedTitle": "", "fetchedDescription": "", "fetchedAuthor": ""}
+        az.extract_media_cover_and_frames = spy_extract
+        try:
+            az.analyze_single_topic_item(
+                {"id": "prio1", "platform": "instagram", "url": "https://www.instagram.com/reel/P1/", "thumbnail": "https://expired.cdn.example.com/403.jpg", "cover": sample_cov},
+                need_cover=True,
+                need_summary=False,
+                need_chinese_title=False,
+            )
+            assert ext_seen_cov == [sample_cov], ext_seen_cov
+        finally:
+            az.extract_media_cover_and_frames = orig_ext_prio
 
         # 验证 run_backfill_once(..., kb_root_dir=..., only_missing_cover=True) 零网络毫秒级恢复本机归档封面（即便原条目 needSummary=True 也不调用远端下载或 Gemini）
         submitted_batches = []
@@ -757,6 +778,8 @@ test('TOS 远端临时目录防误删熔断、百图大面积误删拦截与桶�
   const objects = new Map()
   let deleteCalls = 0
   let listCalls = 0
+  let failList503 = false
+  let failGet503 = false
 
   const mockTos = createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1')
@@ -765,6 +788,11 @@ test('TOS 远端临时目录防误删熔断、百图大面积误删拦截与桶�
 
     if (req.method === 'GET' && u.searchParams.get('list-type') === '2') {
       listCalls++
+      if (failList503) {
+        res.writeHead(503, { 'Content-Type': 'application/xml' })
+        res.end('<Error><Code>ServiceUnavailable</Code></Error>')
+        return
+      }
       const prefix = u.searchParams.get('prefix') || ''
       const maxKeys = Math.max(1, Number(u.searchParams.get('max-keys') || 1000))
       const matched = [...objects.entries()]
@@ -801,6 +829,11 @@ test('TOS 远端临时目录防误删熔断、百图大面积误删拦截与桶�
       return
     }
     if (req.method === 'GET') {
+      if (failGet503) {
+        res.writeHead(503, { 'Content-Type': 'application/xml' })
+        res.end('<Error><Code>ServiceUnavailable</Code></Error>')
+        return
+      }
       const buf = objects.get(key)
       if (!buf) {
         res.writeHead(404)
@@ -947,6 +980,106 @@ test('TOS 远端临时目录防误删熔断、百图大面积误删拦截与桶�
       '清理幽灵标记后该条目必须立即进入待补封面队列',
     )
     assert.ok(listCalls >= 1)
+
+    // 4) 红队回归（Round 4 P1-1）：桶内实际已有 topic-media/thumbs/<id>.jpg 但 topics.json 中 hasThumb=false、缺 thumbKey 时，healCovers 一轮修复并收敛 remaining=0
+    const unflaggedImp = await apiReq('topics.importWeeklyHot', {
+      runId: 'tos-unflagged-run-2',
+      includeAddedKeys: true,
+      items: [
+        {
+          platform: 'x',
+          postId: '1999888777666555001',
+          url: 'https://x.com/u/status/1999888777666555001',
+          title: '桶内已存在对象但数据库漏标 hasThumb 的卡片',
+          author: 'u_unflag',
+          likes: 12000,
+        },
+        {
+          platform: 'x',
+          postId: '1999888777666555002',
+          url: 'https://x.com/u/status/1999888777666555002',
+          title: '网络 503 瞬断防误清测试卡片',
+          author: 'u_503',
+          likes: 15000,
+        },
+      ],
+    })
+    assert.equal(unflaggedImp.status, 200)
+    const { readJson, writeJson } = await import('../storage.mjs')
+    const snap1 = await readJson('topics.json', { items: [] })
+    const unflaggedRow = snap1.data.items.find(x => x.sourcePostId === 'x:1999888777666555001')
+    const transientRow = snap1.data.items.find(x => x.sourcePostId === 'x:1999888777666555002')
+    assert.ok(unflaggedRow && transientRow)
+
+    // 直接往 TOS 桶写入两张真实图片（不走 saveFavoriteCover，因此不在内存 recentSavedThumbBytes 缓存中）
+    objects.set(`topic-media/thumbs/${unflaggedRow.id}.jpg`, sampleJpg)
+    objects.set(`topic-media/thumbs/${transientRow.id}.jpg`, sampleJpg)
+    // 让 transientRow 处于“冷启动已有 hasThumb/thumbKey，但尚无 thumbPreview 待补生成”的真实线上状态
+    transientRow.hasThumb = true
+    transientRow.thumbKey = `topic-media/thumbs/${transientRow.id}.jpg`
+    delete transientRow.thumbPreview
+    delete transientRow.thumbAspect
+    snap1.data.revision = (snap1.data.revision || 0) + 1
+    await writeJson('topics.json', snap1.data, snap1.etag)
+
+    // 5) 红队回归（Round 4 P0-1 Attack 1）：list 503 + get 503 时绝不能误清桶内真实存在的正常封面
+    failList503 = true
+    failGet503 = true
+    const healDuring503All = await apiReq('topics.healCovers', { limit: 50 })
+    assert.equal(healDuring503All.status, 200)
+    assert.equal(healDuring503All.body.clearedGhostThumbs, 0, 'list+get 同时 503 时严禁误清任何正常封面')
+    const afterAttack1 = (await readJson('topics.json', { items: [] })).data.items.find(x => x.id === transientRow.id)
+    assert.equal(afterAttack1.hasThumb, true)
+    assert.equal(afterAttack1.thumbKey, `topic-media/thumbs/${transientRow.id}.jpg`)
+
+    // 6) 红队回归（Round 4 P0-1 Attack 2）：list 200 权威证实对象在桶内、仅 get 503 时同样绝不能误清，且能直接基于权威列举补回漏标的 hasThumb
+    failList503 = false
+    failGet503 = true
+    const healDuringGet503 = await apiReq('topics.healCovers', { limit: 50 })
+    assert.equal(healDuringGet503.status, 200)
+    assert.equal(healDuringGet503.body.clearedGhostThumbs, 0, 'list 200 确认在桶内而 get 503 时严禁推翻权威存在性误清封面')
+    assert.equal(healDuringGet503.body.healedHasThumb, 1, '权威列举已证实存在时可立即修复 hasThumb 标记')
+    const afterAttack2 = (await readJson('topics.json', { items: [] })).data.items.find(x => x.id === transientRow.id)
+    assert.equal(afterAttack2.hasThumb, true)
+    assert.equal(afterAttack2.thumbKey, `topic-media/thumbs/${transientRow.id}.jpg`)
+
+    // 7) 恢复 TOS 正常读取（并再新增一条桶内已有图但漏标 hasThumb 的卡片验证单轮一步到位）：全部生成 thumbPreview 且 remaining 严格收敛为 0
+    const unflaggedImp2 = await apiReq('topics.importWeeklyHot', {
+      runId: 'tos-unflagged-run-3',
+      items: [
+        {
+          platform: 'x',
+          postId: '1999888777666555003',
+          url: 'https://x.com/u/status/1999888777666555003',
+          title: '单轮一步到位修复测试卡片',
+          author: 'u_oneshot',
+          likes: 18000,
+        },
+      ],
+    })
+    assert.equal(unflaggedImp2.status, 200)
+    const unflaggedRow2 = (await readJson('topics.json', { items: [] })).data.items.find(x => x.sourcePostId === 'x:1999888777666555003')
+    objects.set(`topic-media/thumbs/${unflaggedRow2.id}.jpg`, sampleJpg)
+
+    failGet503 = false
+    const healRecovered = await apiReq('topics.healCovers', { limit: 50 })
+    assert.equal(healRecovered.status, 200)
+    assert.equal(healRecovered.body.clearedGhostThumbs, 0)
+    assert.equal(healRecovered.body.healedHasThumb, 1, '桶内已有对象但漏标 hasThumb 的卡片必须单轮修复')
+    assert.equal(healRecovered.body.previewsGenerated, 3)
+    assert.equal(healRecovered.body.remaining, 0, '修复后 remaining 必须严格归零，不得死循环')
+    const afterHealAll = (await readJson('topics.json', { items: [] })).data.items
+    const healedUnflagged = afterHealAll.find(x => x.id === unflaggedRow.id)
+    const healedUnflagged2 = afterHealAll.find(x => x.id === unflaggedRow2.id)
+    const healedTransient = afterHealAll.find(x => x.id === transientRow.id)
+    assert.equal(healedUnflagged.hasThumb, true)
+    assert.equal(healedUnflagged.thumbKey, `topic-media/thumbs/${unflaggedRow.id}.jpg`)
+    assert.ok(healedUnflagged.thumbPreview?.startsWith('data:image/jpeg;base64,'))
+    assert.equal(getIndexedTopicThumbKey(unflaggedRow.id), `topic-media/thumbs/${unflaggedRow.id}.jpg`)
+    assert.equal(healedUnflagged2.hasThumb, true)
+    assert.ok(healedUnflagged2.thumbPreview?.startsWith('data:image/jpeg;base64,'))
+    assert.equal(getIndexedTopicThumbKey(unflaggedRow2.id), `topic-media/thumbs/${unflaggedRow2.id}.jpg`)
+    assert.ok(healedTransient.thumbPreview?.startsWith('data:image/jpeg;base64,'))
   } finally {
     if (appServer) await new Promise(resolve => appServer.close(resolve))
     await new Promise(resolve => mockTos.close(resolve))

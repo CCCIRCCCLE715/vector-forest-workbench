@@ -758,6 +758,65 @@ export function clearStaleTopicThumbIndex(id) {
   removeMediaObjects([topicThumbObjectKey(id), `topic-thumbs/${id}.jpg`])
 }
 
+export function ensureTosTopicThumbIndexed(id, sizeBytes = 0) {
+  if (cloud || !isTosEnabled() || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return
+  const key = topicThumbObjectKey(id)
+  const cleanSize = Math.max(0, Number(sizeBytes) || 0)
+  if (getIndexedTopicThumbKey(id) !== key || cleanSize > 0) {
+    upsertMediaObject({
+      objectKey: key,
+      category: 'topic-thumb',
+      ownerId: id,
+      sizeBytes: cleanSize,
+    })
+  }
+}
+
+export async function probeTosTopicThumbBytes(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) {
+    return { status: 'transient_error', bytes: null }
+  }
+  const mem = recentSavedThumbBytes.get(id)
+  if (mem && mem.length >= 32 && imageType(mem)) {
+    return { status: 'ok', bytes: mem }
+  }
+  if (!isTosEnabled()) {
+    const local = await readLocalTopicThumbBytes(id)
+    return local ? { status: 'ok', bytes: local } : { status: 'missing', bytes: null }
+  }
+  let obj
+  try {
+    obj = await getObjectStream(topicThumbObjectKey(id), { signal: AbortSignal.timeout(12000) })
+  } catch {
+    return { status: 'transient_error', bytes: null }
+  }
+  if (!obj?.stream) {
+    return { status: 'missing', bytes: null }
+  }
+  try {
+    const chunks = []
+    let size = 0
+    for await (const chunk of obj.stream) {
+      size += chunk.length
+      if (size > MAX_IMAGE_BYTES) {
+        obj.stream.destroy()
+        return { status: 'corrupt', bytes: null }
+      }
+      chunks.push(chunk)
+    }
+    const buf = Buffer.concat(chunks)
+    if (Number(obj.contentLength) > 0 && buf.length < Number(obj.contentLength)) {
+      return { status: 'transient_error', bytes: null }
+    }
+    if (buf.length >= 32 && imageType(buf)) {
+      return { status: 'ok', bytes: buf }
+    }
+    return { status: 'corrupt', bytes: null }
+  } catch {
+    return { status: 'transient_error', bytes: null }
+  }
+}
+
 function isLoopbackOrigin(originStr) {
   if (!originStr) return false
   try {

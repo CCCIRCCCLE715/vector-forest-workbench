@@ -19,11 +19,11 @@ import { topicDecisions } from './src/model.js'
 import {
   MAX_TOPIC_VIDEO_BYTES, buildSavedThumbPreviewMeta, buildThumbPreviewMeta,
   cacheRemoteTopicVideo, captureTopicThumbnail, cleanupOrphanTopicThumbs, clearStaleTopicThumbIndex,
-  copyPersistedTopicThumb, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher, hasPersistedTopicThumb,
-  imageType, isSafePublicUrl, listLocalTopicThumbIds, listTosTopicThumbKeys, normalizeAndStoreTopicVideoFile,
-  parseTopicMetadata, promoteTopicVideoProtection, readLocalTopicThumbBytes, readPersistedTopicThumbBytes,
-  removeCorruptLocalTopicThumb, removeTopicMediaArtifacts, removeTopicVideoKeys, topicVideoKey,
-  resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey,
+  copyPersistedTopicThumb, ensureTosTopicThumbIndexed, favoriteCoverURL, fetchFavoriteCover, hasCustomCoverFetcher,
+  hasPersistedTopicThumb, imageType, isSafePublicUrl, listLocalTopicThumbIds, listTosTopicThumbKeys,
+  normalizeAndStoreTopicVideoFile, parseTopicMetadata, probeTosTopicThumbBytes, promoteTopicVideoProtection,
+  readLocalTopicThumbBytes, readPersistedTopicThumbBytes, removeCorruptLocalTopicThumb, removeTopicMediaArtifacts,
+  removeTopicVideoKeys, resolveTopicSignedMediaInfo, saveFavoriteCover, topicThumbObjectKey, topicVideoKey,
 } from './topic-parser.mjs'
 import { assertTaskAttemptActive, commitJobRunAtomic, inspectBatchBeforeWrite, isReservedOpsRunId, normalizePlatformKey, parseStrictBoolean, readWeeklyHotConfig } from './ops-monitor.mjs'
 
@@ -3501,21 +3501,25 @@ export async function healTopicCoversAndPreviews(input = {}) {
     const hasLocalFile = Boolean(it?.id && localSet.has(it.id))
     const hasInlineData = typeof it?.thumbnail === 'string' && it.thumbnail.startsWith('data:image/')
     const expectedTosKey = it?.id ? topicThumbObjectKey(it.id) : ''
+    const existsInTosNow = Boolean(tosActive && tosSet && expectedTosKey && tosSet.has(expectedTosKey))
     const isGhostInTos = Boolean(
       tosActive &&
       tosSet &&
       !hasLocalFile &&
       !hasInlineData &&
       (it.hasThumb || it.thumbKey) &&
-      !tosSet.has(expectedTosKey)
+      !existsInTosNow
     )
     if (isGhostInTos) return { item: it, priority: 0 }
+    const needsTosFlagHeal = Boolean(
+      existsInTosNow && (!it.hasThumb || it.thumbKey !== expectedTosKey)
+    )
     const needsMigration = migrateLocalToTos && (
-      (hasLocalFile && (!it.hasThumb || (tosActive && (!it.thumbKey || (tosSet && !tosSet.has(expectedTosKey)))))) ||
+      (hasLocalFile && (!it.hasThumb || (tosActive && (!it.thumbKey || (tosSet && !existsInTosNow))))) ||
       hasInlineData
     )
     const hasPotentialCover = Boolean(
-      (tosActive && tosSet ? tosSet.has(expectedTosKey) : (it.hasThumb || it.thumbKey)) ||
+      (tosActive && tosSet ? existsInTosNow : (it.hasThumb || it.thumbKey)) ||
       hasLocalFile ||
       hasInlineData
     )
@@ -3523,8 +3527,8 @@ export async function healTopicCoversAndPreviews(input = {}) {
       hasPotentialCover &&
       !it.thumbPreviewUnrecoverable &&
       (!it.thumbPreview || !it.thumbAspect)
-    if (!needsMigration && !needsPreview) return null
-    return { item: it, priority: needsMigration ? 0 : 1 }
+    if (!needsTosFlagHeal && !needsMigration && !needsPreview) return null
+    return { item: it, priority: (needsMigration || needsTosFlagHeal) ? 0 : 1 }
   }
 
   const candidates = []
@@ -3545,9 +3549,15 @@ export async function healTopicCoversAndPreviews(input = {}) {
     await Promise.all(slice.slice(i, i + 6).map(async it => {
       const id = it.id
       const expectedTosKey = topicThumbObjectKey(id)
+      const existsInTosNow = Boolean(tosActive && actualTosKeys && actualTosKeys.has(expectedTosKey))
+      const needsPreviewNow = Boolean(
+        generatePreviews && (!it.thumbPreview || !it.thumbAspect) && !it.thumbPreviewUnrecoverable
+      )
       let bytes = null
       let migratedNow = false
       let confirmedPersisted = false
+      let authoritativeGhost = false
+      let forcePreviewUnrecoverable = false
       let stripInlineData = false
 
       const hadLocalFileEntry = localThumbIds.has(id)
@@ -3570,6 +3580,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
               }
             } catch {}
           } else {
+            ensureTosTopicThumbIndexed(id, localBytes.length)
             confirmedPersisted = true
           }
         } else {
@@ -3594,21 +3605,49 @@ export async function healTopicCoversAndPreviews(input = {}) {
             return
           }
         }
-        if (!bytes && (it.hasThumb || it.thumbKey)) {
-          if (tosActive && actualTosKeys && !actualTosKeys.has(expectedTosKey)) {
-            confirmedPersisted = false
-          } else {
-            bytes = await readPersistedTopicThumbBytes(id)
-            if (bytes) {
-              confirmedPersisted = true
+        if (!bytes && (it.hasThumb || it.thumbKey || existsInTosNow)) {
+          if (tosActive) {
+            if (actualTosKeys) {
+              if (!existsInTosNow) {
+                // 仅当完整列举成功且权威确认桶内不存在该对象、同时无本地文件与内联图时，才判定为幽灵封面
+                confirmedPersisted = false
+                authoritativeGhost = true
+              } else {
+                confirmedPersisted = true
+                ensureTosTopicThumbIndexed(id)
+                if (needsPreviewNow) {
+                  const probe = await probeTosTopicThumbBytes(id)
+                  if (probe.status === 'ok') {
+                    bytes = probe.bytes
+                    ensureTosTopicThumbIndexed(id, bytes.length)
+                  } else if (probe.status === 'corrupt') {
+                    forcePreviewUnrecoverable = true
+                  }
+                }
+              }
             } else {
-              confirmedPersisted = !tosActive && await hasPersistedTopicThumb(id)
+              // 列举失败/503/截断降级模式下保守保护现有 hasThumb/thumbKey，绝不因网络瞬断误清正常封面
+              confirmedPersisted = Boolean(it.hasThumb || it.thumbKey)
+              if (needsPreviewNow) {
+                const probe = await probeTosTopicThumbBytes(id)
+                if (probe.status === 'ok') {
+                  bytes = probe.bytes
+                  confirmedPersisted = true
+                  ensureTosTopicThumbIndexed(id, bytes.length)
+                } else if (probe.status === 'corrupt') {
+                  forcePreviewUnrecoverable = true
+                }
+              }
             }
+          } else {
+            // 纯本地磁盘模式：上方已确认无合法本地缩略图文件，属于悬空标记
+            confirmedPersisted = false
+            authoritativeGhost = true
           }
         }
       }
 
-      if (!confirmedPersisted && !bytes) {
+      if (authoritativeGhost && !confirmedPersisted && !bytes) {
         if (it.hasThumb || it.thumbKey) {
           clearStaleTopicThumbIndex(id)
           clearedGhostThumbs++
@@ -3633,6 +3672,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
       if (stripInlineData) patch._deleteInlineThumb = true
       if (confirmedPersisted && !it.hasThumb) {
         patch.hasThumb = true
+        if (!it.thumbUpdatedAt) patch.thumbUpdatedAt = Date.now()
         healedHasThumb++
       }
       if (confirmedPersisted && tosActive && it.thumbKey !== expectedTosKey) {
@@ -3646,7 +3686,7 @@ export async function healTopicCoversAndPreviews(input = {}) {
         patch.thumbPreview = meta.thumbPreview
         patch._clearUnrecoverable = true
         previewsGenerated++
-      } else if (previewAttempted && !it.thumbPreview && !meta?.thumbPreview) {
+      } else if ((previewAttempted || forcePreviewUnrecoverable) && !it.thumbPreview && !meta?.thumbPreview) {
         patch.thumbPreviewUnrecoverable = true
       }
       if (meta?.thumbAspect && it.thumbAspect !== meta.thumbAspect) {

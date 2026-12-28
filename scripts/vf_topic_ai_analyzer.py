@@ -1604,7 +1604,9 @@ def analyze_single_topic_item(
     """对单条视频执行封面提取 + AI 看片分析，返回可直接合并或提交 applyBatchEnrichment 的字段字典。"""
     plat = str(item.get("platform") or item.get("sourcePlatform") or "").lower().strip()
     url = normalize_douyin_modal_url(str(item.get("resolvedUrl") or item.get("url") or "").strip())
-    existing_cov = str(item.get("thumbnail") or item.get("cover") or "").strip()
+    raw_cov_field = str(item.get("cover") or "").strip()
+    raw_thumb_field = str(item.get("thumbnail") or "").strip()
+    existing_cov = raw_cov_field if raw_cov_field.startswith("data:image/") else (raw_thumb_field or raw_cov_field)
     raw_title = clean_title_noise(str(item.get("title") or ""))
     raw_desc = str(item.get("sourceDescription") or item.get("description") or "").strip()
     eff_gkey = (api_key or resolve_gemini_api_key()).strip()
@@ -2288,16 +2290,20 @@ def _submit_backfill_batch_with_cover_retry(
     return int((batch_resp or {}).get("updated") or 0)
 
 
+MAX_LOCAL_ARCHIVE_IMAGE_BYTES = 20 * 1024 * 1024
+
+
 def _is_safe_archive_image_inside_root(cand: Path, root_resolved: Path) -> Path | None:
     try:
-        if cand.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
-            return None
         resolved = cand.resolve(strict=True)
         if not resolved.is_file():
             return None
+        if resolved.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+            return None
         if resolved != root_resolved and root_resolved not in resolved.parents:
             return None
-        if resolved.stat().st_size < 320:
+        st_size = resolved.stat().st_size
+        if st_size < 320 or st_size > MAX_LOCAL_ARCHIVE_IMAGE_BYTES:
             return None
         return resolved
     except Exception:
@@ -2448,7 +2454,11 @@ def run_backfill_once(
             # 未配置 Gemini Key 且既不缺封面、也不在历史 KB 标题映射中、也无标题尾部噪音时直接跳过，绝不白下视频或空转
             continue
         else:
-            item_for_analyze = {**item, "cover": local_cov_data_url} if local_cov_data_url else item
+            item_for_analyze = (
+                {**item, "cover": local_cov_data_url, "thumbnail": local_cov_data_url}
+                if local_cov_data_url
+                else item
+            )
             eff_need_cov_remote = need_cov and not bool(local_cov_data_url)
             plat_low = str(item.get("platform") or "").lower().strip()
             can_try_ego = (
