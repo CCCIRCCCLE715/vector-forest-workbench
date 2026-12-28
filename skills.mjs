@@ -2690,7 +2690,7 @@ export async function saveSkill(input, actor) {
 
     // Write package atomically before committing JSON; if JSON write fails on a new skill, clean up the orphan zip
     let backupZip = null
-    if (finalZipBuffer) {
+    if (finalZipBuffer && !pushToGithubOnly) {
       if (existing) backupZip = await readPackageBuffer(targetId)
       await writePackageAtomic(targetId, finalZipBuffer)
     }
@@ -2707,7 +2707,7 @@ export async function saveSkill(input, actor) {
         await deletePackageStored(targetId).catch(() => {})
       }
     } catch (err) {
-      if (finalZipBuffer) {
+      if (finalZipBuffer && !pushToGithubOnly) {
         if (backupZip) await writePackageAtomic(targetId, backupZip).catch(() => {})
         else await deletePackageStored(targetId).catch(() => {})
       }

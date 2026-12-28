@@ -800,6 +800,62 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
       assert.equal(monoSave.data.githubSync?.branch, 'feat/v2')
       assert.equal(monoSave.data.saved.githubCommit, '8888888')
       assert.equal(monoSave.data.saved.githubUrl, 'https://github.com/huangbai-AI/team-monorepo/tree/feat/v2/skills/sub-skill')
+
+      // 6. QA-T10-B1 回归：先上传纯本地包（无 githubUrl），之后在本地替换模式下补绑 GitHub 仓库并推送已存包（无需重传 zip）
+      const backfillZip = createZipBuffer([
+        { path: 'backfill-push/SKILL.md', data: Buffer.from('---\nname: backfill-push\ndescription: 已存包补绑仓库同步测试\n---\n# 补推测试正文\n') },
+        { path: 'backfill-push/scripts/go.sh', data: Buffer.from('#!/bin/sh\necho backfill\n') },
+      ])
+      const stBackfill = await realFetch(endpoint + '?skillPackage=1&name=backfill.zip', {
+        method: 'PUT', headers: { cookie: memberCookie, 'Content-Type': 'application/octet-stream' }, body: backfillZip,
+      })
+      const localOnlySave = await post('skills.save', {
+        packageToken: (await stBackfill.json()).packageToken,
+      }, memberCookie)
+      assert.equal(localOnlySave.status, 200)
+      const backfillId = localOnlySave.data.saved.id
+      const origBackfillHash = localOnlySave.data.saved.contentHash
+      assert.ok(origBackfillHash)
+
+      // 重置模拟建库状态用于测试补绑不存在仓库 -> 404 拦截且绝不销毁原包 -> createGithubRepo 推送成功
+      repoCreated = false
+      emptyBootstrapped = false
+      newRepoHeadSha = ''
+      headTreeSha = 'tree_empty'
+      treesBySha.clear()
+      treesBySha.set('tree_empty', [])
+
+      const bind404 = await post('skills.save', {
+        id: backfillId,
+        name: localOnlySave.data.saved.name,
+        category: localOnlySave.data.saved.category,
+        keepDescription: true,
+        pushToGithub: true,
+        githubUrl: 'https://github.com/huangbai-AI/brand-new-skill',
+      }, memberCookie)
+      assert.equal(bind404.status, 404)
+      assert.equal(bind404.data.code, 'GITHUB_REPO_NOT_FOUND')
+
+      const stillIntact = await get(`?skillDetail=${encodeURIComponent(backfillId)}`, memberCookie)
+      assert.equal(stillIntact.data.item.contentHash, origBackfillHash, '404 拦截后原云端包哈希绝不能被清空')
+      assert.match(stillIntact.data.item.skillMarkdown, /补推测试正文/, '原指令正文绝不能被销毁')
+      assert.equal(stillIntact.data.item.fileCount, 2)
+
+      const bindCreateOk = await post('skills.save', {
+        id: backfillId,
+        name: localOnlySave.data.saved.name,
+        category: localOnlySave.data.saved.category,
+        keepDescription: true,
+        pushToGithub: true,
+        createGithubRepo: true,
+        githubUrl: 'https://github.com/huangbai-AI/brand-new-skill',
+      }, memberCookie)
+      assert.equal(bindCreateOk.status, 200)
+      assert.equal(bindCreateOk.data.githubSync?.pushed, true)
+      assert.equal(bindCreateOk.data.saved.githubUrl, 'https://github.com/huangbai-AI/brand-new-skill')
+      assert.ok(bindCreateOk.data.saved.githubCommit)
+      assert.equal(bindCreateOk.data.saved.contentHash, origBackfillHash)
+      assert.match(bindCreateOk.data.saved.skillMarkdown, /补推测试正文/)
     } finally {
       globalThis.fetch = realFetch
     }

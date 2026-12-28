@@ -1,4 +1,6 @@
 const listeners = new Set()
+const visibilityListeners = new Set()
+let skillLibraryVisible = false
 let localState = {
   ready: false,
   loading: false,
@@ -13,6 +15,24 @@ function emit() {
   for (const fn of listeners) {
     try { fn(localState) } catch {}
   }
+}
+
+export function getSkillLibraryVisible() {
+  return skillLibraryVisible
+}
+
+export function setSkillLibraryVisible(next) {
+  const clean = Boolean(next)
+  if (skillLibraryVisible === clean) return
+  skillLibraryVisible = clean
+  for (const fn of visibilityListeners) {
+    try { fn(skillLibraryVisible) } catch {}
+  }
+}
+
+export function subscribeSkillLibraryVisible(listener) {
+  visibilityListeners.add(listener)
+  return () => visibilityListeners.delete(listener)
 }
 
 export function subscribeLocalSkills(listener) {

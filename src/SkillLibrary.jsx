@@ -19,7 +19,7 @@ import { hasNativeCliBridge, runLocalCliChat } from './local-cli-bridge.js'
 import {
   compareSkillWithLocal, downloadSkillPackage, getLocalSkillsSnapshot,
   isMobileClient, markLocalSkillSynced, packLocalSkillAsBlob, refreshLocalSkills,
-  subscribeLocalSkills, syncSkillToLocal,
+  setSkillLibraryVisible, subscribeLocalSkills, syncSkillToLocal,
 } from './local-skills-bridge.js'
 import './skills.css'
 
@@ -294,7 +294,27 @@ export default function SkillLibrary({ refreshAuth }) {
 
   const fileInputRef = useRef(null)
   const folderInputRef = useRef(null)
+  const workspaceRef = useRef(null)
   const mobileMode = useMemo(isMobileClient, [])
+
+  useEffect(() => {
+    const el = workspaceRef.current
+    if (!el) return
+    const syncVis = () => setSkillLibraryVisible(!el.closest('[hidden]'))
+    syncVis()
+    const obs = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(syncVis)
+      : null
+    let cur = el
+    while (cur && cur !== document.body) {
+      obs?.observe(cur, { attributes: true, attributeFilter: ['hidden', 'style', 'class'] })
+      cur = cur.parentElement
+    }
+    return () => {
+      obs?.disconnect()
+      setSkillLibraryVisible(false)
+    }
+  }, [])
 
   function showToast(msg, danger = false) {
     setToastMsg(msg)
@@ -703,7 +723,19 @@ export default function SkillLibrary({ refreshAuth }) {
     const prevGithub = (targetSkill?.githubUrl || '').trim()
     const nextGithub = githubInput.trim()
     const clearGithub = Boolean(modal.kind === 'update' && !forceOverwriteId && !useGithub && prevGithub && !nextGithub)
-    const willPushGithub = Boolean(!useGithub && !clearGithub && staged?.packageToken && (nextGithub || prevGithub))
+    const pushExistingPkgToGithub = Boolean(
+      isUpdate &&
+      !useGithub &&
+      !clearGithub &&
+      !staged?.packageToken &&
+      nextGithub &&
+      (nextGithub !== prevGithub || !targetSkill?.githubCommit) &&
+      (targetSkill?.contentHash || (targetSkill?.fileCount || 0) > 0)
+    )
+    const willPushGithub = Boolean(
+      (!useGithub && !clearGithub && staged?.packageToken && (nextGithub || prevGithub)) ||
+      pushExistingPkgToGithub
+    )
 
     if (isUpdate && !useGithub && !staged?.packageToken && !forceOverwriteId) {
       const nothingChanged = (
@@ -779,6 +811,7 @@ export default function SkillLibrary({ refreshAuth }) {
           ? { githubUrl: nextGithub, syncGithub: true }
           : {
               packageToken: staged?.packageToken || '',
+              ...(pushExistingPkgToGithub ? { pushToGithub: true } : {}),
               ...(nextGithub ? { githubUrl: nextGithub } : {}),
             }),
       }
@@ -854,15 +887,6 @@ export default function SkillLibrary({ refreshAuth }) {
         }
       }
 
-      const savedSlug = json.saved?.slug || targetSkill?.slug || ''
-      const savedHash = json.saved?.contentHash || ''
-      if (savedSlug && savedHash) {
-        if (staged?.fromLocalSlug === savedSlug && (!staged.localContentHash || staged.localContentHash === savedHash)) {
-          await markLocalSkillSynced(savedSlug, savedHash)
-        } else if (localSnap.supported) {
-          await markLocalSkillSynced(savedSlug, savedHash, { onlyIfContentMatches: true })
-        }
-      }
       const elapsed = Date.now() - startedAt
       if (elapsed < 380) {
         await new Promise(resolve => setTimeout(resolve, 380 - elapsed))
@@ -873,6 +897,16 @@ export default function SkillLibrary({ refreshAuth }) {
       if (finalItems) setItems(finalItems)
       else await loadSkills()
       if (finalRevision) setMeta(m => ({ ...(m || { canManage: true }), revision: finalRevision }))
+
+      const savedSlug = json.saved?.slug || targetSkill?.slug || ''
+      const savedHash = json.saved?.contentHash || ''
+      if (savedSlug && savedHash) {
+        if (staged?.fromLocalSlug === savedSlug && (!staged.localContentHash || staged.localContentHash === savedHash)) {
+          await markLocalSkillSynced(savedSlug, savedHash)
+        } else if (localSnap.supported) {
+          await markLocalSkillSynced(savedSlug, savedHash, { onlyIfContentMatches: true })
+        }
+      }
 
       // Token was consumed by server on successful save
       setStaged(null)
@@ -972,7 +1006,6 @@ export default function SkillLibrary({ refreshAuth }) {
       stagedToken = ''
 
       const savedHash = saveJson.saved?.contentHash || contentHash || ''
-      await markLocalSkillSynced(skill.slug, savedHash)
       await waitMinVisualFeedback(startedAt, 450)
 
       readVersion.current++
@@ -980,6 +1013,7 @@ export default function SkillLibrary({ refreshAuth }) {
       if (Array.isArray(saveJson.items)) setItems(saveJson.items)
       else await loadSkills()
       if (saveJson.revision) setMeta(m => ({ ...(m || { canManage: true }), revision: saveJson.revision }))
+      await markLocalSkillSynced(skill.slug, savedHash)
       if (saveJson.saved) {
         setDetailSkill(curr => (curr?.id === skill.id ? saveJson.saved : curr))
       }
@@ -1019,6 +1053,12 @@ export default function SkillLibrary({ refreshAuth }) {
       if (saveRes.status === 401) await refreshAuth?.()
       if (saveJson.code === 'GITHUB_TOKEN_MISSING' || saveJson.code === 'GITHUB_AUTH_FAILED') {
         openGithubTokenModal(saveJson.error || '请先配置团队 GitHub 访问令牌', () => handlePushStoredToGithub(skill))
+        return
+      }
+      if (saveRes.status === 404 && saveJson.code === 'GITHUB_REPO_NOT_FOUND') {
+        openUpdateModal(skill, 'upload')
+        setMissingGithubRepo(true)
+        setFormError(saveJson.error || 'GitHub 上找不到该仓库，可点击创建该仓库并推送')
         return
       }
       if (saveRes.status === 409) {
@@ -1213,7 +1253,7 @@ export default function SkillLibrary({ refreshAuth }) {
   const trimmedLowerQuery = query.trim().toLowerCase()
 
   return (
-    <div className="skills-workspace">
+    <div className="skills-workspace" ref={workspaceRef}>
       <div className="skills-toolbar">
         <div className="skills-filters" role="group" aria-label="Skill 阶段分类">
           {SKILL_CATEGORY_TABS.map(([value, label]) => {
@@ -1848,7 +1888,6 @@ export default function SkillLibrary({ refreshAuth }) {
               <div className="skill-field" style={{ marginTop: 14 }}>
                 <span className="skill-field-label">
                   <span>所属阶段分类</span>
-                  <span className="skill-field-hint">用于团队按流程查找</span>
                 </span>
                 <div className="skill-category-picker" role="group" aria-label="选择阶段分类">
                   {SKILL_CATEGORY_OPTIONS.map(([val, label]) => (
@@ -1887,8 +1926,8 @@ export default function SkillLibrary({ refreshAuth }) {
                     disabled={submitting || uploadingPkg}
                     placeholder={
                       modal?.kind === 'update' && modal.skill?.githubUrl
-                        ? '清空即解除关联；保留则上传时自动推送至该仓库'
-                        : 'https://github.com/owner/repo（选填，填写后自动同步推送）'
+                        ? '留空解除关联，保留则自动推送'
+                        : 'https://github.com/owner/repo（选填）'
                     }
                     value={githubInput}
                     onChange={event => {

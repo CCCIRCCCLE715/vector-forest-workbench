@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownToLine, Bell, RefreshCw, X } from 'lucide-react'
+import { usePageState } from './Account.jsx'
 import { Button } from './components/ui/button.jsx'
 import { watchRefresh } from './background-refresh.js'
 import {
-  compareSkillWithLocal, getLocalSkillsSnapshot, hasLocalSkillsBridge,
-  refreshLocalSkills, sendDesktopSkillNotification,
+  compareSkillWithLocal, getLocalSkillsSnapshot, getSkillLibraryVisible, hasLocalSkillsBridge,
+  refreshLocalSkills, sendDesktopSkillNotification, subscribeSkillLibraryVisible,
   subscribeLocalSkills, syncSkillToLocal,
 } from './local-skills-bridge.js'
 import { skillDisplayName, sortSkillsByCategory } from './skill-summary.js'
@@ -21,21 +22,29 @@ function writeDismissedSig(sig) {
 }
 
 export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
-  const [cloudItems, setCloudItems] = useState([])
+  const [sharedItems] = usePageState('skills', null)
+  const [sharedMeta] = usePageState('skills.meta', null)
+  const [fetchedState, setFetchedState] = useState({ revision: -1, items: [] })
   const [localSnap, setLocalSnap] = useState(getLocalSkillsSnapshot)
+  const [libraryVisible, setLibraryVisible] = useState(getSkillLibraryVisible)
   const [dismissedSig, setDismissedSig] = useState(readDismissedSig)
   const [syncing, setSyncing] = useState(false)
   const revRef = useRef(null)
   const busyRef = useRef(false)
   const notifiedDesktopSigRef = useRef('')
 
+  useEffect(() => subscribeLocalSkills(setLocalSnap), [])
+  useEffect(() => subscribeSkillLibraryVisible(setLibraryVisible), [])
+
   useEffect(() => {
-    return subscribeLocalSkills(setLocalSnap)
-  }, [])
+    if (typeof sharedMeta?.revision === 'number' && (revRef.current === null || sharedMeta.revision > revRef.current)) {
+      revRef.current = sharedMeta.revision
+    }
+  }, [sharedMeta?.revision])
 
   useEffect(() => {
     if (!user?.id || !hasLocalSkillsBridge()) {
-      setCloudItems([])
+      setFetchedState({ revision: -1, items: [] })
       revRef.current = null
       return
     }
@@ -44,7 +53,8 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
       if (busyRef.current) return
       busyRef.current = true
       try {
-        const since = !isInitial && revRef.current !== null ? `&sinceRevision=${revRef.current}` : ''
+        const knownRev = Math.max(revRef.current ?? -1, sharedMeta?.revision ?? -1)
+        const since = !isInitial && knownRev >= 0 ? `&sinceRevision=${knownRev}` : ''
         const [res] = await Promise.all([
           fetch(`/api/workbench?skills=1&summary=1&checkGithub=1${since}`),
           refreshLocalSkills(),
@@ -53,7 +63,7 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
         const json = await res.json().catch(() => ({}))
         if (typeof json.revision === 'number') revRef.current = json.revision
         if (!json.unchanged && Array.isArray(json.items)) {
-          setCloudItems(json.items)
+          setFetchedState({ revision: typeof json.revision === 'number' ? json.revision : 0, items: json.items })
         }
       } catch {
       } finally {
@@ -65,6 +75,13 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
     const stop = watchRefresh(() => void checkCloudAndLocal(false), 35000)
     return () => stop()
   }, [user?.id])
+
+  const cloudItems = useMemo(() => {
+    if (Array.isArray(sharedItems) && (sharedMeta?.revision ?? 0) >= fetchedState.revision) {
+      return sharedItems
+    }
+    return fetchedState.items
+  }, [sharedItems, sharedMeta?.revision, fetchedState])
 
   const diffReport = useMemo(() => {
     if (!user?.id || !localSnap.supported || !localSnap.ready || !cloudItems.length) return null
@@ -90,7 +107,7 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
   }, [user?.id, localSnap, cloudItems])
 
   useEffect(() => {
-    if (!diffReport || diffReport.signature === dismissedSig) return
+    if (!diffReport || diffReport.signature === dismissedSig || libraryVisible) return
     if (notifiedDesktopSigRef.current === diffReport.signature) return
     notifiedDesktopSigRef.current = diffReport.signature
 
@@ -101,9 +118,9 @@ export default function SkillSyncNotifier({ user, onOpenSkills, onToast }) {
         : `「${first}」等 ${diffReport.updated.length} 个 Skill 已更新`
       sendDesktopSkillNotification(title, '云端 Skill 版本已更新，可在工作台一键同步到本地。')
     }
-  }, [diffReport, dismissedSig])
+  }, [diffReport, dismissedSig, libraryVisible])
 
-  if (!diffReport || diffReport.signature === dismissedSig) return null
+  if (libraryVisible || !diffReport || diffReport.signature === dismissedSig) return null
 
   const { updated, missing, targets, signature } = diffReport
   const title = updated.length === 1 && missing.length === 0

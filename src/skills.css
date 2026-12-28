@@ -136,6 +136,10 @@
   animation: skill-spin 0.9s linear infinite;
 }
 
+.skills-workspace .toast {
+  pointer-events: none;
+}
+
 .skills-empty {
   display: flex;
   padding: 54px 16px;
