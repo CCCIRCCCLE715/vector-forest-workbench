@@ -470,14 +470,16 @@ function getPlatformThresholdUnit(platformKey) {
 }
 
 function buildRuleScopeDisplay(rule) {
-  if (!rule) return { primaryItems: [], secondary: '' }
+  if (!rule) return { primaryItems: [], secondary: '', wrapPrimary: false }
   if (rule.mode === 'target') {
     const targets = Array.isArray(rule.targets) ? rule.targets : []
-    if (targets.length === 0) return { primaryItems: ['待添加监控目标'], secondary: '' }
+    if (targets.length === 0) return { primaryItems: ['待添加监控目标'], secondary: '', wrapPrimary: true }
     const firstVal = targets[0]?.value || targets[0]?.label || ''
+    const uniquePlats = [...new Set(targets.map(t => ALL_PLATFORM_LABELS[t.platform] || '网站'))]
     return {
       primaryItems: [firstVal ? `${targets.length} 个目标：${firstVal}` : `${targets.length} 个博主 / 网站目标`],
-      secondary: targets.length > 1 ? `共 ${targets.length} 个博主 / 网站` : '定点追更',
+      secondary: uniquePlats.length > 0 ? `含 ${uniquePlats.join('、')}` : '',
+      wrapPrimary: true,
     }
   }
   const plats = Array.isArray(rule.platforms) ? rule.platforms : []
@@ -492,12 +494,14 @@ function buildRuleScopeDisplay(rule) {
     return {
       primaryItems: primaryItems.length > 0 ? primaryItems : ['YouTube'],
       secondary: `点赞与稍后观看，${skipTxt}`,
+      wrapPrimary: false,
     }
   }
   if (rule.mode === 'trending') {
     return {
       primaryItems: primaryItems.length > 0 ? primaryItems : ['未选榜单'],
       secondary: '免登录公开抓取',
+      wrapPrimary: false,
     }
   }
   if (rule.mode === 'feed') {
@@ -506,6 +510,7 @@ function buildRuleScopeDisplay(rule) {
     return {
       primaryItems: primaryItems.length > 0 ? primaryItems : ['未选平台'],
       secondary: `每平台 ${itemsPerPlat} 条，${bmText}`,
+      wrapPrimary: false,
     }
   }
   const hasGeneral = plats.some(p => ['xiaohongshu', 'douyin', 'bilibili', 'youtube'].includes(p))
@@ -516,6 +521,7 @@ function buildRuleScopeDisplay(rule) {
   return {
     primaryItems: primaryItems.length > 0 ? primaryItems : ['未选平台'],
     secondary: parts.join('，'),
+    wrapPrimary: false,
   }
 }
 
@@ -789,18 +795,18 @@ function RuleRow({ rule, toggling, onToggle, onEdit }) {
         <span className="ops-rule-kind">{modeLabel}</span>
       </div>
 
-      <div className="ops-rule-col-schedule numeric">
+      <div className="ops-rule-col-schedule">
         <span className="ops-rule-mobile-label">计划</span>
         <span>{scheduleText}</span>
       </div>
 
-      <div className="ops-rule-col-scope numeric">
+      <div className="ops-rule-col-scope">
         <span className="ops-rule-mobile-label">范围</span>
         <div className="ops-rule-scope-lines">
           {scope.primaryItems.length > 0 && (
             <div className="ops-rule-scope-primary">
               {scope.primaryItems.map((item, idx) => (
-                <span key={`${rule.id}-sc-${idx}`} className="ops-scope-item">
+                <span key={`${rule.id}-sc-${idx}`} className={'ops-scope-item' + (scope.wrapPrimary ? ' is-wrap' : '')}>
                   {item}{idx < scope.primaryItems.length - 1 ? '、' : ''}
                 </span>
               ))}
@@ -1177,7 +1183,7 @@ function RuleAdvanced({
       >
         <ChevronRight size={14} className={'weekly-hot-adv-arrow' + (advancedOpen ? ' is-open' : '')}/>
         <span>高级选项</span>
-        <small className="numeric">{summaryParts.join('，')}</small>
+        <small>{summaryParts.join('，')}</small>
       </button>
 
       {advancedOpen && (
@@ -1457,17 +1463,17 @@ function CurationOverview({
 
         <div className="ops-curation-grid is-top">
           <div className="ops-curation-col">
-            <p className="ops-curation-lead numeric" data-curation-key="quota">
+            <p className="ops-curation-lead" data-curation-key="quota">
               每轮留 {savedAiCuration.keepPerRun} 条（{savedAiCuration.hotSlots} 高热 + {savedAiCuration.darkHorseSlots} 黑马）
             </p>
             <dl className="ops-curation-dl">
               <div className="ops-curation-kv" data-curation-key="match">
                 <dt>账号匹配</dt>
-                <dd className="numeric">≥{savedAiCuration.minMatchScore} 分</dd>
+                <dd>≥{savedAiCuration.minMatchScore} 分</dd>
               </div>
               <div className="ops-curation-kv" data-curation-key="other">
                 <dt>其他灵感</dt>
-                <dd className="numeric">
+                <dd>
                   ≤{savedAiCuration.otherInspirationMaxPercent}% · 最多 {savedAiCuration.maxOtherInspiration} 条 · 精选 ≥{savedAiCuration.otherInspirationMinScore} 分
                 </dd>
               </div>
@@ -1498,7 +1504,7 @@ function CurationOverview({
             </div>
             <div className="ops-curation-kv" data-curation-key="deals">
               <dt>商单联动</dt>
-              <dd className="numeric">{dealsText}</dd>
+              <dd>{dealsText}</dd>
             </div>
           </dl>
 
@@ -1509,7 +1515,7 @@ function CurationOverview({
             </div>
             <div className="ops-curation-kv" data-curation-key="prompt">
               <dt>选品手册</dt>
-              <dd className="numeric">{savedAiCuration.profilePrompt.length} / 6000 字</dd>
+              <dd>{savedAiCuration.profilePrompt.length} / 6000 字</dd>
             </div>
           </dl>
         </div>
@@ -2138,7 +2144,7 @@ export default function WeeklyHotConfigPanel({
               <span className="ops-minimal-rule-left">
                 <i className={'ops-lamp-dot ' + (enabledRulesCount > 0 ? 'is-green' : 'is-yellow')} aria-hidden="true"/>
                 <strong>采集规则与定时任务</strong>
-                <span className="ops-minimal-rule-time numeric">{opsRulesSummary}</span>
+                <span className="ops-minimal-rule-time">{opsRulesSummary}</span>
                 {savedNotice && !open && (
                   <span className="ops-minimal-rule-saved" role="status">{savedNotice}</span>
                 )}
@@ -2221,7 +2227,7 @@ export default function WeeklyHotConfigPanel({
         onSubmit={saveConfig}
         title={editingIsNew ? '新建抓取任务规则' : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}
         description={(
-          <span className="cfg-head-meta numeric">
+          <span className="cfg-head-meta">
             <span className="cfg-head-meta-item">{formatRuleSchedule(ruleDraft)}</span>
             {activePlatformSummaries.map((item, idx) => (
               <span key={`head-plat-${idx}`} className="cfg-head-meta-item">

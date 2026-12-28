@@ -1048,6 +1048,14 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       find('.ops-minimal-rule-toggle')?.click()
       await until(() => find('.ops-parallel-rule-row'), 'parallel rules expanded for responsive test')
     }
+    // 回归校验 R1-B1：外层公开频道、采集规则范围列与 AI 选品键值不得因 nowrap 横向溢出
+    for (const sel of ['.ops-clean-pub-tile', '.ops-clean-pub-status', '.ops-parallel-rule-row', '.ops-rule-col-scope', '.ops-curation-module', '.ops-curation-kv dd']) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (el.scrollWidth > el.clientWidth + 1.5) {
+          issues.push('outer element overflow at ' + window.innerWidth + ' (' + sel + '): ' + el.scrollWidth + ' > ' + el.clientWidth)
+        }
+      }
+    }
     const checkDialogBounds = (dlg, label) => {
       const dr = dlg.getBoundingClientRect()
       const form = dlg.querySelector('.weekly-hot-config-form')
@@ -1071,6 +1079,26 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
     if (document.fonts?.ready) await document.fonts.ready
     await frame()
     checkDialogBounds(find('.weekly-hot-dialog'), 'rule-dialog')
+    // 回归校验 R1-B2：桌面端启用 X 形成双列关键词时，两列顶部必须齐平（差 ≤ 1px）
+    if (window.innerWidth >= 1175) {
+      const xCheck = Array.from(document.querySelectorAll('.weekly-hot-dialog .cfg-plat-check')).find(el => el.innerText.includes('X (Twitter)'))?.querySelector('input')
+      if (xCheck && !xCheck.checked) {
+        xCheck.click()
+        await frame()
+      }
+      const entryCols = Array.from(document.querySelectorAll('.weekly-hot-dialog .cfg-pair .cfg-entry-col'))
+      if (entryCols.length === 2) {
+        const top0 = entryCols[0].getBoundingClientRect().top
+        const top1 = entryCols[1].getBoundingClientRect().top
+        if (Math.abs(top0 - top1) > 1.2) {
+          issues.push('dual keyword columns top misaligned at ' + window.innerWidth + ': ' + top0 + ' vs ' + top1)
+        }
+      }
+      if (xCheck && xCheck.checked) {
+        xCheck.click()
+        await frame()
+      }
+    }
     find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')?.click()
     await until(() => !find('.weekly-hot-dialog'), 'weekly hot dialog closed')
 

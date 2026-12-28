@@ -2679,7 +2679,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <i className={'ops-lamp-dot ' + dotCls} aria-hidden="true"/>
                     <strong>{ch.label}</strong>
                   </span>
-                  <span className={'ops-clean-pub-status numeric' + (ch.lamp === 'red' ? ' is-err' : '')}>
+                  <span className={'ops-clean-pub-status' + (ch.lamp === 'red' ? ' is-err' : '')}>
                     {ch.statusSummary}
                   </span>
                   <ChevronRight size={15} className="ops-clean-pub-chevron" aria-hidden="true"/>
