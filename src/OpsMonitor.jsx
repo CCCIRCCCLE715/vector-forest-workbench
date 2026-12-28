@@ -2663,9 +2663,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         <div className="ops-clean-pub-section">
           <div className="ops-clean-pub-head">
             <span><Globe size={12}/>免登录公开渠道</span>
-            <small>无需扫码 · 零风控直连采集</small>
+            <small>无需扫码 · 公开直连采集</small>
           </div>
-          <div className="ops-clean-pub-grid">
+          <div className="ops-clean-pub-list">
             {publicChannelsList.map(ch => {
               const dotCls = lampToDotClass(ch.lamp)
               return (
@@ -2675,13 +2675,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   title={`${ch.label}：${ch.desc}（${ch.statusSummary}）`}
                   className={'ops-clean-pub-tile' + (ch.lamp === 'red' ? ' is-err' : '')}
                   onClick={() => setSelectedPublicChannelKey(ch.platform)}>
-                  <span className="ops-clean-acc-title">
+                  <span className="ops-clean-pub-name">
                     <i className={'ops-lamp-dot ' + dotCls} aria-hidden="true"/>
                     <strong>{ch.label}</strong>
                   </span>
-                  <span className="ops-clean-acc-nick numeric">
+                  <span className={'ops-clean-pub-status numeric' + (ch.lamp === 'red' ? ' is-err' : '')}>
                     {ch.statusSummary}
                   </span>
+                  <ChevronRight size={15} className="ops-clean-pub-chevron" aria-hidden="true"/>
                 </button>
               )
             })}
@@ -2689,7 +2690,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         </div>
       </Card>
 
-      {/* 3. 自动抓取规则：外层仅保留状态圆点 + 最核心时间 + 配置弹窗按钮 */}
+      {/* 3. 采集规则与定时任务：外层默认折叠，展开为结构化分列规则清单 */}
       <Card className="ops-clean-rule-card">
         <WeeklyHotConfigPanel
           variant="ops-minimal"
@@ -2710,7 +2711,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         />
       </Card>
 
-      {/* 3.5 AI 选品与排序策略独立模块：全部权重、其他灵感约束、商单联动与选品手册一屏可见可配 */}
+      {/* 3.5 AI 选品与排序策略：两列键值对照总览，点击右上入口在弹窗内统一配置 */}
       <Card className="ops-clean-rule-card ops-clean-curation-card">
         <AiCurationMonitorModule
           config={data.config}
@@ -3172,7 +3173,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <Dialog.Title className="ops-acc-dialog-title">
                       <i className={'ops-lamp-dot ' + lampToDotClass(selectedPublicChannel.lamp)} aria-hidden="true"/>
                       <span>{selectedPublicChannel.label}</span>
-                      <span className="ops-pub-free-badge">免扫码直连</span>
+                      <span className="ops-pub-free-text">免扫码直连</span>
                     </Dialog.Title>
                     <Dialog.Description className={'ops-acc-dialog-nick' + (selectedPublicChannel.lamp === 'red' ? ' is-err' : '')}>
                       {selectedPublicChannel.desc} · {selectedPublicChannel.statusSummary}
