@@ -1881,11 +1881,13 @@ def probe_screen_locked() -> bool | None:
             return None
         pl = plistlib.loads(p.stdout)
         users = pl.get("IOConsoleUsers") if isinstance(pl, dict) else None
-        if isinstance(users, list) and users and isinstance(users[0], dict):
-            cgs = users[0]
-            if "CGSSessionScreenIsLocked" in cgs:
-                return bool(cgs.get("CGSSessionScreenIsLocked"))
-            return False
+        if isinstance(users, list) and users:
+            dict_users = [u for u in users if isinstance(u, dict)]
+            cgs = next((u for u in dict_users if u.get("kCGSSessionOnConsoleKey") is True), None) or (dict_users[0] if dict_users else None)
+            if isinstance(cgs, dict):
+                if "CGSSessionScreenIsLocked" in cgs:
+                    return bool(cgs.get("CGSSessionScreenIsLocked"))
+                return False
     except Exception:
         return None
     return None

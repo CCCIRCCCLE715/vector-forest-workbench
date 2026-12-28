@@ -237,10 +237,10 @@ export default function TeamDevicesSection({
         <div className="ops-clean-section-head">
           <div className="ops-team-head-left">
             <h3>团队工作电脑</h3>
-            <small className="ops-clean-hint numeric">
+            <small className="ops-clean-hint">
               {personalDevices.length > 0
-                ? `${onlineCount} / ${personalDevices.length} 台在线 · 成员登录新版客户端自动登记 · 离线不报警`
-                : '成员打开新版「向量森林」客户端并登录即自动登记'}
+                ? `${onlineCount} / ${personalDevices.length} 台在线 · 离线不报警`
+                : '成员登录新版客户端即自动登记'}
             </small>
           </div>
           {dispatchableDevices.length > 0 && (
@@ -286,7 +286,7 @@ export default function TeamDevicesSection({
               const autoAcceptOn = Boolean(dev.toggles?.autoAcceptTasks)
               const receiverDetail = !receiverOn
                 ? '已关闭派单（超管可直接开启）'
-                : (autoAcceptOn ? '超管可直控 · 空闲自动接单执行' : '超管可直控 · 收到派单点接单执行')
+                : (autoAcceptOn ? '超管可直控 · 派单后空闲自动执行' : '超管可直控 · 未开自动接单时点接单执行')
               const rawSvcs = Array.isArray(dev.services) && dev.services.length > 0
                 ? dev.services
                 : [
@@ -419,10 +419,6 @@ export default function TeamDevicesSection({
                         busyKey: toggleBusyKey,
                       })}
 
-                      <p className="ops-team-perm-hint">
-                        开启接单无需成员电脑确认或系统授权；仅首次创建本地任务目录时系统会弹一次「文稿」读写授权。
-                      </p>
-
                       <div className="ops-fold-foot numeric">
                         <span>
                           {dev.lastHeartbeatAt ? `最近在线 ${formatMonitorTime(dev.lastHeartbeatAt, true)}` : '尚未上报'}
@@ -442,6 +438,12 @@ export default function TeamDevicesSection({
               )
             })}
           </div>
+        )}
+
+        {personalDevices.length > 0 && openDevIds.size > 0 && (
+          <p className="ops-team-perm-hint">
+            开启接单无需成员电脑确认或系统授权；仅首次创建本地任务目录时系统会弹一次「文稿」读写授权。
+          </p>
         )}
 
         {/* 团队本地智能体派单流（紧凑单行，点击展开看详情与回传结果） */}

@@ -956,8 +956,11 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       if ((yilingOpenRow?.innerText || '').includes('本人确认后执行')) {
         issues.push('legacy 本人确认后执行 text should be replaced by live super-admin controllable status')
       }
-      if (!yilingOpenRow?.querySelector('.ops-team-perm-hint')?.textContent?.includes('无需成员电脑确认')) {
-        issues.push('missing concise permission hint .ops-team-perm-hint on team device row')
+      if (!find('.ops-team-devices-panel .ops-team-perm-hint')?.textContent?.includes('无需成员电脑确认')) {
+        issues.push('missing concise permission hint .ops-team-perm-hint on TeamDevicesSection')
+      }
+      if (document.querySelectorAll('.ops-team-devices-panel .ops-team-perm-hint').length !== 1) {
+        issues.push('expected single unified .ops-team-perm-hint without repeating per open device')
       }
       const rxSwitch = yilingOpenRow?.querySelector('button[aria-label="接收团队派单开关"]')
       if (rxSwitch?.disabled) {
@@ -1041,6 +1044,10 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
 
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push('page overflow at ' + window.innerWidth + ': ' + document.documentElement.scrollWidth)
+    }
+    const teamCard = find('.ops-team-devices-panel')
+    if (teamCard && teamCard.scrollWidth > teamCard.clientWidth + 1) {
+      issues.push('team devices panel overflow at ' + window.innerWidth + ': ' + teamCard.scrollWidth + ' > ' + teamCard.clientWidth)
     }
     for (const tile of document.querySelectorAll('.ops-clean-acc-tile')) {
       if (tile.scrollWidth > tile.clientWidth + 1) {

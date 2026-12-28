@@ -500,9 +500,15 @@
   gap: 10px;
 }
 
+.ops-team-devices-panel > * {
+  min-width: 0;
+}
+
 .ops-team-head-left {
   display: inline-flex;
   align-items: baseline;
+  flex-wrap: wrap;
+  min-width: 0;
   gap: 9px;
   flex-wrap: wrap;
 }
@@ -524,6 +530,10 @@
   border-radius: 8px;
   overflow: hidden;
   background: var(--card);
+}
+
+.ops-team-devices-panel .ops-clean-hint {
+  white-space: normal;
 }
 
 .ops-team-perm-hint {
