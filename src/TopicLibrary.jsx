@@ -1667,7 +1667,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   onClick={() => setBriefCollapsed(v => !v)}
                 >
                   <span className="weekly-brief-icon"><Sparkles size={15}/></span>
-                  <strong>选题总结简报 · {activeWeeklyBrief.weekLabel || topicWeekLabel(activeWeeklyBrief.weekStart)}</strong>
+                  <strong>{activeWeeklyBrief.weekStart === currentWeek ? '本周选题总结简报' : '选题总结简报'} · {activeWeeklyBrief.weekLabel || topicWeekLabel(activeWeeklyBrief.weekStart)}</strong>
                   <span className="weekly-brief-pill">
                     分析 {activeWeeklyBrief.analyzedRefCount || 0} 条参考 · 候选 {activeProps.length} 题
                     {adoptedCount > 0 ? ` · 已采纳 ${adoptedCount} 题` : ''}
@@ -2384,7 +2384,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             }}>
               <div className="dialog-head">
                 <Dialog.Title>微调并采纳进正式选题库</Dialog.Title>
-                <Dialog.Description>确认选题标题、切入角度与具体拍摄描述，保存后将进入正式选题库并关联所选参考素材。</Dialog.Description>
+                <Dialog.Description className="sr-only">修改候选选题信息后保存至正式选题库，并自动保留关联参考素材。</Dialog.Description>
               </div>
               <Dialog.Close className="icon-button dialog-close" aria-label="关闭采纳编辑窗"><X size={18}/></Dialog.Close>
 

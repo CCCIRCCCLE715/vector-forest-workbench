@@ -339,7 +339,7 @@ function normalizeSingleRule(raw, idx = 0) {
     : []
 
   const defaultRunTime = mode === 'summary' ? '20:30' : '09:00'
-  const defaultJitter = mode === 'summary' ? 10 : 30
+  const defaultJitter = mode === 'summary' ? 0 : 30
 
   return {
     id: (typeof raw?.id === 'string' && raw.id.trim()) || `rule-${mode}-${idx + 1}`,
@@ -553,7 +553,7 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
     frequency: 'weekly',
     weekdays: [3],
     runTime: mode === 'summary' ? '20:30' : mode === 'feed' ? '14:00' : mode === 'trending' ? '10:30' : '09:00',
-    scheduleJitterMinutes: mode === 'summary' ? 10 : 30,
+    scheduleJitterMinutes: mode === 'summary' ? 0 : 30,
     platforms: mode === 'feed'
       ? ['x', 'tiktok', 'instagram']
       : mode === 'trending'
@@ -649,9 +649,7 @@ export default function WeeklyHotConfigPanel({
 
   const activePlatformSummaries = useMemo(() => {
     if (ruleDraft.mode === 'summary') {
-      const sc = normalizeSummaryConfigObj(ruleDraft.summaryConfig)
-      const scopeTxt = sc.scope === 'recent_14d' ? '近 14 天参考' : sc.scope === 'recent_7d' ? '近 7 天参考' : '本周参考库'
-      return [`${scopeTxt} · 生成 ${sc.proposalCount} 个候选提案（零风控直读中台档案）`]
+      return []
     }
     if (ruleDraft.mode === 'target') {
       return ruleDraft.targets.length > 0 ? [`已配置 ${ruleDraft.targets.length} 个监控目标`] : []
@@ -693,11 +691,15 @@ export default function WeeklyHotConfigPanel({
       const nextRunTime = nextMode === 'summary' && cur.runTime === '09:00'
         ? '20:30'
         : (cur.mode === 'summary' && cur.runTime === '20:30' ? '09:00' : cur.runTime)
+      const nextJitter = nextMode === 'summary'
+        ? 0
+        : (cur.mode === 'summary' && Number(cur.scheduleJitterMinutes) === 0 ? 30 : cur.scheduleJitterMinutes)
       return {
         ...cur,
         mode: nextMode,
         name: isDefaultName ? defaultRuleName(nextMode) : cur.name,
         runTime: nextRunTime,
+        scheduleJitterMinutes: nextJitter,
         platforms: nextMode === 'summary' ? [] : nextPlats,
         keywords: nextMode === 'search'
           ? (cur.keywords?.length ? cur.keywords : [...DEFAULT_WEEKLY_HOT_CONFIG.keywords])
@@ -1121,7 +1123,7 @@ export default function WeeklyHotConfigPanel({
       frequency: ruleDraft.frequency,
       weekdays: ruleDraft.weekdays,
       runTime: ruleDraft.runTime || '09:00',
-      scheduleJitterMinutes: clampIntValue(ruleDraft.scheduleJitterMinutes, 0, 240, 30),
+      scheduleJitterMinutes: ruleDraft.mode === 'summary' ? 0 : clampIntValue(ruleDraft.scheduleJitterMinutes, 0, 240, 30),
       platforms: ruleDraft.mode === 'summary'
         ? []
         : ruleDraft.mode === 'target'
@@ -1173,7 +1175,7 @@ export default function WeeklyHotConfigPanel({
       setKeywordInput('')
       setXKeywordInput('')
       setTargetInput('')
-      setSavedNotice('抓取规则已保存')
+      setSavedNotice('任务规则已保存')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -1338,8 +1340,8 @@ export default function WeeklyHotConfigPanel({
           <Dialog.Content className="dialog-content weekly-hot-dialog">
             <div className="weekly-hot-dialog-top">
               <div className="dialog-head">
-                <Dialog.Title>{editingIsNew ? '新建抓取任务规则' : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}</Dialog.Title>
-                <Dialog.Description>
+                <Dialog.Title>{editingIsNew ? (ruleDraft.mode === 'summary' ? '新建任务规则' : '新建抓取任务规则') : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}</Dialog.Title>
+                <Dialog.Description className={ruleDraft.mode === 'summary' ? 'sr-only' : undefined}>
                   {formatRuleSchedule(ruleDraft)}
                   {activePlatformSummaries.length > 0 ? ` · ${activePlatformSummaries.join(' · ')}` : ''}
                 </Dialog.Description>
@@ -1350,12 +1352,12 @@ export default function WeeklyHotConfigPanel({
                 <span>{ruleDraft.enabled ? '该规则已启用' : '已暂停'}</span>
               </label>
             </div>
-            <Dialog.Close className="icon-button dialog-close" aria-label="关闭抓取规则弹窗"><X size={18}/></Dialog.Close>
+            <Dialog.Close className="icon-button dialog-close" aria-label="关闭任务规则弹窗"><X size={18}/></Dialog.Close>
 
-            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="抓取任务规则设置">
-              {/* 0. 规则类型 Tab（关键词检索 / 慢速刷流 / 特定博主与网站）+ 规则名称 */}
+            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="任务规则设置">
+              {/* 0. 规则类型 Tab + 规则名称 */}
               <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-mode-tabs" role="tablist" aria-label="抓取类型切换">
+                <div className="weekly-hot-mode-tabs" role="tablist" aria-label="任务类型切换">
                   {RULE_MODE_OPTIONS.map(tab => (
                     <button
                       key={tab.value}
@@ -1383,9 +1385,9 @@ export default function WeeklyHotConfigPanel({
                 </div>
               </div>
 
-              {/* 1. 抓取时间（每条规则独立设定） */}
+              {/* 1. 运行时间（每条规则独立设定） */}
               <div className={'weekly-hot-clean-group' + (!ruleDraft.enabled ? ' is-muted' : '')}>
-                <div className="weekly-hot-group-title">抓取时间</div>
+                <div className="weekly-hot-group-title">{ruleDraft.mode === 'summary' ? '运行时间' : '抓取时间'}</div>
                 <div className="weekly-hot-inline-schedule">
                   <div className="weekly-hot-seg" role="radiogroup" aria-label="抓取频率">
                     {freqChoices.map(opt => (
@@ -1582,7 +1584,7 @@ export default function WeeklyHotConfigPanel({
                   <div className="weekly-hot-clean-group">
                     <div className="weekly-hot-group-title">刷流与养号动作</div>
                     <div className="weekly-hot-feed-controls">
-                      <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                      <label className="weekly-hot-check-row">
                         <input type="checkbox"
                           checked={Boolean(ruleDraft.overseas?.autoBookmark ?? true)}
                           onChange={e => {
@@ -1791,7 +1793,7 @@ export default function WeeklyHotConfigPanel({
                       </label>
                     </div>
 
-                    <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                    <label className="weekly-hot-check-row">
                       <input
                         type="checkbox"
                         checked={Boolean(ruleDraft.summaryConfig?.includeHistoryRecall ?? true)}
@@ -1806,17 +1808,14 @@ export default function WeeklyHotConfigPanel({
                           }))
                         }}
                       />
-                      <span>顺带召回半年内高表现老参考做互补组合，并自动与「正式选题库」排重、联动近期商单</span>
+                      <span>顺带召回半年内高表现老参考做互补组合（自动与正式选题库排重并联动近期商单）</span>
                     </label>
-
-                    <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
-                      该任务直接读取中台参考库拆解档案，不访问任何外部平台、零风控；产出结果会生成在选题中台顶部的「本周选题简报」中，点击采纳才会进入正式选题库。
-                    </small>
                   </div>
                 </div>
               )}
 
-              {/* 3. 渐进式披露：高级选项默认折叠 */}
+              {/* 3. 渐进式披露：高级选项仅对外部平台抓取规则显示 */}
+              {ruleDraft.mode !== 'summary' && (
               <div className="weekly-hot-advanced-box">
                 <button type="button" className="weekly-hot-advanced-toggle"
                   aria-expanded={advancedOpen}
@@ -1899,6 +1898,7 @@ export default function WeeklyHotConfigPanel({
                   </div>
                 )}
               </div>
+              )}
 
               {error && <p className="form-error" role="alert">{error}</p>}
 
@@ -1914,9 +1914,7 @@ export default function WeeklyHotConfigPanel({
                   )}
                   {savedNotice ? (
                     <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
-                  ) : variant === 'ops-minimal' ? (
-                    <span className="muted" style={{ fontSize: 12 }}>Mac mini 下次心跳或领单时自动同步最新规则</span>
-                  ) : canViewMonitor ? (
+                  ) : variant !== 'ops-minimal' && canViewMonitor ? (
                     <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
                       查看抓取机状态与队列 →
                     </a>
@@ -1928,7 +1926,7 @@ export default function WeeklyHotConfigPanel({
                     关闭
                   </Button>
                   <Button type="submit" size="sm" disabled={saving || !isDirty}>
-                    <Check size={14}/>{saving ? '保存中…' : '保存抓取规则'}
+                    <Check size={14}/>{saving ? '保存中…' : (ruleDraft.mode === 'summary' ? '保存规则' : '保存抓取规则')}
                   </Button>
                 </div>
               </div>

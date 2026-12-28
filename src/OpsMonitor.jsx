@@ -70,8 +70,9 @@ function statusLabel(status) {
   return '待运行'
 }
 
-function triggerLabel(triggerSource) {
-  return triggerSource === 'manual' ? '手动触发' : '定时抓取'
+function triggerLabel(triggerSource, isSummary = false) {
+  if (triggerSource === 'manual') return '手动触发'
+  return isSummary ? '定时总结' : '定时抓取'
 }
 
 function formatUptime(seconds) {
@@ -2874,7 +2875,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <span className="ops-line-left">
                       <i className={'ops-lamp-dot ' + dot} aria-hidden="true"/>
                       <span className="ops-line-title numeric">
-                        {formatMonitorTime(run.finishedAt || run.startedAt, true)} · {triggerLabel(run.triggerSource)}
+                        {formatMonitorTime(run.finishedAt || run.startedAt, true)} · {triggerLabel(run.triggerSource, isSummaryRun)}
                         {run.ruleName ? ` · ${run.ruleName}` : (isSummaryRun ? ' · 本周选题分析总结' : '')}
                       </span>
                     </span>
@@ -3243,7 +3244,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
               {dispatchModeTab === 'summary' ? (
                 <p style={{ margin: '6px 0 10px', fontSize: 12.5, color: 'var(--muted-foreground)', lineHeight: 1.55 }}>
-                  直接读取本周参考库拆解档案，对照正式选题库排重并联动待拍商单，组合生成本周候选选题简报（不访问外部平台，零风控）。
+                  汇总本周参考库素材，自动与正式选题库排重并生成本周选题总结简报。
                 </p>
               ) : dispatchModeTab === 'search' ? (
                 <>
@@ -3399,7 +3400,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <div>
                       <Dialog.Title className="ops-acc-dialog-title">
                         <span>
-                          {isSummaryModalRun ? '选题总结运行详情' : '抓取运行详情'} · {formatMonitorTime(detailModalRun.finishedAt || detailModalRun.startedAt, true)} · {triggerLabel(detailModalRun.triggerSource)}
+                          {isSummaryModalRun ? '选题总结运行详情' : '抓取运行详情'} · {formatMonitorTime(detailModalRun.finishedAt || detailModalRun.startedAt, true)} · {triggerLabel(detailModalRun.triggerSource, isSummaryModalRun)}
                           {detailModalRun.ruleName ? ` · ${detailModalRun.ruleName}` : ''}
                         </span>
                       </Dialog.Title>

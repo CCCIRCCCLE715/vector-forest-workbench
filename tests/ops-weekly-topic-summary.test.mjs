@@ -437,7 +437,39 @@ print(json.dumps({"ok": True, "sk1": sk1}))
   const refsStillInRefLib = allItemsAfter.filter(it => it.category === '参考')
   assert.equal(refsStillInRefLib.length, 3)
 
-  // 8. 测试在选题中台直接点击「重新分析总结」（topics.generateWeeklySummary）时，原先已采纳的提案状态不会丢失
+  // 8. 补入第 4 条未拍的设计海报参考，测试离线 topics.generateWeeklySummary：
+  //    - 原先已采纳的提案状态与已折叠提案状态均不丢失；
+  //    - 不会重复产生已采纳参考组合的克隆卡片，且第 4 条新参考被完整覆盖；
+  //    - 所有生成的标题无重复工具名前缀（如 Seedance Seedance）、无半截断词、无未闭合括号。
+  const extraPosterImport = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'topics.importWeeklyHot',
+      input: {
+        runId: 'seed-refs-02',
+        platforms: ['bilibili'],
+        items: [
+          {
+            platform: 'bilibili',
+            url: 'https://www.bilibili.com/video/BV1PosterQaTest',
+            sourcePostId: 'bilibili:BV1PosterQaTest',
+            title: '普通商品随手拍重排成双色印刷质感海报的全过程',
+            author: '设计练习生',
+            likes: 15800,
+            typeTags: ['设计教程'],
+            toolsMentioned: ['Photoshop'],
+            whatItDoes: '前 3 秒原图与双色印刷海报并排揭晓',
+            whatItTeaches: '三步配色与网点纸张质感叠加',
+            whyItsGood: '普通观众看完就能照着试',
+          },
+        ],
+      },
+    },
+  })
+  assert.equal(extraPosterImport.status, 200)
+
   const regen = await call('/api/workbench', {
     method: 'POST',
     body: {
@@ -446,5 +478,24 @@ print(json.dumps({"ok": True, "sk1": sk1}))
     },
   })
   assert.equal(regen.status, 200)
-  assert.ok(regen.json.summary.proposals.some(p => p.adoptedTopicId === adopt1.json.collectedId))
+  const regenProposals = regen.json.summary.proposals
+  assert.ok(regenProposals.some(p => p.adoptedTopicId === adopt1.json.collectedId))
+  // 已折叠的同组合候选在重新总结后仍保持 dismissedAt
+  const claudePropAfter = regenProposals.find(p => p.references.some(r => r.topicId === realIds[2]))
+  assert.ok(claudePropAfter && claudePropAfter.dismissedAt)
+  // 第 4 条设计海报参考被成功覆盖，且已采纳的 [realIds[0], realIds[1]] 组合不会再出现未采纳的重复克隆提案
+  assert.ok(regenProposals.some(p => !p.adoptedTopicId && p.title.includes('双色印刷质感海报')))
+  const duplicateUnadoptedForAdoptedPair = regenProposals.filter(p =>
+    !p.adoptedTopicId &&
+    p.references.some(r => r.topicId === realIds[0]) &&
+    p.references.some(r => r.topicId === realIds[1])
+  )
+  assert.equal(duplicateUnadoptedForAdoptedPair.length, 0)
+  for (const prop of regenProposals) {
+    assert.equal(/Seedance\s+Seedance|Claude Code\s+Claude Code/i.test(prop.title), false, `重复工具词缀: ${prop.title}`)
+    const openParens = (prop.title.match(/[（(]/g) || []).length
+    const closeParens = (prop.title.match(/[）)]/g) || []).length
+    assert.equal(openParens, closeParens, `存在未闭合括号: ${prop.title}`)
+    assert.equal(/开源小$|与环[:：]/.test(prop.title), false, `存在半截断字: ${prop.title}`)
+  }
 })

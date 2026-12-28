@@ -2118,10 +2118,10 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   }
   const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : defaultTimeForMode
 
-  const defaultJitterForMode = mode === 'summary' ? 10 : 30
+  const defaultJitterForMode = mode === 'summary' ? 0 : 30
   const rawJitter = input.scheduleJitterMinutes !== undefined
     ? input.scheduleJitterMinutes
-    : (base?.scheduleJitterMinutes ?? (mode === 'summary' ? 10 : (fallbackBase.scheduleJitterMinutes ?? 30)))
+    : (base?.scheduleJitterMinutes ?? (mode === 'summary' ? 0 : (fallbackBase.scheduleJitterMinutes ?? 30)))
   const scheduleJitterMinutes = (strict && input.scheduleJitterMinutes !== undefined)
     ? parseBoundedInt(rawJitter, 0, 240, `规则「${name}」定时随机浮动分钟数`)
     : (Number.isFinite(Number(rawJitter)) && Number(rawJitter) >= 0 && Number(rawJitter) <= 240 ? Math.floor(Number(rawJitter)) : defaultJitterForMode)

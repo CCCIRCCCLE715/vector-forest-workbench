@@ -166,12 +166,15 @@ function selectTargetWeekAndReferences(allItems, summaryConfig, explicitWeekStar
   const activeRefs = allItems.filter(it => it && !it.deletedAt && it.category !== '选题')
   const existingTopics = allItems.filter(it => it && !it.deletedAt && it.category === '选题')
 
-  // 对已被正式选题直接作为单条转正或显式引用的参考卡标记，避免完全照搬同一单条已拍选题
+  // 对已被正式选题关联引用过的参考卡与参考组合建立集合，供重新总结时排重与降权
   const alreadyAdoptedRefIds = new Set()
+  const alreadyAdoptedCombos = new Set()
   for (const tp of existingTopics) {
-    if (Array.isArray(tp.referenceTopicIds)) {
-      for (const rid of tp.referenceTopicIds) {
-        if (rid) alreadyAdoptedRefIds.add(rid)
+    if (Array.isArray(tp.referenceTopicIds) && tp.referenceTopicIds.length > 0) {
+      const cleanRefs = [...new Set(tp.referenceTopicIds.filter(Boolean))].sort()
+      if (cleanRefs.length > 0) {
+        alreadyAdoptedCombos.add(cleanRefs.join('+'))
+        for (const rid of cleanRefs) alreadyAdoptedRefIds.add(rid)
       }
     }
   }
@@ -220,6 +223,7 @@ function selectTargetWeekAndReferences(allItems, summaryConfig, explicitWeekStar
     historyPoolRaw,
     existingTopics,
     alreadyAdoptedRefIds,
+    alreadyAdoptedCombos,
   }
 }
 
@@ -282,6 +286,9 @@ export async function prepareWeeklySummaryContext(input = {}, nowMs = Date.now()
       angle: sanitizeTopicWording(cleanStr(tp.angle || '', 120)),
       description: sanitizeTopicWording(cleanStr(tp.description || '', 160)),
       decision: tp.meetingDecision || '候选',
+      ...(Array.isArray(tp.referenceTopicIds) && tp.referenceTopicIds.length > 0
+        ? { referenceTopicIds: tp.referenceTopicIds.slice(0, 8) }
+        : {}),
     }))
     .filter(tp => tp.title)
 
@@ -302,6 +309,8 @@ export async function prepareWeeklySummaryContext(input = {}, nowMs = Date.now()
     analyzedRefCount: selected.primaryRefs.length,
     historyRecallCount: projectedHistory.length,
     excludedExistingTopicsCount: existingTopicsDigest.length,
+    alreadyAdoptedRefIds: [...selected.alreadyAdoptedRefIds],
+    alreadyAdoptedCombos: [...selected.alreadyAdoptedCombos],
     primaryReferences: projectedPrimary,
     historyReferences: projectedHistory,
     existingTopics: existingTopicsDigest,
@@ -427,17 +436,73 @@ function matchDealForReferenceGroup(refs, activeDeals = []) {
   return null
 }
 
+function referenceComboSignature(refs = []) {
+  const ids = [...new Set(
+    (Array.isArray(refs) ? refs : [])
+      .map(r => (typeof r === 'string' ? r : r?.topicId || ''))
+      .filter(Boolean)
+  )].sort()
+  return ids.join('+')
+}
+
+function buildCleanHeuristicProposalTitle(rawLeadTitle, primaryTool = '', hasPartner = false, existingTitleKeys = new Set()) {
+  let base = String(rawLeadTitle || '')
+    .replace(/^[【\[（(][^】\]）)]{1,16}[】\]）)]\s*/, '')
+    .replace(/[！!？?。.…~～]+$/g, '')
+    .trim()
+  if (!base) base = '本周高表现灵感实操选题'
+
+  // 仅当原题超长（>38字）且存在自然标点分句时，取前半完整分句，绝不按固定字数硬截断半个词
+  if (base.length > 38) {
+    const clauseParts = base.split(/[：:|｜，,、—]/).map(s => s.trim()).filter(Boolean)
+    if (clauseParts[0] && clauseParts[0].length >= 12 && clauseParts[0].length <= 36) {
+      base = clauseParts[0]
+    }
+  }
+
+  const tool = String(primaryTool || '').trim()
+  const alreadyMentionsTool = Boolean(tool && base.toLowerCase().includes(tool.toLowerCase()))
+  const startsWithActionOrNumber = /^(?:用|把|给|让|从|将|普通|零基础|手把手|[\d一二三四五六七八九十百两半]+(?:分钟|步|招|个|款|秒|天|小时))/.test(base)
+  const endsWithFormatNoun = /(?:实测|教程|全过程|全流程|方法|拆解|指南|实战|对比|实验|复刻|玩法|小工具|工作流)$/.test(base)
+
+  let candidate = ''
+  if (tool && !alreadyMentionsTool) {
+    if (startsWithActionOrNumber) {
+      candidate = `${tool} 实战：${base}`
+    } else {
+      candidate = `用 ${tool} 实测：${base}`
+    }
+  } else if (endsWithFormatNoun) {
+    candidate = `${hasPartner ? '多参考组合：' : '三步实操：'}${base}`
+  } else {
+    candidate = `${base}：${hasPartner ? '多参考组合实操' : '三步实操与效果验证'}`
+  }
+
+  if (existingTitleKeys.has(normalizeTitleKey(candidate))) {
+    candidate = `${candidate}（新案例实操）`
+  }
+  return sanitizeTopicWording(candidate)
+}
+
 export function buildHeuristicWeeklySummary(ctx) {
   const primary = Array.isArray(ctx.primaryReferences) ? ctx.primaryReferences : []
   const history = Array.isArray(ctx.historyReferences) ? ctx.historyReferences : []
   const existingTitleKeys = new Set((ctx.existingTopics || []).map(t => normalizeTitleKey(t.title)).filter(Boolean))
+  const adoptedRefIdSet = new Set(Array.isArray(ctx.alreadyAdoptedRefIds) ? ctx.alreadyAdoptedRefIds : [])
+  const adoptedComboSet = new Set(Array.isArray(ctx.alreadyAdoptedCombos) ? ctx.alreadyAdoptedCombos : [])
+  for (const tp of ctx.existingTopics || []) {
+    if (Array.isArray(tp.referenceTopicIds) && tp.referenceTopicIds.length > 0) {
+      adoptedComboSet.add(referenceComboSignature(tp.referenceTopicIds))
+      for (const rid of tp.referenceTopicIds) adoptedRefIdSet.add(rid)
+    }
+  }
   const desiredCount = Math.max(2, Math.min(12, Number(ctx.summaryConfig?.proposalCount) || 5))
 
   if (primary.length === 0) {
     return {
       generationMode: 'heuristic',
       model: 'local-synthesizer',
-      trendOverview: `${ctx.weekLabel} 当前参考库暂无新增素材。可先运行关键词检索、慢速刷流或开源榜单抓取后再重新生成本周选题简报。`,
+      trendOverview: `${ctx.weekLabel} 当前参考库暂无新增素材。可先运行关键词检索、慢速刷流或开源榜单抓取后再重新生成本周选题总结简报。`,
       hotKeywords: [],
       proposals: [],
     }
@@ -465,62 +530,76 @@ export function buildHeuristicWeeklySummary(ctx) {
 
   const usedPrimaryIds = new Set()
   const proposals = []
-  const candidates = primary.filter(ref => !existingTitleKeys.has(normalizeTitleKey(ref.title)))
-  const orderedPool = candidates.length > 0 ? candidates : primary
+  const nonDupTitlePool = primary.filter(ref => !existingTitleKeys.has(normalizeTitleKey(ref.title)))
+  const baseCandidates = nonDupTitlePool.length > 0 ? nonDupTitlePool : primary
+  // 优先覆盖尚未被正式选题采纳引用过的新参考素材，确保重新总结时不会漏掉未拍素材
+  const freshLeads = baseCandidates.filter(ref => !adoptedRefIdSet.has(ref.id))
+  const previouslyUsedLeads = baseCandidates.filter(ref => adoptedRefIdSet.has(ref.id))
+  const orderedPool = [...freshLeads, ...previouslyUsedLeads]
 
   for (const lead of orderedPool) {
     if (proposals.length >= desiredCount) break
     if (usedPrimaryIds.has(lead.id)) continue
-    usedPrimaryIds.add(lead.id)
 
     const leadCat = lead.typeTags?.[0] || 'AIGC教程'
     const leadToolsLower = new Set((lead.tools || []).map(t => t.toLowerCase()))
 
-    // 寻找 1 条互补辅助参考（优先同工具或同品类但不同平台/不同表现形式的素材，其次从历史高赞池互补）
+    // 寻找 1 条互补辅助参考（优先未采纳且同工具/同品类但不同平台或形态的素材，且避开已采纳的相同参考组合）
+    const canPairWith = other => {
+      if (!other || other.id === lead.id || usedPrimaryIds.has(other.id)) return false
+      const combo = referenceComboSignature([lead.id, other.id])
+      return !adoptedComboSet.has(combo)
+    }
+
     const partnerFromPrimary = orderedPool.find(other =>
-      other.id !== lead.id &&
-      !usedPrimaryIds.has(other.id) &&
+      canPairWith(other) &&
+      !adoptedRefIdSet.has(other.id) &&
       (
         (other.tools || []).some(t => leadToolsLower.has(t.toLowerCase())) ||
         (other.typeTags || []).includes(leadCat)
       ) &&
       (other.platform !== lead.platform || other.isRepo !== lead.isRepo || Boolean(other.method) !== Boolean(lead.method))
     ) || orderedPool.find(other =>
-      other.id !== lead.id &&
-      !usedPrimaryIds.has(other.id) &&
-      (other.typeTags || []).includes(leadCat)
+      canPairWith(other) &&
+      (other.typeTags || []).includes(leadCat) &&
+      (other.platform !== lead.platform || other.isRepo !== lead.isRepo)
     )
 
     const partnerFromHistory = !partnerFromPrimary
       ? history.find(h =>
         h.id !== lead.id &&
+        !adoptedComboSet.has(referenceComboSignature([lead.id, h.id])) &&
         ((h.tools || []).some(t => leadToolsLower.has(t.toLowerCase())) || (h.typeTags || []).includes(leadCat))
       )
       : null
 
     const partner = partnerFromPrimary || partnerFromHistory || null
-    if (partnerFromPrimary && orderedPool.length > desiredCount + 1) {
-      usedPrimaryIds.add(partnerFromPrimary.id)
+    const singleCombo = referenceComboSignature([lead.id])
+    if (!partner && adoptedComboSet.has(singleCombo)) {
+      continue
+    }
+
+    usedPrimaryIds.add(lead.id)
+    if (partnerFromPrimary) {
+      // 只要把辅助参考标记已用后剩余未用主素材仍够填满剩余提案位（或未采纳素材池仍充足），立即标记已用，防止下一条把辅助参考重复单拆挤掉其他未覆盖素材
+      const remainingUnused = orderedPool.filter(x => !usedPrimaryIds.has(x.id) && x.id !== partnerFromPrimary.id).length
+      const remainingSlots = desiredCount - (proposals.length + 1)
+      if (remainingUnused >= remainingSlots || freshLeads.length > proposals.length + 1) {
+        usedPrimaryIds.add(partnerFromPrimary.id)
+      }
     }
 
     const groupRefs = partner ? [lead, partner] : [lead]
+    adoptedComboSet.add(referenceComboSignature(groupRefs.map(r => r.id)))
     const matchedDeal = matchDealForReferenceGroup(groupRefs, ctx.activeDeals)
     const mergedTools = [...new Set(groupRefs.flatMap(r => r.tools || []))].slice(0, 4)
-    const toolPrefix = mergedTools[0] ? `用 ${mergedTools[0]} ` : ''
-    const cleanLeadCore = lead.title
-      .replace(/^[【\[][^】\]]+[】\]]\s*/, '')
-      .replace(/[！!？?。.…]+$/, '')
-      .slice(0, 24)
-
-    let proposedTitle = partner
-      ? `${toolPrefix}实测「${cleanLeadCore}」：从惊艳开头到三步落地全流程`
-      : `${toolPrefix}复刻升级「${cleanLeadCore}」的实操方法与避坑验证`
-    if (proposedTitle.length > 36) {
-      proposedTitle = `${toolPrefix}${cleanLeadCore}：三步实操与效果实测`.slice(0, 36)
-    }
-    if (existingTitleKeys.has(normalizeTitleKey(proposedTitle))) {
-      proposedTitle = `${proposedTitle}（本周新玩法版）`.slice(0, 38)
-    }
+    const proposedTitle = buildCleanHeuristicProposalTitle(
+      lead.title,
+      mergedTools[0] || '',
+      Boolean(partner),
+      existingTitleKeys,
+    )
+    existingTitleKeys.add(normalizeTitleKey(proposedTitle))
 
     const leadHook = lead.hook || lead.highlight || lead.summary || `展示「${lead.title}」的核心成果反差`
     const methodPart = partner
@@ -781,22 +860,47 @@ export async function saveWeeklyTopicSummary(input = {}, actor = null, preloaded
     const existingIdx = data.summaries.findIndex(s => s && s.weekStart === ctx.weekStart)
     const prev = existingIdx >= 0 ? data.summaries[existingIdx] : null
 
-    // 保护同一周之前已采纳进正式选题库的提案记录不丢失
+    // 保护同一周之前已采纳进正式选题库的提案记录不丢失，同时按标题和引用参考组合排重，并保留同名候选的「暂不考虑」状态
     const prevAdopted = Array.isArray(prev?.proposals)
       ? prev.proposals.filter(p => p && p.adoptedTopicId)
       : []
-    const mergedProposals = [...validatedProposals]
+    const prevDismissedMap = new Map()
+    for (const oldP of Array.isArray(prev?.proposals) ? prev.proposals : []) {
+      if (oldP && oldP.dismissedAt && !oldP.adoptedTopicId) {
+        const tk = normalizeTitleKey(oldP.title)
+        const ck = referenceComboSignature(oldP.references)
+        if (tk) prevDismissedMap.set(`t:${tk}`, oldP.dismissedAt)
+        if (ck) prevDismissedMap.set(`c:${ck}`, oldP.dismissedAt)
+      }
+    }
+
+    const mergedProposals = validatedProposals.map(p => {
+      if (p.adoptedTopicId || p.dismissedAt || input.resetDismissed === true) return p
+      const tk = normalizeTitleKey(p.title)
+      const ck = referenceComboSignature(p.references)
+      const prevDismissedAt = (tk && prevDismissedMap.get(`t:${tk}`)) || (ck && prevDismissedMap.get(`c:${ck}`)) || null
+      return prevDismissedAt ? { ...p, dismissedAt: prevDismissedAt } : p
+    })
+
     for (const oldProp of prevAdopted) {
+      const oldCombo = referenceComboSignature(oldProp.references)
       const matchIdx = mergedProposals.findIndex(
-        p => p.adoptedTopicId === oldProp.adoptedTopicId || normalizeTitleKey(p.title) === normalizeTitleKey(oldProp.title)
+        p =>
+          p.adoptedTopicId === oldProp.adoptedTopicId ||
+          normalizeTitleKey(p.title) === normalizeTitleKey(oldProp.title) ||
+          (oldCombo && referenceComboSignature(p.references) === oldCombo)
       )
       if (matchIdx >= 0) {
         mergedProposals[matchIdx] = {
           ...mergedProposals[matchIdx],
           id: oldProp.id || mergedProposals[matchIdx].id,
+          title: oldProp.title || mergedProposals[matchIdx].title,
+          angle: oldProp.angle || mergedProposals[matchIdx].angle,
+          description: oldProp.description || mergedProposals[matchIdx].description,
           adoptedTopicId: oldProp.adoptedTopicId,
           adoptedAt: oldProp.adoptedAt,
           adoptedBy: oldProp.adoptedBy,
+          dismissedAt: null,
         }
       } else {
         mergedProposals.unshift(oldProp)
@@ -990,6 +1094,11 @@ export async function adoptWeeklySummaryProposal(input = {}, actor) {
     const sumObj = (data.summaries || []).find(s => s && s.id === summaryId)
     const propObj = sumObj?.proposals?.find(p => p && p.id === proposalId)
     if (propObj) {
+      propObj.title = finalTitle
+      propObj.angle = finalAngle
+      propObj.description = finalDesc
+      propObj.tags = finalTags
+      propObj.typeTags = finalTypeTags
       propObj.adoptedTopicId = adoptedTopicId
       propObj.adoptedAt = nowIso
       propObj.adoptedBy = { id: actor.id, name: actor.name }

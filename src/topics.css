@@ -569,7 +569,26 @@
 .topic-skeleton-line.is-body { width: 88%; margin-bottom: 0; }
 .topic-skeleton-caption { text-align: center; font-size: 12.5px; color: var(--muted-foreground); padding: 4px 0; }
 
-/* 运维「选题总结」模式徽标 + 选题中台「本周选题总结简报」面板 */
+/* 运维「选题总结」模式徽标 + 规则弹窗同行复选框 + 选题中台「本周选题总结简报」面板 */
+.weekly-hot-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: nowrap;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.weekly-hot-check-row input[type="checkbox"] {
+  margin: 3px 0 0;
+  flex-shrink: 0;
+}
+.weekly-hot-check-row > span {
+  flex: 1;
+  min-width: 0;
+}
+
 .ops-rule-mode-badge.is-summary {
   background: color-mix(in srgb, var(--primary) 13%, transparent);
   color: var(--primary);
