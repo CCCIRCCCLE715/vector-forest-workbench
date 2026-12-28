@@ -114,21 +114,53 @@ test('身份与模块权限隔离（黄白超管、运维监控仅超管可见�
   assert.equal(cfgRes.status, 200)
   assert.ok(cfgRes.data.roles.some(r => r.id === 'admin' && r.isSuperAdmin))
   assert.ok(cfgRes.data.roles.some(r => r.id === 'member' && !r.isSuperAdmin))
-  assert.ok(cfgRes.data.modules.some(m => m.id === 'feedback' && !m.superAdminOnly))
-  assert.ok(cfgRes.data.modules.some(m => m.id === 'monitor' && m.superAdminOnly))
+  assert.ok(cfgRes.data.modules.some(m => m.id === 'feedback'))
+  assert.ok(cfgRes.data.modules.some(m => m.id === 'monitor'))
 
-  // 2. 身份配置规则校验：禁止修改超管、禁止给非超管开运维、禁止空模块、禁止降级最后一个超管
-  assert.equal((await req('/api/workbench', {
+  // 2. 身份配置规则校验：超管与运维监控均可自由配置，但禁止空模块、禁止降级最后一个超管、禁止删除内置角色
+  const editAdminRes = await req('/api/workbench', {
     method: 'POST',
     cookie: adminSign.cookie,
-    body: { action: 'account.saveRole', input: { id: 'admin', name: '改超管', visibleModules: ['overview'] } },
-  })).status, 400)
-
-  assert.equal((await req('/api/workbench', {
+    body: {
+      action: 'account.saveRole',
+      input: { id: 'admin', name: '超级管理员', visibleModules: ['overview', 'studio', 'feedback', 'monitor'] },
+    },
+  })
+  assert.equal(editAdminRes.status, 200)
+  assert.deepEqual(editAdminRes.data.role.visibleModules, ['overview', 'studio', 'feedback', 'monitor'])
+  // 恢复超管全部模块，便于后续用例校验
+  const restoreAdminRes = await req('/api/workbench', {
     method: 'POST',
     cookie: adminSign.cookie,
-    body: { action: 'account.saveRole', input: { name: '想看运维', visibleModules: ['overview', 'monitor'] } },
-  })).status, 400)
+    body: {
+      action: 'account.saveRole',
+      input: { id: 'admin', name: '超级管理员', visibleModules: cfgRes.data.modules.map(m => m.id) },
+    },
+  })
+  assert.equal(restoreAdminRes.status, 200)
+  assert.equal(restoreAdminRes.data.role.visibleModules.length, cfgRes.data.modules.length)
+
+  // 非超管角色也可以配置「运维监控」可见（仅查看运维监控，角色权限管理仍仅超管可用）
+  const opsHelperRes = await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.saveRole', input: { name: '运维协助', visibleModules: ['overview', 'monitor', 'feedback'] } },
+  })
+  assert.equal(opsHelperRes.status, 200)
+  assert.ok(opsHelperRes.data.role.visibleModules.includes('monitor'))
+  await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.assignRole', input: { accountId: memberSign.data.user.id, roleId: opsHelperRes.data.role.id } },
+  })
+  assert.equal((await req('/api/workbench?opsMonitor=1', { cookie: memberSign.cookie })).status, 200)
+  assert.equal((await req('/api/workbench?roleConfig=1', { cookie: memberSign.cookie })).status, 403)
+  await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.deleteRole', input: { id: opsHelperRes.data.role.id } },
+  })
+  assert.equal((await req('/api/workbench?opsMonitor=1', { cookie: memberSign.cookie })).status, 403)
 
   assert.equal((await req('/api/workbench', {
     method: 'POST',
@@ -146,6 +178,12 @@ test('身份与模块权限隔离（黄白超管、运维监控仅超管可见�
     method: 'POST',
     cookie: adminSign.cookie,
     body: { action: 'account.deleteRole', input: { id: 'member' } },
+  })).status, 400)
+
+  assert.equal((await req('/api/workbench', {
+    method: 'POST',
+    cookie: adminSign.cookie,
+    body: { action: 'account.deleteRole', input: { id: 'admin' } },
   })).status, 400)
 
   // 3. 新建自定义身份「剪辑师」（仅开放总览、协作、审片、问题反馈），并分配给奕伶 -> 实时生效
@@ -184,25 +222,51 @@ test('身份与模块权限隔离（黄白超管、运维监控仅超管可见�
   // 开放的问题反馈模块正常 200
   assert.equal((await req('/api/workbench?feedback=1', { cookie: memberSign.cookie })).status, 200)
 
-  // 4. 问题反馈完整流程：提交（含截图）-> 预览图片 -> 回复 -> 状态变更权限 -> 删除权限
-  const submitFb = await req('/api/workbench?feedbackSubmit=1', {
+  // 4. 问题反馈完整流程：极简提交（仅描述+截图，向后兼容旧字段）-> 预览图片 -> 回复 -> 状态变更权限 -> 删除权限
+  assert.equal((await req('/api/workbench?feedbackSubmit=1', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { detail: '   ' },
+  })).status, 400)
+
+  const submitMinimalFb = await req('/api/workbench?feedbackSubmit=1', {
     method: 'POST',
     cookie: memberSign.cookie,
     body: {
-      type: '问题报错',
-      priority: '紧急',
-      moduleId: 'review',
-      moduleLabel: '审片中台',
-      title: '审片页面拖动进度条偶发跳回开头',
-      detail: '在 Safari 播放 4K 成片时拖动时间轴容易复现',
+      detail: '审片页面拖动进度条偶发跳回开头\n在 Safari 播放 4K 成片时拖动时间轴容易复现',
       attachments: [{ name: 'bug-shot.png', dataUrl: TINY_PNG_DATA_URL }],
     },
   })
-  assert.equal(submitFb.status, 200)
-  const fbItem = submitFb.data.item
+  assert.equal(submitMinimalFb.status, 200)
+  const fbItem = submitMinimalFb.data.item
   assert.equal(fbItem.status, '待处理')
   assert.equal(fbItem.submitter.name, '奕伶')
+  assert.equal(fbItem.title, '审片页面拖动进度条偶发跳回开头')
+  assert.equal(fbItem.type, '')
+  assert.equal(fbItem.moduleLabel, '')
   assert.equal(fbItem.attachments.length, 1)
+
+  // 旧格式带 type/priority/moduleLabel/title 仍向后兼容
+  const submitLegacyFb = await req('/api/workbench?feedbackSubmit=1', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: {
+      type: '体验优化',
+      priority: '紧急',
+      moduleId: 'review',
+      moduleLabel: '审片中台',
+      title: '旧格式兼容标题',
+      detail: '旧格式兼容描述正文',
+    },
+  })
+  assert.equal(submitLegacyFb.status, 200)
+  assert.equal(submitLegacyFb.data.item.type, '体验优化')
+  assert.equal(submitLegacyFb.data.item.moduleLabel, '审片中台')
+  await req('/api/workbench', {
+    method: 'POST',
+    cookie: memberSign.cookie,
+    body: { action: 'feedback.delete', input: { id: submitLegacyFb.data.item.id } },
+  })
 
   // 截图附件可读
   const imgRes = await req(fbItem.attachments[0].url, { cookie: memberSign.cookie })
@@ -521,11 +585,35 @@ await (async () => {
     throw new Error('select did not fall back to member after deleting pending role: ' + document.querySelector('.ops-role-card select')?.value);
   }
 
-  // 点击「角色权限」打开弹窗 -> 取消「团队成员」的「数据看板」 -> 保存并关闭弹窗
+  // 点击「角色权限」打开弹窗 -> 验证超管与运维监控均未锁死、多选框无外边框 -> 验证超管取消运维弹温和提醒 -> 取消「团队成员」的「数据看板」保存
   const openRoleDialogBtn = [...document.querySelectorAll('.ops-role-bar-head button')].find(b => b.textContent.includes('角色权限'));
   if (!openRoleDialogBtn) throw new Error('missing 角色权限 button');
   openRoleDialogBtn.click();
   await until(() => document.querySelector('.ops-role-config-dialog .ops-role-mod-chip'), 'role config dialog rendered');
+
+  // 切换到「超级管理员」校验可配置且取消「运维监控」时给出温和提醒而非锁死
+  const superTab = [...document.querySelectorAll('.ops-role-config-dialog .ops-role-tab')].find(t => t.textContent.includes('超级管理员'));
+  if (!superTab) throw new Error('missing super admin tab');
+  superTab.click();
+  await until(() => document.querySelector('.ops-role-config-dialog input')?.value === '超级管理员', 'super admin tab active');
+  const superChips = [...document.querySelectorAll('.ops-role-config-dialog .ops-role-mod-chip')];
+  if (superChips.some(c => c.disabled)) throw new Error('super admin module chips should not be disabled');
+  const chipStyle = getComputedStyle(superChips[0]);
+  if (chipStyle.borderTopWidth !== '0px') throw new Error('module chip should not have outer border: ' + chipStyle.borderTopWidth);
+  const superMonitorChip = superChips.find(c => c.textContent.includes('运维监控'));
+  if (!superMonitorChip) throw new Error('missing monitor chip in super admin tab');
+  superMonitorChip.click();
+  const superSaveBtn = await until(() => [...document.querySelectorAll('.ops-role-config-dialog button[type="submit"]')].find(b => !b.disabled), 'super save btn enabled');
+  superSaveBtn.click();
+  await until(() => document.querySelector('.ops-role-warn-confirm'), 'gentle warning confirmation shown');
+  const warnCancelBtn = [...document.querySelectorAll('.ops-role-warn-confirm button')].find(b => b.textContent.includes('返回修改'));
+  warnCancelBtn.click();
+  await until(() => !document.querySelector('.ops-role-warn-confirm'), 'gentle warning dismissed');
+
+  // 切回「团队成员」取消勾选「数据看板」并保存
+  const memberTab = [...document.querySelectorAll('.ops-role-config-dialog .ops-role-tab')].find(t => t.textContent.includes('团队成员'));
+  memberTab.click();
+  await until(() => document.querySelector('.ops-role-config-dialog input')?.value === '团队成员', 'member tab active');
   const analyticsChip = [...document.querySelectorAll('.ops-role-config-dialog .ops-role-mod-chip')].find(b => b.textContent.includes('数据看板'));
   if (!analyticsChip) throw new Error('missing analytics chip in dialog');
   analyticsChip.click();
@@ -547,14 +635,20 @@ await (async () => {
   const memberHashAfterMonitor = location.hash;
   const memberSeesOpsWorkspace = Boolean(document.querySelector('.ops-monitor-workspace'));
 
-  // 5. 奕伶进入「问题反馈」提交一条反馈
+  // 5. 奕伶进入「问题反馈」校验卡片边距与极简表单（仅描述+截图）并提交一条反馈
   document.querySelector('.sidebar a.navitem[href="#feedback"]').click();
-  const titleInput = await until(() => document.querySelector('.feedback-form input'), 'feedback title input');
-  const detailInput = document.querySelector('.feedback-form textarea');
-  setNativeValue(titleInput, '真机验证：审片快捷键盘建议支持空格暂停');
-  setNativeValue(detailInput, '剪辑复核时希望空格能直接控制播放与暂停');
+  const detailInput = await until(() => document.querySelector('.feedback-form textarea'), 'feedback detail textarea');
+  const formCardStyle = getComputedStyle(document.querySelector('.feedback-form-card'));
+  const listCardStyle = getComputedStyle(document.querySelector('.feedback-list-card'));
+  if (parseFloat(formCardStyle.paddingLeft) < 16 || parseFloat(listCardStyle.paddingLeft) < 16) {
+    throw new Error('feedback card padding missing: ' + formCardStyle.paddingLeft + ' / ' + listCardStyle.paddingLeft);
+  }
+  if (document.querySelector('.feedback-form select') || document.querySelector('.feedback-form input:not([type="file"])')) {
+    throw new Error('feedback form should only keep description + screenshot');
+  }
+  setNativeValue(detailInput, '真机验证：审片快捷键盘建议支持空格暂停');
   document.querySelector('.feedback-form button[type="submit"]').click();
-  await until(() => [...document.querySelectorAll('.feedback-item-title')].some(el => el.textContent.includes('真机验证：审片快捷键盘建议支持空格暂停')), 'feedback submitted visible');
+  await until(() => [...document.querySelectorAll('.feedback-item-body')].some(el => el.textContent.includes('真机验证：审片快捷键盘建议支持空格暂停')), 'feedback submitted visible');
   const memberHasStatusSelect = Boolean(document.querySelector('.feedback-status-select'));
 
   // 6. 切回黄白进入「问题反馈」，将状态改为「已解决」

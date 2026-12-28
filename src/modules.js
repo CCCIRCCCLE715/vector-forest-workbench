@@ -13,33 +13,39 @@ export const WORKBENCH_SECTIONS = [
 ]
 
 export const WORKBENCH_MODULES = [
-  { id: 'overview', label: '项目总览', section: '协作', description: '按月查看项目分布、排期状态与负责人。', superAdminOnly: false },
-  { id: 'studio', label: '项目协作', section: '协作', description: '按项目交接选题、脚本、视频、封面和发布资料。', superAdminOnly: false },
-  { id: 'timeline', label: '排期甘特图', section: '协作', description: '一条时间条看总排期，菱形标出已安排的阶段。', superAdminOnly: false },
-  { id: 'review', label: '审片中台', section: '内容工具', description: '在线逐帧批注视频版本、核对修改清单与审核状态。', superAdminOnly: false },
-  { id: 'topics', label: '选题中台', section: '内容工具', description: '查看团队收集的选题灵感与对标参考视频。', superAdminOnly: false },
-  { id: 'cover', label: '封面与文案', section: '内容工具', description: '用脚本生成封面和文案，或上传底图快速排版。', superAdminOnly: false },
-  { id: 'skills', label: 'Skill 库', section: '内容工具', description: '查找、上传和更新团队共享 Skill。', superAdminOnly: false },
-  { id: 'analytics', label: '数据看板', section: '复盘', description: '查看各平台的整体表现、账号增长和作品数据。', superAdminOnly: false },
-  { id: 'expenses', label: '报销', section: '行政', description: '提交有发票或无发票报销，随时查看报销进度。', superAdminOnly: false },
-  { id: 'attendance', label: '请假加班', section: '行政', description: '填报加班工时与休假申请，汇总团队考勤记录。', superAdminOnly: false },
-  { id: 'feedback', label: '问题反馈', section: '反馈', description: '提交工作台问题、体验优化与功能建议，随时跟进处理进度。', superAdminOnly: false },
-  { id: 'monitor', label: '运维监控', section: '运维', description: '设备与云服务、平台账号、任务配置、队列运行记录与身份配置。', superAdminOnly: true },
+  { id: 'overview', label: '项目总览', section: '协作', description: '按月查看项目分布、排期状态与负责人。' },
+  { id: 'studio', label: '项目协作', section: '协作', description: '按项目交接选题、脚本、视频、封面和发布资料。' },
+  { id: 'timeline', label: '排期甘特图', section: '协作', description: '一条时间条看总排期，菱形标出已安排的阶段。' },
+  { id: 'review', label: '审片中台', section: '内容工具', description: '在线逐帧批注视频版本、核对修改清单与审核状态。' },
+  { id: 'topics', label: '选题中台', section: '内容工具', description: '查看团队收集的选题灵感与对标参考视频。' },
+  { id: 'cover', label: '封面与文案', section: '内容工具', description: '用脚本生成封面和文案，或上传底图快速排版。' },
+  { id: 'skills', label: 'Skill 库', section: '内容工具', description: '查找、上传和更新团队共享 Skill。' },
+  { id: 'analytics', label: '数据看板', section: '复盘', description: '查看各平台的整体表现、账号增长和作品数据。' },
+  { id: 'expenses', label: '报销', section: '行政', description: '提交有发票或无发票报销，随时查看报销进度。' },
+  { id: 'attendance', label: '请假加班', section: '行政', description: '填报加班工时与休假申请，汇总团队考勤记录。' },
+  { id: 'feedback', label: '问题反馈', section: '反馈', description: '提交工作台问题、体验优化与功能建议，随时跟进处理进度。' },
+  { id: 'monitor', label: '运维监控', section: '运维', description: '设备与云服务、平台账号、任务配置、队列运行记录与身份配置。' },
 ]
 
 export const MODULE_BY_ID = new Map(WORKBENCH_MODULES.map(item => [item.id, item]))
 export const ALL_MODULE_IDS = WORKBENCH_MODULES.map(item => item.id)
-export const SUPER_ADMIN_ONLY_MODULE_IDS = WORKBENCH_MODULES.filter(item => item.superAdminOnly).map(item => item.id)
-export const CONFIGURABLE_MODULE_IDS = WORKBENCH_MODULES.filter(item => !item.superAdminOnly).map(item => item.id)
+export const DEFAULT_MEMBER_MODULE_IDS = WORKBENCH_MODULES.filter(item => item.id !== 'monitor').map(item => item.id)
+// 兼容保留导出名
+export const CONFIGURABLE_MODULE_IDS = [...ALL_MODULE_IDS]
+export const SUPER_ADMIN_ONLY_MODULE_IDS = []
 
-export const SUPER_ADMIN_ROLE = Object.freeze({
-  id: SUPER_ADMIN_ROLE_ID,
-  name: '超级管理员',
-  description: '最高管理身份，拥有全部工作台模块（含运维监控与身份配置），不可删减。',
-  builtin: true,
-  isSuperAdmin: true,
-  visibleModules: [...ALL_MODULE_IDS],
-})
+export function defaultSuperAdminRole() {
+  return {
+    id: SUPER_ADMIN_ROLE_ID,
+    name: '超级管理员',
+    description: '最高管理身份，默认可见全部工作台模块，可按需配置。',
+    builtin: true,
+    isSuperAdmin: true,
+    visibleModules: [...ALL_MODULE_IDS],
+  }
+}
+
+export const SUPER_ADMIN_ROLE = Object.freeze(defaultSuperAdminRole())
 
 export function defaultMemberRole() {
   return {
@@ -48,7 +54,7 @@ export function defaultMemberRole() {
     description: '默认成员身份，除运维监控外默认全部可见，可按需开启或关闭模块。',
     builtin: true,
     isSuperAdmin: false,
-    visibleModules: [...CONFIGURABLE_MODULE_IDS],
+    visibleModules: [...DEFAULT_MEMBER_MODULE_IDS],
   }
 }
 
@@ -59,14 +65,16 @@ export function defaultReviewerRole() {
     description: '负责审片与内容核对的协作身份，可按需配置可见模块。',
     builtin: false,
     isSuperAdmin: false,
-    visibleModules: [...CONFIGURABLE_MODULE_IDS],
+    visibleModules: [...DEFAULT_MEMBER_MODULE_IDS],
   }
 }
 
-export function normalizeVisibleModules(list, isSuperAdmin = false) {
-  if (isSuperAdmin) return [...ALL_MODULE_IDS]
-  const allowed = new Set(CONFIGURABLE_MODULE_IDS)
-  const raw = Array.isArray(list) ? list : CONFIGURABLE_MODULE_IDS
+export function normalizeVisibleModules(list, fallbackDefault = DEFAULT_MEMBER_MODULE_IDS) {
+  const allowed = new Set(ALL_MODULE_IDS)
+  const fallback = typeof fallbackDefault === 'boolean'
+    ? (fallbackDefault ? ALL_MODULE_IDS : DEFAULT_MEMBER_MODULE_IDS)
+    : fallbackDefault
+  const raw = Array.isArray(list) ? list : fallback
   const picked = []
   const seen = new Set()
   for (const id of raw) {
@@ -86,19 +94,17 @@ export function isUserSuperAdmin(user) {
 }
 
 export function getUserVisibleModules(user) {
-  if (!user) return [...CONFIGURABLE_MODULE_IDS]
-  if (isUserSuperAdmin(user)) return [...ALL_MODULE_IDS]
+  if (!user) return [...DEFAULT_MEMBER_MODULE_IDS]
   if (Array.isArray(user.visibleModules)) {
-    const normalized = normalizeVisibleModules(user.visibleModules, false)
-    return normalized.length > 0 ? normalized : [CONFIGURABLE_MODULE_IDS[0]]
+    const normalized = normalizeVisibleModules(user.visibleModules, isUserSuperAdmin(user))
+    return normalized.length > 0 ? normalized : [ALL_MODULE_IDS[0]]
   }
-  return [...CONFIGURABLE_MODULE_IDS]
+  return isUserSuperAdmin(user) ? [...ALL_MODULE_IDS] : [...DEFAULT_MEMBER_MODULE_IDS]
 }
 
 export function canUserViewModule(user, moduleId) {
   if (!user || !moduleId) return false
-  if (isUserSuperAdmin(user)) return MODULE_BY_ID.has(moduleId)
-  if (SUPER_ADMIN_ONLY_MODULE_IDS.includes(moduleId)) return false
+  if (!MODULE_BY_ID.has(moduleId)) return false
   return getUserVisibleModules(user).includes(moduleId)
 }
 

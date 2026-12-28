@@ -110,15 +110,25 @@ export async function readFeedback() {
   }
 }
 
+function deriveTitleFromDetail(detail) {
+  const firstLine = String(detail || '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(Boolean) || ''
+  if (!firstLine) return ''
+  return firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine
+}
+
 export async function addFeedback(input, actor) {
   if (!actor?.id) fail('请先登录账号', 401)
-  const type = ALLOWED_TYPES.has(input?.type) ? input.type : '问题报错'
-  const priority = ALLOWED_PRIORITIES.has(input?.priority) ? input.priority : '普通'
-  const moduleLabel = clean(input?.moduleLabel, 40) || '工作台整体'
+  const type = ALLOWED_TYPES.has(input?.type) ? input.type : ''
+  const priority = ALLOWED_PRIORITIES.has(input?.priority) ? input.priority : ''
   const moduleId = clean(input?.moduleId, 40)
-  const title = clean(input?.title, 120)
+  const moduleLabel = clean(input?.moduleLabel, 40)
+  const rawTitle = clean(input?.title, 120)
   const detail = clean(input?.detail, 3000)
-  if (!title) fail('请填写问题或建议标题')
+  if (!detail && !rawTitle) fail('请填写问题描述')
+  const title = rawTitle || deriveTitleFromDetail(detail)
 
   const attachments = await saveAttachments(input?.attachments)
   const now = new Date().toISOString()
