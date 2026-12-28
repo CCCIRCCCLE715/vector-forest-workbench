@@ -3,22 +3,21 @@ import { promisify } from 'node:util'
 import { cloud, fail, readJson, storagePrefix, writeJson } from './storage.mjs'
 import {
   ALL_MODULE_IDS,
-  CONFIGURABLE_MODULE_IDS,
+  DEFAULT_MEMBER_MODULE_IDS,
   DEFAULT_MEMBER_ROLE_ID,
   MODULE_BY_ID,
-  SUPER_ADMIN_ONLY_MODULE_IDS,
-  SUPER_ADMIN_ROLE,
   SUPER_ADMIN_ROLE_ID,
   WORKBENCH_MODULES,
   WORKBENCH_SECTIONS,
   defaultMemberRole,
   defaultReviewerRole,
+  defaultSuperAdminRole,
   normalizeVisibleModules,
 } from './src/modules.js'
 
 const derive = promisify(scrypt)
 const path = storagePrefix + 'accounts.json'
-const empty = () => ({ users: [], sessions: [], roles: [defaultMemberRole()] })
+const empty = () => ({ users: [], sessions: [], roles: [defaultSuperAdminRole(), defaultMemberRole()] })
 const cookieName = 'workbench_account'
 const lifetime = 30 * 24 * 60 * 60
 const renewThresholdMs = 15 * 24 * 60 * 60 * 1000
@@ -41,19 +40,25 @@ function normalizeStoredRoles(rawRoles, users = []) {
   const list = Array.isArray(rawRoles) ? rawRoles : []
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
-    const id = typeof item.id === 'string' ? item.id.trim() : ''
-    if (!id || id === SUPER_ADMIN_ROLE_ID || id === 'super_admin' || map.has(id)) continue
-    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 24) : (id === DEFAULT_MEMBER_ROLE_ID ? '团队成员' : id)
+    const rawId = typeof item.id === 'string' ? item.id.trim() : ''
+    const id = rawId === 'super_admin' ? SUPER_ADMIN_ROLE_ID : rawId
+    if (!id || map.has(id)) continue
+    const isAdminRole = id === SUPER_ADMIN_ROLE_ID
+    const fallbackName = isAdminRole ? '超级管理员' : (id === DEFAULT_MEMBER_ROLE_ID ? '团队成员' : id)
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 24) : fallbackName
     const description = typeof item.description === 'string' ? item.description.trim().slice(0, 120) : ''
-    const visibleModules = normalizeVisibleModules(item.visibleModules, false)
+    const visibleModules = normalizeVisibleModules(item.visibleModules, isAdminRole)
     map.set(id, {
       id,
       name,
       description,
-      builtin: id === DEFAULT_MEMBER_ROLE_ID,
-      isSuperAdmin: false,
-      visibleModules: visibleModules.length > 0 ? visibleModules : [CONFIGURABLE_MODULE_IDS[0]],
+      builtin: isAdminRole || id === DEFAULT_MEMBER_ROLE_ID,
+      isSuperAdmin: isAdminRole,
+      visibleModules: visibleModules.length > 0 ? visibleModules : [ALL_MODULE_IDS[0]],
     })
+  }
+  if (!map.has(SUPER_ADMIN_ROLE_ID)) {
+    map.set(SUPER_ADMIN_ROLE_ID, defaultSuperAdminRole())
   }
   if (!map.has(DEFAULT_MEMBER_ROLE_ID)) {
     map.set(DEFAULT_MEMBER_ROLE_ID, defaultMemberRole())
@@ -62,9 +67,10 @@ function normalizeStoredRoles(rawRoles, users = []) {
   if (hasReviewerUser && !map.has('reviewer')) {
     map.set('reviewer', defaultReviewerRole())
   }
+  const adminRole = map.get(SUPER_ADMIN_ROLE_ID)
   const memberRole = map.get(DEFAULT_MEMBER_ROLE_ID)
-  const others = [...map.values()].filter(r => r.id !== DEFAULT_MEMBER_ROLE_ID)
-  return [memberRole, ...others]
+  const others = [...map.values()].filter(r => r.id !== SUPER_ADMIN_ROLE_ID && r.id !== DEFAULT_MEMBER_ROLE_ID)
+  return [adminRole, memberRole, ...others]
 }
 
 function isEnvSuperAdminUser(user) {
@@ -83,17 +89,18 @@ function isSuperAdminUserRecord(user) {
 }
 
 function resolveUserRoleInfo(user, storedRoles, allUsers = []) {
+  const roles = normalizeStoredRoles(storedRoles, allUsers)
   const superAdmin = isSuperAdminUserRecord(user)
   if (superAdmin) {
+    const adminRole = roles.find(r => r.id === SUPER_ADMIN_ROLE_ID) || defaultSuperAdminRole()
     return {
       roleId: SUPER_ADMIN_ROLE_ID,
-      roleName: SUPER_ADMIN_ROLE.name,
+      roleName: adminRole.name,
       isSuperAdmin: true,
       envLockedSuperAdmin: isEnvSuperAdminUser(user),
-      visibleModules: [...ALL_MODULE_IDS],
+      visibleModules: [...adminRole.visibleModules],
     }
   }
-  const roles = normalizeStoredRoles(storedRoles, allUsers)
   const wantedId = typeof user?.role === 'string' && user.role.trim() ? user.role.trim() : DEFAULT_MEMBER_ROLE_ID
   const matched = roles.find(r => r.id === wantedId) || roles.find(r => r.id === DEFAULT_MEMBER_ROLE_ID) || defaultMemberRole()
   return {
@@ -163,13 +170,11 @@ export function isSuperAdmin(actor) {
 }
 
 export function hasModuleAccess(actor, moduleId) {
-  if (!actor?.id || !moduleId) return false
-  if (isSuperAdmin(actor)) return MODULE_BY_ID.has(moduleId)
-  if (SUPER_ADMIN_ONLY_MODULE_IDS.includes(moduleId)) return false
+  if (!actor?.id || !moduleId || !MODULE_BY_ID.has(moduleId)) return false
   if (Array.isArray(actor.visibleModules)) {
     return actor.visibleModules.includes(moduleId)
   }
-  return CONFIGURABLE_MODULE_IDS.includes(moduleId)
+  return isSuperAdmin(actor) ? true : DEFAULT_MEMBER_MODULE_IDS.includes(moduleId)
 }
 
 export function assertSuperAdmin(actor, message = '仅超级管理员可执行该操作') {
@@ -181,16 +186,12 @@ export function assertModuleAccess(actor, moduleId) {
   if (!actor?.id) fail('请先登录账号', 401)
   if (!hasModuleAccess(actor, moduleId)) {
     const mod = MODULE_BY_ID.get(moduleId)
-    if (moduleId === 'monitor') {
-      fail('运维监控仅超级管理员可见', 403)
-    }
     fail(`当前身份暂无「${mod?.label || moduleId}」模块访问权限`, 403)
   }
 }
 
 export function assertAnyModuleAccess(actor, moduleIds = []) {
   if (!actor?.id) fail('请先登录账号', 401)
-  if (isSuperAdmin(actor)) return
   if (moduleIds.some(id => hasModuleAccess(actor, id))) return
   const names = moduleIds.map(id => MODULE_BY_ID.get(id)?.label || id).join('或')
   fail(`当前身份暂无「${names}」模块访问权限`, 403)
@@ -505,11 +506,10 @@ export async function updateAccountProfile(actor, input = {}) {
 
 function buildRoleConfigPayload(data) {
   const users = data.users || []
-  const storedRoles = normalizeStoredRoles(data.roles, users)
-  const roles = [SUPER_ADMIN_ROLE, ...storedRoles]
+  const roles = normalizeStoredRoles(data.roles, users)
   const memberCountByRole = new Map()
   const mappedUsers = users.map(item => {
-    const info = resolveUserRoleInfo(item, storedRoles, users)
+    const info = resolveUserRoleInfo(item, roles, users)
     memberCountByRole.set(info.roleId, (memberCountByRole.get(info.roleId) || 0) + 1)
     return {
       id: item.id,
@@ -539,7 +539,7 @@ export async function getRoleConfig(actor) {
   assertSuperAdmin(actor, '仅超级管理员可查看身份与模块权限配置')
   const { data } = await readJson(path, empty)
   const me = (data.users || []).find(item => item.id === actor.id)
-  if (!me || me.disabled || !isSuperAdminUserRecord(me, data.users)) {
+  if (!me || me.disabled || !isSuperAdminUserRecord(me)) {
     fail('仅超级管理员可查看身份与模块权限配置', 403)
   }
   return buildRoleConfigPayload(data)
@@ -547,28 +547,23 @@ export async function getRoleConfig(actor) {
 
 export async function saveRoleConfig(actor, input = {}) {
   assertSuperAdmin(actor, '仅超级管理员可配置身份与可见模块')
-  const rawId = typeof input.id === 'string' ? input.id.trim() : ''
+  const rawInputId = typeof input.id === 'string' ? input.id.trim() : ''
+  const rawId = rawInputId === 'super_admin' ? SUPER_ADMIN_ROLE_ID : rawInputId
   const name = typeof input.name === 'string' ? input.name.trim() : ''
   const description = typeof input.description === 'string' ? input.description.trim().slice(0, 120) : ''
   if (!name || name.length > 24) fail('请填写 1—24 字以内的身份名称')
-  if (rawId === SUPER_ADMIN_ROLE_ID || rawId === 'super_admin') {
-    fail('超级管理员身份默认拥有全部权限，不可修改或删减')
-  }
   if (!Array.isArray(input.visibleModules)) fail('请选择该身份可见的模块')
-  if (input.visibleModules.some(id => SUPER_ADMIN_ONLY_MODULE_IDS.includes(id))) {
-    fail('运维监控仅超级管理员可见，不可对其他身份开放')
-  }
-  const visibleModules = normalizeVisibleModules(input.visibleModules, false)
+  const visibleModules = normalizeVisibleModules(input.visibleModules, rawId === SUPER_ADMIN_ROLE_ID)
   if (visibleModules.length === 0) fail('请至少保留 1 个可见模块')
 
   return change(async data => {
     const me = (data.users || []).find(item => item.id === actor.id)
-    if (!me || me.disabled || !isSuperAdminUserRecord(me, data.users)) {
+    if (!me || me.disabled || !isSuperAdminUserRecord(me)) {
       fail('仅超级管理员可配置身份与可见模块', 403)
     }
     const storedRoles = normalizeStoredRoles(data.roles, data.users)
     const dup = storedRoles.find(r => r.name === name && r.id !== rawId)
-    if (dup || name === SUPER_ADMIN_ROLE.name) fail('已存在同名身份，请换一个名称', 409)
+    if (dup) fail('已存在同名身份，请换一个名称', 409)
 
     let savedRole
     if (rawId) {

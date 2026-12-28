@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Check, Loader2, Lock, Plus, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { AlertTriangle, Check, Loader2, Lock, Plus, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import {
-  CONFIGURABLE_MODULE_IDS,
+  ALL_MODULE_IDS,
+  DEFAULT_MEMBER_MODULE_IDS,
   DEFAULT_MEMBER_ROLE_ID,
+  SUPER_ADMIN_ROLE_ID,
   WORKBENCH_MODULES,
   WORKBENCH_SECTIONS,
   isUserSuperAdmin,
@@ -31,6 +33,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
   const [draftModules, setDraftModules] = useState([])
   const [savingRole, setSavingRole] = useState(false)
   const [confirmDeleteRole, setConfirmDeleteRole] = useState(false)
+  const [confirmHideSelfMonitor, setConfirmHideSelfMonitor] = useState(false)
   const [dialogError, setDialogError] = useState('')
   const [dialogNotice, setDialogNotice] = useState('')
 
@@ -100,6 +103,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     setDraftName(selectedRole.name || '')
     setDraftModules(Array.isArray(selectedRole.visibleModules) ? [...selectedRole.visibleModules] : [])
     setConfirmDeleteRole(false)
+    setConfirmHideSelfMonitor(false)
   }
 
   const activeSuperAdminCount = useMemo(
@@ -109,7 +113,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
 
   const hasUnsavedRoleChanges = useMemo(() => {
     if (creatingNew) return Boolean(draftName.trim()) && draftModules.length > 0
-    if (!selectedRole || selectedRole.isSuperAdmin) return false
+    if (!selectedRole) return false
     if (draftName.trim() !== (selectedRole.name || '')) return true
     const prev = [...(selectedRole.visibleModules || [])].sort().join(',')
     const curr = [...draftModules].sort().join(',')
@@ -125,6 +129,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     setDialogError('')
     setDialogNotice('')
     setConfirmDeleteRole(false)
+    setConfirmHideSelfMonitor(false)
     setDialogOpen(true)
   }
 
@@ -132,8 +137,9 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     setCreatingNew(true)
     setSyncedRoleSig('__new__')
     setDraftName('')
-    setDraftModules([...CONFIGURABLE_MODULE_IDS])
+    setDraftModules([...DEFAULT_MEMBER_MODULE_IDS])
     setConfirmDeleteRole(false)
+    setConfirmHideSelfMonitor(false)
     setDialogError('')
     setDialogNotice('')
   }
@@ -142,14 +148,13 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     setCreatingNew(false)
     setSelectedRoleId(roleId)
     setConfirmDeleteRole(false)
+    setConfirmHideSelfMonitor(false)
     setDialogError('')
     setDialogNotice('')
   }
 
   function toggleDraftModule(moduleId) {
-    if (!creatingNew && (!selectedRole || selectedRole.isSuperAdmin)) return
-    const mod = moduleById.get(moduleId)
-    if (mod?.superAdminOnly) return
+    setConfirmHideSelfMonitor(false)
     setDraftModules(prev => (
       prev.includes(moduleId) ? prev.filter(id => id !== moduleId) : [...prev, moduleId]
     ))
@@ -190,10 +195,8 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     }
   }
 
-  async function saveRoleInDialog(e) {
-    e?.preventDefault()
+  async function executeSaveRole() {
     if (savingRole) return
-    if (!creatingNew && (!selectedRole || selectedRole.isSuperAdmin)) return
     const cleanName = draftName.trim()
     if (!cleanName) {
       setDialogError('请填写角色名称')
@@ -206,6 +209,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     setSavingRole(true)
     setDialogError('')
     setDialogNotice('')
+    setConfirmHideSelfMonitor(false)
     try {
       const res = await fetch('/api/workbench', {
         method: 'POST',
@@ -228,6 +232,9 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
       }
       setDialogNotice(`已保存「${json.role?.name || cleanName}」权限`)
       onNotice?.(`已更新角色「${json.role?.name || cleanName}」的可见模块`)
+      if (!creatingNew && selectedRole?.id && (selectedRole.id === currentUser?.roleId || selectedRole.id === SUPER_ADMIN_ROLE_ID)) {
+        void onRefreshAuth?.()
+      }
     } catch (err) {
       setDialogError(err?.message || '保存角色权限失败')
     } finally {
@@ -235,8 +242,35 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
     }
   }
 
+  function handleSaveRoleSubmit(e) {
+    e?.preventDefault()
+    if (savingRole) return
+    const cleanName = draftName.trim()
+    if (!cleanName) {
+      setDialogError('请填写角色名称')
+      return
+    }
+    if (draftModules.length === 0) {
+      setDialogError('请至少保留 1 个可见模块')
+      return
+    }
+    // 温和提醒：如果正在取消当前角色（或超级管理员角色）的运维监控可见权，保存前给一次温和确认，绝不锁死禁用
+    const isEditingCurrentAdminRole = !creatingNew && selectedRole && (
+      selectedRole.id === currentUser?.roleId || selectedRole.id === SUPER_ADMIN_ROLE_ID
+    )
+    const hadMonitor = Boolean(selectedRole?.visibleModules?.includes('monitor'))
+    const removingMonitor = isEditingCurrentAdminRole && hadMonitor && !draftModules.includes('monitor')
+    if (removingMonitor && !confirmHideSelfMonitor) {
+      setConfirmHideSelfMonitor(true)
+      setDialogError('')
+      setDialogNotice('')
+      return
+    }
+    void executeSaveRole()
+  }
+
   async function deleteSelectedRole() {
-    if (creatingNew || !selectedRole || selectedRole.builtin || selectedRole.isSuperAdmin || savingRole) return
+    if (creatingNew || !selectedRole || selectedRole.builtin || savingRole) return
     setSavingRole(true)
     setDialogError('')
     setDialogNotice('')
@@ -319,7 +353,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
 
                     {lockSuper ? (
                       <span className="ops-role-super-lock" title={lockTitle}>
-                        <Lock size={12}/>超级管理员
+                        <Lock size={12}/>{member.roleName || '超级管理员'}
                       </span>
                     ) : (
                       <>
@@ -387,7 +421,7 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
           <Dialog.Content className="dialog-content ops-role-config-dialog">
             <div className="dialog-head">
               <Dialog.Title>角色权限</Dialog.Title>
-              <Dialog.Description>选择角色并勾选可见的工作台模块，运维监控仅超级管理员可见。</Dialog.Description>
+              <Dialog.Description>选择角色并勾选可见的工作台模块。</Dialog.Description>
             </div>
             <Dialog.Close className="icon-button dialog-close" aria-label="关闭角色权限弹窗"><X size={16}/></Dialog.Close>
 
@@ -405,7 +439,6 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
                         className={'ops-role-tab' + (active ? ' is-active' : '')}
                         onClick={() => selectExistingRole(role.id)}
                       >
-                        {role.isSuperAdmin && <Lock size={12}/>}
                         <span>{role.name}</span>
                       </button>
                     )
@@ -429,33 +462,32 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
               )}
 
               {(creatingNew || selectedRole) && (
-                <form className="ops-role-dialog-editor" onSubmit={saveRoleInDialog}>
-                  {!creatingNew && selectedRole?.isSuperAdmin ? (
-                    <div className="ops-role-super-banner">
-                      <Lock size={14}/>
-                      <span>超级管理员保持全部模块可见（含运维监控），不可修改。</span>
-                    </div>
-                  ) : (
-                    <div className="ops-role-meta-row">
-                      <label className="ops-role-field">
-                        <span>角色名称</span>
-                        <input
-                          required
-                          maxLength={24}
-                          value={draftName}
-                          placeholder="例如：剪辑、编导、实习生"
-                          onChange={e => setDraftName(e.target.value)}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        className="ops-link-btn"
-                        onClick={() => setDraftModules([...CONFIGURABLE_MODULE_IDS])}
-                      >
-                        全选业务模块
-                      </button>
-                    </div>
-                  )}
+                <form className="ops-role-dialog-editor" onSubmit={handleSaveRoleSubmit}>
+                  <div className="ops-role-meta-row">
+                    <label className="ops-role-field">
+                      <span>角色名称</span>
+                      <input
+                        required
+                        maxLength={24}
+                        value={draftName}
+                        placeholder="例如：运营、剪辑、编导"
+                        onChange={e => {
+                          setConfirmHideSelfMonitor(false)
+                          setDraftName(e.target.value)
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="ops-link-btn"
+                      onClick={() => {
+                        setConfirmHideSelfMonitor(false)
+                        setDraftModules([...ALL_MODULE_IDS])
+                      }}
+                    >
+                      全选模块
+                    </button>
+                  </div>
 
                   <div className="ops-role-sections">
                     {sections.map(sec => (
@@ -465,31 +497,18 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
                           {sec.modules.map(modId => {
                             const mod = moduleById.get(modId)
                             if (!mod) return null
-                            const isSuperView = !creatingNew && Boolean(selectedRole?.isSuperAdmin)
-                            const isLockedSuperOnly = Boolean(mod.superAdminOnly)
-                            const isReadOnly = isSuperView || isLockedSuperOnly
-                            const checked = isSuperView ? true : (!isLockedSuperOnly && draftModules.includes(modId))
+                            const checked = draftModules.includes(modId)
                             return (
                               <button
                                 key={modId}
                                 type="button"
-                                disabled={isReadOnly}
                                 aria-pressed={checked}
                                 title={mod.description}
-                                className={
-                                  'ops-role-mod-chip'
-                                  + (checked ? ' is-checked' : '')
-                                  + (isLockedSuperOnly && !isSuperView ? ' is-locked-hidden' : '')
-                                  + (isSuperView ? ' is-locked-on' : '')
-                                }
+                                className={'ops-role-mod-chip' + (checked ? ' is-checked' : '')}
                                 onClick={() => toggleDraftModule(modId)}
                               >
                                 <span className="ops-role-mod-check" aria-hidden="true">
-                                  {isLockedSuperOnly && !isSuperView
-                                    ? <Lock size={11}/>
-                                    : checked
-                                      ? <Check size={11}/>
-                                      : null}
+                                  {checked ? <Check size={11} strokeWidth={2.6}/> : null}
                                 </span>
                                 <span className="ops-role-mod-text">
                                   <strong>{mod.label}</strong>
@@ -502,59 +521,75 @@ export default function RoleAccessSection({ currentUser, refreshTick = 0, onNoti
                     ))}
                   </div>
 
-                  {(creatingNew || !selectedRole?.isSuperAdmin) && (
-                    <div className="ops-role-editor-foot">
-                      <div className="ops-role-foot-left">
-                        {!creatingNew && selectedRole && !selectedRole.builtin && (
-                          confirmDeleteRole ? (
-                            <>
-                              <Button type="button" size="xs" variant="destructive" disabled={savingRole} onClick={deleteSelectedRole}>
-                                确认删除
-                              </Button>
-                              <Button type="button" size="xs" variant="ghost" disabled={savingRole} onClick={() => setConfirmDeleteRole(false)}>
-                                取消
-                              </Button>
-                            </>
-                          ) : (
-                            <Button type="button" size="xs" variant="ghost" disabled={savingRole} onClick={() => setConfirmDeleteRole(true)}>
-                              <Trash2 size={12}/>删除角色
-                            </Button>
-                          )
-                        )}
-                      </div>
-                      <div className="ops-role-foot-actions">
-                        {creatingNew ? (
-                          <Button type="button" size="xs" variant="ghost" disabled={savingRole} onClick={() => selectExistingRole(DEFAULT_MEMBER_ROLE_ID)}>
-                            取消
-                          </Button>
-                        ) : hasUnsavedRoleChanges ? (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            disabled={savingRole}
-                            onClick={() => {
-                              setDraftName(selectedRole.name || '')
-                              setDraftModules([...(selectedRole.visibleModules || [])])
-                            }}
-                          >
-                            还原
-                          </Button>
-                        ) : null}
-                        <Button
-                          type="submit"
-                          size="xs"
-                          disabled={savingRole || !hasUnsavedRoleChanges || draftModules.length === 0 || !draftName.trim()}
-                        >
-                          {savingRole
-                            ? <><Loader2 size={12} className="spin"/>保存中…</>
-                            : creatingNew
-                              ? '创建角色'
-                              : '保存'}
+                  {confirmHideSelfMonitor && (
+                    <div className="ops-role-warn-confirm" role="alert">
+                      <AlertTriangle size={14}/>
+                      <span>
+                        取消「运维监控」后，当前管理员角色侧边栏将不再显示运维入口，确定保存吗？
+                      </span>
+                      <div className="ops-role-warn-actions">
+                        <Button type="button" size="xs" variant="outline" disabled={savingRole} onClick={() => setConfirmHideSelfMonitor(false)}>
+                          返回修改
+                        </Button>
+                        <Button type="button" size="xs" disabled={savingRole} onClick={() => void executeSaveRole()}>
+                          {savingRole ? <><Loader2 size={12} className="spin"/>保存中…</> : '确认保存'}
                         </Button>
                       </div>
                     </div>
                   )}
+
+                  <div className="ops-role-editor-foot">
+                    <div className="ops-role-foot-left">
+                      {!creatingNew && selectedRole && !selectedRole.builtin && (
+                        confirmDeleteRole ? (
+                          <>
+                            <Button type="button" size="xs" variant="destructive" disabled={savingRole} onClick={deleteSelectedRole}>
+                              确认删除
+                            </Button>
+                            <Button type="button" size="xs" variant="ghost" disabled={savingRole} onClick={() => setConfirmDeleteRole(false)}>
+                              取消
+                            </Button>
+                          </>
+                        ) : (
+                          <Button type="button" size="xs" variant="ghost" disabled={savingRole} onClick={() => setConfirmDeleteRole(true)}>
+                            <Trash2 size={12}/>删除角色
+                          </Button>
+                        )
+                      )}
+                    </div>
+                    <div className="ops-role-foot-actions">
+                      {creatingNew ? (
+                        <Button type="button" size="xs" variant="ghost" disabled={savingRole} onClick={() => selectExistingRole(DEFAULT_MEMBER_ROLE_ID)}>
+                          取消
+                        </Button>
+                      ) : hasUnsavedRoleChanges ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={savingRole}
+                          onClick={() => {
+                            setDraftName(selectedRole.name || '')
+                            setDraftModules([...(selectedRole.visibleModules || [])])
+                            setConfirmHideSelfMonitor(false)
+                          }}
+                        >
+                          还原
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="submit"
+                        size="xs"
+                        disabled={savingRole || !hasUnsavedRoleChanges || draftModules.length === 0 || !draftName.trim()}
+                      >
+                        {savingRole
+                          ? <><Loader2 size={12} className="spin"/>保存中…</>
+                          : creatingNew
+                            ? '创建角色'
+                            : '保存'}
+                      </Button>
+                    </div>
+                  </div>
                 </form>
               )}
             </div>

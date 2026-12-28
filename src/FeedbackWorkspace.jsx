@@ -1,22 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  AlertCircle, Check, ImagePlus, Lightbulb, MessageSquare,
-  MessageSquarePlus, Search, Send, Sparkles, Trash2, Upload, X,
+  Check, ImagePlus, MessageSquare, MessageSquarePlus, Search, Send, Trash2, Upload, X,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { useAccount, usePageState } from './Account.jsx'
 import { watchRefresh } from './background-refresh.js'
-import { WORKBENCH_MODULES, getUserVisibleModules, isUserSuperAdmin } from './modules.js'
+import { isUserSuperAdmin } from './modules.js'
 import './feedback.css'
-
-const FEEDBACK_TYPES = [
-  { id: '问题报错', icon: AlertCircle, tone: 'danger' },
-  { id: '体验优化', icon: Sparkles, tone: 'warn' },
-  { id: '功能建议', icon: Lightbulb, tone: 'info' },
-  { id: '其他', icon: MessageSquare, tone: 'neutral' },
-]
 
 const FEEDBACK_STATUSES = ['待处理', '处理中', '已解决', '暂不处理']
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/png', 'image/webp'])
@@ -59,6 +51,22 @@ function typeClass(type) {
   return 'is-other'
 }
 
+function itemSummary(item, maxLen = 28) {
+  const text = (item?.title || item?.detail || '').trim().split(/\r?\n/)[0] || '该条反馈'
+  return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text
+}
+
+function hasSeparateLegacyTitle(item) {
+  const title = (item?.title || '').trim()
+  const detail = (item?.detail || '').trim()
+  if (!title || !detail) return false
+  if (title === detail) return false
+  const plainPrefix = title.endsWith('…') ? title.slice(0, -1) : title
+  const firstLine = detail.split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+  if (plainPrefix && firstLine.startsWith(plainPrefix)) return false
+  return true
+}
+
 export default function FeedbackWorkspace({ refreshAuth }) {
   const { user } = useAccount()
   const isSuper = isUserSuperAdmin(user)
@@ -73,11 +81,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
   const [notice, setNotice] = useState('')
   const readVersion = useRef(0)
 
-  // 提交表单状态
-  const [type, setType] = useState('问题报错')
-  const [priority, setPriority] = useState('普通')
-  const [moduleId, setModuleId] = useState('')
-  const [title, setTitle] = useState('')
+  // 极简提交表单：仅保留问题描述 + 附带截图
   const [detail, setDetail] = useState('')
   const [files, setFiles] = useState([]) // [{ id, file, previewUrl, name }]
   const filesRef = useRef(files)
@@ -95,11 +99,6 @@ export default function FeedbackWorkspace({ refreshAuth }) {
   const [busyItemId, setBusyItemId] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
   const [previewImg, setPreviewImg] = useState(null)
-
-  const moduleOptions = useMemo(() => {
-    const visibleIds = new Set(getUserVisibleModules(user))
-    return WORKBENCH_MODULES.filter(m => visibleIds.has(m.id) && m.id !== 'feedback')
-  }, [user])
 
   useEffect(() => {
     return () => {
@@ -213,8 +212,8 @@ export default function FeedbackWorkspace({ refreshAuth }) {
   async function submitFeedback(e) {
     e.preventDefault()
     if (submitting) return
-    if (!title.trim()) {
-      setError('请填写一句简明的问题或建议标题')
+    if (!detail.trim()) {
+      setError('请填写问题描述')
       return
     }
     setSubmitting(true)
@@ -228,16 +227,10 @@ export default function FeedbackWorkspace({ refreshAuth }) {
           dataUrl: await readAsDataUrl(entry.file),
         })
       }
-      const matchedModule = moduleOptions.find(m => m.id === moduleId)
       const res = await fetch('/api/workbench?feedbackSubmit=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          type,
-          priority,
-          moduleId: matchedModule?.id || '',
-          moduleLabel: matchedModule?.label || '工作台整体',
-          title: title.trim(),
           detail: detail.trim(),
           attachments,
         }),
@@ -250,10 +243,8 @@ export default function FeedbackWorkspace({ refreshAuth }) {
         if (f.previewUrl) URL.revokeObjectURL(f.previewUrl)
       }
       setFiles([])
-      setTitle('')
       setDetail('')
-      setPriority('普通')
-      setNotice('问题反馈已提交，团队和管理员均可看到并跟进')
+      setNotice('问题反馈已提交')
     } catch (err) {
       setError(err?.message || '提交失败，请重试')
     } finally {
@@ -278,7 +269,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json.error || '更新状态失败')
       applyItems(json)
-      setNotice(`已将「${item.title}」标记为${nextStatus}`)
+      setNotice(`已将「${itemSummary(item, 20)}」标记为${nextStatus}`)
     } catch (err) {
       setError(err?.message || '更新状态失败')
     } finally {
@@ -324,7 +315,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'feedback.delete',
-          input: { id: item.id, title: item.title },
+          input: { id: item.id, title: item.title || itemSummary(item) },
         }),
       })
       const json = await res.json().catch(() => ({}))
@@ -353,7 +344,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
       if (statusFilter !== 'all' && it.status !== statusFilter) return false
       if (onlyMine && it.submitter?.id !== user?.id) return false
       if (q) {
-        const hay = `${it.title || ''} ${it.detail || ''} ${it.moduleLabel || ''} ${it.type || ''} ${it.submitter?.name || ''}`.toLowerCase()
+        const hay = `${it.detail || ''} ${it.title || ''} ${it.moduleLabel || ''} ${it.type || ''} ${it.submitter?.name || ''}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -391,78 +382,25 @@ export default function FeedbackWorkspace({ refreshAuth }) {
       )}
 
       <div className="feedback-grid">
-        {/* 左侧：提交问题或建议 */}
+        {/* 左侧：极简提交表单 */}
         <Card className="panel feedback-form-card">
           <div className="feedback-card-head">
             <span className="feedback-card-title">
               <MessageSquarePlus size={16}/>
               <h2>提交反馈</h2>
             </span>
-            <small>遇到报错、卡顿或好点子都可以直接记在这里</small>
           </div>
 
           <form className="feedback-form" onSubmit={submitFeedback} onPaste={handlePaste}>
-            <div className="feedback-field">
-              <span>反馈类型</span>
-              <div className="feedback-type-pills" role="radiogroup" aria-label="反馈类型">
-                {FEEDBACK_TYPES.map(opt => {
-                  const Icon = opt.icon
-                  const active = type === opt.id
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      className={'feedback-type-pill' + (active ? ' is-active' : '')}
-                      onClick={() => setType(opt.id)}
-                    >
-                      <Icon size={13}/>
-                      <span>{opt.id}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            <div className="feedback-inline-fields">
-              <label className="feedback-field">
-                <span>涉及模块</span>
-                <select value={moduleId} onChange={e => setModuleId(e.target.value)}>
-                  <option value="">工作台整体</option>
-                  {moduleOptions.map(mod => (
-                    <option key={mod.id} value={mod.id}>{mod.label}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="feedback-field">
-                <span>紧急程度</span>
-                <select value={priority} onChange={e => setPriority(e.target.value)}>
-                  <option value="普通">普通</option>
-                  <option value="紧急">紧急（影响正常使用）</option>
-                </select>
-              </label>
-            </div>
-
             <label className="feedback-field">
-              <span>一句话标题</span>
-              <input
-                required
-                maxLength={120}
-                value={title}
-                onChange={e => setTitle(e.target.value)}
-                placeholder="例如：审片中台在手机上拖动进度条偶发卡住"
-              />
-            </label>
-
-            <label className="feedback-field">
-              <span>详细描述（选填 · 支持直接 Ctrl/⌘+V 粘贴截图）</span>
+              <span>问题描述（支持直接 Ctrl/⌘+V 粘贴截图）</span>
               <textarea
-                rows={4}
+                required
+                rows={5}
                 maxLength={3000}
                 value={detail}
                 onChange={e => setDetail(e.target.value)}
-                placeholder="可以写下操作步骤、期望效果或报错提示，直接按粘贴键也能附带截图…"
+                placeholder="写下遇到的问题或建议，也可以直接按粘贴键附带截图…"
               />
             </label>
 
@@ -517,9 +455,9 @@ export default function FeedbackWorkspace({ refreshAuth }) {
               </div>
             </div>
 
-            <Button type="submit" disabled={submitting || !title.trim()}>
+            <Button type="submit" disabled={submitting || !detail.trim()}>
               <Send size={14}/>
-              <span>{submitting ? '正在提交…' : '提交问题反馈'}</span>
+              <span>{submitting ? '正在提交…' : '提交反馈'}</span>
             </Button>
           </form>
         </Card>
@@ -532,7 +470,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
               <input
                 value={query}
                 onChange={e => setQuery(e.target.value)}
-                placeholder="搜索问题标题、模块或提交人…"
+                placeholder="搜索问题描述或提交人…"
               />
               {query && (
                 <button type="button" aria-label="清空搜索" onClick={() => setQuery('')}><X size={13}/></button>
@@ -563,7 +501,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
             <div className="feedback-empty">
               <ImagePlus size={22}/>
               <strong>{items.length === 0 ? '还没有问题反馈' : '没有符合筛选条件的反馈'}</strong>
-              <p>{items.length === 0 ? '团队成员提交的问题和建议都会汇总在这里，方便统一跟进处理。' : '可以清空搜索词或切换状态筛选查看全部记录。'}</p>
+              <p>{items.length === 0 ? '团队成员提交的问题和建议都会汇总在这里。' : '可以清空搜索词或切换状态筛选查看全部记录。'}</p>
             </div>
           ) : (
             <div className="feedback-list">
@@ -572,19 +510,21 @@ export default function FeedbackWorkspace({ refreshAuth }) {
                 const replyOpen = openReplyId === item.id
                 const replies = Array.isArray(item.replies) ? item.replies : []
                 const isBusy = busyItemId === item.id
+                const showLegacyTitle = hasSeparateLegacyTitle(item)
+                const labelForAria = itemSummary(item, 24)
                 return (
                   <article key={item.id} className="feedback-item">
                     <div className="feedback-item-top">
                       <div className="feedback-item-badges">
-                        <span className={'feedback-badge ' + typeClass(item.type)}>{item.type}</span>
-                        {item.priority === '紧急' && <span className="feedback-badge is-urgent">紧急</span>}
-                        <span className="feedback-module-tag">{item.moduleLabel || '工作台整体'}</span>
                         <span className={'feedback-status-pill ' + statusClass(item.status)}>{item.status}</span>
+                        {item.type && <span className={'feedback-badge ' + typeClass(item.type)}>{item.type}</span>}
+                        {item.priority === '紧急' && <span className="feedback-badge is-urgent">紧急</span>}
+                        {item.moduleLabel && <span className="feedback-module-tag">{item.moduleLabel}</span>}
                       </div>
                       <div className="feedback-item-controls">
                         {isSuper && (
                           <select
-                            aria-label={`更新「${item.title}」的处理状态`}
+                            aria-label={`更新「${labelForAria}」的处理状态`}
                             className="feedback-status-select"
                             value={item.status}
                             disabled={isBusy}
@@ -605,7 +545,7 @@ export default function FeedbackWorkspace({ refreshAuth }) {
                             <button
                               type="button"
                               className="icon-button feedback-del-btn"
-                              aria-label={`删除反馈 ${item.title}`}
+                              aria-label={`删除反馈 ${labelForAria}`}
                               disabled={isBusy}
                               onClick={() => setConfirmDeleteId(item.id)}
                             >
@@ -616,8 +556,14 @@ export default function FeedbackWorkspace({ refreshAuth }) {
                       </div>
                     </div>
 
-                    <h3 className="feedback-item-title">{item.title}</h3>
-                    {item.detail && <p className="feedback-item-detail">{item.detail}</p>}
+                    {showLegacyTitle ? (
+                      <>
+                        <h3 className="feedback-item-title">{item.title}</h3>
+                        <p className="feedback-item-detail">{item.detail}</p>
+                      </>
+                    ) : (
+                      <p className="feedback-item-body">{item.detail || item.title}</p>
+                    )}
 
                     {Array.isArray(item.attachments) && item.attachments.length > 0 && (
                       <div className="feedback-item-attachments">

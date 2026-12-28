@@ -2575,67 +2575,83 @@
 .ops-role-mod-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
-  gap: 7px;
+  gap: 6px 12px;
 }
 
 .ops-role-mod-chip {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--background);
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
   color: var(--muted-foreground);
   text-align: left;
-  transition: border-color 0.14s, background 0.14s, color 0.14s;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
 }
 
-.ops-role-mod-chip:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--foreground) 35%, var(--border));
+.ops-role-mod-chip:hover {
+  background: var(--accent);
   color: var(--foreground);
 }
 
 .ops-role-mod-chip.is-checked {
-  border-color: color-mix(in srgb, var(--vf-success, #16a34a) 45%, var(--border));
-  background: color-mix(in srgb, var(--vf-success, #16a34a) 8%, var(--background));
   color: var(--foreground);
-}
-
-.ops-role-mod-chip.is-locked-hidden {
-  opacity: 0.55;
-  cursor: not-allowed;
-  background: var(--muted);
-}
-
-.ops-role-mod-chip.is-locked-on {
-  cursor: default;
 }
 
 .ops-role-mod-check {
   width: 16px;
   height: 16px;
   border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--card);
+  border: 1.5px solid color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+  background: var(--background);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: var(--muted-foreground);
+  color: transparent;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
 }
 
 .ops-role-mod-chip.is-checked .ops-role-mod-check {
-  border-color: var(--vf-success, #16a34a);
-  background: var(--vf-success, #16a34a);
-  color: #fff;
+  border-color: var(--foreground);
+  background: var(--foreground);
+  color: var(--background);
 }
 
 .ops-role-mod-text strong {
-  font-size: 12.5px;
-  font-weight: 540;
-  line-height: 1.2;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.ops-role-warn-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--vf-warning-border, #fde68a);
+  background: var(--vf-warning-soft, #fffbeb);
+  color: var(--vf-warning, #b45309);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ops-role-warn-confirm > span {
+  flex: 1 1 240px;
+}
+
+.ops-role-warn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .ops-role-editor-foot {
