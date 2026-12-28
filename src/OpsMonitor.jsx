@@ -25,7 +25,7 @@ import {
   cleanScrapedTitleNoise, displayCardTypeTags, formatLikes,
   isGenericSystemRecommendationText, isOpenSourceTopic, isPlayableTopicMedia,
   meaningfulWeeklyKeywords, resolveDisplayTopicTitle, resolveTopicAiSummary,
-  sanitizeTopicWording, sourceLabel, topicMemberNames, topicPrimaryMember,
+  sanitizeTopicWording, sourceLabel, topicMemberNames, topicPrimaryMember, topicSourceOriginLabel,
 } from './topic-week.js'
 import './ops-monitor.css'
 
@@ -43,12 +43,11 @@ const PLATFORM_NAMES = {
 }
 
 const PUBLIC_CHANNEL_DEFAULTS = [
-  { platform: 'youtube', label: 'YouTube', url: 'https://www.youtube.com/', desc: '免登录检索每周高赞视频与频道追更' },
   { platform: 'github', label: 'GitHub 周榜', url: 'https://github.com/trending?since=weekly', desc: '每周新增 Star 最多的开源项目榜' },
   { platform: 'hellogithub', label: 'HelloGitHub', url: 'https://hellogithub.com/', desc: 'HelloGitHub 中与 AI / 设计 / 编程相关的精选项目' },
 ]
 
-const PUBLIC_CHANNEL_KEY_SET = new Set(['website', 'youtube', 'github', 'hellogithub'])
+const PUBLIC_CHANNEL_KEY_SET = new Set(['website', 'github', 'hellogithub'])
 
 const resolveTopicCardOwnerDisplay = topicPrimaryMember
 
@@ -262,6 +261,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     xAccountAlert: null,
     tiktokAccountAlert: null,
     instagramAccountAlert: null,
+    youtubeAccountAlert: null,
     worker: null,
     standbyWorkers: [],
     toggleCatalog: [],
@@ -317,8 +317,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const [qrAutoCatchup, setQrAutoCatchup] = useState(true)
   const [dispatchModeTab, setDispatchModeTab] = useState('search')
   const [dispatchPlats, setDispatchPlats] = useState(['xiaohongshu', 'douyin', 'bilibili'])
-  const [dispatchFeedPlats, setDispatchFeedPlats] = useState(['x', 'tiktok', 'instagram'])
+  const [dispatchFeedPlats, setDispatchFeedPlats] = useState(['x', 'tiktok', 'instagram', 'youtube'])
   const [dispatchTrendingPlats, setDispatchTrendingPlats] = useState(['github', 'hellogithub'])
+  const [dispatchFavSkipTheme, setDispatchFavSkipTheme] = useState(false)
   const [dispatchKeywords, setDispatchKeywords] = useState('')
   const [dispatchPrioritize, setDispatchPrioritize] = useState(false)
   const [detailModalRunId, setDetailModalRunId] = useState('')
@@ -762,6 +763,28 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           ...(isTrendingBoard ? { ruleMode: 'trending' } : {}),
           platforms: [p],
           prioritize: true,
+        }
+      } else if (mode === 'single_feed' && Array.isArray(customPlatforms) && customPlatforms.length > 0) {
+        input = {
+          kind: 'overseas_feed',
+          ruleMode: 'feed',
+          platforms: [customPlatforms[0]],
+          prioritize: true,
+        }
+      } else if (mode === 'youtube_feed_single') {
+        input = {
+          kind: 'overseas_feed',
+          ruleMode: 'feed',
+          platforms: ['youtube'],
+          prioritize: true,
+        }
+      } else if (mode === 'youtube_favorites_single' || mode === 'custom_favorites') {
+        input = {
+          kind: 'youtube_favorites',
+          ruleMode: 'favorites',
+          platforms: ['youtube'],
+          overseas: { skipThemeFilter: mode === 'custom_favorites' ? Boolean(dispatchFavSkipTheme) : false },
+          prioritize: mode === 'youtube_favorites_single' ? true : dispatchPrioritize,
         }
       } else if (mode === 'custom_trending') {
         input = {
@@ -1517,6 +1540,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   const xAlert = data.xAccountAlert || data.worker?.xAccount || null
   const tiktokAlert = data.tiktokAccountAlert || data.worker?.tiktokAccount || null
   const instagramAlert = data.instagramAccountAlert || data.worker?.instagramAccount || null
+  const youtubeAlert = data.youtubeAccountAlert || data.worker?.youtubeAccount || null
   const worker = data.worker || {}
   const metrics = worker.systemMetrics || null
   const serverStatus = data.serverStatus || null
@@ -1607,10 +1631,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       buildSingleCard('x', 'X', xAlert),
       buildSingleCard('tiktok', 'TikTok', tiktokAlert),
       buildSingleCard('instagram', 'Instagram', instagramAlert),
+      buildSingleCard('youtube', 'YouTube', youtubeAlert),
     ]
     const rank = lamp => (lamp === 'red' ? 0 : lamp === 'yellow' ? 1 : lamp === 'green' ? 2 : 3)
     return [...raw].sort((a, b) => rank(a.lamp) - rank(b.lamp))
-  }, [xhsSlot1, xhsSlot2, douyinAlert, bilibiliAlert, xAlert, tiktokAlert, instagramAlert])
+  }, [xhsSlot1, xhsSlot2, douyinAlert, bilibiliAlert, xAlert, tiktokAlert, instagramAlert, youtubeAlert])
 
   const selectedAccount = useMemo(
     () => accountMatrix.find(a => a.id === selectedAccountId) || null,
@@ -2559,6 +2584,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 className={'ops-clean-acc-tile' + (acc.lamp === 'red' ? ' is-err' : acc.lamp === 'yellow' ? ' is-warn' : '')}
                 onClick={e => {
                   lastFocusElRef.current = e.currentTarget
+                  setError('')
                   setSelectedAccountId(acc.id)
                 }}>
                 <span className="ops-clean-acc-title">
@@ -2902,21 +2928,36 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                           </Button>
                                         ))
                                       ) : null}
-                                      {group.platform === 'website' ? (
-                                        run.ruleId ? (
+                                      {(() => {
+                                        const kws = Array.isArray(group.keywords) ? group.keywords : []
+                                        const isTargetRetry = run.ruleMode === 'target' || group.platform === 'website' || kws.some(k => /^(?:定点|频道|博主):/.test(k))
+                                        const isFavRetry = run.ruleMode === 'favorites' || kws.some(k => /点赞|收藏/.test(k))
+                                        const isFeedRetry = run.ruleMode === 'feed' || group.platform === 'tiktok' || group.platform === 'instagram' || kws.some(k => /刷流/.test(k))
+                                        if (isTargetRetry) {
+                                          return run.ruleId ? (
+                                            <Button type="button" size="xs" variant="outline"
+                                              disabled={Boolean(queueBusyKey)}
+                                              onClick={() => enqueueTask('rule', null, run.ruleId)}>
+                                              重抓
+                                            </Button>
+                                          ) : null
+                                        }
+                                        return (
                                           <Button type="button" size="xs" variant="outline"
                                             disabled={Boolean(queueBusyKey)}
-                                            onClick={() => enqueueTask('rule', null, run.ruleId)}>
+                                            onClick={() => {
+                                              if (isFavRetry && group.platform === 'youtube') {
+                                                void enqueueTask('youtube_favorites_single')
+                                              } else if (isFeedRetry) {
+                                                void enqueueTask('single_feed', [group.platform])
+                                              } else {
+                                                void enqueueTask('single', [group.platform])
+                                              }
+                                            }}>
                                             重抓
                                           </Button>
-                                        ) : null
-                                      ) : (
-                                        <Button type="button" size="xs" variant="outline"
-                                          disabled={Boolean(queueBusyKey)}
-                                          onClick={() => enqueueTask('single', [group.platform])}>
-                                          重抓
-                                        </Button>
-                                      )}
+                                        )
+                                      })()}
                                     </>
                                   )}
                                   <Button type="button" size="xs" variant="ghost"
@@ -2939,7 +2980,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       </Card>
 
       {/* 弹窗 A：点击账号卡片查看历史记录与扫码/开窗操作 */}
-      <Dialog.Root open={Boolean(selectedAccount)} onOpenChange={open => { if (!open) setSelectedAccountId('') }}>
+      <Dialog.Root open={Boolean(selectedAccount)} onOpenChange={open => { if (!open) { setSelectedAccountId(''); setError('') } }}>
         <Dialog.Portal>
           <Dialog.Overlay className="dialog-overlay"/>
           <Dialog.Content className="dialog-content ops-acc-detail-dialog">
@@ -2983,8 +3024,31 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         setSelectedAccountId('')
                       }
                     }}>
-                    <RefreshCw size={13}/>单独补抓
+                    <RefreshCw size={13}/>{selectedAccount.platform === 'youtube' ? '抓关键词高赞' : '单独补抓'}
                   </Button>
+
+                  {selectedAccount.platform === 'youtube' && (
+                    <>
+                      <Button type="button" size="sm" variant="outline"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={async () => {
+                          if (await enqueueTask('youtube_feed_single')) {
+                            setSelectedAccountId('')
+                          }
+                        }}>
+                        <Flame size={13}/>抓首页推荐流
+                      </Button>
+                      <Button type="button" size="sm" variant="outline"
+                        disabled={Boolean(queueBusyKey)}
+                        onClick={async () => {
+                          if (await enqueueTask('youtube_favorites_single')) {
+                            setSelectedAccountId('')
+                          }
+                        }}>
+                        <Star size={13}/>同步点赞与收藏
+                      </Button>
+                    </>
+                  )}
 
                   {selectedAccount.isBlocked && selectedAccount.onRecover && (
                     <Button type="button" size="sm" variant="ghost"
@@ -3002,6 +3066,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     </Button>
                   )}
                 </div>
+
+                {error && <p className="ops-monitor-error" role="alert">{error}</p>}
 
                 {cardCmdFeedback[selectedAccount.id]?.text && (
                   <p className={'ops-acc-feedback ' + (cardCmdFeedback[selectedAccount.id].tone || '')} role="status">
@@ -3125,11 +3191,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 {configuredRules.map(rule => {
                   const modeBadge = rule.mode === 'feed'
                     ? '慢速刷流'
-                    : rule.mode === 'trending'
-                      ? '开源榜单'
-                      : rule.mode === 'target'
-                        ? '特定博主/网站'
-                        : '关键词检索'
+                    : rule.mode === 'favorites'
+                      ? '点赞/收藏'
+                      : rule.mode === 'trending'
+                        ? '开源榜单'
+                        : rule.mode === 'target'
+                          ? '特定博主/网站'
+                          : '关键词检索'
                   const disabledRule = Boolean(queueBusyKey) ||
                     (rule.mode === 'target' ? (rule.targets || []).length === 0 : (rule.platforms || []).length === 0)
                   return (
@@ -3164,6 +3232,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     慢速刷流
                   </button>
                   <button type="button" role="tab"
+                    aria-selected={dispatchModeTab === 'favorites'}
+                    className={'ops-dispatch-mini-tab' + (dispatchModeTab === 'favorites' ? ' is-active' : '')}
+                    onClick={() => setDispatchModeTab('favorites')}>
+                    点赞/收藏
+                  </button>
+                  <button type="button" role="tab"
                     aria-selected={dispatchModeTab === 'trending'}
                     className={'ops-dispatch-mini-tab' + (dispatchModeTab === 'trending' ? ' is-active' : '')}
                     onClick={() => setDispatchModeTab('trending')}>
@@ -3191,6 +3265,17 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     value={dispatchKeywords}
                     onChange={e => setDispatchKeywords(e.target.value)}/>
                 </>
+              ) : dispatchModeTab === 'favorites' ? (
+                <div className="ops-custom-plat-checks">
+                  <span className="ops-plat-check is-checked">
+                    <span>YouTube「赞过的视频」+「稍后观看」</span>
+                  </span>
+                  <label className="ops-plat-check">
+                    <input type="checkbox" checked={dispatchFavSkipTheme}
+                      onChange={e => setDispatchFavSkipTheme(e.target.checked)}/>
+                    <span>不过滤主题关键词</span>
+                  </label>
+                </div>
               ) : dispatchModeTab === 'trending' ? (
                 <div className="ops-custom-plat-checks">
                   {TRENDING_PLATFORM_OPTIONS.map(p => {
@@ -3229,16 +3314,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   disabled={Boolean(queueBusyKey) || (
                     dispatchModeTab === 'search'
                       ? dispatchPlats.length === 0
-                      : dispatchModeTab === 'trending'
-                        ? dispatchTrendingPlats.length === 0
-                        : dispatchFeedPlats.length === 0
+                      : dispatchModeTab === 'favorites'
+                        ? false
+                        : dispatchModeTab === 'trending'
+                          ? dispatchTrendingPlats.length === 0
+                          : dispatchFeedPlats.length === 0
                   )}
                   onClick={() => enqueueTask(
                     dispatchModeTab === 'feed'
                       ? 'custom_feed'
-                      : dispatchModeTab === 'trending'
-                        ? 'custom_trending'
-                        : 'custom'
+                      : dispatchModeTab === 'favorites'
+                        ? 'custom_favorites'
+                        : dispatchModeTab === 'trending'
+                          ? 'custom_trending'
+                          : 'custom'
                   )}>
                   确认入队
                 </Button>
@@ -3445,6 +3534,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                                     titlePrefix="推荐人："
                                   />
                                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
+                                  <span className="topic-stat-chip">来源：{topicSourceOriginLabel(item)}</span>
                                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
                                   {likesText && <span className="topic-stat-chip is-hot-likes">{isOpenSourceTopic(item) ? <Star size={11}/> : <Heart size={11}/>}{likesText}</span>}
                                   {cardTypeTags.map(t => <span key={t} className="topic-type-chip">{t}</span>)}

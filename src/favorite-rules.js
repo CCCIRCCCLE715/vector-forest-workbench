@@ -10,6 +10,7 @@ export function favoriteKey(item) {
     if (!raw) continue
     let url
     try { url = new URL(raw) } catch { continue }
+    const host = url.hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
     if (/(^|\.)(?:ies)?douyin\.com$/.test(url.hostname)) {
       const id = url.pathname.match(/\/(?:video|note)\/(\d+)(?:\/|$)/)?.[1] || url.searchParams.get('modal_id')
       if (/^\d{15,21}$/.test(id)) return 'douyin:' + id
@@ -18,12 +19,20 @@ export function favoriteKey(item) {
       const id = url.pathname.match(/^\/(?:explore|discovery\/item|search_result|note|user\/profile\/[^/]+)\/([a-f0-9]{24})(?:\/|$)/i)?.[1]
       if (id) return 'xiaohongshu:' + id.toLowerCase()
     }
+    if (host === 'youtu.be') {
+      const id = url.pathname.match(/^\/([A-Za-z0-9_-]{11})(?:\/|$)/)?.[1]
+      if (id) return 'youtube:' + id
+    }
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      const id = url.searchParams.get('v') || url.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/)?.[1]
+      if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) return 'youtube:' + id
+    }
   }
   const hasUrlHost = [item.resolvedUrl, item.url].some(raw => {
     if (typeof raw !== 'string' || !raw) return false
     try { return Boolean(new URL(raw).hostname) } catch { return false }
   })
-  if (!hasUrlHost && /^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24})$/.test(item.sourcePostId)) return item.sourcePostId
+  if (!hasUrlHost && /^(?:douyin:\d{15,21}|xiaohongshu:[\da-f]{24}|youtube:[A-Za-z0-9_-]{11})$/.test(item.sourcePostId)) return item.sourcePostId
   return ''
 }
 
@@ -310,7 +319,7 @@ export function isOwnAuthor(author, authorId, platform) {
     ? [...new Set([...authorHandles, ...splitEnvList(env.WORKBENCH_AUTHOR_HANDLE).map(s => s.toLowerCase().replace(/^[@＠]+\s*/, '')).filter(Boolean)])]
     : authorHandles
   const normPlatform = normalizePlatformAlias(platform)
-  const isOverseasPlat = normPlatform === 'x' || normPlatform === 'tiktok' || normPlatform === 'instagram'
+  const isOverseasPlat = normPlatform === 'x' || normPlatform === 'tiktok' || normPlatform === 'instagram' || normPlatform === 'youtube'
 
   const cleanId = authorId !== null && authorId !== undefined ? String(authorId).trim() : ''
   const normIdHandle = cleanId.normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '').trim().replace(/^[@＠]+\s*/, '').toLowerCase()
@@ -334,6 +343,7 @@ export function isOwnAuthor(author, authorId, platform) {
 export const FAVORITE_MIN_LIKES = {
   douyin: 2000,
   xiaohongshu: 2000,
+  youtube: 500,
 }
 
 export function parseFavoriteLikes(raw) {
@@ -346,12 +356,14 @@ export function parseFavoriteLikes(raw) {
   const clean = raw.normalize('NFKC').trim().replace(/,/g, '').replace(/\+$/g, '')
   if (!clean) return null
   if (/^(?:赞|点赞|首赞|抢首赞)$/.test(clean)) return 0
-  const m = clean.match(/^(\d+(?:\.\d+)?)\s*([万w千k])?$/i)
+  const m = clean.match(/^(\d+(?:\.\d+)?)\s*([万w千k百万m亿])?$/i)
   if (!m) return null
   let val = parseFloat(m[1])
   if (!Number.isFinite(val) || val < 0) return null
   const unit = (m[2] || '').toLowerCase()
-  if (unit === '万' || unit === 'w') val *= 10000
+  if (unit === '亿') val *= 100000000
+  else if (unit === '百万' || unit === 'm') val *= 1000000
+  else if (unit === '万' || unit === 'w') val *= 10000
   else if (unit === '千' || unit === 'k') val *= 1000
   if (!Number.isFinite(val)) return null
   const out = Math.round(val) || 0
@@ -376,7 +388,7 @@ export function favoriteTheme(text) {
 
 export function screenFavorite(row, today, options = {}) {
   if (!row || typeof row.sourcePostId !== 'string' || typeof row.title !== 'string' || !row.title.trim() ||
-      !/^(douyin:\d{15,21}|xiaohongshu:[0-9a-f]{24})$/.test(row.sourcePostId)) return { skip: 'invalid' }
+      !/^(douyin:\d{15,21}|xiaohongshu:[0-9a-f]{24}|youtube:[A-Za-z0-9_-]{11})$/.test(row.sourcePostId)) return { skip: 'invalid' }
   const platform = row.sourcePostId.split(':')[0]
   const allowedTypes = platform === 'xiaohongshu' ? ['video', 'normal', 'image'] : ['video']
   if (!allowedTypes.includes(row.type)) return { skip: 'invalid' }
@@ -390,7 +402,7 @@ export function screenFavorite(row, today, options = {}) {
   const day = row.publishedAt
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
       new Date(day).toISOString().slice(0, 10) !== day || day > today) return { skip: 'unknown' }
-  if (day < favoriteStart(today)) return { skip: 'old' }
+  if (platform !== 'youtube' && day < favoriteStart(today)) return { skip: 'old' }
   const matched = favoriteTheme(row.title.slice(0, 300) + ' ' + String(row.description || '').slice(0, 1000))
   const theme = matched || (options?.skipThemeFilter ? '其他灵感' : '')
   if (!theme) return { skip: 'unrelated' }

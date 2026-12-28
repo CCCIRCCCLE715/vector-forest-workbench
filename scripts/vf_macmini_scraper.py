@@ -720,6 +720,14 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
     already_bm = parse_strict_bool(raw.get("already_bookmarked"), False) or parse_strict_bool(raw.get("alreadyBookmarked"), False)
     newly_bm = parse_strict_bool(raw.get("newly_bookmarked"), False) or parse_strict_bool(raw.get("newlyBookmarked"), False)
     any_bm = already_bm or newly_bm or parse_strict_bool(raw.get("bookmarked"), False)
+    raw_dur = raw.get("duration")
+    dur_sec = 0
+    if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+        dur_sec = int(raw_dur)
+    elif isinstance(raw_dur, str) and re.match(r"^\d{1,2}:\d{2}(?::\d{2})?$", raw_dur.strip()):
+        d_parts = [int(x) for x in raw_dur.strip().split(":")]
+        dur_sec = d_parts[0] * 3600 + d_parts[1] * 60 + d_parts[2] if len(d_parts) == 3 else d_parts[0] * 60 + d_parts[1]
+    src_channel = str(raw.get("source_channel") or raw.get("sourceChannel") or "").strip()
 
     return {
         "sourcePostId": cid,
@@ -744,7 +752,7 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
         **({"mediaType": str(raw["mediaType"])} if raw.get("mediaType") else {}),
         **({"sourceViews": int(raw["views"])} if isinstance(raw.get("views"), (int, float)) else {}),
         **({"sourceComments": int(raw["comments"])} if isinstance(raw.get("comments"), (int, float)) else {}),
-        **({"duration": int(raw["duration"])} if isinstance(raw.get("duration"), (int, float)) and raw["duration"] > 0 else {}),
+        **({"duration": dur_sec} if dur_sec > 0 else {}),
         **({"typeTags": list(raw["type_tags"])} if isinstance(raw.get("type_tags"), list) and raw["type_tags"] else {}),
         **({"toolsMentioned": list(raw["tools_mentioned"])} if isinstance(raw.get("tools_mentioned"), list) and raw["tools_mentioned"] else {}),
         **({"hashtags": list(raw["hashtags"])} if isinstance(raw.get("hashtags"), list) and raw["hashtags"] else {}),
@@ -752,6 +760,7 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
         **({"alreadyBookmarked": True} if already_bm else {}),
         **({"newlyBookmarked": True} if newly_bm else {}),
         **({"captureMode": raw.get("capture_mode")} if raw.get("capture_mode") else {}),
+        **({"sourceChannel": src_channel} if src_channel else {}),
         **({"slot": raw.get("slot")} if raw.get("slot") else {}),
     }
 
@@ -1003,7 +1012,10 @@ def main() -> int:
     raw_cfg_steps = overseas_cfg.get("feedStepsPerPlatform")
     feed_steps = args.feed_steps if args.feed_steps > 0 else max(3, min(60, int(raw_cfg_steps) if raw_cfg_steps is not None else 25))
     feed_candidate_cap = max(max_per_kw, feed_steps) if ai_curation_enabled else max_per_kw
-    ov_feed_plat_count = sum(1 for p in platforms if p in {"x", "tiktok", "instagram"}) if rule_mode not in ("search", "target") else 0
+    is_yt_favorites_task = bool(rule_mode == "favorites" or task.get("kind") == "youtube_favorites")
+    is_yt_feed_task = bool(rule_mode == "feed" or task.get("kind") == "overseas_feed")
+    is_yt_ego_task = is_yt_favorites_task or is_yt_feed_task
+    ov_feed_plat_count = sum(1 for p in platforms if p in {"x", "tiktok", "instagram"} or (p == "youtube" and is_yt_ego_task)) if rule_mode not in ("search", "target") else 0
     candidate_pool_cap = (
         min(500, max(max_per_run, feed_steps * max(1, ov_feed_plat_count)))
         if (ai_curation_enabled and ov_feed_plat_count > 0)
@@ -1064,12 +1076,12 @@ def main() -> int:
             exec_errors.append(msg)
             log("❌ " + msg)
 
-    overseas_set = {"x", "tiktok", "instagram"}
-    public_cookie_free_set = {"youtube", "github", "hellogithub"}
+    overseas_set = {"x", "tiktok", "instagram"} | ({"youtube"} if is_yt_ego_task else set())
+    public_cookie_free_set = (set() if is_yt_ego_task else {"youtube"}) | {"github", "hellogithub"}
     domestic_count = sum(1 for p in platforms if p not in overseas_set and p not in public_cookie_free_set)
     overseas_count = sum(1 for p in platforms if p in overseas_set)
     public_steps_count = (
-        (max(1, len(keywords or x_search_keywords or ["AI"])) if "youtube" in platforms else 0)
+        (max(1, len(keywords or x_search_keywords or ["AI"])) if ("youtube" in public_cookie_free_set and "youtube" in platforms) else 0)
         + (1 if "github" in platforms else 0)
         + (1 if "hellogithub" in platforms else 0)
     )
@@ -1306,7 +1318,10 @@ def main() -> int:
                         for raw_row in yt_res.get("items") or []:
                             if len(collected_by_id) >= max_per_run or kept_y >= call_max:
                                 break
-                            norm = normalize_scraped_item(raw_row, raw_row.get("keyword") or f"频道:{t_label}")
+                            norm = normalize_scraped_item(
+                                {**raw_row, "capture_mode": "target_watch", "source_channel": "youtube_target"},
+                                raw_row.get("keyword") or f"频道:{t_label}",
+                            )
                             if norm and norm["sourcePostId"] not in collected_by_id:
                                 collected_by_id[norm["sourcePostId"]] = norm
                                 kept_y += 1
@@ -1414,7 +1429,10 @@ def main() -> int:
                             continue
                         kept_y = 0
                         for raw_row in yt_res.get("items") or []:
-                            norm = normalize_scraped_item(raw_row, y_kw)
+                            norm = normalize_scraped_item(
+                                {**raw_row, "capture_mode": raw_row.get("capture_mode") or "weekly_search", "source_channel": "youtube_search"},
+                                y_kw,
+                            )
                             if norm and norm["sourcePostId"] not in collected_by_id:
                                 collected_by_id[norm["sourcePostId"]] = norm
                                 kept_y += 1
@@ -1732,25 +1750,62 @@ def main() -> int:
                         })
                     continue
 
-                # TikTok / Instagram 拟人慢速刷流
+                # TikTok / Instagram / YouTube 已登录个性化刷流与点赞收藏同步
                 rem_run = candidate_pool_cap - len(collected_by_id)
                 if rem_run <= 0:
                     break
-                call_max = min(feed_candidate_cap, rem_run)
-                feed_label = "ForYou刷流" if plat == "tiktok" else "Reels刷流"
-                log(f"[{plat}:{ov_slot}] 开始 {feed_label}（目标刷 {feed_steps} 条，候选上限={call_max}，最低赞={plat_min}，去死板词={skip_feed_kw_filter}，自动收藏={auto_bookmark}）")
+                if plat == "youtube" and is_yt_favorites_task:
+                    call_max = min(max(feed_candidate_cap, 20), rem_run)
+                else:
+                    call_max = min(feed_candidate_cap, rem_run)
+                yt_known_cache_file = Path(os.environ.get("VF_YOUTUBE_KNOWN_IDS_FILE", str(Path.home() / ".vf-youtube-known-ids.json")))
+                yt_known_ids: list[str] = []
+                if plat == "youtube":
+                    seen_yt_known: set[str] = set()
+                    raw_task_known = task.get("knownIds") if isinstance(task.get("knownIds"), list) else []
+                    cached_local_known: list[str] = []
+                    if yt_known_cache_file.is_file():
+                        try:
+                            parsed_k = json.loads(yt_known_cache_file.read_text(encoding="utf-8"))
+                            if isinstance(parsed_k, list):
+                                cached_local_known = [str(x) for x in parsed_k]
+                        except Exception:
+                            cached_local_known = []
+                    in_run_known = [
+                        cid.split(":", 1)[1]
+                        for cid in collected_by_id.keys()
+                        if isinstance(cid, str) and cid.startswith("youtube:")
+                    ]
+                    for raw_kid in [*raw_task_known, *cached_local_known, *in_run_known]:
+                        clean_kid = str(raw_kid or "").strip().removeprefix("youtube:")
+                        if re.match(r"^[A-Za-z0-9_-]{11}$", clean_kid) and clean_kid not in seen_yt_known:
+                            seen_yt_known.add(clean_kid)
+                            yt_known_ids.append(clean_kid)
+                    yt_ego_mode = "favorites" if is_yt_favorites_task else "feed"
+                    feed_label = "YouTube点赞收藏" if is_yt_favorites_task else "YouTube首页刷流"
+                    if args.dry_run and os.environ.get("VF_DRY_RUN_ALLOW_YOUTUBE_EGO") != "1":
+                        platform_logs.append({"platform": "youtube", "slot": ov_slot, "keyword": feed_label, "status": "ok", "found": 0, "kept": 0})
+                        continue
+                else:
+                    yt_ego_mode = "feed"
+                    feed_label = "ForYou刷流" if plat == "tiktok" else "Reels刷流"
+                skip_yt_fav_theme = _sbool(overseas_cfg.get("skipThemeFilter"), False)
+                log(f"[{plat}:{ov_slot}] 开始 {feed_label}（目标 {feed_steps} 条，候选上限={call_max}，最低赞={plat_min}，已知历史={len(yt_known_ids)}，去死板词={skip_yt_fav_theme if (plat == 'youtube' and yt_ego_mode == 'favorites') else skip_feed_kw_filter}，自动收藏={auto_bookmark and yt_ego_mode == 'feed'}）")
                 try:
                     ov_res = run_overseas_ego(
                         ov_srv,
                         {
                             "platform": plat,
+                            **({"mode": yt_ego_mode, "knownIds": yt_known_ids} if plat == "youtube" else {}),
                             "feedSteps": feed_steps,
                             "targetItems": feed_steps,
-                            "skipKeywordFilter": skip_feed_kw_filter,
+                            "publishWindowDays": days,
+                            "skipKeywordFilter": skip_yt_fav_theme if (plat == "youtube" and yt_ego_mode == "favorites") else skip_feed_kw_filter,
+                            "skipThemeFilter": skip_yt_fav_theme,
                             "minLikes": plat_min,
                             "maxItems": call_max,
-                            "bookmarkBudget": plat_bookmark_remaining,
-                            "autoBookmark": auto_bookmark and plat_bookmark_remaining > 0,
+                            "bookmarkBudget": 0 if (plat == "youtube" and yt_ego_mode == "favorites") else plat_bookmark_remaining,
+                            "autoBookmark": auto_bookmark and plat_bookmark_remaining > 0 and not (plat == "youtube" and yt_ego_mode == "favorites"),
                         },
                     )
                 except Exception as exc:
@@ -1798,6 +1853,20 @@ def main() -> int:
                     break
 
                 kept_ov = ingest_overseas_batch(ov_res.get("items") or [], feed_label, call_max)
+                if plat == "youtube":
+                    merged_yt_ids = list(dict.fromkeys([
+                        *yt_known_ids,
+                        *[
+                            cid.split(":", 1)[1]
+                            for cid in collected_by_id.keys()
+                            if isinstance(cid, str) and cid.startswith("youtube:")
+                        ],
+                    ]))[-500:]
+                    if merged_yt_ids and not args.dry_run:
+                        try:
+                            yt_known_cache_file.write_text(json.dumps(merged_yt_ids, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
                 valid_ov = int(ov_res["validCards"]) if "validCards" in ov_res else len(ov_res.get("items") or [])
 
                 scanned_ov = int(ov_res.get("scanned") or kept_ov)
@@ -2223,6 +2292,7 @@ def main() -> int:
                             **({"xAccount": plat_st["x"]} if "x" in plat_st else {}),
                             **({"tiktokAccount": plat_st["tiktok"]} if "tiktok" in plat_st else {}),
                             **({"instagramAccount": plat_st["instagram"]} if "instagram" in plat_st else {}),
+                            **({"youtubeAccount": plat_st["youtube"]} if "youtube" in plat_st else {}),
                             "claimNext": False,
                         },
                     )
@@ -2462,6 +2532,7 @@ def main() -> int:
                     **({"xAccount": plat_st["x"]} if "x" in plat_st else {}),
                     **({"tiktokAccount": plat_st["tiktok"]} if "tiktok" in plat_st else {}),
                     **({"instagramAccount": plat_st["instagram"]} if "instagram" in plat_st else {}),
+                    **({"youtubeAccount": plat_st["youtube"]} if "youtube" in plat_st else {}),
                     "claimNext": False,
                 },
             )

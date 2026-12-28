@@ -452,7 +452,7 @@ const thumbFile = id => join(thumbDir(), `${id}.jpg`)
 // 收藏卡片有时给出 HTTP 地址。只从平台图片域名走 HTTPS，不跟随跳转。
 export function favoriteCoverURL(value) {
   if (typeof value !== 'string' || value.length > 2048 ||
-      !/^https?:\/\/[a-z\d-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com)\//i.test(value)) return ''
+      !/^https?:\/\/(?:[a-z\d-]+\.)?(?:xhscdn\.com|douyinpic\.com|douyincdn\.com|ytimg\.com|img\.youtube\.com)\//i.test(value)) return ''
   return value.replace(/^http:/i, 'https:')
 }
 
@@ -481,9 +481,15 @@ async function readBoundedImageBytes(res, limit = MAX_IMAGE_BYTES, invalidMsg = 
 export async function fetchFavoriteCover(value) {
   const url = favoriteCoverURL(value)
   if (!url) fail('收藏封面地址无效')
+  const host = new URL(url).hostname.toLowerCase()
+  const isYtCover = host === 'ytimg.com' || host.endsWith('.ytimg.com') || host === 'img.youtube.com'
   const headers = {
     'User-Agent': DESKTOP_UA,
-    Referer: new URL(url).hostname.endsWith('.xhscdn.com') ? 'https://www.xiaohongshu.com/' : 'https://www.douyin.com/',
+    Referer: host.endsWith('.xhscdn.com')
+      ? 'https://www.xiaohongshu.com/'
+      : isYtCover
+        ? 'https://www.youtube.com/'
+        : 'https://www.douyin.com/',
   }
   const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(8000) })
   if (!res.ok) fail('封面下载失败', res.status)

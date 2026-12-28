@@ -53,7 +53,11 @@ static inline NSInteger vfFavoriteResolvedPort(NSURL *url) {
     NSMutableArray<NSString *> *platforms = [NSMutableArray array];
     if ([request[@"platforms"] isKindOfClass:NSArray.class]) {
         for (id item in (NSArray *)request[@"platforms"]) {
-            if ([item isKindOfClass:NSString.class] && ([(NSString *)item isEqualToString:@"douyin"] || [(NSString *)item isEqualToString:@"xiaohongshu"])) {
+            if ([item isKindOfClass:NSString.class] && (
+                [(NSString *)item isEqualToString:@"douyin"] ||
+                [(NSString *)item isEqualToString:@"xiaohongshu"] ||
+                [(NSString *)item isEqualToString:@"youtube"]
+            )) {
                 if (![platforms containsObject:item]) [platforms addObject:item];
             }
         }
@@ -62,8 +66,13 @@ static inline NSInteger vfFavoriteResolvedPort(NSURL *url) {
     BOOL clearCache = [request[@"clearCache"] boolValue];
     BOOL skipThemeFilter = [request[@"skipThemeFilter"] boolValue];
 
-    NSString *platformNames = platforms.count == 2 ? @"抖音和小红书"
-        : ([platforms.firstObject isEqualToString:@"douyin"] ? @"抖音" : @"小红书");
+    NSMutableArray<NSString *> *cnLabels = [NSMutableArray array];
+    for (NSString *p in platforms) {
+        if ([p isEqualToString:@"douyin"]) [cnLabels addObject:@"抖音"];
+        else if ([p isEqualToString:@"xiaohongshu"]) [cnLabels addObject:@"小红书"];
+        else if ([p isEqualToString:@"youtube"]) [cnLabels addObject:@"YouTube（赞过的视频与稍后观看）"];
+    }
+    NSString *platformNames = [cnLabels componentsJoinedByString:@"、"];
     self.stopPath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"同步这台 Mac 的收藏夹？";

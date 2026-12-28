@@ -48,6 +48,7 @@ PLATFORM_LOGIN_URLS = {
     "x": "https://x.com/home",
     "tiktok": "https://www.tiktok.com/",
     "instagram": "https://www.instagram.com/",
+    "youtube": "https://www.youtube.com/",
 }
 
 PLATFORM_EXPECTED_HOSTS = {
@@ -57,6 +58,7 @@ PLATFORM_EXPECTED_HOSTS = {
     "x": ("x.com", "twitter.com"),
     "tiktok": ("tiktok.com",),
     "instagram": ("instagram.com",),
+    "youtube": ("youtube.com", "accounts.google.com"),
 }
 
 MAX_QR_DATA_URL_CHARS = 740_000
@@ -366,7 +368,7 @@ def restore_local_blocked_account_state(platform: str, slot: str, reason: str = 
 
 _GENERIC_NON_NICK_RE = re.compile(
     r"^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|创作服务|"
-    r"小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|"
+    r"小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|YouTube|"
     r"Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages|More|Post)$",
     re.IGNORECASE,
 )
@@ -619,6 +621,7 @@ def sync_server_blocked_for_reprobe(server_worker: dict | None) -> None:
         ("x", "xAccount"),
         ("tiktok", "tiktokAccount"),
         ("instagram", "instagramAccount"),
+        ("youtube", "youtubeAccount"),
     ):
         ent = server_worker.get(field)
         if not isinstance(ent, dict) or ent.get("status") != "blocked":
@@ -785,7 +788,7 @@ def auto_reprobe_blocked_accounts(only_if_cookie_present: bool = True, time_budg
         if st.get("status") == "blocked":
             candidates.append(("xiaohongshu", sl, st))
     plat_state = load_platform_accounts_state()
-    for p_key in ("douyin", "bilibili", "x", "tiktok", "instagram"):
+    for p_key in ("douyin", "bilibili", "x", "tiktok", "instagram", "youtube"):
         st = plat_state.get(p_key) if isinstance(plat_state.get(p_key), dict) else {}
         if st.get("status") == "blocked":
             sl = "xhs-backup" if st.get("slot") == "xhs-backup" else "default"
@@ -873,6 +876,7 @@ _NICK_DISCOVERY_URLS = {
     "x": "https://x.com/home",
     "tiktok": "https://www.tiktok.com/",
     "instagram": "https://www.instagram.com/",
+    "youtube": "https://www.youtube.com/account",
 }
 
 
@@ -1145,7 +1149,7 @@ def discover_missing_account_nicknames(max_probes: int = 7) -> list[dict]:
             continue
         if not sanitize_account_nickname(st.get("accountName")):
             candidates.append(("xiaohongshu", sl))
-    for p_key in ("douyin", "bilibili", "x", "tiktok", "instagram"):
+    for p_key in ("douyin", "bilibili", "x", "tiktok", "instagram", "youtube"):
         st = plat_state.get(p_key) if isinstance(plat_state.get(p_key), dict) else {}
         if st.get("status") in ("blocked", "offline", "pending_verify"):
             continue
@@ -1274,6 +1278,7 @@ def _evaluate_cookie_names_by_host(rows: list[tuple[str, str, int]], now_chrome:
         "x": False,
         "tiktok": False,
         "instagram": False,
+        "youtube": False,
     }
     active = [(h or "", n or "") for h, n, exp in rows if not exp or exp > now_chrome]
     dy_names = {n for h, n in active if _host_matches_domain(h, "douyin.com")}
@@ -1282,6 +1287,7 @@ def _evaluate_cookie_names_by_host(rows: list[tuple[str, str, int]], now_chrome:
     x_names = {n for h, n in active if _host_matches_domain(h, "x.com") or _host_matches_domain(h, "twitter.com")}
     tt_names = {n for h, n in active if _host_matches_domain(h, "tiktok.com")}
     ig_names = {n for h, n in active if _host_matches_domain(h, "instagram.com")}
+    yt_names = {n for h, n in active if _host_matches_domain(h, "youtube.com")}
     if dy_names & {"sessionid", "sessionid_ss", "sid_tt", "uid_tt"}:
         res["douyin"] = True
     if "web_session" in xhs_names:
@@ -1294,6 +1300,12 @@ def _evaluate_cookie_names_by_host(rows: list[tuple[str, str, int]], now_chrome:
         res["tiktok"] = True
     if "sessionid" in ig_names and ("ds_user_id" in ig_names or "csrftoken" in ig_names):
         res["instagram"] = True
+    if (
+        ({"SAPISID", "SID"} <= yt_names)
+        or ({"__Secure-3PAPISID", "__Secure-3PSID"} <= yt_names)
+        or ({"__Secure-1PAPISID", "__Secure-1PSID"} <= yt_names)
+    ):
+        res["youtube"] = True
     return res
 
 
@@ -1306,7 +1318,7 @@ def _query_cookie_db_rows(db_path: Path, max_wait_s: float = 1.2) -> tuple[bool,
         "SELECT host_key, name, expires_utc FROM cookies "
         "WHERE host_key LIKE '%douyin.com' OR host_key LIKE '%xiaohongshu.com' "
         "OR host_key LIKE '%bilibili.com' OR host_key LIKE '%x.com' OR host_key LIKE '%twitter.com' "
-        "OR host_key LIKE '%tiktok.com' OR host_key LIKE '%instagram.com'"
+        "OR host_key LIKE '%tiktok.com' OR host_key LIKE '%instagram.com' OR host_key LIKE '%youtube.com'"
     )
     # P1-15：原子占用令牌（登记即视为占用，消除登记与 Thread.start 之间的并发窗口）+ 短 busy_timeout + 进度回调截止检查
     if not db_path.is_file():
@@ -1396,6 +1408,7 @@ def _check_slot_cookie_presence(slot: str) -> dict:
         "x": False,
         "tiktok": False,
         "instagram": False,
+        "youtube": False,
     }
     citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
     folder_names = ["ego-lite-backup"] if slot == "xhs-backup" else ["ego lite", "Ego Lite"]
@@ -1655,6 +1668,63 @@ def probe_all_accounts_health() -> dict:
             **_nick_extra_for_slot(bili_prev, bili_slot),
         }
 
+    def _eval_dual_mode_optional_login(plat_key: str) -> dict:
+        prev = plat_state.get(plat_key) if isinstance(plat_state.get(plat_key), dict) else {}
+        p_slot = prev.get("slot") if prev.get("slot") in ("default", "xhs-backup") else "default"
+        p_ver = prev.get("verifiedAt") if prev.get("status") == "ok" else None
+        p_req = prev.get("resetRequestId") if prev.get("status") == "ok" else None
+        p_auto_rec = bool(prev.get("status") == "ok" and prev.get("autoRecovered") is True)
+        p_auto_extra = (
+            {
+                "autoRecovered": True,
+                **({"recoveredAt": prev.get("recoveredAt")} if prev.get("recoveredAt") else {}),
+                **({"recoveredFromBlockedAt": prev.get("recoveredFromBlockedAt")} if prev.get("recoveredFromBlockedAt") else {}),
+                **({"recoveredReason": prev.get("recoveredReason")} if prev.get("recoveredReason") else {}),
+            }
+            if p_auto_rec
+            else {}
+        )
+        if prev.get("status") == "blocked":
+            out_b = {**prev, "slot": p_slot, "platform": plat_key, "checkedAt": now_iso}
+            out_b.pop("accountName", None)
+            out_b.pop("accountNameSlot", None)
+            out_b.pop("accountNamesBySlot", None)
+            out_b.update(_nick_extra_for_slot(prev, p_slot))
+            return out_b
+        if prev.get("status") == "pending_verify":
+            return {"status": "idle", "slot": p_slot, "platform": plat_key, "pendingVerification": True, "checkedAt": now_iso, **_nick_extra_for_slot(prev, p_slot)}
+        if default_presence.get(plat_key):
+            return {
+                "status": "ok",
+                "slot": "default",
+                "platform": plat_key,
+                "checkedAt": now_iso,
+                **_nick_extra_for_slot(prev, "default"),
+                **({"verifiedAt": p_ver, **({"resetRequestId": p_req} if p_req else {}), **p_auto_extra} if (p_ver and p_slot == "default") else {"passiveProbe": True}),
+            }
+        if backup_presence.get(plat_key):
+            return {
+                "status": "ok",
+                "slot": "xhs-backup",
+                "platform": plat_key,
+                "checkedAt": now_iso,
+                **_nick_extra_for_slot(prev, "xhs-backup"),
+                **({"verifiedAt": p_ver, **({"resetRequestId": p_req} if p_req else {}), **p_auto_extra} if (p_ver and p_slot == "xhs-backup") else {"passiveProbe": True}),
+            }
+        pref_pres = backup_presence if p_slot == "xhs-backup" else default_presence
+        has_read_err = bool(pref_pres.get("read_error") or default_presence.get("read_error") or backup_presence.get("read_error"))
+        return {
+            "status": "idle",
+            "slot": p_slot,
+            "platform": plat_key,
+            "checkedAt": now_iso,
+            **({"probeUnknown": True} if (not any_read_ok or has_read_err) else {}),
+            **({"readError": True} if has_read_err else {}),
+            **_nick_extra_for_slot(prev, p_slot),
+        }
+
+    youtube_account = _eval_dual_mode_optional_login("youtube")
+
     out: dict = {
         "xhsAccounts": xhs_out,
         "douyinAccount": douyin_account,
@@ -1662,6 +1732,7 @@ def probe_all_accounts_health() -> dict:
         "xAccount": x_account,
         "tiktokAccount": tiktok_account,
         "instagramAccount": instagram_account,
+        "youtubeAccount": youtube_account,
     }
     return out
 
@@ -2636,7 +2707,8 @@ _JS_DETECT_PAGE_GATE_FN = r"""const detectPageGateInDom = () => {
   if (gateNodes.some(isActiveGateNode)) return true;
   const userInputs = [...document.querySelectorAll("input[name='username']")];
   if (userInputs.some(isActiveGateNode) && /log\s*in|sign\s*in|登录/i.test(combinedText)) return true;
-  if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|解锁你的账号|检测到异常活动|登录\s*x\b|登录\s*instagram|verify you are human|arkose|authenticate your account|suspicious activity|suspicious login|confirm your identity|confirm it['’]s you|enter the code|help us confirm|verify to continue|drag the slider|select 2 objects|fit the puzzle|log in to x\b|sign in to x\b|log in to instagram/i.test(combinedText)) return true;
+  if (/accounts\.google\.com/i.test(location.hostname || "") || /\/ServiceLogin|\/v3\/signin|\/sorry\/index/i.test(location.pathname || "")) return true;
+  if (/扫码验证身份|为保护账号安全|请完成安全验证|访问过于频繁|请求太频繁|登录后查看|滑块验证|拖动滑块|拖动完成|向右拖动|完成拼图|拖动下方滑块|点击依次|接收短信验证码|输入短信验证码|手机验证码|获取验证码|短信验证|解锁你的账号|检测到异常活动|登录\s*x\b|登录\s*instagram|请登录以确认您不是机器人|verify you are human|confirm you['’]re not a robot|sign in to confirm you['’]re not a robot|arkose|authenticate your account|suspicious activity|suspicious login|confirm your identity|confirm it['’]s you|enter the code|help us confirm|verify to continue|drag the slider|select 2 objects|fit the puzzle|log in to x\b|sign in to x\b|log in to instagram/i.test(combinedText)) return true;
   return false;
 };"""
 
@@ -2674,6 +2746,12 @@ _JS_DOM_VERIFIED_CONTENT_FN = r"""const checkDomVerifiedContent = (plat) => {
   if (plat === "instagram") {
     const hasFeature = !!document.querySelector("a[href*='/direct/inbox'], svg[aria-label='New post'], svg[aria-label='新帖子'], article, main img");
     return Boolean(hasFeature && bodyText.length >= 16);
+  }
+  if (plat === "youtube") {
+    if (!/(?:^|\.)youtube\.com$/i.test(location.hostname || "")) return false;
+    const ytLoggedIn = Boolean((window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.LOGGED_IN === true) || document.querySelector("#avatar-btn, ytd-topbar-menu-button-renderer img#img"));
+    const hasSignInLink = !!document.querySelector("ytd-masthead a[href*='accounts.google.com/ServiceLogin']");
+    return Boolean(ytLoggedIn && !hasSignInLink);
   }
   return bodyText.length >= 40;
 };"""
@@ -2835,6 +2913,26 @@ _JS_EXTRACT_ACCOUNT_NICK_FN = r"""const extractAccountNicknameInDom = (plat, exp
       if (uniqLabeled.length === 1) return "@" + uniqLabeled[0];
       const uniqAvatar = [...new Set(avatarMatches)];
       if (uniqLabeled.length === 0 && uniqAvatar.length === 1) return "@" + uniqAvatar[0];
+    } else if (plat === "youtube") {
+      if (!/(?:^|\.)youtube\.com$/i.test(location.hostname || "")) return "";
+      const handleLinks = [...document.querySelectorAll("ytd-account-settings a[href^='/@'], ytd-channel-options-renderer a[href^='/@'], ytd-active-account-header-renderer #channel-handle")];
+      for (const el of handleLinks) {
+        const href = String(el.getAttribute("href") || "");
+        const hm = href.match(/^\/@([A-Za-z0-9._-]{2,40})/);
+        if (hm) return "@" + hm[1];
+        const txt = clean(el.textContent || "");
+        if (txt.startsWith("@")) return txt;
+      }
+      const acctNameEl = document.querySelector("ytd-account-settings #name, ytd-channel-options-renderer #name, ytd-active-account-header-renderer #account-name");
+      if (acctNameEl) {
+        const t = clean(acctNameEl.textContent || "");
+        if (t) return t;
+      }
+      try {
+        const rawInit = JSON.stringify((window.ytInitialData && window.ytInitialData.topbar) || {});
+        const hm = rawInit.match(/"canonicalBaseUrl":"\/@([A-Za-z0-9._-]{2,40})"/);
+        if (hm) return "@" + hm[1];
+      } catch {}
     }
   } catch {}
   return "";
@@ -3025,6 +3123,9 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
       }} else if (PLAT === "instagram") {{
         const s = namesFor("instagram.com");
         cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+      }} else if (PLAT === "youtube") {{
+        const s = namesFor("youtube.com");
+        cookieOk = (s.has("SAPISID") && s.has("SID")) || (s.has("__Secure-3PAPISID") && s.has("__Secure-3PSID")) || (s.has("__Secure-1PAPISID") && s.has("__Secure-1PSID"));
       }}
     }}
   }} else {{
@@ -3288,6 +3389,9 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
           }} else if (PLAT === "instagram") {{
             const s = namesFor("instagram.com");
             cookieLoggedIn = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+          }} else if (PLAT === "youtube") {{
+            const s = namesFor("youtube.com");
+            cookieLoggedIn = (s.has("SAPISID") && s.has("SID")) || (s.has("__Secure-3PAPISID") && s.has("__Secure-3PSID")) || (s.has("__Secure-1PAPISID") && s.has("__Secure-1PSID"));
           }}
         }}
       }}
@@ -4048,6 +4152,9 @@ if (!entry && !ALLOW_OPEN) {{
           }} else if (PLAT === "instagram") {{
             const s = namesFor("instagram.com");
             cookieOk = s.has("sessionid") && (s.has("ds_user_id") || s.has("csrftoken"));
+          }} else if (PLAT === "youtube") {{
+            const s = namesFor("youtube.com");
+            cookieOk = (s.has("SAPISID") && s.has("SID")) || (s.has("__Secure-3PAPISID") && s.has("__Secure-3PSID")) || (s.has("__Secure-1PAPISID") && s.has("__Secure-1PSID"));
           }}
         }}
         if (cookieOk || ALLOW_OPEN) {{
@@ -4965,11 +5072,24 @@ def compute_heartbeat_delay_seconds(config: dict) -> int:
     return random.randint(low, high)
 
 
-PUBLIC_COOKIE_FREE_PLATFORMS = {"youtube", "github", "hellogithub", "website"}
+PUBLIC_COOKIE_FREE_PLATFORMS = {"github", "hellogithub", "website"}
 
 
-def is_platform_locally_blocked(platform: str, xhs_slots: dict, plat_state: dict, server_worker: dict | None = None) -> bool:
+def _youtube_task_requires_login(rule_mode: str = "", task_kind: str = "") -> bool:
+    return rule_mode in ("feed", "favorites") or task_kind in ("overseas_feed", "youtube_favorites")
+
+
+def is_platform_locally_blocked(
+    platform: str,
+    xhs_slots: dict,
+    plat_state: dict,
+    server_worker: dict | None = None,
+    rule_mode: str = "",
+    task_kind: str = "",
+) -> bool:
     if platform in PUBLIC_COOKIE_FREE_PLATFORMS:
+        return False
+    if platform == "youtube" and not _youtube_task_requires_login(rule_mode, task_kind):
         return False
     if platform == "xiaohongshu":
         s1 = (xhs_slots.get("default") or {}).get("status") if isinstance(xhs_slots.get("default"), dict) else ""
@@ -5178,8 +5298,15 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
             return res.get("nextTask")
 
 
-def _is_platform_confirmed_on_server_worker(platform: str, server_worker: dict | None) -> bool:
+def _is_platform_confirmed_on_server_worker(
+    platform: str,
+    server_worker: dict | None,
+    rule_mode: str = "",
+    task_kind: str = "",
+) -> bool:
     if platform in PUBLIC_COOKIE_FREE_PLATFORMS:
+        return True
+    if platform == "youtube" and not _youtube_task_requires_login(rule_mode, task_kind):
         return True
     if not isinstance(server_worker, dict):
         return False
@@ -5205,7 +5332,7 @@ def _is_platform_confirmed_on_server_worker(platform: str, server_worker: dict |
         )
     srv_acc = server_worker.get(f"{platform}Account")
     if not isinstance(srv_acc, dict) or not srv_acc:
-        return False
+        return platform == "youtube"
     st = srv_acc.get("status")
     if not isinstance(st, str) or st not in ("ok", "online", "healthy", "normal", "idle"):
         return False
@@ -5245,7 +5372,7 @@ def run_scheduled_scrape_job(
     plat_state_now = load_platform_accounts_state()
 
     # 1) 本机已明确处于风控挂起状态时，无需启动子进程，直接熔断并上报拦截提醒
-    locally_blocked = [p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, None)]
+    locally_blocked = [p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, None, rule_mode=rule_mode)]
     if cfg_platforms and len(locally_blocked) >= len(cfg_platforms):
         hold_msg = f"定时抓取 ({rule_name or slot_key}) 已暂停保护：目标平台 ({', '.join(locally_blocked)}) 本机当前处于风控需验证状态"
         log("⚠️ " + hold_msg)
@@ -5282,11 +5409,11 @@ def run_scheduled_scrape_job(
     latest_srv_worker = probe_resp["worker"]
     runnable_platforms = [
         p for p in cfg_platforms
-        if _is_platform_confirmed_on_server_worker(p, latest_srv_worker)
-        and not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
+        if _is_platform_confirmed_on_server_worker(p, latest_srv_worker, rule_mode=rule_mode)
+        and not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker, rule_mode=rule_mode)
     ]
     blocked_platforms = [
-        p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker)
+        p for p in cfg_platforms if is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, latest_srv_worker, rule_mode=rule_mode)
     ]
     if cfg_platforms and not runnable_platforms:
         hold_msg = f"定时抓取 ({slot_key}) 已暂停保护：目标平台 ({', '.join(blocked_platforms or cfg_platforms)}) 当前处于风控需验证或未确认状态"
@@ -5327,8 +5454,8 @@ def run_scheduled_scrape_job(
     busy_worker = busy_resp["worker"]
     runnable_platforms = [
         p for p in runnable_platforms
-        if _is_platform_confirmed_on_server_worker(p, busy_worker)
-        and not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, busy_worker)
+        if _is_platform_confirmed_on_server_worker(p, busy_worker, rule_mode=rule_mode)
+        and not is_platform_locally_blocked(p, xhs_slots_now, plat_state_now, busy_worker, rule_mode=rule_mode)
     ]
     if cfg_platforms and not runnable_platforms:
         log(f"⚠️ 定时抓取 ({slot_key}) 启动前复核检测到目标平台已进入风控、待核验或状态缺失，已拦截启动")
@@ -5336,6 +5463,7 @@ def run_scheduled_scrape_job(
 
     synthetic_kind = (
         "overseas_feed" if rule_mode == "feed"
+        else "youtube_favorites" if rule_mode == "favorites"
         else "target_watch" if rule_mode == "target"
         else "weekly_hot"
     )
@@ -5351,6 +5479,11 @@ def run_scheduled_scrape_job(
         if isinstance(busy_resp.get("activeDeals"), list)
         else (cached_cfg_obj.get("activeDeals") if isinstance(cached_cfg_obj.get("activeDeals"), list) else [])
     )
+    sched_known_yt = (
+        busy_resp.get("knownYoutubeIds")
+        if isinstance(busy_resp.get("knownYoutubeIds"), list)
+        else (probe_resp.get("knownYoutubeIds") if isinstance(probe_resp.get("knownYoutubeIds"), list) else [])
+    )
     synthetic_task = {
         "id": run_id,
         "kind": synthetic_kind,
@@ -5358,8 +5491,9 @@ def run_scheduled_scrape_job(
         "triggerSource": "schedule",
         "title": f"定时抓取 · {rule_name}" if rule_name else f"定时高赞抓取 ({slot_key})",
         "platforms": runnable_platforms,
-        "keywords": [] if rule_mode in ("feed", "target", "trending") else (effective_cfg.get("keywords") or []),
+        "keywords": [] if rule_mode in ("feed", "favorites", "target", "trending") else (effective_cfg.get("keywords") or []),
         **({"targets": rule_targets} if rule_targets else {}),
+        **({"knownIds": sched_known_yt} if (sched_known_yt and "youtube" in runnable_platforms and rule_mode in ("feed", "favorites")) else {}),
         "thresholds": effective_cfg.get("thresholds") or {},
         "overseas": effective_cfg.get("overseas") or {},
         **({"aiCuration": sched_ai_curation} if sched_ai_curation else {}),

@@ -23,6 +23,7 @@ const emptyMonitor = () => ({
   xOfflineAck: null,
   tiktokOfflineAck: null,
   instagramOfflineAck: null,
+  youtubeOfflineAck: null,
   queue: { paused: false, tasks: [] },
   controlCommands: [],
 })
@@ -43,6 +44,7 @@ export const BILIBILI_OFFLINE_RUN_ID = 'bilibili_account:offline'
 export const X_OFFLINE_RUN_ID = 'x_account:offline'
 export const TIKTOK_OFFLINE_RUN_ID = 'tiktok_account:offline'
 export const INSTAGRAM_OFFLINE_RUN_ID = 'instagram_account:offline'
+export const YOUTUBE_OFFLINE_RUN_ID = 'youtube_account:offline'
 export const RESERVED_OPS_RUN_IDS = new Set([
   OVERDUE_RUN_ID,
   WORKER_OFFLINE_RUN_ID,
@@ -52,6 +54,7 @@ export const RESERVED_OPS_RUN_IDS = new Set([
   X_OFFLINE_RUN_ID,
   TIKTOK_OFFLINE_RUN_ID,
   INSTAGRAM_OFFLINE_RUN_ID,
+  YOUTUBE_OFFLINE_RUN_ID,
 ])
 
 export function isReservedOpsRunId(rawId) {
@@ -61,13 +64,14 @@ export function isReservedOpsRunId(rawId) {
 const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
-export const VALID_RULE_MODES = new Set(['search', 'feed', 'trending', 'target'])
+export const VALID_RULE_MODES = new Set(['search', 'feed', 'favorites', 'trending', 'target'])
 export const ALL_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
 export const SEARCH_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
 export const TRENDING_ALLOWED_PLATFORMS = ['github', 'hellogithub']
-export const FEED_ALLOWED_PLATFORMS = ['x', 'tiktok', 'instagram']
+export const FEED_ALLOWED_PLATFORMS = ['x', 'tiktok', 'instagram', 'youtube']
+export const FAVORITES_ALLOWED_PLATFORMS = ['youtube']
 export const TARGET_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub', 'website']
-export const PUBLIC_COOKIE_FREE_PLATFORMS = new Set(['youtube', 'github', 'hellogithub', 'website'])
+export const PUBLIC_COOKIE_FREE_PLATFORMS = new Set(['github', 'hellogithub', 'website'])
 export const GENERAL_KEYWORD_SEARCH_PLATFORMS = new Set(['xiaohongshu', 'douyin', 'bilibili', 'youtube'])
 export const OVERSEAS_PLATFORMS = new Set(['x', 'tiktok', 'instagram', 'youtube'])
 const MAX_CAPTURE_RULES = 24
@@ -329,10 +333,10 @@ export const MONITORED_PLATFORMS = [
   { key: 'x', label: 'X' },
   { key: 'tiktok', label: 'TikTok' },
   { key: 'instagram', label: 'Instagram' },
+  { key: 'youtube', label: 'YouTube' },
 ]
 
 export const PUBLIC_MONITORED_CHANNELS = [
-  { key: 'youtube', label: 'YouTube', url: 'https://www.youtube.com/', desc: '免登录检索每周高赞视频与频道追更' },
   { key: 'github', label: 'GitHub 周榜', url: 'https://github.com/trending?since=weekly', desc: '每周新增 Star 最多的开源项目榜' },
   { key: 'hellogithub', label: 'HelloGitHub', url: 'https://hellogithub.com/', desc: 'HelloGitHub 中与 AI / 设计 / 编程相关的精选项目' },
 ]
@@ -357,6 +361,7 @@ export const PLATFORM_LOGIN_URLS = {
   x: 'https://x.com/home',
   tiktok: 'https://www.tiktok.com/',
   instagram: 'https://www.instagram.com/',
+  youtube: 'https://www.youtube.com/',
 }
 
 const PLATFORM_EXPECTED_HOSTS = {
@@ -366,9 +371,10 @@ const PLATFORM_EXPECTED_HOSTS = {
   x: ['x.com', 'twitter.com'],
   tiktok: ['tiktok.com'],
   instagram: ['instagram.com'],
+  youtube: ['youtube.com'],
 }
 
-const GATE_OR_CAPTCHA_URL_RE = /\/website-login\/|\/captcha|\/login\b|\/accounts\/login|\/challenge(?:\/|$|\?)|\/suspended(?:\/|$|\?)|\/i\/flow\/login|\/account\/access|\/i\/challenges/i
+const GATE_OR_CAPTCHA_URL_RE = /\/website-login\/|\/captcha|\/login\b|\/accounts\/login|\/challenge(?:\/|$|\?)|\/suspended(?:\/|$|\?)|\/i\/flow\/login|\/account\/access|\/i\/challenges|\/ServiceLogin|\/v3\/signin|\/sorry\/index/i
 
 function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
@@ -387,7 +393,7 @@ function isTrustedPlatformHttpsFinalUrl(rawUrl, platform) {
   }
 }
 
-const GENERIC_NON_NICKNAME_RE = /^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|创作服务|小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages|More|Post)$/i
+const GENERIC_NON_NICKNAME_RE = /^(?:登录|立即登录|未登录|扫码登录|请登录|个人主页|主页|首页|我的|我|消息|通知|设置|发布|创作中心|创作服务|小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X|Twitter|YouTube|Log\s*in|Sign\s*in|Sign\s*up|Profile|Home|Explore|Settings|Notifications|Messages|More|Post)$/i
 const RAW_DISALLOWED_NICK_RE = /<[a-z!/]|<\/[a-z]|https?:\/\/|data:image\/|[\{\}\[\]]|\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{3,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\b(?:cookie|set-cookie|authorization|bearer|basic|x-vf-automation-key|api[-_]?key|access[-_]?token|refresh[-_]?token|csrf[-_]?token|web[-_]?session|sessionid(?:_ss)?|sid_tt|uid_tt|sessdata|bili_jct|auth_token|ct0|ds_user_id|csrftoken|workbench_account|password|passwd|secret|token)\b\s*[:=]/i
 const SANITIZED_PLACEHOLDER_NICK_RE = /\[已过滤页面HTML\]|\[已脱敏凭据\]|\[已脱敏参数\]|\*\*\*REDACTED\*\*\*|\[REDACTED\]/i
 
@@ -1955,6 +1961,7 @@ export function parseRuleTargetsList(raw, strict = false) {
 
 function defaultRuleNameByMode(mode) {
   if (mode === 'feed') return '海外慢速刷流'
+  if (mode === 'favorites') return 'YouTube 点赞与稍后观看同步'
   if (mode === 'trending') return '开源榜单周精选'
   if (mode === 'target') return '特定博主与网站追更'
   return '关键词高赞检索'
@@ -2051,7 +2058,7 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   const fallbackBase = base || deriveRulesFromLegacyConfig({})[0]
   const rawMode = typeof input.mode === 'string' ? input.mode.trim() : (fallbackBase.mode || 'search')
   if (strict && !VALID_RULE_MODES.has(rawMode)) {
-    fail('请选择有效的规则类型（关键词检索、慢速刷流、开源榜单或特定博主/网站）')
+    fail('请选择有效的规则类型（关键词检索、慢速刷流、点赞收藏、开源榜单或特定博主/网站）')
   }
   const mode = VALID_RULE_MODES.has(rawMode) ? rawMode : 'search'
   const id = cleanIdentifier(input.id || fallbackBase.id || '', 64, '') || ('rule-' + randomUUID().slice(0, 8))
@@ -2090,11 +2097,13 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
 
   const allowedForMode = mode === 'feed'
     ? FEED_ALLOWED_PLATFORMS
-    : mode === 'trending'
-      ? TRENDING_ALLOWED_PLATFORMS
-      : mode === 'search'
-        ? SEARCH_ALLOWED_PLATFORMS
-        : ALL_ALLOWED_PLATFORMS
+    : mode === 'favorites'
+      ? FAVORITES_ALLOWED_PLATFORMS
+      : mode === 'trending'
+        ? TRENDING_ALLOWED_PLATFORMS
+        : mode === 'search'
+          ? SEARCH_ALLOWED_PLATFORMS
+          : ALL_ALLOWED_PLATFORMS
 
   let platforms = []
   if (mode === 'target') {
@@ -2106,16 +2115,18 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   } else {
     const defaultModePlats = mode === 'feed'
       ? ['x', 'tiktok', 'instagram']
-      : mode === 'trending'
-        ? ['github', 'hellogithub']
-        : ['xiaohongshu', 'douyin', 'bilibili']
+      : mode === 'favorites'
+        ? ['youtube']
+        : mode === 'trending'
+          ? ['github', 'hellogithub']
+          : ['xiaohongshu', 'douyin', 'bilibili']
     const rawPlats = Array.isArray(input.platforms)
       ? input.platforms
       : (Array.isArray(fallbackBase.platforms) ? fallbackBase.platforms : defaultModePlats)
     const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedForMode.includes(p)))
     platforms = allowedForMode.filter(p => platSet.has(p))
     if (strict && enabled && platforms.length === 0) {
-      const modeVerb = mode === 'feed' ? '刷流' : mode === 'trending' ? '榜单' : '检索'
+      const modeVerb = mode === 'feed' ? '刷流' : mode === 'favorites' ? '收藏同步' : mode === 'trending' ? '榜单' : '检索'
       fail(`规则「${name}」：启用时请至少勾选一个${modeVerb}平台`)
     }
   }
@@ -2132,6 +2143,7 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
     xSearchKeywords: ['AI video', 'Vibe Coding', 'ComfyUI'],
   }
   const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark ?? true, strict, '海外原站自动收藏开关')
+  const skipThemeFilter = parseStrictBoolean(inOverseas.skipThemeFilter, baseOverseas.skipThemeFilter ?? false, strict, '收藏同步跳过主题词过滤开关')
   const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : (baseOverseas.feedStepsPerPlatform ?? 25)
   const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
     ? parseBoundedInt(rawSteps, 3, 60, '海外单平台每次刷流条数')
@@ -2200,6 +2212,7 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
     },
     overseas: {
       autoBookmark,
+      skipThemeFilter,
       feedStepsPerPlatform,
       xSearchKeywords,
     },
@@ -2393,6 +2406,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   }
   const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
   const autoBookmark = parseStrictBoolean(inOverseas.autoBookmark, baseOverseas.autoBookmark, strict, '海外原站自动收藏开关')
+  const skipThemeFilter = parseStrictBoolean(inOverseas.skipThemeFilter, baseOverseas.skipThemeFilter ?? false, strict, '收藏同步跳过主题词过滤开关')
   const rawSteps = inOverseas.feedStepsPerPlatform !== undefined ? inOverseas.feedStepsPerPlatform : baseOverseas.feedStepsPerPlatform
   const feedStepsPerPlatform = (strict && inOverseas.feedStepsPerPlatform !== undefined)
     ? parseBoundedInt(rawSteps, 3, 60, '海外单平台每次刷流条数')
@@ -2421,6 +2435,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     },
     overseas: {
       autoBookmark,
+      skipThemeFilter,
       feedStepsPerPlatform,
       xSearchKeywords,
     },
@@ -3217,6 +3232,7 @@ function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null
     x: overseasHealth?.x || null,
     tiktok: overseasHealth?.tiktok || null,
     instagram: overseasHealth?.instagram || null,
+    youtube: overseasHealth?.youtube || null,
   }
   return MONITORED_PLATFORMS.map(({ key, label }) => {
     let latestEntry = null
@@ -4895,6 +4911,7 @@ const SINGLE_ACCOUNT_META = {
   x: { label: 'X 账号', runId: X_OFFLINE_RUN_ID, ackField: 'xOfflineAck', workerField: 'xAccount' },
   tiktok: { label: 'TikTok 账号', runId: TIKTOK_OFFLINE_RUN_ID, ackField: 'tiktokOfflineAck', workerField: 'tiktokAccount' },
   instagram: { label: 'Instagram 账号', runId: INSTAGRAM_OFFLINE_RUN_ID, ackField: 'instagramOfflineAck', workerField: 'instagramAccount' },
+  youtube: { label: 'YouTube 账号', runId: YOUTUBE_OFFLINE_RUN_ID, ackField: 'youtubeOfflineAck', workerField: 'youtubeAccount' },
 }
 
 function evaluateSinglePlatformAccount(platKey, rawAcc, data = null) {
@@ -5194,7 +5211,8 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
   const xAccount = evaluateSinglePlatformAccount('x', rawWorker?.xAccount, data)
   const tiktokAccount = evaluateSinglePlatformAccount('tiktok', rawWorker?.tiktokAccount, data)
   const instagramAccount = evaluateSinglePlatformAccount('instagram', rawWorker?.instagramAccount, data)
-  const overseasAccounts = { x: xAccount, tiktok: tiktokAccount, instagram: instagramAccount }
+  const youtubeAccount = evaluateSinglePlatformAccount('youtube', rawWorker?.youtubeAccount, data)
+  const overseasAccounts = { x: xAccount, tiktok: tiktokAccount, instagram: instagramAccount, youtube: youtubeAccount }
   const systemMetrics = evaluateSystemMetrics(rawWorker?.systemMetrics)
   const workerServices = Array.isArray(rawWorker?.services) && rawWorker.services.length > 0
     ? rawWorker.services
@@ -5227,6 +5245,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
         xAccount,
         tiktokAccount,
         instagramAccount,
+        youtubeAccount,
       },
       offlineAlert: {
         runId: WORKER_OFFLINE_RUN_ID,
@@ -5240,6 +5259,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       xAccount,
       tiktokAccount,
       instagramAccount,
+      youtubeAccount,
       overseasAccounts,
       queue: queueView,
     }
@@ -5277,7 +5297,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
     }
   }
 
-  const singleAccounts = [douyinAccount, bilibiliAccount, xAccount, tiktokAccount, instagramAccount]
+  const singleAccounts = [douyinAccount, bilibiliAccount, xAccount, tiktokAccount, instagramAccount, youtubeAccount]
   const anySingleError = singleAccounts.some(a => a.level === 'error')
   const anySingleWarning = singleAccounts.some(a => a.level === 'warning')
   const activeTask = queueView.activeTask
@@ -5319,6 +5339,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
       xAccount,
       tiktokAccount,
       instagramAccount,
+      youtubeAccount,
     },
     offlineAlert,
     xhsAccounts,
@@ -5327,13 +5348,45 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
     xAccount,
     tiktokAccount,
     instagramAccount,
+    youtubeAccount,
     overseasAccounts,
     queue: queueView,
   }
 }
 
-function isPlatformBlockedOnWorker(plat, worker, data = null) {
+function doesTaskRequireYoutubeLogin(taskOrRule) {
+  if (!taskOrRule || typeof taskOrRule !== 'object') return false
+  const rm = String(taskOrRule.ruleMode || taskOrRule.mode || '').trim()
+  const kd = String(taskOrRule.kind || '').trim()
+  return rm === 'feed' || rm === 'favorites' || kd === 'overseas_feed' || kd === 'youtube_favorites'
+}
+
+async function collectKnownYoutubeVideoIds() {
+  try {
+    const { data } = await readJson(storagePrefix + 'topics.json', () => ({ items: [] }))
+    const ids = []
+    const seen = new Set()
+    for (const item of data?.items || []) {
+      if (!item || item.deletedAt) continue
+      const sp = String(item.sourcePostId || '')
+      if (sp.startsWith('youtube:')) {
+        const yid = sp.slice('youtube:'.length).trim()
+        if (/^[A-Za-z0-9_-]{11}$/.test(yid) && !seen.has(yid)) {
+          seen.add(yid)
+          ids.push(yid)
+          if (ids.length >= 400) break
+        }
+      }
+    }
+    return ids
+  } catch {
+    return []
+  }
+}
+
+function isPlatformBlockedOnWorker(plat, worker, data = null, taskContext = null) {
   if (PUBLIC_COOKIE_FREE_PLATFORMS.has(plat)) return false
+  if (plat === 'youtube' && !doesTaskRequireYoutubeLogin(taskContext)) return false
   if (!worker) return false
   if (plat === 'xiaohongshu') {
     const map = worker.xhsAccounts && typeof worker.xhsAccounts === 'object' ? worker.xhsAccounts : {}
@@ -5370,7 +5423,7 @@ function claimFirstQueuedTask(queue, worker, nowIso, data = null) {
   let skippedBlockedPlats = []
   for (const cand of candidates) {
     const reqPlats = Array.isArray(cand.platforms) ? cand.platforms : []
-    const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, worker, data))
+    const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, worker, data, cand))
     if (reqPlats.length > 0 && blockedPlats.length >= reqPlats.length) {
       const names = blockedPlats.map(platformDisplayName).join(' / ')
       cand.progress = `暂停领单：${names} 当前处于掉线/待核验状态，核验恢复登录后将自动解锁执行`
@@ -5556,6 +5609,11 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
         slot: cleanIdentifier(data.worker?.instagramAccount?.slot || 'default', 40, 'default'),
         startIso: safeIsoTime(data.worker?.instagramAccount?.originalBlockedAt || data.worker?.instagramAccount?.blockedAt, ''),
       },
+      youtube: {
+        active: data.worker?.youtubeAccount?.status === 'blocked' || Boolean(data.worker?.youtubeAccount?.pendingVerification),
+        slot: cleanIdentifier(data.worker?.youtubeAccount?.slot || 'default', 40, 'default'),
+        startIso: safeIsoTime(data.worker?.youtubeAccount?.originalBlockedAt || data.worker?.youtubeAccount?.blockedAt, ''),
+      },
     }
     const xhsAccountsMap = normalizeXhsAccountsMap(input.xhsAccounts, data.worker?.xhsAccounts)
     const douyinAccount = normalizeSinglePlatformAccount(input.douyinAccount, data.worker?.douyinAccount, 'douyin')
@@ -5563,6 +5621,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     const xAccount = normalizeSinglePlatformAccount(input.xAccount, data.worker?.xAccount, 'x')
     const tiktokAccount = normalizeSinglePlatformAccount(input.tiktokAccount, data.worker?.tiktokAccount, 'tiktok')
     const instagramAccount = normalizeSinglePlatformAccount(input.instagramAccount, data.worker?.instagramAccount, 'instagram')
+    const youtubeAccount = normalizeSinglePlatformAccount(input.youtubeAccount, data.worker?.youtubeAccount, 'youtube')
     const systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker?.systemMetrics)
     const services = normalizeStandbyServices(input.services, data.worker?.services)
 
@@ -5597,6 +5656,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ...(xAccount ? { xAccount } : {}),
       ...(tiktokAccount ? { tiktokAccount } : {}),
       ...(instagramAccount ? { instagramAccount } : {}),
+      ...(youtubeAccount ? { youtubeAccount } : {}),
     }
     if (effectiveDutyId === 'macmini') {
       data.macminiHost = {
@@ -5632,6 +5692,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       ['x', xAccount],
       ['tiktok', tiktokAccount],
       ['instagram', instagramAccount],
+      ['youtube', youtubeAccount],
     ]) {
       if (prevSingleRecoverInfo[pKey]?.active && accObj?.status === 'ok') {
         const curSlot = cleanIdentifier(accObj.slot || prevSingleRecoverInfo[pKey].slot || 'default', 40, 'default')
@@ -5650,6 +5711,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
     if (evaluateSinglePlatformAccount('x', xAccount, data).level !== 'error') data.xOfflineAck = null
     if (evaluateSinglePlatformAccount('tiktok', tiktokAccount, data).level !== 'error') data.tiktokOfflineAck = null
     if (evaluateSinglePlatformAccount('instagram', instagramAccount, data).level !== 'error') data.instagramOfflineAck = null
+    if (evaluateSinglePlatformAccount('youtube', youtubeAccount, data).level !== 'error') data.youtubeOfflineAck = null
 
     // 检查是否有遗留 running 任务与 Mac mini 实际空闲状态不一致（error 上报或爬虫收尾子进程心跳时不误杀正在收尾的任务）
     const runningTask = queue.tasks.find(t => t && t.status === 'running')
@@ -5699,6 +5761,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       )
       : null
 
+    const knownYoutubeIds = await collectKnownYoutubeVideoIds()
     const view = evaluateWorkerStatus(data, nowMs, config)
     return {
       ok: true,
@@ -5706,6 +5769,7 @@ export async function workerHeartbeat(input = {}, nowMs = Date.now()) {
       queuePaused: queue.paused,
       config,
       activeDeals: runtimeActiveDeals,
+      ...(knownYoutubeIds.length > 0 ? { knownYoutubeIds } : {}),
       claimedTask: deliveredClaimedTask,
       ...(accountResets.length > 0 ? { accountResets } : {}),
       ...(desiredToggles ? { desiredToggles } : {}),
@@ -5826,7 +5890,7 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
         /入库失败|执行异常|写入失败|超时|timeout/i.test(String(linkedRunObj.errorSummary || linkedRunObj.error || ''))
       )
     )
-    const otherPlatformMentioned = /\[(?:douyin|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:抖音|B站|TikTok|Instagram|X\s*账号)/i.test(errorText)
+    const otherPlatformMentioned = /\[(?:douyin|bilibili|x|tiktok|instagram|youtube)(?::[^\]]+)?\]|(?:抖音|B站|TikTok|Instagram|YouTube|X\s*账号)/i.test(errorText)
     const isRealExecFailure = /超时|timeout|异常退出|执行异常|入库失败|写入失败|守护进程调用异常|进程响应异常|连接.*失败|网络异常|HTTP\s*[45]\d\d|数据库|磁盘/i.test(errorText)
     const isXhsAuthRiskText = /验证|风控|登录|滑块|安全|blocked|验证码/i.test(errorText)
     const isSingleXhsFailover =
@@ -5985,9 +6049,11 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
 
   const defaultKind = ruleMode === 'feed'
     ? 'overseas_feed'
-    : ruleMode === 'target'
-      ? 'target_watch'
-      : 'weekly_hot'
+    : ruleMode === 'favorites'
+      ? 'youtube_favorites'
+      : ruleMode === 'target'
+        ? 'target_watch'
+        : 'weekly_hot'
   const kind = ytTargetRule ? 'target_watch' : cleanIdentifier(input.kind, 40, defaultKind)
   const allowedOrder = ALL_ALLOWED_PLATFORMS
 
@@ -6004,24 +6070,28 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
 
   const defaultPlats = matchedRule
     ? matchedRule.platforms
-    : (kind === 'overseas_feed' || ruleMode === 'feed')
-      ? ['x', 'tiktok', 'instagram']
-      : ruleMode === 'trending'
-        ? ['github', 'hellogithub']
-        : (ruleMode === 'target' || kind === 'target_watch')
-          ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
-          : config.platforms
+    : (kind === 'youtube_favorites' || ruleMode === 'favorites')
+      ? ['youtube']
+      : (kind === 'overseas_feed' || ruleMode === 'feed')
+        ? ['x', 'tiktok', 'instagram']
+        : ruleMode === 'trending'
+          ? ['github', 'hellogithub']
+          : (ruleMode === 'target' || kind === 'target_watch')
+            ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
+            : config.platforms
   const rawPlats = hasExplicitInputPlats ? input.platforms : defaultPlats
   const modeAllowedPlats = ruleMode === 'feed'
     ? FEED_ALLOWED_PLATFORMS
-    : ruleMode === 'trending'
-      ? TRENDING_ALLOWED_PLATFORMS
-      : ruleMode === 'search'
-        ? [...SEARCH_ALLOWED_PLATFORMS, ...TRENDING_ALLOWED_PLATFORMS]
-        : allowedOrder
+    : (ruleMode === 'favorites' || kind === 'youtube_favorites')
+      ? FAVORITES_ALLOWED_PLATFORMS
+      : ruleMode === 'trending'
+        ? TRENDING_ALLOWED_PLATFORMS
+        : ruleMode === 'search'
+          ? [...SEARCH_ALLOWED_PLATFORMS, ...TRENDING_ALLOWED_PLATFORMS]
+          : allowedOrder
   const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => modeAllowedPlats.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
-  if ((kind === 'weekly_hot' || kind === 'overseas_feed') && ruleMode !== 'target' && platforms.length === 0) {
+  if ((kind === 'weekly_hot' || kind === 'overseas_feed' || kind === 'youtube_favorites') && ruleMode !== 'target' && platforms.length === 0) {
     fail('请至少选择一个要执行的平台')
   }
 
@@ -6036,10 +6106,10 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     const xKws = Array.isArray(config.overseas?.xSearchKeywords) ? config.overseas.xSearchKeywords : []
     baseKeywords = xKws.length > 0 ? xKws : ['AI video tutorial', 'Vibe Coding', 'AI workflow']
   }
-  const keywords = ruleMode === 'feed' || ruleMode === 'target' || ruleMode === 'trending'
+  const keywords = ruleMode === 'feed' || ruleMode === 'favorites' || kind === 'youtube_favorites' || ruleMode === 'target' || ruleMode === 'trending'
     ? (ruleMode === 'trending' && hasExplicitKeywords ? parseKeywordsList(input.keywords) : [])
     : (hasExplicitKeywords ? parseKeywordsList(input.keywords) : (hasGeneralKeywordPlat ? baseKeywords : []))
-  if (kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'target' && ruleMode !== 'trending' && hasGeneralKeywordPlat && keywords.length === 0) {
+  if (kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'favorites' && ruleMode !== 'target' && ruleMode !== 'trending' && hasGeneralKeywordPlat && keywords.length === 0) {
     fail('包含检索平台时，请至少配置一个搜索关键词')
   }
 
@@ -6077,7 +6147,7 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     fail('仅勾选 X 关键词检索时，请至少填写一个搜索关键词')
   }
 
-  const allFeedOverseasOnly = platforms.length > 0 && platforms.every(p => FEED_ALLOWED_PLATFORMS.includes(p))
+  const allFeedOverseasOnly = platforms.length > 0 && platforms.every(p => ['x', 'tiktok', 'instagram'].includes(p))
   const allTrendingOnly = platforms.length > 0 && platforms.every(p => TRENDING_ALLOWED_PLATFORMS.includes(p))
   const platText = platforms.map(platformDisplayName).join(' / ')
   let defaultTitle = 'Mac mini 调度任务'
@@ -6085,10 +6155,12 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     defaultTitle = `${matchedRule.name}${platText ? `（${platText}）` : (targets.length ? `（${targets.length} 个目标）` : '')}`
   } else if (ruleMode === 'target' || kind === 'target_watch') {
     defaultTitle = `定点抓取（${targets.length} 个博主/网站目标）`
+  } else if (ruleMode === 'favorites' || kind === 'youtube_favorites') {
+    defaultTitle = `YouTube 点赞与稍后观看同步`
   } else if (ruleMode === 'trending' || allTrendingOnly) {
     defaultTitle = `开源榜单抓取（${platText}）`
   } else if (kind === 'overseas_feed' || ruleMode === 'feed' || (allFeedOverseasOnly && !ruleMode)) {
-    defaultTitle = `海外低频刷流与收藏（${platText}）`
+    defaultTitle = `低频个性化刷流与收藏（${platText}）`
   } else if (kind === 'weekly_hot') {
     defaultTitle = `高赞抓取（${platText}${hasGeneralKeywordPlat ? ` · ${keywords.length} 个词` : ''}）`
   }
@@ -6103,6 +6175,13 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       .reduce((max, t) => Math.max(max, Number(t.priority) || 0), 0)
     const priority = input.prioritize ? maxPriority + 1 : 0
 
+    const knownYtIds = (
+      platforms.includes('youtube') &&
+      (ruleMode === 'feed' || ruleMode === 'favorites' || kind === 'overseas_feed' || kind === 'youtube_favorites')
+    )
+      ? await collectKnownYoutubeVideoIds()
+      : []
+
     const task = {
       id: 'qtask-' + randomUUID().slice(0, 8),
       kind,
@@ -6114,8 +6193,14 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       platforms,
       keywords,
       ...(targets.length > 0 ? { targets } : {}),
+      ...(knownYtIds.length > 0 ? { knownIds: knownYtIds } : {}),
       thresholds: normalizedTaskCfg.thresholds,
-      overseas: normalizedTaskCfg.overseas,
+      overseas: {
+        ...normalizedTaskCfg.overseas,
+        ...(input.overseas?.skipThemeFilter !== undefined || sourceOverseas?.skipThemeFilter !== undefined
+          ? { skipThemeFilter: parseStrictBoolean(input.overseas?.skipThemeFilter, sourceOverseas?.skipThemeFilter ?? false, false, '') }
+          : {}),
+      },
       aiCuration: normalizeAiCurationConfig(input.aiCuration, config?.aiCuration || DEFAULT_AI_CURATION, false),
       priority,
       status: 'queued',
@@ -6557,8 +6642,8 @@ export async function sendWorkerCommand(input = {}, actor, nowMs = Date.now()) {
 
   if (['open_platform', 'capture_login_qr', 'verify_login', 'close_login_tab'].includes(rawCmd)) {
     platform = normalizePlatformKey(input.platform)
-    if (!ALL_ALLOWED_PLATFORMS.includes(platform)) {
-      fail('请选择有效的目标平台')
+    if (!PLATFORM_LOGIN_URLS[platform]) {
+      fail('请选择有效且支持登录态管理的目标平台')
     }
     slot = cleanIdentifier(input.slot, 40, 'default')
     if (!VALID_EGO_SLOTS.has(slot)) {
@@ -6800,7 +6885,7 @@ function hasClaimableQueuedScrapingTask(data) {
   const candidates = orderedQueuedCandidates(queue.tasks || [])
   return candidates.some(cand => {
     const reqPlats = Array.isArray(cand.platforms) ? cand.platforms : []
-    const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, data?.worker, data))
+    const blockedPlats = reqPlats.filter(p => isPlatformBlockedOnWorker(p, data?.worker, data, cand))
     return !(reqPlats.length > 0 && blockedPlats.length >= reqPlats.length)
   })
 }
@@ -7822,7 +7907,7 @@ function isRunCoveredByActiveAccountAlert(run, unresolvedAccountPlatforms) {
   return allBlockedOnly && targetPlats.every(p => unresolvedAccountPlatforms.has(p))
 }
 
-function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth) {
+function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth, youtubeHealth = null) {
   const set = new Set()
   if (xhsHealth?.unresolved) set.add('xiaohongshu')
   if (douyinHealth?.unresolved) set.add('douyin')
@@ -7830,6 +7915,7 @@ function buildUnresolvedAccountPlatformSet(xhsHealth, douyinHealth, bilibiliHeal
   if (xHealth?.unresolved) set.add('x')
   if (tiktokHealth?.unresolved) set.add('tiktok')
   if (instagramHealth?.unresolved) set.add('instagram')
+  if (youtubeHealth?.unresolved) set.add('youtube')
   return set
 }
 
@@ -7882,8 +7968,9 @@ async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = 
   const xHealth = workerState.xAccount
   const tiktokHealth = workerState.tiktokAccount
   const instagramHealth = workerState.instagramAccount
+  const youtubeHealth = workerState.youtubeAccount
   const unresolvedAccountPlats = buildUnresolvedAccountPlatformSet(
-    xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth,
+    xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth, youtubeHealth,
   )
   const unresolvedRunErrors = runs.filter(r =>
     r.hasError && !r.acknowledgedAt && !isRunCoveredByActiveAccountAlert(r, unresolvedAccountPlats)
@@ -7897,10 +7984,11 @@ async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = 
     (bilibiliHealth.unresolved ? 1 : 0) +
     (xHealth.unresolved ? 1 : 0) +
     (tiktokHealth.unresolved ? 1 : 0) +
-    (instagramHealth.unresolved ? 1 : 0)
+    (instagramHealth.unresolved ? 1 : 0) +
+    (youtubeHealth.unresolved ? 1 : 0)
   const warningParts = []
   if (xhsHealth.warning) warningParts.push(`小红书双小号：${xhsHealth.summary}`)
-  for (const acc of [douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth]) {
+  for (const acc of [douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth, youtubeHealth]) {
     if (acc?.warning) warningParts.push(`${acc.label}：${acc.summary}`)
   }
   const warningCount = warningParts.length
@@ -7931,6 +8019,7 @@ async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = 
     xAccountAlert: xHealth,
     tiktokAccountAlert: tiktokHealth,
     instagramAccountAlert: instagramHealth,
+    youtubeAccountAlert: youtubeHealth,
     worker: workerState.worker,
     macminiHost,
     standbyWorkers: evaluateStandbyWorkers(data, nowMs),
@@ -8208,8 +8297,9 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
   const xHealth = workerState.xAccount
   const tiktokHealth = workerState.tiktokAccount
   const instagramHealth = workerState.instagramAccount
+  const youtubeHealth = workerState.youtubeAccount
   const unresolvedAccountPlats = buildUnresolvedAccountPlatformSet(
-    xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth,
+    xhsHealth, douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth, youtubeHealth,
   )
   const unresolvedRunErrors = runs.filter(r =>
     r.hasError && !r.acknowledgedAt && !isRunCoveredByActiveAccountAlert(r, unresolvedAccountPlats)
@@ -8223,10 +8313,11 @@ export async function readOpsAlertSummary(nowMs = Date.now()) {
     (bilibiliHealth.unresolved ? 1 : 0) +
     (xHealth.unresolved ? 1 : 0) +
     (tiktokHealth.unresolved ? 1 : 0) +
-    (instagramHealth.unresolved ? 1 : 0)
+    (instagramHealth.unresolved ? 1 : 0) +
+    (youtubeHealth.unresolved ? 1 : 0)
   const warningParts = []
   if (xhsHealth.warning) warningParts.push(`小红书双小号：${xhsHealth.summary}`)
-  for (const acc of [douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth]) {
+  for (const acc of [douyinHealth, bilibiliHealth, xHealth, tiktokHealth, instagramHealth, youtubeHealth]) {
     if (acc?.warning) warningParts.push(`${acc.label}：${acc.summary}`)
   }
   const warningCount = warningParts.length

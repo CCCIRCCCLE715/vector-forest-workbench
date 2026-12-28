@@ -140,6 +140,7 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
         "x": False,
         "tiktok": False,
         "instagram": False,
+        "youtube": False,
     }
     citro_base = Path.home() / "Library" / "Application Support" / "Citro Labs"
     cand_dirs = [
@@ -173,6 +174,7 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
         x_names = {n for h, n in active if _host_matches_domain(h, "x.com") or _host_matches_domain(h, "twitter.com")}
         tt_names = {n for h, n in active if _host_matches_domain(h, "tiktok.com")}
         ig_names = {n for h, n in active if _host_matches_domain(h, "instagram.com")}
+        yt_names = {n for h, n in active if _host_matches_domain(h, "youtube.com")}
 
         if dy_names & {"sessionid", "sessionid_ss", "sid_tt", "uid_tt"}:
             res["douyin"] = True
@@ -186,6 +188,12 @@ def snapshot_slot_cookie_presence(slot: str) -> dict[str, Any]:
             res["tiktok"] = True
         if "sessionid" in ig_names and ("ds_user_id" in ig_names or "csrftoken" in ig_names):
             res["instagram"] = True
+        if (
+            ({"SAPISID", "SID"} <= yt_names)
+            or ({"__Secure-3PAPISID", "__Secure-3PSID"} <= yt_names)
+            or ({"__Secure-1PAPISID", "__Secure-1PSID"} <= yt_names)
+        ):
+            res["youtube"] = True
     return res
 
 
@@ -1976,6 +1984,487 @@ if (cfg.platform === "x") {
   console.log("EGORESULT:" + JSON.stringify({
     blocked: false,
     scanned: seenCodes.size,
+    validCards,
+    bookmarkAttempts,
+    bookmarkedCount,
+    items: collected,
+  }));
+}
+
+if (cfg.platform === "youtube") {
+  const page = task.page("p4");
+  const ytMode = cfg.mode === "favorites" ? "favorites" : "feed";
+  const skipKeywordFilter = Boolean(cfg.skipKeywordFilter || cfg.skipThemeFilter);
+  const targetItems = Math.max(4, Math.min(60, Number(cfg.targetItems ?? cfg.feedSteps ?? 20)));
+  const knownIds = new Set(
+    Array.isArray(cfg.knownIds)
+      ? cfg.knownIds.map(s => String(s || "").replace(/^youtube:/i, "").trim()).filter(Boolean)
+      : []
+  );
+
+  const checkYoutubeRiskAndLogin = async () => {
+    return page.evaluate(() => {
+      const href = String(location.href || "");
+      const host = String(location.hostname || "").toLowerCase();
+      const bodyText = ((document.body && document.body.innerText) || "").slice(0, 1800);
+      if (
+        /accounts\.google\.com/i.test(host) ||
+        /\/sorry\/index|\/ServiceLogin|\/v3\/signin/i.test(href) ||
+        !!document.querySelector("#recaptcha, .g-recaptcha, iframe[src*='recaptcha' i]") ||
+        /confirm you['’]re not a robot|sign in to confirm you['’]re not a robot|请登录以确认您不是机器人|系统检测到您的计算机网络中存在异常流量/i.test(bodyText)
+      ) {
+        return { blocked: true, reason: "YouTube 触发登录墙或人机验证，请在运维模块打开窗口确认登录态" };
+      }
+      const ytLoggedIn = Boolean(
+        (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.LOGGED_IN === true) ||
+        document.querySelector("#avatar-btn, ytd-topbar-menu-button-renderer img#img")
+      );
+      const hasSignInBtn = !!document.querySelector("ytd-masthead a[href*='accounts.google.com/ServiceLogin']");
+      const hasLoggedOutBlankFeed = /搜索即可开始体验|Try searching to get started/i.test(bodyText);
+      if (!ytLoggedIn || hasSignInBtn || hasLoggedOutBlankFeed) {
+        return { blocked: true, reason: "YouTube 当前未登录账号，无法获取个性化首页推荐流或个人点赞收藏，请在运维模块登录 YouTube" };
+      }
+      return { blocked: false, reason: "" };
+    });
+  };
+
+  // 同源轻量读取单条视频精确点赞数、发布日期与简介（复用当前已登录会话，不离开列表页滚动位置）
+  const enrichYoutubeWatchMeta = async (vid) => {
+    return page.evaluate(async (videoId) => {
+      const out = { likes: null, likesRaw: "", views: null, publishedAt: "", durationSec: 0, description: "", author: "", authorHandle: "" };
+      try {
+        const res = await fetch("https://www.youtube.com/watch?v=" + encodeURIComponent(videoId) + "&hl=en", {
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(9000),
+        });
+        if (!res.ok) return out;
+        const html = await res.text();
+        const pubM = html.match(/"(?:publishDate|uploadDate)"\s*:\s*"(\d{4}-\d{2}-\d{2})/);
+        if (pubM) out.publishedAt = pubM[1];
+        const viewM = html.match(/"viewCount"\s*:\s*"(\d+)"/);
+        if (viewM) out.views = Number(viewM[1]);
+        const lenM = html.match(/"lengthSeconds"\s*:\s*"(\d+)"/);
+        if (lenM) out.durationSec = Number(lenM[1]);
+        const authorM = html.match(/"ownerChannelName"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+        if (authorM) {
+          try { out.author = JSON.parse('"' + authorM[1] + '"'); } catch {}
+        }
+        const profM = html.match(/"ownerProfileUrl"\s*:\s*"https?:\\?\/\\?\/(?:www\.)?youtube\.com\\?\/@([A-Za-z0-9._-]{2,40})"/);
+        if (profM) out.authorHandle = profM[1];
+        const descM = html.match(/"shortDescription"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+        if (descM) {
+          try { out.description = JSON.parse('"' + descM[1] + '"').slice(0, 600); } catch {}
+        }
+        // 解析点赞数：兼容 likeCount 数值字段、accessibility label ("12,345 likes" / "1.2万 人顶过") 与 buttonViewModel title
+        const exactLikeM =
+          html.match(/"likeCount"\s*:\s*"?(\d{1,11})"?/) ||
+          html.match(/"likeCountIfIndifferent"\s*:\s*"(\d{1,11})"/);
+        if (exactLikeM) {
+          out.likes = Number(exactLikeM[1]);
+          out.likesRaw = String(exactLikeM[1]);
+        } else {
+          const ariaLikeM =
+            html.match(/like this video along with ([\d,]+) other/i) ||
+            html.match(/"label"\s*:\s*"([\d,]+)\s+likes"/i) ||
+            html.match(/"accessibilityText"\s*:\s*"[^"]*?([\d,.]+\s*[KkMmWw万]?)\s*(?:likes|人顶过|次赞)/i) ||
+            html.match(/"iconName"\s*:\s*"LIKE"[\s\S]{0,260}?"title"\s*:\s*"([\d,.]+\s*[KkMmWw万]?)"/);
+          if (ariaLikeM) {
+            out.likesRaw = String(ariaLikeM[1]).trim();
+          }
+        }
+      } catch {}
+      return out;
+    }, vid);
+  };
+
+  const formatSecDuration = (sec) => {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    if (!s) return "";
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h > 0
+      ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
+      : `${m}:${String(r).padStart(2, "0")}`;
+  };
+
+  const cutoffMs = Date.now() - publishWindowDays * 86400 * 1000 - 36 * 3600 * 1000;
+  const collected = [];
+  const seenVids = new Set();
+  let validCards = 0;
+  let bookmarkAttempts = 0;
+  let bookmarkedCount = 0;
+
+  if (ytMode === "favorites") {
+    const playlists = Array.isArray(cfg.playlists) && cfg.playlists.length > 0
+      ? cfg.playlists
+      : [
+          { listId: "LL", label: "赞过的视频" },
+          { listId: "WL", label: "稍后观看" },
+        ];
+    for (let pIdx = 0; pIdx < playlists.length; pIdx++) {
+      if (collected.length >= maxKeep) break;
+      const remainingLists = Math.max(1, playlists.length - pIdx);
+      const listTargetCap = Math.min(
+        maxKeep,
+        collected.length + Math.max(1, Math.ceil((maxKeep - collected.length) / remainingLists))
+      );
+      const pl = playlists[pIdx];
+      const plUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(pl.listId)}`;
+      try {
+        await page.goto(plUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+      } catch (e) {
+        console.log("EGORESULT:" + JSON.stringify({
+          nav_failed: true,
+          reason: `YouTube ${pl.label}页面打开失败: ${String((e && e.message) || e).slice(0, 120)}`,
+          scanned: seenVids.size,
+          items: collected,
+        }));
+        return;
+      }
+      await sleep(rand(2200, 3400));
+      const risk = await checkYoutubeRiskAndLogin();
+      if (risk.blocked) {
+        console.log("EGORESULT:" + JSON.stringify({
+          blocked: true,
+          reason: risk.reason,
+          scanned: seenVids.size,
+          validCards,
+          bookmarkAttempts: 0,
+          bookmarkedCount: 0,
+          items: collected,
+        }));
+        return;
+      }
+
+      const maxScrolls = Math.max(2, Math.min(10, Math.ceil(targetItems / 8)));
+      let consecutiveKnown = 0;
+      let staleRounds = 0;
+      for (let sIdx = 0; sIdx < maxScrolls && collected.length < listTargetCap; sIdx++) {
+        const prevSeen = seenVids.size;
+        const rows = await page.evaluate(() => {
+          const cards = [...document.querySelectorAll("ytd-playlist-video-renderer")];
+          const out = [];
+          for (const card of cards) {
+            const a = card.querySelector("a#video-title[href*='/watch?v='], a[href*='/watch?v=']");
+            if (!a) continue;
+            const href = a.getAttribute("href") || "";
+            const m = href.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+            if (!m) continue;
+            const vid = m[1];
+            const title = ((a.getAttribute("title") || a.textContent || "")).replace(/\s+/g, " ").trim();
+            if (!title || /^\[(?:已删除视频|私享视频|Deleted video|Private video)\]$/i.test(title)) continue;
+            const chEl = card.querySelector("ytd-channel-name a, .ytd-channel-name a");
+            const author = chEl ? (chEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+            const chHref = chEl ? (chEl.getAttribute("href") || "") : "";
+            const hm = chHref.match(/\/@([A-Za-z0-9._-]{2,40})/);
+            const durEl = card.querySelector("ytd-thumbnail-overlay-time-status-renderer, badge-shape .yt-badge-shape__text");
+            const dur = durEl ? (durEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+            out.push({
+              vid,
+              title,
+              author,
+              handle: hm ? hm[1] : "",
+              duration: /^\d{1,2}:\d{2}(?::\d{2})?$/.test(dur) ? dur : "",
+            });
+          }
+          return out;
+        });
+
+        for (const r of rows) {
+          if (seenVids.has(r.vid)) continue;
+          seenVids.add(r.vid);
+          validCards++;
+          if (knownIds.has(r.vid)) {
+            consecutiveKnown++;
+            if (consecutiveKnown >= 10) break;
+            continue;
+          }
+          consecutiveKnown = 0;
+          if (isOwnHandle(r.handle) || isOwnHandle(r.author)) continue;
+          if (!skipKeywordFilter && !hasTopicSignal(r.title + " " + r.author)) continue;
+
+          const meta = await enrichYoutubeWatchMeta(r.vid);
+          await sleep(rand(220, 480));
+          const authorFinal = r.author || meta.author || "";
+          const handleFinal = r.handle || meta.authorHandle || "";
+          if (isOwnHandle(handleFinal) || isOwnHandle(authorFinal)) continue;
+          if (!skipKeywordFilter && !hasTopicSignal(r.title + " " + authorFinal + " " + (meta.description || ""))) continue;
+
+          let likesVal = meta.likes !== null ? meta.likes : parseMetricCount(meta.likesRaw);
+          const viewsVal = meta.views;
+          if (minLikes > 0) {
+            if (likesVal !== null) {
+              if (likesVal < minLikes) continue;
+            } else if (viewsVal !== null) {
+              if (viewsVal < minLikes * 25) continue;
+              likesVal = Math.max(minLikes, Math.round(viewsVal * 0.03));
+            } else {
+              continue;
+            }
+          }
+
+          collected.push({
+            platform: "youtube",
+            post_id: r.vid,
+            url: `https://www.youtube.com/watch?v=${r.vid}`,
+            title: r.title.slice(0, 180),
+            author: authorFinal || (handleFinal ? "@" + handleFinal : ""),
+            description: cleanCaptionNoise(meta.description || r.title).slice(0, 600),
+            likes: likesVal !== null ? likesVal : 0,
+            likes_label: meta.likesRaw || "",
+            views: viewsVal || 0,
+            duration: r.duration || formatSecDuration(meta.durationSec),
+            published_at: meta.publishedAt || "",
+            cover_url: `https://i.ytimg.com/vi/${r.vid}/hqdefault.jpg`,
+            bookmarked: true,
+            already_bookmarked: true,
+            newly_bookmarked: false,
+            capture_mode: "favorite_sync",
+            source_channel: "youtube_favorites",
+            playlist_source: pl.label,
+          });
+          if (collected.length >= listTargetCap) break;
+        }
+
+        if (consecutiveKnown >= 10 || collected.length >= listTargetCap || seenVids.size >= targetItems * 2 * (pIdx + 1)) break;
+        if (seenVids.size === prevSeen) {
+          staleRounds++;
+          if (staleRounds >= 2) break;
+        } else {
+          staleRounds = 0;
+        }
+        await page.evaluate(() => window.scrollBy({ top: Math.max(640, window.innerHeight * 0.9), behavior: "smooth" }));
+        await sleep(rand(2200, 3600));
+      }
+      if (pIdx + 1 < playlists.length && collected.length < maxKeep) {
+        await sleep(rand(1800, 3000));
+      }
+    }
+
+    console.log("EGORESULT:" + JSON.stringify({
+      blocked: false,
+      scanned: seenVids.size,
+      validCards,
+      bookmarkAttempts: 0,
+      bookmarkedCount: 0,
+      items: collected,
+    }));
+    return;
+  }
+
+  // YouTube 首页个性化推荐刷流 (mode === "feed")
+  try {
+    await page.goto("https://www.youtube.com/", { waitUntil: "domcontentloaded", timeout: 30000 });
+  } catch (e) {
+    console.log("EGORESULT:" + JSON.stringify({
+      nav_failed: true,
+      reason: `YouTube 首页打开失败: ${String((e && e.message) || e).slice(0, 120)}`,
+      scanned: 0,
+      items: [],
+    }));
+    return;
+  }
+  await sleep(rand(2600, 3800));
+  const initRisk = await checkYoutubeRiskAndLogin();
+  if (initRisk.blocked) {
+    console.log("EGORESULT:" + JSON.stringify({
+      blocked: true,
+      reason: initRisk.reason,
+      scanned: 0,
+      validCards: 0,
+      bookmarkAttempts: 0,
+      bookmarkedCount: 0,
+      items: [],
+    }));
+    return;
+  }
+
+  const maxScrollSteps = Math.max(2, Math.min(12, Math.ceil(targetItems / 4)));
+  let staleFeedRounds = 0;
+  for (let step = 0; step < maxScrollSteps && collected.length < maxKeep && seenVids.size < targetItems * 2; step++) {
+    const prevSeen = seenVids.size;
+    const feedCards = await page.evaluate(() => {
+      const nodes = [
+        ...document.querySelectorAll("ytd-rich-item-renderer, yt-lockup-view-model, ytd-grid-video-renderer"),
+      ];
+      const out = [];
+      const localSeen = new Set();
+      for (const card of nodes) {
+        if (card.querySelector("ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, [is-ad]")) continue;
+        const link =
+          card.querySelector("a#video-title-link[href*='/watch?v='], a.yt-lockup-metadata-view-model__title[href*='/watch?v='], a#video-title[href*='/watch?v='], a[href^='/shorts/']") ||
+          card.querySelector("a[href*='/watch?v=']");
+        if (!link) continue;
+        const href = link.getAttribute("href") || "";
+        if (/[?&]list=RD/i.test(href)) continue;
+        const watchM = href.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+        const shortsM = !watchM ? href.match(/\/shorts\/([A-Za-z0-9_-]{11})/) : null;
+        const vid = watchM ? watchM[1] : (shortsM ? shortsM[1] : "");
+        if (!vid || localSeen.has(vid)) continue;
+        localSeen.add(vid);
+
+        const rawTitle = (
+          link.getAttribute("title") ||
+          (card.querySelector(".yt-lockup-metadata-view-model__title, #video-title") || link).textContent ||
+          ""
+        ).replace(/\s+/g, " ").trim();
+        if (!rawTitle || rawTitle.length < 2) continue;
+
+        const cardText = (card.innerText || "").replace(/\s+/g, " ").trim();
+        if (/(?:直播中|正在观看|\bLIVE\b|\bwatching\b|Sponsored|赞助商广告)/i.test(cardText)) continue;
+
+        const chLink = card.querySelector("ytd-channel-name a, a[href^='/@'], .yt-content-metadata-view-model__metadata-row a[href^='/@']");
+        let author = chLink ? (chLink.textContent || "").replace(/\s+/g, " ").trim() : "";
+        if (!author) {
+          const firstMetaRow = card.querySelector(".yt-content-metadata-view-model__metadata-row span");
+          if (firstMetaRow) author = (firstMetaRow.textContent || "").replace(/\s+/g, " ").trim();
+        }
+        const chHref = chLink ? (chLink.getAttribute("href") || "") : "";
+        const hm = chHref.match(/\/@([A-Za-z0-9._-]{2,40})/);
+        const durEl = card.querySelector("ytd-thumbnail-overlay-time-status-renderer, badge-shape .yt-badge-shape__text");
+        const dur = durEl ? (durEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+
+        out.push({
+          vid,
+          isShorts: Boolean(shortsM),
+          title: rawTitle,
+          author,
+          handle: hm ? hm[1] : "",
+          duration: /^\d{1,2}:\d{2}(?::\d{2})?$/.test(dur) ? dur : "",
+        });
+      }
+      return out;
+    });
+
+    for (const c of feedCards) {
+      if (seenVids.has(c.vid)) continue;
+      seenVids.add(c.vid);
+      validCards++;
+      if (knownIds.has(c.vid)) continue;
+      if (isOwnHandle(c.handle) || isOwnHandle(c.author)) continue;
+      if (!skipKeywordFilter && !hasTopicSignal(c.title + " " + c.author)) continue;
+
+      const meta = await enrichYoutubeWatchMeta(c.vid);
+      await sleep(rand(220, 500));
+      const authorFinal = c.author || meta.author || "";
+      const handleFinal = c.handle || meta.authorHandle || "";
+      if (isOwnHandle(handleFinal) || isOwnHandle(authorFinal)) continue;
+
+      if (meta.publishedAt) {
+        const pubMs = Date.parse(meta.publishedAt + "T00:00:00Z");
+        if (Number.isFinite(pubMs) && pubMs < cutoffMs) continue;
+      }
+      if (!skipKeywordFilter && !hasTopicSignal(c.title + " " + authorFinal + " " + (meta.description || ""))) continue;
+
+      let likesVal = meta.likes !== null ? meta.likes : parseMetricCount(meta.likesRaw);
+      const viewsVal = meta.views;
+      if (minLikes > 0) {
+        if (likesVal !== null) {
+          if (likesVal < minLikes) continue;
+        } else if (viewsVal !== null) {
+          if (viewsVal < minLikes * 25) continue;
+          likesVal = Math.max(minLikes, Math.round(viewsVal * 0.03));
+        } else {
+          continue;
+        }
+      }
+
+      let newlyBm = false;
+      if (cfg.autoBookmark && bookmarkAttempts < maxBookmarks) {
+        bookmarkAttempts++;
+        const savedOk = await page.evaluate(async (targetVid) => {
+          const sleepIn = ms => new Promise(r => setTimeout(r, ms));
+          const anchors = [...document.querySelectorAll(`a[href*='v=${targetVid}'], a[href*='/shorts/${targetVid}']`)];
+          const card = anchors.map(a => a.closest("ytd-rich-item-renderer, yt-lockup-view-model, ytd-grid-video-renderer")).find(Boolean);
+          if (!card) return false;
+          const menuBtn = card.querySelector("ytd-menu-renderer button, .yt-lockup-metadata-view-model__menu-button button, button[aria-label*='操作菜单'], button[aria-label*='Action menu']");
+          if (!menuBtn) return false;
+          menuBtn.click();
+          await sleepIn(380);
+          const items = [...document.querySelectorAll("ytd-menu-service-item-renderer, yt-list-item-view-model, tp-yt-paper-item")];
+          const wl = items.find(el => /稍后观看|Watch later/i.test((el.textContent || "").trim()));
+          if (wl) {
+            wl.click();
+            await sleepIn(260);
+            return true;
+          }
+          document.body.click();
+          return false;
+        }, c.vid);
+        if (savedOk) {
+          newlyBm = true;
+          bookmarkedCount++;
+        }
+        await sleep(rand(500, 950));
+      }
+
+      collected.push({
+        platform: "youtube",
+        post_id: c.vid,
+        url: c.isShorts ? `https://www.youtube.com/shorts/${c.vid}` : `https://www.youtube.com/watch?v=${c.vid}`,
+        title: c.title.slice(0, 180),
+        author: authorFinal || (handleFinal ? "@" + handleFinal : ""),
+        description: cleanCaptionNoise(meta.description || c.title).slice(0, 600),
+        likes: likesVal !== null ? likesVal : 0,
+        likes_label: meta.likesRaw || "",
+        views: viewsVal || 0,
+        duration: c.duration || formatSecDuration(meta.durationSec),
+        published_at: meta.publishedAt || "",
+        cover_url: `https://i.ytimg.com/vi/${c.vid}/hqdefault.jpg`,
+        bookmarked: newlyBm,
+        already_bookmarked: false,
+        newly_bookmarked: newlyBm,
+        capture_mode: "feed_scroll",
+        source_channel: "youtube_feed",
+      });
+      if (collected.length >= maxKeep) break;
+    }
+
+    if (collected.length >= maxKeep || seenVids.size >= targetItems) break;
+    if (seenVids.size === prevSeen) {
+      staleFeedRounds++;
+      if (staleFeedRounds >= 3) break;
+    } else {
+      staleFeedRounds = 0;
+    }
+    if (step + 1 < maxScrollSteps) {
+      await sleep(rand(2800, 5200));
+      const midRisk = await checkYoutubeRiskAndLogin();
+      if (midRisk.blocked) {
+        console.log("EGORESULT:" + JSON.stringify({
+          blocked: true,
+          reason: midRisk.reason,
+          scanned: seenVids.size,
+          validCards,
+          bookmarkAttempts,
+          bookmarkedCount,
+          items: collected,
+        }));
+        return;
+      }
+      await page.evaluate(() => window.scrollBy({ top: Math.max(720, window.innerHeight * 0.95), behavior: "smooth" }));
+      await sleep(rand(1800, 2900));
+    }
+  }
+
+  const exitYtRisk = await checkYoutubeRiskAndLogin();
+  if (exitYtRisk.blocked) {
+    console.log("EGORESULT:" + JSON.stringify({
+      blocked: true,
+      reason: exitYtRisk.reason,
+      scanned: seenVids.size,
+      validCards,
+      bookmarkAttempts,
+      bookmarkedCount,
+      items: collected,
+    }));
+    return;
+  }
+
+  console.log("EGORESULT:" + JSON.stringify({
+    blocked: false,
+    scanned: seenVids.size,
     validCards,
     bookmarkAttempts,
     bookmarkedCount,

@@ -23,11 +23,11 @@
 .topic-angle-row { display:grid; grid-template-columns:minmax(0,1fr); }
 
 /* 收藏同步弹窗与结果横幅 */
-.favorite-sync-modal-body { display:grid; gap:14px; }
-.favorite-sync-section { display:grid; gap:7px; }
+.favorite-sync-modal-body { display:grid; gap:14px; min-width:0; }
+.favorite-sync-section { display:grid; gap:7px; min-width:0; }
 .favorite-sync-label { font-size:13px; font-weight:560; color:var(--foreground); }
-.favorite-options-platforms { display:grid; grid-template-columns:repeat(3, 1fr); gap:4px; padding:3px; border-radius:8px; background:var(--muted); }
-.favorite-options-platforms button { min-height:32px; padding:5px 8px; border-radius:6px; border:0; background:transparent; font-size:12.5px; color:var(--muted-foreground); white-space:nowrap; }
+.favorite-options-platforms { display:flex; flex-wrap:wrap; gap:4px; padding:4px; border-radius:8px; background:var(--muted); min-width:0; max-width:100%; box-sizing:border-box; }
+.favorite-options-platforms button { flex:1 1 auto; min-width:0; max-width:100%; min-height:32px; padding:5px 9px; border-radius:6px; border:0; background:transparent; font-size:12.5px; line-height:1.35; color:var(--muted-foreground); white-space:normal; text-align:center; overflow-wrap:anywhere; }
 .favorite-options-platforms button[aria-checked="true"],
 .favorite-options-platforms button[aria-selected="true"] { background:var(--background); color:var(--foreground); font-weight:600; box-shadow:0 1px 2px #00000012; }
 .favorite-sync-checks { display:grid; gap:8px; }

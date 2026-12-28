@@ -155,9 +155,18 @@ pub._fetch_github_repo_stars = orig_gh_stars
 spec = importlib.util.spec_from_file_location("worker", "scripts/vf-macmini-worker.py")
 worker_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker_mod)
-for p in ("youtube", "github", "hellogithub"):
+for p in ("github", "hellogithub"):
     assert worker_mod.is_platform_locally_blocked(p, {}, {}, {}) is False
     assert worker_mod._is_platform_confirmed_on_server_worker(p, {}) is True
+assert worker_mod.is_platform_locally_blocked("youtube", {}, {}, {}) is False
+assert worker_mod.is_platform_locally_blocked("youtube", {}, {"youtube": {"status": "blocked"}}, {}) is False
+assert worker_mod.is_platform_locally_blocked("youtube", {}, {"youtube": {"status": "blocked"}}, {}, rule_mode="feed") is True
+assert worker_mod.is_platform_locally_blocked("youtube", {}, {"youtube": {"status": "blocked"}}, {}, rule_mode="favorites") is True
+assert worker_mod._is_platform_confirmed_on_server_worker("youtube", {"youtubeAccount": {"status": "ok"}}, rule_mode="feed") is True
+assert worker_mod._is_platform_confirmed_on_server_worker("youtube", {"youtubeAccount": {"status": "blocked", "level": "error"}}, rule_mode="search") is True
+assert worker_mod._is_platform_confirmed_on_server_worker("youtube", {"youtubeAccount": {"status": "blocked", "level": "error"}}, rule_mode="favorites") is False
+assert worker_mod._evaluate_cookie_names_by_host([(".youtube.com", "SAPISID", 0), (".youtube.com", "SID", 0)], 100)["youtube"] is True
+assert worker_mod._evaluate_cookie_names_by_host([(".youtube.com", "VISITOR_INFO1_LIVE", 0)], 100)["youtube"] is False
 
 proc = subprocess.run(
     [sys.executable, "scripts/vf_macmini_scraper.py", "--dry-run", "--platform", "youtube", "--platform", "github", "--platform", "hellogithub"],
@@ -233,7 +242,7 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
   })
   assert.equal(reg.status, 200)
 
-  // 1. 验证可保存「仅 YouTube 检索规则」「开源榜单规则（GitHub + HelloGitHub）」「YouTube 频道定点规则」
+  // 1. 验证可保存「YouTube 检索规则」「慢速刷流（含 YouTube 首页）」「YouTube 点赞与收藏规则」「开源榜单规则」「YouTube 频道定点规则」
   const saveCfg = await call('/api/workbench', {
     method: 'POST',
     body: {
@@ -251,6 +260,29 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
             platforms: ['youtube'],
             keywords: ['AI video workflow', 'Claude Code'],
             thresholds: { minLikes: { youtube: 600 }, publishWindowDays: 7, maxItemsPerKeyword: 8, maxItemsPerRun: 30, enforceMinLikes: true },
+          },
+          {
+            id: 'rule-yt-feed',
+            name: '海外与 YouTube 首页刷流',
+            mode: 'feed',
+            enabled: true,
+            frequency: 'daily',
+            runTime: '14:00',
+            platforms: ['x', 'youtube'],
+            thresholds: { minLikes: { x: 500, youtube: 500 }, publishWindowDays: 7, maxItemsPerKeyword: 10, maxItemsPerRun: 30, enforceMinLikes: true },
+            overseas: { autoBookmark: true, feedStepsPerPlatform: 20 },
+          },
+          {
+            id: 'rule-yt-favorites',
+            name: 'YouTube 点赞与稍后观看同步',
+            mode: 'favorites',
+            enabled: true,
+            frequency: 'twice_weekly',
+            weekdays: [2, 5],
+            runTime: '11:30',
+            platforms: ['youtube'],
+            thresholds: { minLikes: { youtube: 500 }, publishWindowDays: 30, maxItemsPerKeyword: 15, maxItemsPerRun: 40, enforceMinLikes: true },
+            overseas: { skipThemeFilter: false },
           },
           {
             id: 'rule-open-trending',
@@ -277,10 +309,11 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
     },
   })
   assert.equal(saveCfg.status, 200)
-  assert.deepEqual(saveCfg.json.config.platforms, ['youtube', 'github', 'hellogithub'])
-  assert.equal(saveCfg.json.config.rules[2].targets[0].platform, 'youtube')
+  assert.deepEqual(saveCfg.json.config.rules[1].platforms, ['x', 'youtube'])
+  assert.equal(saveCfg.json.config.rules[2].mode, 'favorites')
+  assert.equal(saveCfg.json.config.rules[4].targets[0].platform, 'youtube')
 
-  // 2. 验证单独派发 GitHub（无需搜索词）与开源榜单规则派发
+  // 2. 验证单独派发 GitHub、YouTube 首页推荐流、YouTube 点赞与稍后观看同步
   const enqGh = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'ops.enqueueTask', input: { kind: 'weekly_hot', ruleMode: 'trending', platforms: ['github'], prioritize: true } },
@@ -289,8 +322,70 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
   assert.deepEqual(enqGh.json.task.platforms, ['github'])
   assert.match(enqGh.json.task.title, /开源榜单抓取（GitHub 周榜）/)
 
-  // 3. 导入三渠道真实形态数据（含超过 7 天创建但本周飙升的 GitHub/HelloGitHub 仓库，验证不被 publishWindowDays 误杀）
+  const enqYtFeed = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.enqueueTask', input: { kind: 'overseas_feed', ruleMode: 'feed', platforms: ['youtube'], prioritize: true } },
+  })
+  assert.equal(enqYtFeed.status, 200)
+  assert.deepEqual(enqYtFeed.json.task.platforms, ['youtube'])
+
+  const enqYtFav = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.enqueueTask', input: { kind: 'youtube_favorites', ruleMode: 'favorites', platforms: ['youtube'], overseas: { skipThemeFilter: true } } },
+  })
+  assert.equal(enqYtFav.status, 200)
+  assert.equal(enqYtFav.json.task.kind, 'youtube_favorites')
+  assert.equal(enqYtFav.json.task.overseas.skipThemeFilter, true)
+  assert.match(enqYtFav.json.task.title, /YouTube 点赞与稍后观看同步/)
+
+  // P0-1 回归：当 YouTube 因未登录刷流变为 blocked 红灯时，免登录的 search / target 仍可正常领单不锁死，而 feed / favorites 被保护暂停
+  await call('/api/workbench', { method: 'POST', body: { action: 'ops.manageQueue', input: { operation: 'clearFinished' } } })
+  for (const tid of [enqGh.json.task.id, enqYtFeed.json.task.id, enqYtFav.json.task.id]) {
+    await call('/api/workbench', { method: 'POST', body: { action: 'ops.manageQueue', input: { operation: 'cancel', taskId: tid } } })
+  }
   const authHeaders = { 'X-VF-Automation-Key': 'vf-three-ch-secret' }
+  await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        youtubeAccount: { status: 'blocked', slot: 'default', blockedAt: '2026-12-28T05:00:00Z', reason: 'YouTube 未登录' },
+      },
+    },
+  })
+  const enqFeedWhileBlocked = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.enqueueTask', input: { kind: 'overseas_feed', ruleMode: 'feed', platforms: ['youtube'] } },
+  })
+  const hbFeedBlocked = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.workerHeartbeat', input: { workerId: 'macmini', state: 'idle', claimNext: true } },
+  })
+  assert.equal(hbFeedBlocked.json.claimedTask, null)
+
+  const enqSearchWhileBlocked = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.enqueueTask', input: { kind: 'weekly_hot', ruleMode: 'search', platforms: ['youtube'], keywords: ['Seedance'] } },
+  })
+  const hbSearchAllowed = await call('/api/workbench', {
+    method: 'POST',
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.workerHeartbeat', input: { workerId: 'macmini', state: 'idle', claimNext: true } },
+  })
+  assert.equal(hbSearchAllowed.json.claimedTask?.id, enqSearchWhileBlocked.json.task.id)
+  assert.deepEqual(hbSearchAllowed.json.claimedTask?.platforms, ['youtube'])
+  await call('/api/workbench', { method: 'POST', body: { action: 'ops.manageQueue', input: { operation: 'cancel', taskId: enqFeedWhileBlocked.json.task.id } } })
+  await call('/api/workbench', { method: 'POST', body: { action: 'ops.manageQueue', input: { operation: 'cancel', taskId: enqSearchWhileBlocked.json.task.id } } })
+
+  // 3. 导入三渠道真实形态数据（含超过 7 天创建但本周飙升的 GitHub/HelloGitHub 仓库，验证不被 publishWindowDays 误杀）
   const ingest = await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -315,9 +410,43 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
             comments: 310,
             publishedAt: new Date().toISOString().slice(0, 10),
             keyword: 'AI video workflow',
+            captureMode: 'weekly_search',
+            sourceChannel: 'youtube_search',
             typeTags: ['AIGC教程'],
             toolsMentioned: ['Seedance'],
             longDescription: '详细演示了如何用角色资产图结合分镜提示词生成电影感短片。',
+          },
+          {
+            platform: 'youtube',
+            url: 'https://www.youtube.com/watch?v=FeedYtVid01',
+            sourcePostId: 'youtube:FeedYtVid01',
+            title: 'YouTube 首页推荐刷流：用 Claude Code 写一个三维互动作品集网站',
+            author: 'VibeDevStudio',
+            likes: 3200,
+            views: 68000,
+            publishedAt: new Date().toISOString().slice(0, 10),
+            keyword: 'YouTube首页刷流',
+            captureMode: 'feed_scroll',
+            sourceChannel: 'youtube_feed',
+            bookmarked: true,
+            newlyBookmarked: true,
+            typeTags: ['VibeCoding教程'],
+            longDescription: '从零演示了如何用自然语言驱动三维滚动镜头网站并部署上线。',
+          },
+          {
+            platform: 'youtube',
+            url: 'https://www.youtube.com/watch?v=FavYtVid001',
+            sourcePostId: 'youtube:FavYtVid001',
+            title: 'YouTube 稍后观看精选：ComfyUI 电影级人物打光节点拆解',
+            author: 'NodeMaster',
+            likes: 1950,
+            views: 41000,
+            publishedAt: '2026-10-15',
+            keyword: 'YouTube点赞收藏',
+            captureMode: 'favorite_sync',
+            sourceChannel: 'youtube_favorites',
+            typeTags: ['AIGC教程'],
+            longDescription: '拆解了写实人物侧向柔和打光与保留真实皮肤质感的节点组合。',
           },
           {
             platform: 'github',
@@ -363,7 +492,40 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
     },
   })
   assert.equal(ingest.status, 200)
-  assert.equal(ingest.json.added, 3)
+  assert.equal(ingest.json.added, 5)
+
+  // 验证桌面端 importFavorites 同步 YouTube 点赞收藏：新视频入库 + 已由节点同步过的 youtube:FavYtVid001 跨通道去重
+  const favImport = await call('/api/workbench', {
+    method: 'POST',
+    body: {
+      action: 'topics.importFavorites',
+      input: {
+        accountId: reg.json.user.id,
+        items: [
+          {
+            sourcePostId: 'youtube:FavYtVid001',
+            type: 'video',
+            likes: 1950,
+            publishedAt: new Date().toISOString().slice(0, 10),
+            title: 'YouTube 稍后观看精选：ComfyUI 电影级人物打光节点拆解',
+            author: 'NodeMaster',
+          },
+          {
+            sourcePostId: 'youtube:FavYtVid002',
+            type: 'video',
+            likes: 880,
+            publishedAt: new Date().toISOString().slice(0, 10),
+            title: 'YouTube 点赞收藏：Blender 结合 AI 3D 快速搭建微缩场景教程',
+            description: 'Blender AI 3D modeling workflow',
+            author: '3DCraft',
+          },
+        ],
+      },
+    },
+  })
+  assert.equal(favImport.status, 200)
+  assert.equal(favImport.json.added, 1)
+  assert.equal(favImport.json.duplicates, 1)
 
   // P0-1: 验证数值 likes 与格式化 likesLabel 同时完整保留
   const topicsSnap1 = await call('/api/workbench?topics=1')
@@ -418,25 +580,41 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
   assert.equal(ghSaved2?.sourceViews, 35000)
   assert.equal(ghSaved2?.sourceComments, 120)
 
-  // P1-4: 公开渠道报错亮红灯后，标为已处理联动解除红灯
+  // P1-4: 公开渠道报错亮红灯后，标为已处理联动解除红灯；YouTube 上报登录心跳亮绿灯并展示昵称
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
     headers: authHeaders,
-    body: { action: 'ops.reportJobRun', input: { runId: 'run-yt-err-01', platform: 'youtube', status: 'failed', error: 'YouTube 连接超时' } },
+    body: {
+      action: 'ops.workerHeartbeat',
+      input: {
+        workerId: 'macmini',
+        state: 'idle',
+        claimNext: false,
+        youtubeAccount: { status: 'ok', slot: 'default', accountName: '@huangbai_yt', checkedAt: new Date().toISOString(), verifiedAt: new Date().toISOString() },
+      },
+    },
   })
-  const monErr = await call('/api/workbench?opsMonitor=1')
-  assert.equal(monErr.json.publicChannels.find(c => c.platform === 'youtube')?.lamp, 'red')
   await call('/api/workbench', {
     method: 'POST',
-    body: { action: 'ops.acknowledgeErrors', input: { runId: 'run-yt-err-01' } },
+    useCookie: false,
+    headers: authHeaders,
+    body: { action: 'ops.reportJobRun', input: { runId: 'run-gh-err-01', platform: 'github', status: 'failed', error: 'GitHub 周榜连接超时' } },
+  })
+  const monErr = await call('/api/workbench?opsMonitor=1')
+  assert.equal(monErr.json.publicChannels.find(c => c.platform === 'github')?.lamp, 'red')
+  assert.equal(monErr.json.youtubeAccountAlert?.lamp, 'green')
+  assert.equal(monErr.json.youtubeAccountAlert?.accountName, '@huangbai_yt')
+  await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'ops.acknowledgeErrors', input: { runId: 'run-gh-err-01' } },
   })
   const monAck = await call('/api/workbench?opsMonitor=1')
-  const ytAfterAck = monAck.json.publicChannels.find(c => c.platform === 'youtube')
-  assert.equal(ytAfterAck?.acknowledged, true)
-  assert.notEqual(ytAfterAck?.lamp, 'red')
+  const ghAfterAck = monAck.json.publicChannels.find(c => c.platform === 'github')
+  assert.equal(ghAfterAck?.acknowledged, true)
+  assert.notEqual(ghAfterAck?.lamp, 'red')
 
-  // 重新补一条成功运行恢复三绿灯供后续 UI 校验
+  // 重新补一条成功运行恢复公开渠道双绿灯供后续 UI 校验
   await call('/api/workbench', {
     method: 'POST',
     useCookie: false,
@@ -444,19 +622,19 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
     body: {
       action: 'topics.importWeeklyHot',
       input: {
-        runId: 'run-yt-ok-02',
-        platforms: ['youtube'],
+        runId: 'run-gh-ok-02',
+        platforms: ['github'],
         items: [],
-        platformResults: [{ platform: 'youtube', keyword: 'AI video workflow', status: 'ok', found: 5, aboveThreshold: 0 }],
+        platformResults: [{ platform: 'github', keyword: 'GitHub每周星标榜', status: 'ok', found: 5, aboveThreshold: 0 }],
       },
     },
   })
 
   const monRes = await call('/api/workbench?opsMonitor=1')
   assert.equal(monRes.status, 200)
-  assert.equal(monRes.json.platforms.length, 6)
-  assert.equal(monRes.json.publicChannels.length, 3)
-  for (const chKey of ['youtube', 'github', 'hellogithub']) {
+  assert.equal(monRes.json.platforms.length, 7)
+  assert.equal(monRes.json.publicChannels.length, 2)
+  for (const chKey of ['github', 'hellogithub']) {
     const ch = monRes.json.publicChannels.find(c => c.platform === chKey)
     assert.equal(ch?.lamp, 'green', `${chKey} should turn green after successful run`)
   }
@@ -486,14 +664,31 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
       }
     }
 
-    // A. 验证运维监控模块
+    // A. 验证运维监控模块：8 个可登录平台账号（含 YouTube @huangbai_yt）+ 2 个免登录公开开源渠道
     location.hash = '#monitor'
-    await until(() => find('.ops-monitor-workspace') && document.querySelectorAll('.ops-clean-pub-tile').length === 3, 'ops monitor public channels rendered')
-    if (document.querySelectorAll('.ops-clean-acc-tile').length !== 7) {
-      issues.push('expected 7 login account tiles untouched')
+    await until(() => {
+      if (!find('.ops-monitor-workspace') || document.querySelectorAll('.ops-clean-pub-tile').length !== 2) return false
+      const yt = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('YouTube'))
+      return Boolean(yt && yt.innerText.includes('@huangbai_yt'))
+    }, 'ops monitor snapshot loaded with YouTube @huangbai_yt')
+    if (document.querySelectorAll('.ops-clean-acc-tile').length !== 8) {
+      issues.push('expected 8 login account tiles including YouTube, got ' + document.querySelectorAll('.ops-clean-acc-tile').length)
+    }
+    const ytAccTile = Array.from(document.querySelectorAll('.ops-clean-acc-tile')).find(el => el.innerText.includes('YouTube'))
+    if (!ytAccTile || !ytAccTile.innerText.includes('@huangbai_yt')) {
+      issues.push('missing YouTube logged-in account tile or nickname: ' + (ytAccTile?.innerText || 'none'))
+    } else {
+      ytAccTile.click()
+      await until(() => find('.ops-acc-detail-dialog'), 'YouTube account dialog open')
+      const ytDlgText = find('.ops-acc-detail-dialog')?.innerText || ''
+      if (!ytDlgText.includes('抓关键词高赞') || !ytDlgText.includes('抓首页推荐流') || !ytDlgText.includes('同步点赞与收藏') || !ytDlgText.includes('在 Mac mini 打开窗口')) {
+        issues.push('YouTube account dialog missing actions: ' + ytDlgText)
+      }
+      find('.ops-acc-detail-dialog .ops-dialog-close')?.click()
+      await until(() => !find('.ops-acc-detail-dialog'), 'YouTube account dialog closed')
     }
     const pubText = find('.ops-clean-pub-section')?.innerText || ''
-    if (!pubText.includes('YouTube') || !pubText.includes('GitHub 周榜') || !pubText.includes('HelloGitHub')) {
+    if (!pubText.includes('GitHub 周榜') || !pubText.includes('HelloGitHub')) {
       issues.push('missing public channel labels: ' + pubText)
     }
 
@@ -508,13 +703,13 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
     find('.ops-pub-channel-dialog .ops-dialog-close')?.click()
     await until(() => !find('.ops-pub-channel-dialog'), 'public channel dialog closed')
 
-    // 打开派发抓取弹窗，核验「开源榜单」Tab 与「关键词检索」中的 YouTube
+    // 打开派发抓取弹窗，核验「点赞/收藏」「慢速刷流（含 YouTube）」「开源榜单」与「关键词检索」
     const dispatchBtn = Array.from(document.querySelectorAll('.ops-clean-stream-actions button')).find(b => b.textContent.includes('派发抓取'))
     dispatchBtn?.click()
     await until(() => find('.ops-dispatch-dialog'), 'dispatch dialog open')
     const dispText = find('.ops-dispatch-dialog')?.innerText || ''
-    if (!dispText.includes('YouTube') || !dispText.includes('开源榜单')) {
-      issues.push('dispatch dialog missing YouTube or 开源榜单: ' + dispText)
+    if (!dispText.includes('YouTube') || !dispText.includes('点赞/收藏') || !dispText.includes('开源榜单')) {
+      issues.push('dispatch dialog missing YouTube / 点赞/收藏 / 开源榜单: ' + dispText)
     }
     find('.ops-dispatch-dialog .ops-dialog-close')?.click()
     await until(() => !find('.ops-dispatch-dialog'), 'dispatch dialog closed')
@@ -523,27 +718,67 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
       issues.push('ops monitor overflow at ' + window.innerWidth)
     }
 
-    // B. 验证选题中台 → 参考库展示、开源徽章、平台过滤、开源项目榜过滤与详情双链接
+    // B. 验证选题中台 → 参考库展示、YouTube 三类来源筛选、收藏夹弹窗 YouTube 选项、开源徽章与详情来源标记
     location.hash = '#topics'
-    await until(() => document.querySelectorAll('.topic-row').length === 3, '3 ingested cards rendered in TopicLibrary')
+    await until(() => document.querySelectorAll('.topic-row').length === 6, '6 ingested cards rendered in TopicLibrary')
+
+    // 校验「一键读取收藏夹」弹窗已体现 YouTube（点赞+稍后观看），且在五视口（含 320px）零横向溢出（P1-3）
+    find('.favorite-sync-btn')?.click()
+    await until(() => find('.vf-modal[role="dialog"]'), 'favorite sync modal open')
+    const favModalEl = find('.vf-modal[role="dialog"]')
+    const favModalText = favModalEl?.innerText || ''
+    if (!favModalText.includes('YouTube')) {
+      issues.push('FavoriteSync modal missing YouTube option: ' + favModalText)
+    }
+    if (favModalEl && favModalEl.scrollWidth > favModalEl.clientWidth + 1) {
+      issues.push('FavoriteSync modal horizontal overflow at ' + window.innerWidth + ': ' + favModalEl.scrollWidth + ' > ' + favModalEl.clientWidth)
+    }
+    Array.from(favModalEl?.querySelectorAll('button') || []).find(b => b.textContent.trim() === '取消')?.click()
+    await until(() => !find('.vf-modal[role="dialog"]'), 'favorite sync modal closed')
+
     const sourceSel = find('select[aria-label="入库来源筛选"]')
-    if (!sourceSel || !Array.from(sourceSel.options).some(o => o.value === 'open_source')) {
-      issues.push('missing open_source option in sourceChannel select')
-    } else {
-      sourceSel.value = 'open_source'
+    const expectedSourceCounts = [
+      ['youtube_feed', 1],
+      ['youtube_favorites', 2],
+      ['youtube_search', 1],
+      ['open_source', 2],
+      ['overseas_feed', 1],
+      ['favorite_sync', 2],
+    ]
+    for (const [val, cnt] of expectedSourceCounts) {
+      if (!sourceSel || !Array.from(sourceSel.options).some(o => o.value === val)) {
+        issues.push('missing option in sourceChannel select: ' + val)
+        continue
+      }
+      sourceSel.value = val
       sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
-      if (document.querySelectorAll('.topic-row').length !== 2) {
-        issues.push('expected 2 cards under open_source filter, got ' + document.querySelectorAll('.topic-row').length)
+      if (document.querySelectorAll('.topic-row').length !== cnt) {
+        issues.push('expected ' + cnt + ' cards under ' + val + ' filter, got ' + document.querySelectorAll('.topic-row').length)
       }
-      const kinds = Array.from(document.querySelectorAll('.topic-row .topic-thumb-kind')).map(el => el.textContent.trim())
-      if (!kinds.every(k => k === '开源')) {
-        issues.push('expected 开源 thumb badge on repo cards, got ' + kinds.join(','))
+      if (val === 'open_source') {
+        const kinds = Array.from(document.querySelectorAll('.topic-row .topic-thumb-kind')).map(el => el.textContent.trim())
+        if (!kinds.every(k => k === '开源')) {
+          issues.push('expected 开源 thumb badge on repo cards, got ' + kinds.join(','))
+        }
       }
+    }
+    if (sourceSel) {
       sourceSel.value = ''
       sourceSel.dispatchEvent(new Event('change', { bubbles: true }))
       await frame()
     }
+
+    // 点击 YouTube 首页刷流卡片，校验详情弹窗明确体现「来源：YouTube 首页刷流」
+    const ytFeedRow = Array.from(document.querySelectorAll('.topic-row')).find(el => el.innerText.includes('YouTube 首页推荐刷流'))
+    ytFeedRow?.click()
+    await until(() => find('.topic-detail'), 'YouTube feed detail dialog opened')
+    const ytDetText = find('.topic-detail')?.innerText || ''
+    if (!ytDetText.includes('YouTube 首页刷流')) {
+      issues.push('YouTube feed detail dialog missing 来源：YouTube 首页刷流: ' + ytDetText)
+    }
+    find('.topic-detail .dialog-close')?.click()
+    await until(() => !find('.topic-detail'), 'YouTube detail dialog closed')
 
     const platSel = find('select[aria-label="平台筛选"]')
     const platOpts = Array.from(platSel?.options || []).map(o => o.value)
@@ -558,8 +793,8 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
     hgRow?.click()
     await until(() => find('.topic-detail'), 'HelloGitHub detail dialog opened')
     const detText = find('.topic-detail')?.innerText || ''
-    if (!detText.includes('开源项目') || !detText.includes('GitHub 仓库') || detText.includes('本地视频补档')) {
-      issues.push('HelloGitHub detail dialog mismatch or unexpected 本地视频补档: ' + detText)
+    if (!detText.includes('开源项目') || !detText.includes('GitHub 仓库') || detText.includes('本地视频补档') || detText.includes('关键词：HelloGitHub')) {
+      issues.push('HelloGitHub detail dialog mismatch or unexpected 本地视频补档/伪关键词: ' + detText)
     }
     const detDlg = find('.topic-detail')
     if (detDlg && detDlg.scrollWidth > detDlg.clientWidth + 1) {

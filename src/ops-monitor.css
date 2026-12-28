@@ -1346,6 +1346,12 @@
   color: #6d28d9;
 }
 
+.ops-rule-mode-badge.is-favorites {
+  border-color: color-mix(in srgb, #db2777 28%, var(--border));
+  background: color-mix(in srgb, #db2777 9%, var(--card));
+  color: #be185d;
+}
+
 .ops-rule-mode-badge.is-trending {
   border-color: var(--vf-success-border, #a7f3d0);
   background: var(--vf-success-soft, #ecfdf5);

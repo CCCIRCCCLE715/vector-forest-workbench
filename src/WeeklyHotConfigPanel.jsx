@@ -10,7 +10,8 @@ import './topics.css'
 
 export const RULE_MODE_OPTIONS = [
   { value: 'search', label: '关键词检索', hint: '按搜索词抓高赞内容' },
-  { value: 'feed', label: '慢速刷流', hint: '刷推荐流 + 自动收藏养号' },
+  { value: 'feed', label: '慢速刷流', hint: '刷推荐流（含 YouTube 首页）+ 自动收藏' },
+  { value: 'favorites', label: '点赞 / 收藏', hint: '同步 YouTube 点赞与稍后观看' },
   { value: 'trending', label: '开源榜单', hint: 'GitHub 周星标榜与 HelloGitHub 精选' },
   { value: 'target', label: '特定博主 / 网站', hint: '定点追更指定主页或网页' },
 ]
@@ -20,7 +21,7 @@ export const SEARCH_PLATFORM_OPTIONS = [
   { key: 'douyin', label: '抖音', placeholder: '2000', modeHint: '关键词周高赞' },
   { key: 'bilibili', label: 'B站', placeholder: '2000', modeHint: '关键词周高赞' },
   { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: '关键词高赞检索', overseas: true },
-  { key: 'youtube', label: 'YouTube', placeholder: '500', modeHint: '关键词高赞视频（免扫码）', overseas: true },
+  { key: 'youtube', label: 'YouTube', placeholder: '500', modeHint: '关键词高赞视频（未登录也可抓）', overseas: true },
 ]
 
 export const TRENDING_PLATFORM_OPTIONS = [
@@ -32,6 +33,11 @@ export const FEED_PLATFORM_OPTIONS = [
   { key: 'x', label: 'X (Twitter)', placeholder: '500', modeHint: 'For You 推荐流 + 自动书签', overseas: true },
   { key: 'tiktok', label: 'TikTok', placeholder: '5000', modeHint: 'For You 慢速刷流 + 自动收藏', overseas: true },
   { key: 'instagram', label: 'Instagram', placeholder: '2000', modeHint: 'Reels 慢速刷流 + 自动收藏', overseas: true },
+  { key: 'youtube', label: 'YouTube', placeholder: '500', modeHint: '首页个性化推荐流 + 自动稍后观看（需登录）', overseas: true },
+]
+
+export const FAVORITES_PLATFORM_OPTIONS = [
+  { key: 'youtube', label: 'YouTube 点赞与稍后观看', placeholder: '500', modeHint: '读取已登录账号「赞过的视频」与「稍后观看」（需登录）', overseas: true },
 ]
 
 export const TARGET_PLATFORM_CHOICES = [
@@ -217,6 +223,7 @@ const WINDOW_PRESETS = [7, 14, 30]
 
 function defaultRuleName(mode) {
   if (mode === 'feed') return '海外慢速刷流'
+  if (mode === 'favorites') return 'YouTube 点赞与稍后观看同步'
   if (mode === 'trending') return '开源榜单周精选'
   if (mode === 'target') return '特定博主与网站追更'
   return '关键词高赞检索'
@@ -270,24 +277,28 @@ function inferTargetMeta(rawVal, explicitPlatform = 'auto') {
 }
 
 function normalizeSingleRule(raw, idx = 0) {
-  const mode = ['search', 'feed', 'trending', 'target'].includes(raw?.mode) ? raw.mode : 'search'
+  const mode = ['search', 'feed', 'favorites', 'trending', 'target'].includes(raw?.mode) ? raw.mode : 'search'
   const weekdays = Array.isArray(raw?.weekdays) && raw.weekdays.length > 0
     ? [...new Set(raw.weekdays.map(Number).filter(n => n >= 1 && n <= 7))].sort((a, b) => a - b)
     : [3]
   const defaultPlats = mode === 'feed'
     ? ['x', 'tiktok', 'instagram']
-    : mode === 'trending'
-      ? ['github', 'hellogithub']
-      : mode === 'search'
-        ? ['xiaohongshu', 'douyin', 'bilibili']
-        : []
+    : mode === 'favorites'
+      ? ['youtube']
+      : mode === 'trending'
+        ? ['github', 'hellogithub']
+        : mode === 'search'
+          ? ['xiaohongshu', 'douyin', 'bilibili']
+          : []
   const allowedKeys = mode === 'feed'
-    ? ['x', 'tiktok', 'instagram']
-    : mode === 'trending'
-      ? ['github', 'hellogithub']
-      : mode === 'search'
-        ? ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
-        : ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
+    ? ['x', 'tiktok', 'instagram', 'youtube']
+    : mode === 'favorites'
+      ? ['youtube']
+      : mode === 'trending'
+        ? ['github', 'hellogithub']
+        : mode === 'search'
+          ? ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
+          : ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
   const rawPlats = Array.isArray(raw?.platforms) ? raw.platforms.filter(p => allowedKeys.includes(p)) : defaultPlats
   const targets = mode === 'target' && Array.isArray(raw?.targets)
     ? raw.targets
@@ -326,6 +337,7 @@ function normalizeSingleRule(raw, idx = 0) {
     thresholds: normalizeThresholdsObj(raw?.thresholds),
     overseas: {
       autoBookmark: raw?.overseas?.autoBookmark !== undefined ? Boolean(raw.overseas.autoBookmark) : true,
+      skipThemeFilter: raw?.overseas?.skipThemeFilter !== undefined ? Boolean(raw.overseas.skipThemeFilter) : false,
       feedStepsPerPlatform: Number.isFinite(Number(raw?.overseas?.feedStepsPerPlatform)) ? Number(raw.overseas.feedStepsPerPlatform) : 25,
       xSearchKeywords: mode === 'search'
         ? (Array.isArray(raw?.overseas?.xSearchKeywords) ? raw.overseas.xSearchKeywords : DEFAULT_OVERSEAS.xSearchKeywords)
@@ -459,6 +471,10 @@ export function formatRuleScopeBrief(rule) {
     return count > 0 ? `${count} 个博主/网站目标` : '待添加监控目标'
   }
   const platLabels = (rule.platforms || []).map(k => ALL_PLATFORM_LABELS[k] || k).join(' / ')
+  if (rule.mode === 'favorites') {
+    const skipTxt = rule.overseas?.skipThemeFilter ? '不限主题词' : '6 大分类过滤'
+    return `${platLabels || 'YouTube'} · 点赞与稍后观看 · ${skipTxt}`
+  }
   if (rule.mode === 'trending') {
     return `${platLabels || '未选榜单'} · 免扫码公开抓取`
   }
@@ -510,20 +526,23 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
     enabled: true,
     frequency: 'weekly',
     weekdays: [3],
-    runTime: mode === 'feed' ? '14:00' : mode === 'trending' ? '10:30' : '09:00',
+    runTime: mode === 'feed' ? '14:00' : mode === 'favorites' ? '11:30' : mode === 'trending' ? '10:30' : '09:00',
     scheduleJitterMinutes: 30,
     platforms: mode === 'feed'
-      ? ['x', 'tiktok', 'instagram']
-      : mode === 'trending'
-        ? ['github', 'hellogithub']
-        : mode === 'search'
-          ? ['xiaohongshu', 'douyin', 'bilibili']
-          : [],
+      ? ['x', 'tiktok', 'instagram', 'youtube']
+      : mode === 'favorites'
+        ? ['youtube']
+        : mode === 'trending'
+          ? ['github', 'hellogithub']
+          : mode === 'search'
+            ? ['xiaohongshu', 'douyin', 'bilibili']
+            : [],
     keywords: mode === 'search' ? (base.keywords?.length ? [...base.keywords] : [...DEFAULT_WEEKLY_HOT_CONFIG.keywords]) : [],
     targets: [],
     thresholds: base.thresholds || DEFAULT_THRESHOLDS,
     overseas: {
-      autoBookmark: mode === 'feed' || mode === 'trending' ? false : true,
+      autoBookmark: mode === 'feed' || mode === 'favorites' || mode === 'trending' ? false : true,
+      skipThemeFilter: false,
       feedStepsPerPlatform: base.overseas?.feedStepsPerPlatform ?? 25,
       xSearchKeywords: mode === 'search' ? [...(base.overseas?.xSearchKeywords || DEFAULT_OVERSEAS.xSearchKeywords)] : [],
     },
@@ -600,9 +619,11 @@ export default function WeeklyHotConfigPanel({
 
   const currentModePlatformOptions = ruleDraft.mode === 'feed'
     ? FEED_PLATFORM_OPTIONS
-    : ruleDraft.mode === 'trending'
-      ? TRENDING_PLATFORM_OPTIONS
-      : SEARCH_PLATFORM_OPTIONS
+    : ruleDraft.mode === 'favorites'
+      ? FAVORITES_PLATFORM_OPTIONS
+      : ruleDraft.mode === 'trending'
+        ? TRENDING_PLATFORM_OPTIONS
+        : SEARCH_PLATFORM_OPTIONS
 
   const activePlatformSummaries = useMemo(() => {
     if (ruleDraft.mode === 'target') {
@@ -626,21 +647,25 @@ export default function WeeklyHotConfigPanel({
     setSavedNotice('')
     setError('')
     setRuleDraft(cur => {
-      const isDefaultName = ['关键词高赞检索', '海外慢速刷流', '开源榜单周精选', '特定博主与网站追更'].includes(cur.name.trim())
+      const isDefaultName = ['关键词高赞检索', '海外慢速刷流', 'YouTube 点赞与稍后观看同步', '开源榜单周精选', '特定博主与网站追更'].includes(cur.name.trim())
       const allowedKeys = nextMode === 'feed'
-        ? ['x', 'tiktok', 'instagram']
-        : nextMode === 'trending'
-          ? ['github', 'hellogithub']
-          : nextMode === 'search'
-            ? ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
-            : []
+        ? ['x', 'tiktok', 'instagram', 'youtube']
+        : nextMode === 'favorites'
+          ? ['youtube']
+          : nextMode === 'trending'
+            ? ['github', 'hellogithub']
+            : nextMode === 'search'
+              ? ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
+              : []
       let nextPlats = cur.platforms.filter(k => allowedKeys.includes(k))
       if (nextPlats.length === 0 && nextMode !== 'target') {
         nextPlats = nextMode === 'feed'
-          ? ['x', 'tiktok', 'instagram']
-          : nextMode === 'trending'
-            ? ['github', 'hellogithub']
-            : ['xiaohongshu', 'douyin', 'bilibili']
+          ? ['x', 'tiktok', 'instagram', 'youtube']
+          : nextMode === 'favorites'
+            ? ['youtube']
+            : nextMode === 'trending'
+              ? ['github', 'hellogithub']
+              : ['xiaohongshu', 'douyin', 'bilibili']
       }
       return {
         ...cur,
@@ -1087,6 +1112,7 @@ export default function WeeklyHotConfigPanel({
       },
       overseas: {
         autoBookmark: Boolean(ruleDraft.overseas?.autoBookmark ?? true),
+        skipThemeFilter: Boolean(ruleDraft.overseas?.skipThemeFilter ?? false),
         feedStepsPerPlatform: clampIntValue(ruleDraft.overseas?.feedStepsPerPlatform, 3, 60, 25),
         xSearchKeywords: (ruleDraft.mode === 'search' && ruleDraft.platforms.includes('x')) ? mergedXKeywords : [],
       },
@@ -1159,11 +1185,13 @@ export default function WeeklyHotConfigPanel({
               {rulesList.map(rule => {
                 const modeLabel = rule.mode === 'feed'
                   ? '慢速刷流'
-                  : rule.mode === 'trending'
-                    ? '开源榜单'
-                    : rule.mode === 'target'
-                      ? '特定博主 / 网站'
-                      : '关键词检索'
+                  : rule.mode === 'favorites'
+                    ? '点赞 / 收藏'
+                    : rule.mode === 'trending'
+                      ? '开源榜单'
+                      : rule.mode === 'target'
+                        ? '特定博主 / 网站'
+                        : '关键词检索'
                 const likeBrief = rule.mode === 'target'
                   ? ''
                   : (rule.platforms || [])
@@ -1557,6 +1585,64 @@ export default function WeeklyHotConfigPanel({
                 </>
               )}
 
+              {/* 2B1. 点赞 / 收藏同步 Tab 专属表单 */}
+              {ruleDraft.mode === 'favorites' && (
+                <>
+                  <div className="weekly-hot-clean-group">
+                    <div className="weekly-hot-group-title">账号点赞与收藏同步（需在节点登录对应账号）</div>
+                    <div className="weekly-hot-plat-rows">
+                      {FAVORITES_PLATFORM_OPTIONS.map(plat => {
+                        const enabled = ruleDraft.platforms.includes(plat.key)
+                        return (
+                          <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
+                            <label className="weekly-hot-plat-check">
+                              <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
+                              <strong>{plat.label}</strong>
+                              <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
+                            </label>
+                            {enabled ? (
+                              <label className="weekly-hot-plat-threshold">
+                                <span>最低</span>
+                                <input type="number" min={0} max={10000000} step={100}
+                                  aria-label={`${plat.label}最低点赞门槛`}
+                                  placeholder={plat.placeholder}
+                                  value={ruleDraft.thresholds.minLikes[plat.key]}
+                                  onChange={e => updateMinLikes(plat.key, e.target.value)}
+                                  onBlur={() => blurMinLikes(plat.key, 0)}/>
+                                <span>赞</span>
+                              </label>
+                            ) : (
+                              <span className="weekly-hot-plat-off-hint">未启用</span>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="weekly-hot-clean-group">
+                    <div className="weekly-hot-group-title">同步筛选范围</div>
+                    <div className="weekly-hot-feed-controls">
+                      <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
+                        <input type="checkbox"
+                          checked={Boolean(ruleDraft.overseas?.skipThemeFilter ?? false)}
+                          onChange={e => {
+                            setSavedNotice('')
+                            setRuleDraft(cur => ({
+                              ...cur,
+                              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), skipThemeFilter: e.target.checked },
+                            }))
+                          }}/>
+                        <span>不过滤 AI 六大主题词（同步「赞过的视频」与「稍后观看」中全部达标视频）</span>
+                      </label>
+                      <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
+                        入库后会自动标记为「YouTube 点赞与收藏」来源，与桌面端「一键读取收藏夹」自动跨通道去重。
+                      </small>
+                    </div>
+                  </div>
+                </>
+              )}
+
               {/* 2B2. 开源榜单 Tab 专属表单 */}
               {ruleDraft.mode === 'trending' && (
                 <div className="weekly-hot-clean-group">
@@ -1661,14 +1747,14 @@ export default function WeeklyHotConfigPanel({
                   <ChevronRight size={14} className={'weekly-hot-adv-arrow' + (advancedOpen ? ' is-open' : '')}/>
                   <span>高级选项</span>
                   <small>
-                    {ruleDraft.mode !== 'trending' ? `近 ${ruleDraft.thresholds.publishWindowDays} 天新帖 · ` : ''}单次最多 {ruleDraft.thresholds.maxItemsPerRun} 条
+                    {ruleDraft.mode !== 'trending' && ruleDraft.mode !== 'favorites' ? `近 ${ruleDraft.thresholds.publishWindowDays} 天新帖 · ` : ''}单次最多 {ruleDraft.thresholds.maxItemsPerRun} 条
                     {Number(ruleDraft.scheduleJitterMinutes) > 0 ? ` · ±${ruleDraft.scheduleJitterMinutes}分防风控浮动` : ''}
                   </small>
                 </button>
 
                 {advancedOpen && (
                   <div className="weekly-hot-advanced-body">
-                    {ruleDraft.mode !== 'trending' && (
+                    {ruleDraft.mode !== 'trending' && ruleDraft.mode !== 'favorites' && (
                       <div className="weekly-hot-adv-row">
                         <span>原帖发布时间</span>
                         <div className="weekly-hot-seg">

@@ -1200,7 +1200,7 @@ test('海外三平台（X / TikTok / Instagram）刷流收藏入库、六平台�
     },
   })
   const sixGreen = await call('/api/workbench?opsMonitor=1')
-  assert.equal(sixGreen.json.platforms.length, 6)
+  assert.equal(sixGreen.json.platforms.length, 7)
   for (const k of ['x', 'tiktok', 'instagram']) {
     const p = sixGreen.json.platforms.find(row => row.platform === k)
     assert.equal(p.lamp, 'green', `${k} should be green`)

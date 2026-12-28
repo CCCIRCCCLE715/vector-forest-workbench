@@ -103,8 +103,13 @@ export function humanTopicRecommenders(item) {
   return topicMemberNames(item).filter(name => name !== 'AI')
 }
 
+const SYSTEM_CHANNEL_PLACEHOLDER_KW_RE = /刷流|YouTube点赞收藏|GitHub每周星标榜|HelloGitHub相关精选|^(?:定点(?:追更)?|频道|博主):/i
+
 export function meaningfulWeeklyKeywords(item) {
-  return topicWeeklyKeywords(item).filter(kw => !/刷流/.test(String(kw || '')))
+  if (!item || isFavoriteSyncTopic(item) || isOpenSourceTopic(item) || item.captureMode === 'target_watch') {
+    return []
+  }
+  return topicWeeklyKeywords(item).filter(kw => !SYSTEM_CHANNEL_PLACEHOLDER_KW_RE.test(String(kw || '').trim()))
 }
 
 export function topicWeeklyKeywords(item) {
@@ -141,6 +146,37 @@ export function isOpenSourceTopic(item) {
   return sp === 'github' || sp.startsWith('github:') || sp === 'hellogithub' || sp.startsWith('hellogithub:')
 }
 
+export function isYoutubeTopic(item) {
+  if (!item) return false
+  const hostPlat = inferHostPlatform(item.resolvedUrl || item.url)
+  if (hostPlat) return hostPlat === 'youtube'
+  const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
+  return sp === 'youtube' || sp.startsWith('youtube:')
+}
+
+export function isFavoriteSyncTopic(item) {
+  if (!item) return false
+  return Boolean(item.favoriteTheme) || item.topicSource === 'favorite_sync' || item.captureMode === 'favorite_sync'
+}
+
+export function isYoutubeFeedTopic(item) {
+  if (!isYoutubeTopic(item)) return false
+  if (item.captureMode === 'weekly_search' || item.captureMode === 'target_watch' || isFavoriteSyncTopic(item)) return false
+  if (item.sourceChannel === 'youtube_feed' || item.captureMode === 'feed_scroll' || item.captureMode === 'overseas_feed') return true
+  return /刷流/.test(String(item.weeklyHotKeyword || ''))
+}
+
+export function isYoutubeFavoritesTopic(item) {
+  if (!isYoutubeTopic(item)) return false
+  return item.sourceChannel === 'youtube_favorites' || isFavoriteSyncTopic(item)
+}
+
+export function isYoutubeSearchOrTargetTopic(item) {
+  if (!isYoutubeTopic(item)) return false
+  if (isYoutubeFeedTopic(item) || isYoutubeFavoritesTopic(item)) return false
+  return isWeeklyHotTopic(item) || item.sourceChannel === 'youtube_search' || item.sourceChannel === 'youtube_target'
+}
+
 export function isOverseasTopic(item) {
   if (!item) return false
   const hostPlat = inferHostPlatform(item.resolvedUrl || item.url)
@@ -154,21 +190,42 @@ export function isOverseasTopic(item) {
 
 export function isOverseasFeedTopic(item) {
   if (!isOverseasTopic(item)) return false
-  if (item.captureMode === 'weekly_search') return false
-  if (item.captureMode === 'feed_scroll' || item.captureMode === 'overseas_feed') return true
+  if (item.captureMode === 'weekly_search' || item.captureMode === 'target_watch' || isFavoriteSyncTopic(item)) return false
+  if (item.captureMode === 'feed_scroll' || item.captureMode === 'overseas_feed' || item.sourceChannel === 'youtube_feed') return true
   const kw = String(item.weeklyHotKeyword || '')
   return /刷流/.test(kw)
+}
+
+export function topicSourceOriginLabel(item) {
+  if (!item) return '人工收录'
+  if (isYoutubeFeedTopic(item)) return 'YouTube 首页刷流'
+  if (isYoutubeFavoritesTopic(item)) return 'YouTube 点赞与收藏'
+  if (isYoutubeTopic(item) && (item.captureMode === 'target_watch' || item.sourceChannel === 'youtube_target')) return 'YouTube 频道追更'
+  if (isYoutubeSearchOrTargetTopic(item)) return 'YouTube 关键词高赞'
+  if (isOpenSourceTopic(item) && isWeeklyHotTopic(item)) {
+    const hp = inferHostPlatform(item.resolvedUrl || item.url) || String(item.sourcePlatform || '').toLowerCase()
+    return hp === 'hellogithub' ? 'HelloGitHub 相关精选' : 'GitHub 每周星标榜'
+  }
+  if (isOverseasFeedTopic(item)) return '海外刷流推荐'
+  if (isWeeklyHotTopic(item) && isOverseasTopic(item)) return '海外关键词高赞'
+  if (isWeeklyHotTopic(item)) return item.captureMode === 'target_watch' ? '定点追更抓取' : '国内搜索高赞'
+  if (isFavoriteSyncTopic(item)) return '收藏夹同步'
+  return '人工收录'
 }
 
 export function matchesTopicSourceChannel(item, channel) {
   if (!channel || channel === 'all') return true
   if (channel === 'weekly_hot') return isWeeklyHotTopic(item)
+  if (channel === 'youtube_all') return isYoutubeTopic(item)
+  if (channel === 'youtube_feed') return isYoutubeFeedTopic(item)
+  if (channel === 'youtube_favorites') return isYoutubeFavoritesTopic(item)
+  if (channel === 'youtube_search') return isYoutubeSearchOrTargetTopic(item)
   if (channel === 'open_source') return isOpenSourceTopic(item)
   if (channel === 'overseas_hot') return isWeeklyHotTopic(item) && isOverseasTopic(item)
-  if (channel === 'overseas_feed') return isWeeklyHotTopic(item) && isOverseasFeedTopic(item)
+  if (channel === 'overseas_feed') return (isWeeklyHotTopic(item) && isOverseasFeedTopic(item)) || isYoutubeFeedTopic(item)
   if (channel === 'domestic_hot') return isWeeklyHotTopic(item) && !isOverseasTopic(item) && !isOpenSourceTopic(item)
-  if (channel === 'favorite_sync') return Boolean(item?.favoriteTheme)
-  if (channel === 'manual') return !isWeeklyHotTopic(item) && !item?.favoriteTheme
+  if (channel === 'favorite_sync') return isFavoriteSyncTopic(item)
+  if (channel === 'manual') return !isWeeklyHotTopic(item) && !isFavoriteSyncTopic(item)
   return true
 }
 
@@ -557,7 +614,7 @@ export function resolveTopicAiSummary(item) {
 export function isGenericSystemRecommendationText(rawText, item = null) {
   const t = typeof rawText === 'string' ? rawText.trim() : ''
   if (!t) return true
-  if (/^(?:收藏夹自动收录|每周高赞自动收录|海外(?:低频刷流|每周高赞)收录|YouTube\s*(?:每周高赞|频道追更)收录|GitHub\s*每周星标榜自动收录|HelloGitHub\s*相关精选自动收录|原帖(?:摘要|文案)\s*·|团队(?:参考库精选|选题总库合并)收录)/.test(t)) {
+  if (/^(?:收藏夹自动收录|每周高赞自动收录|海外(?:低频刷流|每周高赞)收录|YouTube\s*(?:每周高赞|频道追更|首页刷流|点赞\/收藏自动)收录|GitHub\s*每周星标榜自动收录|HelloGitHub\s*相关精选自动收录|原帖(?:摘要|文案)\s*·|团队(?:参考库精选|选题总库合并)收录)/.test(t)) {
     return true
   }
   if (item) {

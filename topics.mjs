@@ -1,4 +1,4 @@
-import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, openSourceRepoSlug, screenFavorite } from './src/favorite-rules.js'
+import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, favoriteTheme, instagramCode, isOwnAuthor, openSourceRepoSlug, screenFavorite } from './src/favorite-rules.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
@@ -871,11 +871,29 @@ export async function importWeeklyHot(input = {}) {
           ? 'existing'
           : ''
       const rawCapMode = cleanText(row.captureMode || row.capture_mode, 32)
+      const rawSrcChannel = cleanText(row.sourceChannel || row.source_channel, 40)
       const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram' || platform === 'youtube'
       const captureMode = rawCapMode || (
         isOpenSourceRepoPlatform
           ? 'trending_weekly'
-          : (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
+          : (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : (/点赞|收藏/.test(keyword) ? 'favorite_sync' : 'weekly_search')) : 'weekly_search')
+      )
+      const resolvedSourceChannel = rawSrcChannel || (
+        platform === 'youtube'
+          ? (captureMode === 'favorite_sync'
+            ? 'youtube_favorites'
+            : (captureMode === 'feed_scroll' || captureMode === 'overseas_feed')
+              ? 'youtube_feed'
+              : captureMode === 'target_watch'
+                ? 'youtube_target'
+                : 'youtube_search')
+          : isOpenSourceRepoPlatform
+            ? 'open_source'
+            : (captureMode === 'feed_scroll' || captureMode === 'overseas_feed')
+              ? 'overseas_feed'
+              : isOverseasPlatform
+                ? 'overseas_hot'
+                : 'weekly_hot'
       )
       const capturedAt = resolveEffectiveRowCapturedIso(row, input?.finishedAt, now)
       const attemptsNum = Number(row.filterVerifyAttempts)
@@ -886,7 +904,7 @@ export async function importWeeklyHot(input = {}) {
       const requiredMinLikes = platform && Number.isFinite(minLikesByPlatform[platform]) ? minLikesByPlatform[platform] : 0
       const passesLikesThreshold = !enforceMinLikes || requiredMinLikes <= 0 || (likes !== null && likes >= requiredMinLikes)
       let passesPublishWindow = true
-      if (!isOpenSourceRepoPlatform && publishWindowDays > 0 && publishedAt) {
+      if (!isOpenSourceRepoPlatform && captureMode !== 'favorite_sync' && publishWindowDays > 0 && publishedAt) {
         const refDateStr = shanghaiDate(Date.parse(capturedAt) || Date.now())
         const cutoffDateStr = new Date(Date.parse(refDateStr + 'T00:00:00Z') - publishWindowDays * 86400 * 1000).toISOString().slice(0, 10)
         if (publishedAt < cutoffDateStr) {
@@ -1364,12 +1382,20 @@ export async function importWeeklyHot(input = {}) {
         : aiCurationSlot === 'hot'
           ? ' · 高热精选'
           : ''
+      const isFavoriteSyncMode = captureMode === 'favorite_sync'
+      const derivedFavTheme = isFavoriteSyncMode
+        ? (typeTags[0] || favoriteTheme(`${title} ${sourceDescription}`) || '其他灵感')
+        : ''
       const recBadge = (platform === 'github'
         ? `GitHub 每周星标榜自动收录${likesLabel ? ` · ${likesLabel}` : ''}`
         : platform === 'hellogithub'
           ? `HelloGitHub 相关精选自动收录${likesLabel ? ` · ${likesLabel}` : ''}`
           : platform === 'youtube'
-            ? `${captureMode === 'target_watch' ? 'YouTube 频道追更收录' : 'YouTube 每周高赞收录'}${keyword ? ` · 「${keyword}」` : ''}`
+            ? (isFavoriteSyncMode
+              ? `YouTube 点赞/收藏自动收录${derivedFavTheme ? ` · ${derivedFavTheme}` : ''}`
+              : isFeedMode
+                ? `YouTube 首页刷流收录${bookmarkedOnSource ? '（已加入稍后观看）' : ''}`
+                : `${captureMode === 'target_watch' ? 'YouTube 频道追更收录' : 'YouTube 每周高赞收录'}${keyword ? ` · 「${keyword}」` : ''}`)
             : isOverseasPlatform
               ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
               : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')) + slotSuffix + dealSuffix
@@ -1382,7 +1408,9 @@ export async function importWeeklyHot(input = {}) {
         ...(appDeeplink ? { appDeeplink } : {}),
         ...(permanentSearchUrl ? { permanentSearchUrl } : {}),
         category: '参考',
-        topicSource: 'weekly_hot',
+        topicSource: isFavoriteSyncMode ? 'favorite_sync' : 'weekly_hot',
+        ...(resolvedSourceChannel ? { sourceChannel: resolvedSourceChannel } : {}),
+        ...(derivedFavTheme ? { favoriteTheme: derivedFavTheme } : {}),
         ...(mediaType ? { mediaType } : {}),
         ...(isOverseasPlatform ? { isOverseasHot: true } : {}),
         ...(captureMode ? { captureMode } : {}),
@@ -1771,14 +1799,25 @@ async function collectFavorites(rows, actor, options = {}) {
       if (known.has(sourcePostId)) { duplicates++; continue }
       const [platform, id] = sourcePostId.split(':')
       const dy = platform === 'douyin'
-      const url = dy ? 'https://www.douyin.com/video/' + id : redNoteUrl(id, row.noteToken)
+      const yt = platform === 'youtube'
+      const url = yt
+        ? (row.isShorts ? 'https://www.youtube.com/shorts/' + id : 'https://www.youtube.com/watch?v=' + id)
+        : dy
+          ? 'https://www.douyin.com/video/' + id
+          : redNoteUrl(id, row.noteToken)
       const desc = cleanText(row.description, 1000)
+      const inlineCover = normalizeWeeklyCover(row.coverDataUrl || '')
       const item = {
         id: randomUUID(), url, sourcePostId, category: '参考', title: cleanText(row.title, 300),
+        sourcePlatform: platform,
+        sourceChannel: yt ? 'youtube_favorites' : 'favorite_sync',
+        captureMode: 'favorite_sync',
+        ...(yt ? { embedUrl: `https://www.youtube.com/embed/${id}?autoplay=1&rel=0`, isOverseasHot: true } : {}),
         sourceAuthor: cleanText(row.author, 100),
         ...(desc ? { sourceDescription: desc } : {}),
         ...(mediaType === 'image' ? { mediaType: 'image' } : {}),
         ...(Number.isFinite(screenedLikes) && screenedLikes >= 0 ? { likes: screenedLikes } : {}),
+        ...(Number.isFinite(Number(row.views)) && Number(row.views) > 0 ? { sourceViews: Math.floor(Number(row.views)) } : {}),
         typeTags: [theme],
         publishedAt: row.publishedAt, favoriteTheme: theme,
         owner: { id: actor.id, name: actor.name }, collectedOn, weekStart, weekEnd: topicWeekEnd(weekStart),
@@ -1788,13 +1827,19 @@ async function collectFavorites(rows, actor, options = {}) {
         recommendations: [{
           id: randomUUID(), accountId: actor.id, username: actor.username, author: actor.name,
           sourceType: 'browser-favorite',
-          text: `收藏夹自动收录${mediaType === 'image' ? '（图文）' : ''} · ${theme}`,
+          text: yt
+            ? `YouTube 点赞/收藏自动收录 · ${theme}`
+            : `收藏夹自动收录${mediaType === 'image' ? '（图文）' : ''} · ${theme}`,
           createdAt: now,
         }],
         favorites: [], comments: [],
       }
-      const cover = favoriteCoverURL(row.cover)
-      if (cover) item.thumbnail = cover
+      if (inlineCover.dataUrl) {
+        item.thumbnail = inlineCover.dataUrl
+      } else {
+        const cover = favoriteCoverURL(row.cover)
+        if (cover) item.thumbnail = cover
+      }
       known.set(sourcePostId, item)
       added.push(item)
     }
@@ -1814,14 +1859,48 @@ async function collectFavorites(rows, actor, options = {}) {
   // 网络读取不阻塞团队对选题的编辑。保存失败的封面在首次查看时再从原站取。
   if (!cloud) {
     const covers = added.filter(item => item.thumbnail)
+    const savedFavCoverIds = []
     for (let i = 0; i < covers.length; i += 4) {
       await Promise.all(covers.slice(i, i + 4).map(async item => {
         try {
-          await saveFavoriteCover(item.id, await fetchFavoriteCover(item.thumbnail))
+          if (typeof item.thumbnail === 'string' && item.thumbnail.startsWith('data:image/')) {
+            const parsed = normalizeWeeklyCover(item.thumbnail)
+            if (parsed.bytes) {
+              await saveFavoriteCover(item.id, parsed.bytes)
+              savedFavCoverIds.push(item.id)
+            }
+          } else {
+            await saveFavoriteCover(item.id, await fetchFavoriteCover(item.thumbnail))
+            savedFavCoverIds.push(item.id)
+          }
         } catch (error) {
           console.warn('收藏封面暂未保存', item.id, error.message)
         }
       }))
+    }
+    if (savedFavCoverIds.length > 0) {
+      const savedSet = new Set(savedFavCoverIds)
+      await runWrite(async () => {
+        const latest = await readJson(path, empty, true)
+        let changed = false
+        for (const target of latest.data.items || []) {
+          if (!target || !savedSet.has(target.id)) continue
+          if (!target.hasThumb) {
+            target.hasThumb = true
+            if (isTosEnabled()) target.thumbKey = topicThumbObjectKey(target.id)
+            target.thumbUpdatedAt = Date.now()
+            changed = true
+          }
+          if (typeof target.thumbnail === 'string' && target.thumbnail.startsWith('data:image/')) {
+            delete target.thumbnail
+            changed = true
+          }
+        }
+        if (changed) {
+          latest.data.revision++
+          await writeJson(path, latest.data, latest.etag)
+        }
+      })
     }
     if (isTosEnabled() || process.env.WORKBENCH_AUTO_CACHE_FAVORITES === '1') {
       for (const item of added) {

@@ -20,7 +20,8 @@ const xhsImg = '000000000000000000000008'
 const row = { sourcePostId: 'douyin:' + dy, type: 'video', likes: 3600, title: '用 Claude 做一个会动的网页', publishedAt: '2026-07-01' }
 
 test('D3：按原帖发布日期、6大AI分类与2000赞标准筛选，放开小红书图文笔记并支持“不过滤主题关键词”开关', () => {
-  assert.deepEqual(FAVORITE_MIN_LIKES, { douyin: 2000, xiaohongshu: 2000 })
+  assert.deepEqual(FAVORITE_MIN_LIKES, { douyin: 2000, xiaohongshu: 2000, youtube: 500 })
+  assert.equal(parseFavoriteLikes('1.2M'), 1200000)
   assert.equal(parseFavoriteLikes('赞'), 0)
   assert.equal(parseFavoriteLikes('抢首赞'), 0)
   assert.equal(parseFavoriteLikes(0), 0)
@@ -70,6 +71,13 @@ test('D3：按原帖发布日期、6大AI分类与2000赞标准筛选，放开�
   assert.equal(screen({ title: '极简桌面灯光布置灵感' }).skip, 'unrelated')
   assert.equal(screen({ title: '极简桌面灯光布置灵感', likes: 3200 }, { skipThemeFilter: true }).theme, '其他灵感')
   assert.equal(screen({ sourcePostId: 'x:' + dy }).skip, 'invalid')
+
+  // YouTube 点赞与稍后观看收藏：默认 500 赞门槛 + 6 大分类筛选 + 不受 3 个月原视频上传日期限制（P1-2）
+  const ytFavOk = screenFavorite({ sourcePostId: 'youtube:dQw4w9WgXcQ', type: 'video', likes: 620, title: 'Claude Code Vibe Coding 实战网页开发', publishedAt: '2025-05-20' }, '2026-10-29')
+  assert.equal(ytFavOk.theme, 'VibeCoding教程')
+  assert.equal(ytFavOk.likes, 620)
+  const ytFavLow = screenFavorite({ sourcePostId: 'youtube:dQw4w9WgXcQ', type: 'video', likes: 499, title: 'Claude Code Vibe Coding 实战网页开发', publishedAt: '2026-09-15' }, '2026-10-29')
+  assert.equal(ytFavLow.skip, 'low_likes')
 })
 
 test('仅允许明确 AI 六大方向的标题、标签和正文，剔除纯影视剧、泛娱乐与免责声明误命中', () => {
@@ -89,6 +97,8 @@ test('不同链接、多平台分享参数统一为原帖唯一 ID', () => {
   assert.equal(favoriteKey({ url: 'https://www.douyin.com/?modal_id=' + dy }), row.sourcePostId)
   assert.equal(favoriteKey({ resolvedUrl: 'https://www.iesdouyin.com/share/video/' + dy + '/', url: 'https://v.douyin.com/abc' }), row.sourcePostId)
   assert.equal(favoriteKey({ url: 'https://notdouyin.com/video/' + dy }), '')
+  assert.equal(favoriteKey({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=LL' }), 'youtube:dQw4w9WgXcQ')
+  assert.equal(favoriteKey({ url: 'https://youtu.be/dQw4w9WgXcQ?si=abc' }), 'youtube:dQw4w9WgXcQ')
   assert.equal(canonicalPostKey('https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007'), 'bilibili:BV1xx411c7mD')
   assert.equal(canonicalPostKey('https://www.bilibili.com/video/BV1xx411c7mD?p=3'), 'bilibili:BV1xx411c7mD:p3')
   assert.equal(canonicalPostKey('https://youtu.be/dQw4w9WgXcQ?si=abc'), 'youtube:dQw4w9WgXcQ')

@@ -66,6 +66,7 @@ export function pageResult(key, data) {
       xAccountAlert: data?.xAccountAlert || null,
       tiktokAccountAlert: data?.tiktokAccountAlert || null,
       instagramAccountAlert: data?.instagramAccountAlert || null,
+      youtubeAccountAlert: data?.youtubeAccountAlert || null,
       worker: data?.worker || null,
       macminiHost: data?.macminiHost || null,
       standbyWorkers: Array.isArray(data?.standbyWorkers) ? data.standbyWorkers : [],
@@ -217,12 +218,13 @@ function opsHistoryStatusLabel(status) {
 }
 
 const OTHER_PLATFORM_CLAUSE_TAG_BY_PLAT = {
-  xiaohongshu: /\[(?:douyin|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:抖音|哔哩哔哩|B站|TikTok|Instagram|X\s*账号)/i,
-  douyin: /\[(?:xiaohongshu|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|哔哩哔哩|B站|TikTok|Instagram|X\s*账号)/i,
-  bilibili: /\[(?:xiaohongshu|douyin|x|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|TikTok|Instagram|X\s*账号)/i,
-  x: /\[(?:xiaohongshu|douyin|bilibili|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|Instagram)/i,
-  tiktok: /\[(?:xiaohongshu|douyin|bilibili|x|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|Instagram|X\s*账号)/i,
-  instagram: /\[(?:xiaohongshu|douyin|bilibili|x|tiktok)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|X\s*账号)/i,
+  xiaohongshu: /\[(?:douyin|bilibili|x|tiktok|instagram|youtube)(?::[^\]]+)?\]|(?:抖音|哔哩哔哩|B站|TikTok|Instagram|YouTube|X\s*账号)/i,
+  douyin: /\[(?:xiaohongshu|bilibili|x|tiktok|instagram|youtube)(?::[^\]]+)?\]|(?:小红书|哔哩哔哩|B站|TikTok|Instagram|YouTube|X\s*账号)/i,
+  bilibili: /\[(?:xiaohongshu|douyin|x|tiktok|instagram|youtube)(?::[^\]]+)?\]|(?:小红书|抖音|TikTok|Instagram|YouTube|X\s*账号)/i,
+  x: /\[(?:xiaohongshu|douyin|bilibili|tiktok|instagram|youtube)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|YouTube)/i,
+  tiktok: /\[(?:xiaohongshu|douyin|bilibili|x|instagram|youtube)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|Instagram|YouTube|X\s*账号)/i,
+  instagram: /\[(?:xiaohongshu|douyin|bilibili|x|tiktok|youtube)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|YouTube|X\s*账号)/i,
+  youtube: /\[(?:xiaohongshu|douyin|bilibili|x|tiktok|instagram)(?::[^\]]+)?\]|(?:小红书|抖音|哔哩哔哩|B站|TikTok|Instagram|X\s*账号)/i,
 }
 
 const OWN_PLATFORM_MENTION_BY_PLAT = {
@@ -232,6 +234,7 @@ const OWN_PLATFORM_MENTION_BY_PLAT = {
   x: /\[x(?::[^\]]+)?\]|X\s*账号|\bX\b|Twitter/i,
   tiktok: /\[tiktok(?::[^\]]+)?\]|TikTok/i,
   instagram: /\[instagram(?::[^\]]+)?\]|Instagram/i,
+  youtube: /\[youtube(?::[^\]]+)?\]|YouTube|油管/i,
 }
 
 function inferSingleClauseSlot(clause, isXhs) {

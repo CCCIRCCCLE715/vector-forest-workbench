@@ -24,15 +24,16 @@ import { categories, platforms as allPlatforms, todayDate, topicDecisions } from
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
   TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, displayCardTypeTags, extractVideoShare, formatLikes,
-  isAiProposedTopic, isAutoSyncedTopic, isGenericSystemRecommendationText, isOpenSourceTopic,
+  isAiProposedTopic, isAutoSyncedTopic, isFavoriteSyncTopic, isGenericSystemRecommendationText, isOpenSourceTopic,
   isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType, isTopicFavorited,
-  isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
+  isWeeklyHotTopic, isYoutubeFavoritesTopic, isYoutubeFeedTopic, isYoutubeSearchOrTargetTopic,
+  itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
   matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
   meaningfulWeeklyKeywords, normalizeTopicMemberName, normalizeTopicTags, normalizeTopicTypeTag,
   normalizeTopicTypeTags, orderedMemberNames, ownManualRecommendation, resolveDisplayTopicTitle,
   resolveTopicAiSummary, sanitizeTopicWording, sourceLabel, topicCategoryLabel, topicDescriptionIssue,
   topicEditChanges, topicEditDraft, topicMemberNames, topicPrimaryMember, topicReasonIssue,
-  topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
+  topicSourceOriginLabel, topicWeekLabel, topicWeekStart, topicWeeklyKeywords,
 } from './topic-week.js'
 
 const endpoint = '/api/workbench?topics=1'
@@ -846,11 +847,27 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   [partitionScoped])
 
   const overseasFeedInScopeCount = useMemo(() =>
-    partitionScoped.filter(item => isWeeklyHotTopic(item) && isOverseasFeedTopic(item)).length,
+    partitionScoped.filter(item => matchesTopicSourceChannel(item, 'overseas_feed')).length,
   [partitionScoped])
 
   const openSourceInScopeCount = useMemo(() =>
     partitionScoped.filter(item => isOpenSourceTopic(item)).length,
+  [partitionScoped])
+
+  const ytFeedInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isYoutubeFeedTopic(item)).length,
+  [partitionScoped])
+
+  const ytFavInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isYoutubeFavoritesTopic(item)).length,
+  [partitionScoped])
+
+  const ytSearchInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isYoutubeSearchOrTargetTopic(item)).length,
+  [partitionScoped])
+
+  const favSyncInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isFavoriteSyncTopic(item)).length,
   [partitionScoped])
 
   const activeSourceChannel = activePartition === '选题' ? '' : sourceChannel
@@ -1560,11 +1577,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <Select aria-label="入库来源筛选" className="topic-filter-select" data-active={Boolean(sourceChannel) || undefined} value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
               <option value="">全部来源</option>
               <option value="weekly_hot">每周高赞（全部）{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
+              <option value="youtube_feed">YouTube 首页刷流{ytFeedInScopeCount > 0 ? `（${ytFeedInScopeCount}）` : ''}</option>
+              <option value="youtube_favorites">YouTube 点赞与收藏{ytFavInScopeCount > 0 ? `（${ytFavInScopeCount}）` : ''}</option>
+              <option value="youtube_search">YouTube 搜索与追更{ytSearchInScopeCount > 0 ? `（${ytSearchInScopeCount}）` : ''}</option>
               <option value="open_source">开源项目榜{openSourceInScopeCount > 0 ? `（${openSourceInScopeCount}）` : ''}</option>
               <option value="overseas_hot">海外高赞（全部）{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}</option>
-              <option value="overseas_feed">海外刷流推荐{overseasFeedInScopeCount > 0 ? `（${overseasFeedInScopeCount}）` : ''}</option>
+              <option value="overseas_feed">海外刷流推荐（全部）{overseasFeedInScopeCount > 0 ? `（${overseasFeedInScopeCount}）` : ''}</option>
               <option value="domestic_hot">国内搜索高赞</option>
-              <option value="favorite_sync">收藏夹同步</option>
+              <option value="favorite_sync">收藏夹同步（全部）{favSyncInScopeCount > 0 ? `（${favSyncInScopeCount}）` : ''}</option>
               <option value="manual">人工收录</option>
             </Select>
           )}
@@ -1908,7 +1928,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <div className="dialog-head">
               <Dialog.Title>{resolveDisplayTopicTitle(selected) || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
               <Dialog.Description>
-                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : isOpenSourceTopic(selected) ? '开源项目' : '参考库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
+                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : isOpenSourceTopic(selected) ? '开源项目' : '参考库'} · {sourceLabel(selected.url, selected)} · 来源：{topicSourceOriginLabel(selected)} · {itemCollectedDate(selected)}
                 {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
               </Dialog.Description>
             </div>
@@ -1967,8 +1987,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             </div>
             {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}
 
-            {isWeeklyHotTopic(selected) && (meaningfulWeeklyKeywords(selected).length > 0 || selected.publishedAt || selected.publishedLabel || selected.capturedAt) && (
+            {(isWeeklyHotTopic(selected) || isFavoriteSyncTopic(selected)) && (
               <div className="studio-association" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                <span className="topic-stat-chip">入库来源：{topicSourceOriginLabel(selected)}</span>
                 {meaningfulWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
                 {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
                 {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}

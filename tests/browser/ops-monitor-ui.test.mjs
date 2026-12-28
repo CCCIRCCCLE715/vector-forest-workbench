@@ -594,6 +594,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
           xAccount: { status: 'ok', slot: 'default', accountName: '@vf_x', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
           tiktokAccount: { status: 'ok', slot: 'default', accountName: '@vf_tt', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
           instagramAccount: { status: 'ok', slot: 'default', accountName: '@vf_ig', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
+          youtubeAccount: { status: 'ok', slot: 'default', accountName: '@vf_yt', checkedAt: '2026-12-24T10:10:00Z', verifiedAt: '2026-12-24T10:10:00Z' },
         },
       }),
     })
@@ -645,13 +646,13 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }, 'cloud server compact service list expanded')
       getFoldRow('火山云服务器')?.querySelector('.ops-fold-trigger')?.click()
     }
-    if (document.querySelectorAll('.ops-clean-acc-tile').length !== 7) {
-      issues.push('expected 7 clean account tiles, got ' + document.querySelectorAll('.ops-clean-acc-tile').length)
+    if (document.querySelectorAll('.ops-clean-acc-tile').length !== 8) {
+      issues.push('expected 8 clean account tiles, got ' + document.querySelectorAll('.ops-clean-acc-tile').length)
     } else {
       const tilesWithoutCheckTime = Array.from(document.querySelectorAll('.ops-clean-acc-tile'))
         .filter(el => !(el.getAttribute('title') || '').includes('最近检测：'))
       if (tilesWithoutCheckTime.length > 0) {
-        issues.push('expected all 7 account tiles to expose 最近检测 timestamp, missing count: ' + tilesWithoutCheckTime.length)
+        issues.push('expected all 8 account tiles to expose 最近检测 timestamp, missing count: ' + tilesWithoutCheckTime.length)
       }
     }
 
@@ -953,7 +954,7 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       }
     }
     location.hash = '#monitor'
-    await until(() => find('.ops-monitor-workspace') && document.querySelectorAll('.ops-clean-acc-tile').length === 7, 'monitor loaded')
+    await until(() => find('.ops-monitor-workspace') && document.querySelectorAll('.ops-clean-acc-tile').length === 8, 'monitor loaded')
 
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push('page overflow at ' + window.innerWidth + ': ' + document.documentElement.scrollWidth)
