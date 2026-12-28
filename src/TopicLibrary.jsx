@@ -2016,9 +2016,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                     <span>组合参考：</span>
                     {linkedRefCards.slice(0, 3).map(rc => (
                       <button key={rc.id} type="button" className="topic-linked-ref-chip"
+                        title={`${sourceLabel(rc.url, rc)} · ${resolveDisplayTopicTitle(rc) || rc.title || '参考'}`}
                         onClick={() => setSelectedId(rc.id)}>
                         <Film size={11}/>
-                        <span>{sourceLabel(rc.url, rc)} · {(resolveDisplayTopicTitle(rc) || rc.title || '参考').slice(0, 22)}</span>
+                        <span>{sourceLabel(rc.url, rc)} · {resolveDisplayTopicTitle(rc) || rc.title || '参考'}</span>
                       </button>
                     ))}
                   </div>

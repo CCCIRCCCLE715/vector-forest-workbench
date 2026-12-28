@@ -483,15 +483,15 @@ print(json.dumps({"ok": True, "sk1": sk1}))
   // 已折叠的同组合候选在重新总结后仍保持 dismissedAt
   const claudePropAfter = regenProposals.find(p => p.references.some(r => r.topicId === realIds[2]))
   assert.ok(claudePropAfter && claudePropAfter.dismissedAt)
-  // 第 4 条设计海报参考被成功覆盖，且已采纳的 [realIds[0], realIds[1]] 组合不会再出现未采纳的重复克隆提案
+  // 第 4 条设计海报参考被成功覆盖，且已采纳的双参考组合 [realIds[0], realIds[1]] 既不会整组克隆，也不会被单拆成单参考（新案例实操）假新题
   assert.ok(regenProposals.some(p => !p.adoptedTopicId && p.title.includes('双色印刷质感海报')))
-  const duplicateUnadoptedForAdoptedPair = regenProposals.filter(p =>
+  const leakedAdoptedRefClones = regenProposals.filter(p =>
     !p.adoptedTopicId &&
-    p.references.some(r => r.topicId === realIds[0]) &&
-    p.references.some(r => r.topicId === realIds[1])
+    p.references.some(r => r.topicId === realIds[0] || r.topicId === realIds[1])
   )
-  assert.equal(duplicateUnadoptedForAdoptedPair.length, 0)
+  assert.equal(leakedAdoptedRefClones.length, 0)
   for (const prop of regenProposals) {
+    assert.equal(prop.title.includes('新案例实操'), false, `不应硬拼假后缀: ${prop.title}`)
     assert.equal(/Seedance\s+Seedance|Claude Code\s+Claude Code/i.test(prop.title), false, `重复工具词缀: ${prop.title}`)
     const openParens = (prop.title.match(/[（(]/g) || []).length
     const closeParens = (prop.title.match(/[）)]/g) || []).length

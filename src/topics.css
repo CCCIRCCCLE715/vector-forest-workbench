@@ -850,6 +850,22 @@
   font-size: 12.5px;
   color: var(--muted-foreground);
 }
+/* 运维弹窗头部窄屏防溢出，保护右上角关闭按钮始终可见可点 */
+.ops-acc-dialog-head > div,
+.ops-dialog-head-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ops-acc-dialog-head > .ops-dialog-close {
+  flex-shrink: 0;
+}
+.ops-acc-dialog-nick.ops-run-stats-desc {
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
 .topic-linked-refs-row {
   display: flex;
   align-items: center;
@@ -863,6 +879,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 260px;
   padding: 2px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -870,6 +887,14 @@
   color: var(--foreground);
   font-size: 11.5px;
   cursor: pointer;
+}
+.topic-linked-ref-chip > svg {
+  flex-shrink: 0;
+}
+.topic-linked-ref-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .topic-linked-ref-chip:hover {
   border-color: color-mix(in srgb, var(--primary) 45%, var(--border));

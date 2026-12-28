@@ -3213,7 +3213,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
             <div className="ops-dispatch-custom-box">
               <div className="ops-dispatch-custom-head">
-                <span className="ops-acc-history-label">临时一次性抓取（不改动长期配置）</span>
+                <span className="ops-acc-history-label">
+                  {dispatchModeTab === 'summary' ? '临时一次性总结（不改动长期配置）' : '临时一次性抓取（不改动长期配置）'}
+                </span>
                 <div className="ops-dispatch-mini-tabs" role="tablist">
                   <button type="button" role="tab"
                     aria-selected={dispatchModeTab === 'search'}
@@ -3397,14 +3399,14 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
               return (
                 <>
                   <div className="ops-acc-dialog-head">
-                    <div>
+                    <div className="ops-dialog-head-main">
                       <Dialog.Title className="ops-acc-dialog-title">
                         <span>
                           {isSummaryModalRun ? '选题总结运行详情' : '抓取运行详情'} · {formatMonitorTime(detailModalRun.finishedAt || detailModalRun.startedAt, true)} · {triggerLabel(detailModalRun.triggerSource, isSummaryModalRun)}
                           {detailModalRun.ruleName ? ` · ${detailModalRun.ruleName}` : ''}
                         </span>
                       </Dialog.Title>
-                      <Dialog.Description className="ops-acc-dialog-nick numeric">
+                      <Dialog.Description className="ops-acc-dialog-nick ops-run-stats-desc">
                         {isSummaryModalRun
                           ? `分析参考 ${mStats.found ?? 0} 条 · 历史补充 ${mStats.aboveThreshold ?? 0} 条 · 生成提案 ${mAddedNum} 个 · 排重对照 ${mStats.duplicates ?? 0} 题`
                           : `发现 ${mStats.found ?? 0} · 达标 ${mStats.aboveThreshold ?? 0} · 新增入库 ${mAddedNum} · 库内去重 ${mStats.duplicates ?? 0}`}
