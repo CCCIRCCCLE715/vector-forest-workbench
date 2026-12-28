@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { Bot, Check, ChevronRight, Laptop, Play, Plus, Send, X } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
+import { isUserSuperAdmin } from './modules.js'
 import {
   acceptAndLaunchLocalDispatch,
   getLocalDeviceSnapshot,
@@ -54,17 +55,20 @@ export default function TeamDevicesSection({
   const [completeSummary, setCompleteSummary] = useState('')
   const [actionBusyId, setActionBusyId] = useState('')
 
+  const isSuper = isUserSuperAdmin(currentUser)
+  const hasTeamAdmin = Boolean(canAdminOps || isSuper)
+
   // 排除已绑定到上方 Mac mini / MacBook Pro 值班机的宿主分身，保持清晰分层
   const personalDevices = useMemo(
     () => (Array.isArray(clientDevices) ? clientDevices.filter(d => d && !d.linkedDutyWorkerId) : []),
     [clientDevices],
   )
-  // 当前账号有权派单的目标电脑（本人名下电脑或具备运维管理权限的全部可接单电脑）
+  // 当前账号有权派单的目标电脑（超级管理员可向全部开启接单的团队电脑派发）
   const dispatchableDevices = useMemo(
     () => (Array.isArray(clientDevices)
-      ? clientDevices.filter(d => d && d.toggles?.taskReceiver !== false && (canAdminOps || (currentUser?.id && d.ownerId === currentUser.id)))
+      ? clientDevices.filter(d => d && d.toggles?.taskReceiver !== false && (hasTeamAdmin || (currentUser?.id && d.ownerId === currentUser.id)))
       : []),
-    [clientDevices, canAdminOps, currentUser?.id],
+    [clientDevices, hasTeamAdmin, currentUser?.id],
   )
 
   const onlineCount = personalDevices.filter(d => d.online).length
@@ -235,8 +239,8 @@ export default function TeamDevicesSection({
             <h3>团队工作电脑</h3>
             <small className="ops-clean-hint numeric">
               {personalDevices.length > 0
-                ? `${onlineCount} / ${personalDevices.length} 台在线 · 离线不报警`
-                : '打开「向量森林」客户端并登录即自动接入'}
+                ? `${onlineCount} / ${personalDevices.length} 台在线 · 成员登录新版客户端自动登记 · 离线不报警`
+                : '成员打开新版「向量森林」客户端并登录即自动登记'}
             </small>
           </div>
           {dispatchableDevices.length > 0 && (
@@ -257,7 +261,7 @@ export default function TeamDevicesSection({
               const isOpen = openDevIds.has(dev.deviceId)
               const isThisMachine = Boolean(localSnap.deviceId && localSnap.deviceId === dev.deviceId)
               const isOwner = Boolean(currentUser?.id && dev.ownerId === currentUser.id)
-              const canEditDev = isOwner || canAdminOps
+              const canEditDev = Boolean(isOwner || hasTeamAdmin)
               const m = dev.systemMetrics || null
               const dot = !dev.online
                 ? 'is-idle'
@@ -278,29 +282,45 @@ export default function TeamDevicesSection({
                 if (typeof m?.batteryPercent === 'number') rightParts.push(`电量 ${Math.round(m.batteryPercent)}%`)
               }
 
-              // 把尚无运行态项的个人开关也合并进紧凑列表方便随时开关
-              const baseSvcs = Array.isArray(dev.services) && dev.services.length > 0
+              const receiverOn = dev.toggles?.taskReceiver !== false
+              const autoAcceptOn = Boolean(dev.toggles?.autoAcceptTasks)
+              const receiverDetail = !receiverOn
+                ? '已关闭派单（超管可直接开启）'
+                : (autoAcceptOn ? '超管可直控 · 空闲自动接单执行' : '超管可直控 · 收到派单点接单执行')
+              const rawSvcs = Array.isArray(dev.services) && dev.services.length > 0
                 ? dev.services
                 : [
-                    {
-                      id: 'vf-task-receiver',
-                      label: '接收团队派单',
-                      status: dev.toggles?.taskReceiver !== false ? 'running' : 'stopped',
-                      detail: dev.toggles?.autoAcceptTasks ? '空闲自动接单' : '本人确认后执行',
-                    },
-                    {
-                      id: 'keepawake',
-                      label: '防休眠守护',
-                      status: dev.toggles?.keepawake ? 'running' : 'stopped',
-                      detail: dev.toggles?.keepawake ? '保持唤醒' : '未启用',
-                    },
-                    {
-                      id: 'terminal-autoclose',
-                      label: '空闲终端清理',
-                      status: dev.toggles?.terminalAutoclose ? 'running' : 'stopped',
-                      detail: dev.toggles?.terminalAutoclose ? '10 分钟自动关窗' : '未启用',
-                    },
+                    { id: 'vf-task-receiver', label: '接收团队派单', status: 'running', detail: '' },
+                    { id: 'keepawake', label: '防休眠守护', status: 'stopped', detail: '' },
+                    { id: 'terminal-autoclose', label: '空闲终端清理', status: 'stopped', detail: '' },
                   ]
+              const baseSvcs = rawSvcs.map(svc => {
+                if (!svc) return svc
+                if (svc.id === 'vf-task-receiver') {
+                  return {
+                    ...svc,
+                    status: receiverOn ? (dev.online ? 'running' : 'ready') : 'stopped',
+                    detail: receiverDetail,
+                  }
+                }
+                if (svc.id === 'keepawake') {
+                  const on = Boolean(dev.toggles?.keepawake)
+                  return {
+                    ...svc,
+                    status: on ? (dev.online ? 'running' : 'ready') : 'stopped',
+                    detail: on ? '保持唤醒中' : '未启用',
+                  }
+                }
+                if (svc.id === 'terminal-autoclose') {
+                  const on = Boolean(dev.toggles?.terminalAutoclose)
+                  return {
+                    ...svc,
+                    status: on ? (dev.online ? 'running' : 'ready') : 'stopped',
+                    detail: on ? '10 分钟无操作自动关窗' : '未启用',
+                  }
+                }
+                return svc
+              })
 
               return (
                 <div key={dev.deviceId} className={'ops-team-dev-row' + (isOpen ? ' is-open' : '')}>
@@ -399,13 +419,17 @@ export default function TeamDevicesSection({
                         busyKey: toggleBusyKey,
                       })}
 
+                      <p className="ops-team-perm-hint">
+                        开启接单无需成员电脑确认或系统授权；仅首次创建本地任务目录时系统会弹一次「文稿」读写授权。
+                      </p>
+
                       <div className="ops-fold-foot numeric">
                         <span>
                           {dev.lastHeartbeatAt ? `最近在线 ${formatMonitorTime(dev.lastHeartbeatAt, true)}` : '尚未上报'}
                           {dev.online && m?.uptimeSeconds ? ` · 运行 ${formatUptime(m.uptimeSeconds)}` : ''}
                         </span>
                         <div className="ops-fold-foot-btns">
-                          {(isOwner || canAdminOps) && dev.toggles?.taskReceiver !== false && (
+                          {(isOwner || hasTeamAdmin) && dev.toggles?.taskReceiver !== false && (
                             <Button type="button" size="xs" variant="outline" onClick={() => openDispatchModalFor(dev.deviceId)}>
                               <Send size={12}/>向此电脑派单
                             </Button>
@@ -452,7 +476,7 @@ export default function TeamDevicesSection({
                   )
                   const canCancel = Boolean(
                     (d.status === 'pending' || d.status === 'running') &&
-                    (canAdminOps || (currentUser?.id && d.createdById === currentUser.id))
+                    (hasTeamAdmin || (currentUser?.id && d.createdById === currentUser.id))
                   )
                   const dotCls = d.status === 'running'
                     ? 'is-blue'
@@ -514,7 +538,7 @@ export default function TeamDevicesSection({
                               退回
                             </Button>
                           )}
-                          {d.status === 'running' && (isTargetMine || canAdminOps) && (
+                          {d.status === 'running' && (isTargetMine || hasTeamAdmin) && (
                             <Button
                               type="button"
                               size="xs"

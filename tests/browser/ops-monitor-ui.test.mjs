@@ -75,6 +75,37 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
   })
   testSessionCookie = (regRes.headers.get('set-cookie') || '').split(';')[0]
 
+  // 在服务端以第二位普通成员（奕伶）独立会话注册其工作电脑（带旧版客户端“本人确认后执行”服务文案），供浏览器内超管直接跨账号开关测试
+  const regTeammateRes = await fetch(base + '/api/workbench', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'account.register',
+      input: { name: '奕伶', email: 'yiling-ui@example.com', password: 'password123' },
+    }),
+  })
+  const teammateSessionCookie = (regTeammateRes.headers.get('set-cookie') || '').split(';')[0]
+  if (teammateSessionCookie) {
+    await fetch(base + '/api/workbench', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: teammateSessionCookie },
+      body: JSON.stringify({
+        action: 'ops.clientDeviceHeartbeat',
+        input: {
+          deviceId: 'dev-yiling-mbp-ui',
+          deviceSecret: 'vfs_yiling_ui_secret_123456789012',
+          name: '奕伶的 MacBook',
+          host: 'yiling-mbp.local',
+          model: 'Apple M2 · 16GB',
+          installedAgents: ['codex'],
+          services: [
+            { id: 'vf-task-receiver', label: '接收团队派单', status: 'running', detail: '在线监听 · 本人确认后执行' },
+          ],
+        },
+      }),
+    })
+  }
+
   // 预置一条未来 10 天内「已定题」待拍商单，核验运维监控独立模块与弹窗真实展示该商单（防止 pageResult 白名单洗掉 activeDealsSummary）
   const shNowParts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
@@ -912,6 +943,32 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
         await until(() => find('.ops-team-dev-row.is-open button[aria-label="防休眠守护开关"]')?.getAttribute('aria-checked') !== beforeChecked, 'inline switch toggled state')
       }
 
+      // 验证另一位团队成员（奕伶）已登记的笔记本同时展示，超管可直接开关他人「接收团队派单」，且界面去除“本人确认后执行”误导并展示极简权限说明
+      if (!(find('.ops-team-devices-panel')?.innerText || '').includes('奕伶的 MacBook')) {
+        issues.push('second teammate laptop 奕伶的 MacBook not rendered in TeamDevicesSection')
+      }
+      const yilingRowBtn = Array.from(document.querySelectorAll('.ops-team-dev-trigger')).find(el => el.textContent.includes('奕伶的 MacBook'))
+      yilingRowBtn?.click()
+      await until(() => document.querySelectorAll('.ops-team-dev-row.is-open').length >= 2, 'second teammate laptop opened')
+      const yilingOpenRow = Array.from(document.querySelectorAll('.ops-team-dev-row.is-open')).find(el => el.textContent.includes('奕伶的 MacBook'))
+      yilingOpenRow?.querySelector('.ops-svc-summary-bar')?.click()
+      await until(() => yilingOpenRow?.querySelector('button[aria-label="接收团队派单开关"]'), 'teammate taskReceiver switch rendered')
+      if ((yilingOpenRow?.innerText || '').includes('本人确认后执行')) {
+        issues.push('legacy 本人确认后执行 text should be replaced by live super-admin controllable status')
+      }
+      if (!yilingOpenRow?.querySelector('.ops-team-perm-hint')?.textContent?.includes('无需成员电脑确认')) {
+        issues.push('missing concise permission hint .ops-team-perm-hint on team device row')
+      }
+      const rxSwitch = yilingOpenRow?.querySelector('button[aria-label="接收团队派单开关"]')
+      if (rxSwitch?.disabled) {
+        issues.push('super admin must be able to toggle teammate 接收团队派单开关 directly')
+      } else if (rxSwitch) {
+        rxSwitch.click()
+        await until(() => yilingOpenRow?.querySelector('button[aria-label="接收团队派单开关"]')?.getAttribute('aria-checked') === 'false', 'super admin turned off teammate taskReceiver')
+        rxSwitch.click()
+        await until(() => yilingOpenRow?.querySelector('button[aria-label="接收团队派单开关"]')?.getAttribute('aria-checked') === 'true', 'super admin turned back on teammate taskReceiver')
+      }
+
       // 打开派单弹窗并派发一条智能体任务
       const openDispatchBtn = Array.from(document.querySelectorAll('.ops-team-devices-panel button')).find(b => b.textContent.includes('派发任务'))
       if (!openDispatchBtn) {
@@ -932,6 +989,32 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
         find('.ops-team-dispatch-dialog button[type="submit"]')?.click()
         await until(() => !find('.ops-team-dispatch-dialog') && (find('.ops-team-dispatches-block')?.innerText || '').includes('自动汇总本周爆款选题'), 'new dispatch row rendered')
       }
+
+      // 11. T14 核验：Mac mini 锁屏状态下外层摘要显示「已锁屏」，账号详情弹窗提示锁屏说明及「在 Mac mini 打开窗口」返回锁屏引导
+      await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-VF-Automation-Key': 'vf-ui-e2e-secret' },
+        body: JSON.stringify({
+          action: 'ops.workerHeartbeat',
+          input: {
+            workerId: 'macmini',
+            workerName: 'Mac mini',
+            host: 'macmini.local',
+            state: 'idle',
+            systemMetrics: { cpuPercent: 14, memPercent: 52, diskFreeGb: 105, diskTotalGb: 228, nasMounted: true, nasFreeGb: 1700, nasTotalGb: 2000, screenLocked: true },
+            claimNext: false,
+          },
+        }),
+      })
+      find('.ops-monitor-refresh-btn')?.click()
+      await until(() => (getFoldRow('Mac mini')?.innerText || '').includes('已锁屏'), 'Mac mini fold summary shows 已锁屏')
+      document.querySelector('.ops-clean-acc-tile')?.click()
+      await until(() => find('.ops-acc-detail-dialog'), 'account dialog opened while Mac mini locked')
+      if (!(find('.ops-acc-detail-dialog .ops-acc-feedback.warn')?.textContent || '').includes('已锁屏')) {
+        issues.push('expected lock-screen warning hint inside account detail dialog when Mac mini is locked')
+      }
+      find('.ops-acc-detail-dialog .ops-dialog-close')?.click()
+      await until(() => !find('.ops-acc-detail-dialog'), 'account dialog closed after lockscreen check')
     }
 
     window.navigationIssues = issues

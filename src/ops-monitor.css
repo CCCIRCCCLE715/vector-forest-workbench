@@ -526,6 +526,13 @@
   background: var(--card);
 }
 
+.ops-team-perm-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
 .ops-team-dev-row + .ops-team-dev-row {
   border-top: 1px solid var(--border);
 }
@@ -1718,6 +1725,10 @@
 
 .ops-acc-feedback.ok {
   color: var(--vf-success, #15803d);
+}
+
+.ops-acc-feedback.warn {
+  color: var(--vf-warning, #b45309);
 }
 
 .ops-acc-feedback.err {

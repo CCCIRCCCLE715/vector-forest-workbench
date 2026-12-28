@@ -1,15 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
-const ORCA_CUSTOM_MAIN = path.resolve(REPO_ROOT, '../向量森林中台开发/orca-custom/main.cjs')
-const ORCA_CUSTOM_PRELOAD = path.resolve(REPO_ROOT, '../向量森林中台开发/orca-custom/preload.cjs')
+const resolveOptionalDesktopFile = rel => {
+  const candidates = [
+    path.resolve(REPO_ROOT, '../orca-custom', rel),
+    path.resolve(REPO_ROOT, '../向量森林中台开发/orca-custom', rel),
+    path.resolve('/Users/a1/Documents/ChatGPT/向量森林中台开发/orca-custom', rel),
+  ]
+  return candidates.find(p => fsSync.existsSync(p)) || candidates[0]
+}
+const ORCA_CUSTOM_MAIN = resolveOptionalDesktopFile('main.cjs')
+const ORCA_CUSTOM_PRELOAD = resolveOptionalDesktopFile('preload.cjs')
 
 test('team client devices, configurable switches, single-primary scraper mutex & agent dispatch security', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vf-device-nodes-test-'))
@@ -35,12 +44,14 @@ test('team client devices, configurable switches, single-primary scraper mutex &
     enqueueWorkerTask,
     sendWorkerCommand,
     pollWorkerCommands,
+    reportWorkerCommand,
     notifyWorkerTogglesUpdated,
   } = await import(`../ops-monitor.mjs?t=${tag}`)
 
-  const adminActor = { id: 'u-admin', name: '黄白', username: 'admin@huangbai.top', role: 'admin' }
-  const aliceActor = { id: 'u-alice', name: '小王', username: 'alice@huangbai.top', role: 'member' }
-  const bobActor = { id: 'u-bob', name: '小李', username: 'bob@huangbai.top', role: 'member' }
+  const adminActor = { id: 'u-admin', name: '黄白', username: 'admin@huangbai.top', role: 'admin', isSuperAdmin: true }
+  const superAdminNotInEnv = { id: 'u-super2', name: '超管二号', username: 'boss2@huangbai.top', role: 'admin', isSuperAdmin: true }
+  const aliceActor = { id: 'u-alice', name: '小王', username: 'alice@huangbai.top', role: 'member', isSuperAdmin: false }
+  const bobActor = { id: 'u-bob', name: '小李', username: 'bob@huangbai.top', role: 'member', isSuperAdmin: false }
 
   try {
     const t0 = Date.parse('2026-12-28T03:00:00.000Z')
@@ -116,6 +127,32 @@ test('team client devices, configurable switches, single-primary scraper mutex &
     }, aliceActor, t0 + 186_000)
     assert.equal(aliceToggleRes.toggles.keepawake, true)
     assert.equal(aliceToggleRes.toggles.autoAcceptTasks, true)
+
+    // T13 核验：超级管理员无需成员本人确认，可直接关闭或重新打开任意团队电脑的「接收团队派单」（即使邮箱未写入 VF_OPS_ADMIN_EMAILS）
+    const superCloseReceiver = await updateDeviceConfig({
+      targetId: 'dev-alice-mba',
+      toggles: { taskReceiver: false },
+    }, superAdminNotInEnv, t0 + 186_200)
+    assert.equal(superCloseReceiver.toggles.taskReceiver, false)
+    const superReopenReceiver = await updateDeviceConfig({
+      targetId: 'dev-alice-mba',
+      toggles: { taskReceiver: true },
+    }, superAdminNotInEnv, t0 + 186_400)
+    assert.equal(superReopenReceiver.toggles.taskReceiver, true)
+
+    // T04 核验：其他成员（小李）登录新版客户端上报心跳后，所有已登记团队电脑同时保留展示，不按当前登录人过滤隐藏
+    await clientDeviceHeartbeat({
+      deviceId: 'dev-bob-mbp',
+      deviceSecret: 'vfs_bob_secret_token_123456789012',
+      name: '小李的 MacBook Pro',
+      host: 'bob-mbp.local',
+      model: 'Apple M2 · 16GB',
+      platform: 'darwin',
+      installedAgents: ['codex'],
+    }, bobActor, t0 + 186_500)
+    const multiTeamView = await readOpsMonitor({ nowMs: t0 + 186_600, actor: adminActor })
+    const personalIds = multiTeamView.clientDevices.filter(d => !d.linkedDutyWorkerId).map(d => d.deviceId)
+    assert.ok(personalIds.includes('dev-alice-mba') && personalIds.includes('dev-bob-mbp'), 'all registered team laptops must appear in clientDevices')
 
     await assert.rejects(
       () => updateDeviceConfig({ targetId: 'dev-alice-mba', toggles: { scraperWorker: true } }, adminActor, t0 + 187_000),
@@ -326,6 +363,60 @@ test('team client devices, configurable switches, single-primary scraper mutex &
     )
     assert.equal(rejected.dispatch.status, 'rejected')
     assert.equal(rejected.dispatch.resultSummary, '当前正在剪片稍后处理')
+
+    // T14 核验：Mac mini 锁屏状态采样、open_platform 锁屏回执标记与 Python 脚本锁屏摘要分支
+    await updateDeviceConfig({ targetId: 'macmini', toggles: { scraperWorker: true } }, adminActor, t0 + 225_000)
+    await workerHeartbeat({
+      workerId: 'macmini',
+      workerName: 'Mac mini',
+      host: 'macmini.local',
+      state: 'idle',
+      systemMetrics: { cpuPercent: 9.2, memPercent: 48, diskFreeGb: 108, diskTotalGb: 228, screenLocked: true },
+      claimNext: false,
+    }, t0 + 226_000)
+    const lockedMon = await readOpsMonitor({ nowMs: t0 + 226_500, actor: adminActor })
+    assert.equal(lockedMon.worker.systemMetrics.screenLocked, true)
+    assert.equal(lockedMon.macminiHost.systemMetrics.screenLocked, true)
+
+    const openSent = await sendWorkerCommand({ command: 'open_platform', platform: 'douyin', slot: 'default' }, adminActor, t0 + 227_000)
+    const openPolled = await pollWorkerCommands({ workerId: 'macmini', waitMs: 0 }, { nowMs: t0 + 227_200 })
+    assert.equal(openPolled.commands.length, 1)
+    const openReported = await reportWorkerCommand({
+      commandId: openSent.command.id,
+      claimId: openPolled.commands[0].claimId,
+      status: 'succeeded',
+      screenLocked: true,
+      finalUrl: 'https://www.douyin.com/',
+      resultSummary: 'Mac mini 当前处于锁屏状态：已在后台备好 默认槽 (default) 的 douyin 窗口，请用 ToDesk/远程桌面或现场解锁屏幕后查看（纯扫码可直接点「隔空扫码」）',
+    }, t0 + 228_000)
+    assert.equal(openReported.command.screenLocked, true)
+    assert.ok(openReported.command.resultSummary.includes('锁屏状态'))
+
+    // Python vf-macmini-worker.py probe_screen_locked 解析校验
+    const pyCheck = execFileSync('python3', [
+      '-c',
+      `
+import importlib.util, plistlib, types
+spec = importlib.util.spec_from_file_location("vf_worker", ${JSON.stringify(path.join(REPO_ROOT, 'scripts/vf-macmini-worker.py'))})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+fake_locked = plistlib.dumps({"IOConsoleUsers": [{"CGSSessionScreenIsLocked": True}]})
+fake_unlocked = plistlib.dumps({"IOConsoleUsers": [{"CGSSessionScreenIsLocked": False}]})
+orig_plat = mod.sys.platform
+orig_run = mod._ORIG_SUBPROCESS_RUN
+try:
+    mod.sys.platform = "darwin"
+    mod._ORIG_SUBPROCESS_RUN = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=fake_locked)
+    assert mod.probe_screen_locked() is True
+    mod._ORIG_SUBPROCESS_RUN = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=fake_unlocked)
+    assert mod.probe_screen_locked() is False
+    print("PY_LOCK_PROBE_OK")
+finally:
+    mod.sys.platform = orig_plat
+    mod._ORIG_SUBPROCESS_RUN = orig_run
+`,
+    ], { encoding: 'utf8' })
+    assert.ok(pyCheck.includes('PY_LOCK_PROBE_OK'))
   } finally {
     if (prevDataEnv === undefined) delete process.env.WORKBENCH_DATA
     else process.env.WORKBENCH_DATA = prevDataEnv

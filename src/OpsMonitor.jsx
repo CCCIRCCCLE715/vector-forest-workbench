@@ -21,6 +21,7 @@ import WeeklyHotConfigPanel, {
 import TopicPlayer, { OriginalTopicLink } from './TopicPlayer.jsx'
 import TeamDevicesSection from './TeamDevicesSection.jsx'
 import RoleAccessSection from './RoleAccessSection.jsx'
+import { isUserSuperAdmin } from './modules.js'
 import { syncLocalDeviceNow } from './local-device-bridge.js'
 import {
   cleanScrapedTitleNoise, displayCardTypeTags, formatLikes,
@@ -1090,7 +1091,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
         if (c.status === 'pending' || c.status === 'executing') continue
         if (c.status === 'succeeded') {
           const okText = c.resultSummary || `已在 Mac mini 弹出 ${acc.title} 窗口`
-          setCardCmdFeedback(cur => ({ ...cur, [acc.id]: { tone: 'ok', text: okText } }))
+          const isLockedNotice = Boolean(c.screenLocked && !c.alreadyLoggedIn) || /锁屏/.test(okText)
+          setCardCmdFeedback(cur => ({ ...cur, [acc.id]: { tone: isLockedNotice ? 'warn' : 'ok', text: okText } }))
           setCmdNotice(okText)
           void load({ silentError: true })
         } else {
@@ -1764,6 +1766,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
     if (!macHost.lastHeartbeatAt) return '待心跳接入'
     const parts = []
     if (!macIsPrimaryScraper) parts.push('在线待命')
+    if (macMetrics?.screenLocked === true) parts.push('已锁屏')
     if (typeof macMetrics?.memPercent === 'number') parts.push(`内存 ${Math.round(macMetrics.memPercent)}%`)
     if (macMetrics?.nasStatus === 'timeout') parts.push('素材盘超时')
     else if (macMetrics?.nasStatus === 'access_error') parts.push('素材盘受限')
@@ -2606,7 +2609,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
       {/* 1.5 团队工作电脑与本地智能体派单（接入向量森林客户端的个人电脑，离线不报警） */}
       <TeamDevicesSection
         currentUser={currentUser}
-        canAdminOps={Boolean(data.canControlOps)}
+        canAdminOps={Boolean(data.canControlOps || isUserSuperAdmin(currentUser))}
         clientDevices={data.clientDevices}
         toggleCatalog={toggleCatalog}
         agentDispatches={data.agentDispatches}
@@ -3129,6 +3132,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </div>
 
                 {error && <p className="ops-monitor-error" role="alert">{error}</p>}
+
+                {worker?.systemMetrics?.screenLocked === true && !cardCmdFeedback[selectedAccount.id]?.text && (
+                  <p className="ops-acc-feedback warn" role="status">
+                    Mac mini 当前已锁屏：点「打开窗口」会在后台备好页面，需连远程桌面（如 ToDesk）或解锁屏幕查看；纯扫码可直接点「隔空扫码」。
+                  </p>
+                )}
 
                 {cardCmdFeedback[selectedAccount.id]?.text && (
                   <p className={'ops-acc-feedback ' + (cardCmdFeedback[selectedAccount.id].tone || '')} role="status">
