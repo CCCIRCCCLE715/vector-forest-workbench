@@ -800,7 +800,7 @@
   color: var(--muted-foreground);
 }
 
-/* 2. 平台账号极简卡片矩阵 */
+/* 2. 监控平台极简卡片矩阵 */
 .ops-clean-accounts-card {
   padding: 14px 15px;
   display: grid;
@@ -832,7 +832,8 @@
   gap: 9px;
 }
 
-.ops-clean-acc-tile {
+.ops-clean-acc-tile,
+.ops-clean-pub-tile {
   padding: 11px 13px;
   border-radius: 9px;
   border: 1px solid var(--border);
@@ -845,12 +846,14 @@
   min-width: 0;
 }
 
-.ops-clean-acc-tile:hover {
+.ops-clean-acc-tile:hover,
+.ops-clean-pub-tile:hover {
   border-color: var(--ring);
   background: var(--accent);
 }
 
-.ops-clean-acc-tile.is-err {
+.ops-clean-acc-tile.is-err,
+.ops-clean-pub-tile.is-err {
   border-color: var(--vf-danger-border, #fecaca);
   background: var(--vf-danger-soft, #fef2f2);
 }
@@ -858,123 +861,6 @@
 .ops-clean-acc-tile.is-warn {
   border-color: var(--vf-warning-border, #fde68a);
   background: var(--vf-warning-soft, #fffbeb);
-}
-
-.ops-clean-pub-section {
-  margin-top: 4px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-  display: grid;
-  gap: 8px;
-  container-type: inline-size;
-}
-
-.ops-clean-pub-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--muted-foreground);
-}
-
-.ops-clean-pub-head > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-weight: 600;
-  color: var(--foreground);
-}
-
-.ops-clean-pub-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  overflow: hidden;
-  background: var(--card);
-}
-
-.ops-clean-pub-tile {
-  width: 100%;
-  min-height: 44px;
-  padding: 10px 14px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-  color: var(--foreground);
-  text-align: left;
-  display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) 16px;
-  align-items: center;
-  gap: 4px 12px;
-  transition: background 0.14s;
-  min-width: 0;
-}
-
-.ops-clean-pub-tile:last-child {
-  border-bottom: 0;
-}
-
-.ops-clean-pub-tile:hover {
-  background: var(--accent);
-}
-
-.ops-clean-pub-tile.is-err {
-  background: var(--vf-danger-soft, #fef2f2);
-}
-
-.ops-clean-pub-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.ops-clean-pub-name strong {
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.ops-clean-pub-status {
-  font-size: 12.5px;
-  color: var(--muted-foreground);
-  line-height: 1.45;
-  font-variant-numeric: tabular-nums;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-
-.ops-clean-pub-status.is-err {
-  color: var(--vf-danger, #b42318);
-  font-weight: 520;
-}
-
-.ops-clean-pub-chevron {
-  color: var(--muted-foreground);
-  justify-self: end;
-  flex-shrink: 0;
-}
-
-@container (max-width: 480px) {
-  .ops-clean-pub-tile {
-    grid-template-columns: minmax(0, 1fr) 16px;
-    padding: 10px 12px;
-  }
-
-  .ops-clean-pub-status {
-    grid-column: 1;
-    padding-left: 16px;
-  }
-
-  .ops-clean-pub-chevron {
-    grid-column: 2;
-    grid-row: 1 / span 2;
-  }
 }
 
 .ops-pub-free-text {
@@ -1012,6 +898,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ops-clean-acc-nick.is-err {
+  color: var(--vf-danger, #b42318);
 }
 
 /* 3. 采集规则与定时任务（结构化分列清单） */

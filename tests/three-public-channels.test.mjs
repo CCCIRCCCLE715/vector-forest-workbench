@@ -687,9 +687,16 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
       find('.ops-acc-detail-dialog .ops-dialog-close')?.click()
       await until(() => !find('.ops-acc-detail-dialog'), 'YouTube account dialog closed')
     }
-    const pubText = find('.ops-clean-pub-section')?.innerText || ''
-    if (!pubText.includes('GitHub 周榜') || !pubText.includes('HelloGitHub')) {
-      issues.push('missing public channel labels: ' + pubText)
+    const monitorPlatformsCard = find('.ops-clean-accounts-card')
+    const pubText = monitorPlatformsCard?.innerText || ''
+    if (!pubText.includes('监控平台') || !pubText.includes('GitHub 周榜') || !pubText.includes('HelloGitHub') || !pubText.includes('无需登录')) {
+      issues.push('missing unified 监控平台 card or public channel labels: ' + pubText)
+    }
+    if (find('.ops-clean-pub-section')) {
+      issues.push('public channels should be merged into .ops-clean-acc-grid, not a separate .ops-clean-pub-section')
+    }
+    if (document.querySelectorAll('.ops-clean-acc-grid > button').length !== 10) {
+      issues.push('expected 10 unified tiles in .ops-clean-acc-grid, got ' + document.querySelectorAll('.ops-clean-acc-grid > button').length)
     }
 
     // 点击 GitHub 周榜公开渠道卡片查看详情弹窗（确保无误导的隔空扫码按钮）
