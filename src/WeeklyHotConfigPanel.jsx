@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
-  Check, ChevronRight, Flame, Globe, Play, Plus, SlidersHorizontal, Sparkles, Trash2, X,
+  Check, ChevronRight, Flame, Play, Plus, SlidersHorizontal, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { Button } from './components/ui/button.jsx'
 import { useAccount } from './Account.jsx'
@@ -125,9 +125,9 @@ export const DEFAULT_CATEGORY_WEIGHTS = {
 }
 
 const WEIGHT_LEVEL_OPTIONS = [
-  { value: 'high', label: '高权重' },
-  { value: 'medium', label: '中权重' },
-  { value: 'low', label: '低权重' },
+  { value: 'high', label: '高权重', short: '高' },
+  { value: 'medium', label: '中权重', short: '中' },
+  { value: 'low', label: '低权重', short: '低' },
 ]
 
 export const DEFAULT_AI_CURATION = {
@@ -148,9 +148,9 @@ export const DEFAULT_AI_CURATION = {
 }
 
 const AI_MODEL_PRESETS = [
-  { value: 'gemini-3.1-pro-preview', label: 'Antigravity Neon / Gemini 3.1 Pro（推荐深度精筛）' },
-  { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（高速均衡）' },
-  { value: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite（极速轻量）' },
+  { value: 'gemini-3.1-pro-preview', label: 'Neon / Gemini 3.1 Pro', hint: '推荐深度精筛，综合看片与案例转化判断更稳' },
+  { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', hint: '高速均衡，适合高频大批量筛选' },
+  { value: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite', hint: '极速轻量，成本最低' },
 ]
 
 function formatAiModelLabel(model) {
@@ -477,8 +477,8 @@ export function normalizeFrontendRules(cfg) {
   return mergeWithDefaults(cfg).rules
 }
 
-export function formatRuleSchedule(rule) {
-  if (!rule || !rule.enabled) return '已暂停'
+export function formatRuleScheduleText(rule) {
+  if (!rule) return '每周三 09:00'
   const time = rule.runTime || '09:00'
   if (rule.frequency === 'daily') return `每天 ${time}`
   if (rule.frequency === 'every_3_days') return `每 3 天 ${time}`
@@ -489,6 +489,86 @@ export function formatRuleSchedule(rule) {
     return `每${dayNames[0] || '周三'} ${time}`
   }
   return `每${dayNames.join('、') || '周三'} ${time}`
+}
+
+export function formatRuleSchedule(rule) {
+  if (!rule || !rule.enabled) return '已暂停'
+  return formatRuleScheduleText(rule)
+}
+
+function getRuleModeLabel(mode) {
+  return RULE_MODE_OPTIONS.find(opt => opt.value === mode)?.label || '关键词检索'
+}
+
+function getPlatformThresholdUnit(platformKey) {
+  if (platformKey === 'github') return '新增星'
+  if (platformKey === 'hellogithub') return '星标'
+  return '赞'
+}
+
+function buildRuleScopeDisplay(rule) {
+  if (!rule) return { primaryItems: [], secondary: '', wrapPrimary: false }
+  if (rule.mode === 'summary') {
+    const sc = normalizeSummaryConfigObj(rule.summaryConfig)
+    const scopeTxt = sc.scope === 'recent_14d' ? '近 14 天参考' : sc.scope === 'recent_7d' ? '近 7 天参考' : '本周参考'
+    return {
+      primaryItems: [sc.includeHistoryRecall ? `${scopeTxt}，含历史补充` : scopeTxt],
+      secondary: `每次 ${sc.proposalCount} 个选题提案`,
+      wrapPrimary: true,
+    }
+  }
+  if (rule.mode === 'target') {
+    const targets = Array.isArray(rule.targets) ? rule.targets : []
+    if (targets.length === 0) return { primaryItems: ['待添加监控目标'], secondary: '', wrapPrimary: true }
+    const firstVal = targets[0]?.value || targets[0]?.label || ''
+    const uniquePlats = [...new Set(targets.map(t => ALL_PLATFORM_LABELS[t.platform] || '网站'))]
+    return {
+      primaryItems: [firstVal ? `${targets.length} 个目标：${firstVal}` : `${targets.length} 个博主 / 网站目标`],
+      secondary: uniquePlats.length > 0 ? `含 ${uniquePlats.join('、')}` : '',
+      wrapPrimary: true,
+    }
+  }
+  const plats = Array.isArray(rule.platforms) ? rule.platforms : []
+  const primaryItems = plats.map(k => {
+    const label = ALL_PLATFORM_LABELS[k] || k
+    const unit = getPlatformThresholdUnit(k)
+    const minLikes = rule.thresholds?.minLikes?.[k] ?? 0
+    return `${label} ≥${formatCompactCount(minLikes)}${unit}`
+  })
+  if (rule.mode === 'favorites') {
+    const skipTxt = rule.overseas?.skipThemeFilter ? '不限六大主题词' : '按 6 大分类过滤'
+    return {
+      primaryItems: primaryItems.length > 0 ? primaryItems : ['YouTube'],
+      secondary: `点赞与稍后观看，${skipTxt}`,
+      wrapPrimary: false,
+    }
+  }
+  if (rule.mode === 'trending') {
+    return {
+      primaryItems: primaryItems.length > 0 ? primaryItems : ['未选榜单'],
+      secondary: '免登录公开抓取',
+      wrapPrimary: false,
+    }
+  }
+  if (rule.mode === 'feed') {
+    const itemsPerPlat = Number(rule.overseas?.feedStepsPerPlatform) || 25
+    const bmText = rule.overseas?.autoBookmark ? '原站收藏开' : '原站收藏关'
+    return {
+      primaryItems: primaryItems.length > 0 ? primaryItems : ['未选平台'],
+      secondary: `每平台 ${itemsPerPlat} 条，${bmText}`,
+      wrapPrimary: false,
+    }
+  }
+  const hasGeneral = plats.some(p => ['xiaohongshu', 'douyin', 'bilibili', 'youtube'].includes(p))
+  const hasX = plats.includes('x')
+  const parts = []
+  if (hasGeneral) parts.push(`通用 ${(rule.keywords || []).length} 词`)
+  if (hasX) parts.push(`X ${(rule.overseas?.xSearchKeywords || []).length} 词`)
+  return {
+    primaryItems: primaryItems.length > 0 ? primaryItems : ['未选平台'],
+    secondary: parts.join('，'),
+    wrapPrimary: false,
+  }
 }
 
 export function formatWeeklyHotSchedule(cfg) {
@@ -590,6 +670,911 @@ function createFreshRuleDraft(mode = 'search', seedConfig = null) {
       xSearchKeywords: mode === 'search' ? [...(base.overseas?.xSearchKeywords || DEFAULT_OVERSEAS.xSearchKeywords)] : [],
     },
   })
+}
+
+function ConfigDialogFrame({
+  open,
+  onOpenChange,
+  dialogClassName = '',
+  formAriaLabel,
+  onSubmit,
+  title,
+  description,
+  switchChecked,
+  switchLabel,
+  onSwitchChange,
+  closeAriaLabel,
+  error,
+  statusNotice,
+  footerLeft,
+  footerActions,
+  children,
+}) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="dialog-overlay"/>
+        <Dialog.Content className={`dialog-content weekly-hot-dialog vf-config${dialogClassName ? ` ${dialogClassName}` : ''}`}>
+          <form className="weekly-hot-config-form" onSubmit={onSubmit} aria-label={formAriaLabel}>
+            <div className="cfg-head">
+              <div className="dialog-head">
+                <Dialog.Title>{title}</Dialog.Title>
+                {description && <Dialog.Description>{description}</Dialog.Description>}
+              </div>
+              <label className={'weekly-hot-switch' + (switchChecked ? ' is-on' : '')}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(switchChecked)}
+                  onChange={e => onSwitchChange(e.target.checked)}
+                />
+                <span>{switchLabel}</span>
+              </label>
+              <Dialog.Close className="icon-button dialog-close" aria-label={closeAriaLabel}>
+                <X size={18}/>
+              </Dialog.Close>
+            </div>
+
+            <div className="cfg-body">
+              {children}
+            </div>
+
+            <div className="cfg-foot-wrap">
+              {error && <p className="form-error cfg-form-error" role="alert">{error}</p>}
+              {statusNotice && (
+                <div className="cfg-foot-status" role="status">
+                  <Check size={14}/>
+                  <span>{statusNotice}</span>
+                </div>
+              )}
+              <div className="cfg-foot">
+                <div className="cfg-foot-meta">{footerLeft}</div>
+                <div className="weekly-hot-foot-actions">{footerActions}</div>
+              </div>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  )
+}
+
+function FieldRow({ label, stackNarrow = false, children }) {
+  return (
+    <div className={'cfg-field' + (stackNarrow ? ' is-stack-narrow' : '')}>
+      <span className="cfg-field-label">{label}</span>
+      <div style={{ minWidth: 0 }}>{children}</div>
+    </div>
+  )
+}
+
+function NumberField({
+  label,
+  symbol = '',
+  value,
+  min,
+  max,
+  step,
+  unit,
+  ariaLabel,
+  placeholder,
+  onChange,
+  onBlur,
+}) {
+  return (
+    <div className="cfg-field">
+      <span className="cfg-field-label">{label}</span>
+      <div className="cfg-number">
+        <span className="cfg-number-sym" aria-hidden="true">{symbol}</span>
+        <input
+          type="number"
+          min={min}
+          max={max}
+          step={step}
+          aria-label={ariaLabel || label}
+          placeholder={placeholder}
+          value={value}
+          onChange={e => onChange(e.target.value)}
+          onBlur={onBlur}
+        />
+        <span className="cfg-number-unit">{unit}</span>
+      </div>
+    </div>
+  )
+}
+
+function SegmentGroup({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+  className = '',
+  buttonClassName = '',
+}) {
+  return (
+    <div
+      className={`cfg-seg${className ? ` ${className}` : ''}`}
+      data-cols={options.length > 3 ? options.length : undefined}
+      role="group"
+      aria-label={ariaLabel}
+    >
+      {options.map(opt => {
+        const active = value === opt.value
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            className={`${buttonClassName ? `${buttonClassName} ` : ''}${active ? 'is-active' : ''}`.trim()}
+            aria-label={opt.label}
+            aria-pressed={active}
+            onClick={() => onChange(opt.value)}
+          >
+            {opt.short ? (
+              <>
+                <span className="cfg-seg-full" aria-hidden="true">{opt.label}</span>
+                <span className="cfg-seg-short" aria-hidden="true">{opt.short}</span>
+              </>
+            ) : opt.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function CheckRow({ checked, onChange, label, hint = '' }) {
+  return (
+    <label className="cfg-check-row">
+      <input type="checkbox" checked={Boolean(checked)} onChange={e => onChange(e.target.checked)}/>
+      <span>
+        <span>{label}</span>
+        {hint && <small>{hint}</small>}
+      </span>
+    </label>
+  )
+}
+
+function RuleRow({ rule, toggling, onToggle, onEdit }) {
+  const modeLabel = getRuleModeLabel(rule.mode)
+  const scheduleText = formatRuleScheduleText(rule)
+  const scope = buildRuleScopeDisplay(rule)
+  return (
+    <div className={'ops-parallel-rule-row' + (!rule.enabled ? ' is-paused' : '')}>
+      <div className="ops-rule-col-name">
+        <div className="ops-rule-title-line">
+          <i className={'ops-lamp-dot ' + (rule.enabled ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+          <strong>{rule.name}</strong>
+        </div>
+        <span className="ops-rule-kind">{modeLabel}</span>
+      </div>
+
+      <div className="ops-rule-col-schedule">
+        <span className="ops-rule-mobile-label">计划</span>
+        <span>{scheduleText}</span>
+      </div>
+
+      <div className="ops-rule-col-scope">
+        <span className="ops-rule-mobile-label">范围</span>
+        <div className="ops-rule-scope-lines">
+          {scope.primaryItems.length > 0 && (
+            <div className="ops-rule-scope-primary">
+              {scope.primaryItems.map((item, idx) => (
+                <span key={`${rule.id}-sc-${idx}`} className={'ops-scope-item' + (scope.wrapPrimary ? ' is-wrap' : '')}>
+                  {item}{idx < scope.primaryItems.length - 1 ? '、' : ''}
+                </span>
+              ))}
+            </div>
+          )}
+          {scope.secondary && (
+            <div className="ops-rule-scope-secondary">{scope.secondary}</div>
+          )}
+        </div>
+      </div>
+
+      <div className="ops-parallel-rule-btns">
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          className={'ops-rule-state-btn ' + (rule.enabled ? 'is-on' : 'is-paused')}
+          aria-label={`${rule.enabled ? '暂停' : '启用'}规则 ${rule.name}`}
+          aria-pressed={Boolean(rule.enabled)}
+          disabled={toggling}
+          onClick={() => onToggle(rule)}
+        >
+          {rule.enabled ? '已启用' : '已暂停'}
+        </Button>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          onClick={() => onEdit(rule)}
+        >
+          配置
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function RuleList({ rules, togglingRuleId, onToggle, onEdit }) {
+  return (
+    <div className="ops-parallel-rules-list">
+      <div className="ops-rules-head" aria-hidden="true">
+        <span>规则名称 / 类型</span>
+        <span>执行计划</span>
+        <span>范围与门槛</span>
+        <span>状态与操作</span>
+      </div>
+      {rules.map(rule => (
+        <RuleRow
+          key={rule.id}
+          rule={rule}
+          toggling={togglingRuleId === rule.id}
+          onToggle={onToggle}
+          onEdit={onEdit}
+        />
+      ))}
+    </div>
+  )
+}
+
+function RuleModePicker({ mode, onSelect }) {
+  function handleKeyDown(e) {
+    const idx = RULE_MODE_OPTIONS.findIndex(opt => opt.value === mode)
+    if (idx < 0) return
+    let nextIdx = -1
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % RULE_MODE_OPTIONS.length
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + RULE_MODE_OPTIONS.length) % RULE_MODE_OPTIONS.length
+    } else if (e.key === 'Home') {
+      nextIdx = 0
+    } else if (e.key === 'End') {
+      nextIdx = RULE_MODE_OPTIONS.length - 1
+    }
+    if (nextIdx >= 0) {
+      e.preventDefault()
+      onSelect(RULE_MODE_OPTIONS[nextIdx].value)
+      const btns = e.currentTarget.querySelectorAll('[role="tab"]')
+      btns[nextIdx]?.focus()
+    }
+  }
+  return (
+    <div
+      className="weekly-hot-mode-tabs cfg-modes"
+      data-count={RULE_MODE_OPTIONS.length}
+      role="tablist"
+      aria-label="抓取类型切换"
+      onKeyDown={handleKeyDown}
+    >
+      {RULE_MODE_OPTIONS.map(tab => {
+        const active = mode === tab.value
+        return (
+          <button
+            key={tab.value}
+            type="button"
+            role="tab"
+            tabIndex={active ? 0 : -1}
+            aria-selected={active}
+            className={'weekly-hot-mode-tab cfg-mode-tab' + (active ? ' is-active' : '')}
+            onClick={() => onSelect(tab.value)}
+          >
+            <strong>{tab.label}</strong>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function RuleSchedule({
+  title = '抓取时间',
+  enabled,
+  frequency,
+  freqChoices,
+  showWeekdays,
+  weekdays,
+  runTime,
+  onFrequencyChange,
+  onToggleWeekday,
+  onRunTimeChange,
+}) {
+  return (
+    <div className={'cfg-section' + (!enabled ? ' is-muted' : '')}>
+      <div className="cfg-section-head">
+        <span className="cfg-section-title">{title}</span>
+      </div>
+
+      <FieldRow label="频率" stackNarrow>
+        <SegmentGroup
+          options={freqChoices}
+          value={frequency}
+          onChange={onFrequencyChange}
+          ariaLabel="抓取频率"
+          className="cfg-freq-seg"
+          buttonClassName="weekly-hot-freq-btn"
+        />
+      </FieldRow>
+
+      {showWeekdays && (
+        <FieldRow label="执行星期" stackNarrow>
+          <div className="cfg-weekdays" role="group" aria-label="执行星期">
+            {WEEKDAY_OPTIONS.map(day => {
+              const active = weekdays.includes(day.value)
+              return (
+                <button
+                  key={day.value}
+                  type="button"
+                  className={'weekly-hot-day-chip' + (active ? ' is-active' : '')}
+                  aria-label={day.full}
+                  aria-pressed={active}
+                  title={day.full}
+                  onClick={() => onToggleWeekday(day.value)}
+                >
+                  {day.short}
+                </button>
+              )
+            })}
+          </div>
+        </FieldRow>
+      )}
+
+      <FieldRow label="执行时间">
+        <input
+          type="time"
+          className="cfg-time-input"
+          aria-label="执行时间"
+          value={runTime}
+          onChange={e => onRunTimeChange(e.target.value || '09:00')}
+        />
+      </FieldRow>
+    </div>
+  )
+}
+
+function PlatformRows({
+  title,
+  options,
+  selectedKeys,
+  minLikes,
+  step = 100,
+  thresholdAriaSuffix = '最低点赞门槛',
+  helperText = '',
+  onToggle,
+  onChangeMinLikes,
+  onBlurMinLikes,
+}) {
+  return (
+    <div className="cfg-section">
+      <div className="cfg-section-head">
+        <span className="cfg-section-title">{title}</span>
+      </div>
+      <div className="cfg-plat-table">
+        <div className="cfg-plat-head" aria-hidden="true">
+          <span>平台</span>
+          <span>采集方式</span>
+          <span>最低</span>
+        </div>
+        {options.map(plat => {
+          const enabled = selectedKeys.includes(plat.key)
+          const unit = plat.unit || '赞'
+          return (
+            <div key={plat.key} className={'cfg-plat-row' + (enabled ? ' is-enabled' : '')}>
+              <label className="cfg-plat-check">
+                <input type="checkbox" checked={enabled} onChange={() => onToggle(plat.key)}/>
+                <strong>{plat.label}</strong>
+              </label>
+              <span className="cfg-plat-hint">{plat.modeHint}</span>
+              {enabled ? (
+                <div className="cfg-plat-threshold">
+                  <span className="cfg-plat-threshold-label">最低</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000000}
+                    step={step}
+                    aria-label={`${plat.label}${thresholdAriaSuffix}`}
+                    placeholder={plat.placeholder}
+                    value={minLikes[plat.key]}
+                    onChange={e => onChangeMinLikes(plat.key, e.target.value)}
+                    onBlur={() => onBlurMinLikes(plat.key, 0)}
+                  />
+                  <span className="cfg-plat-unit">{unit}</span>
+                </div>
+              ) : (
+                <span className="cfg-plat-off">未启用</span>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      {helperText && <p className="cfg-helper">{helperText}</p>}
+    </div>
+  )
+}
+
+function EntryList({
+  title,
+  hint = '',
+  items,
+  inputValue,
+  inputMaxLength = 300,
+  inputAriaLabel,
+  inputPlaceholder,
+  restoreLabel = '',
+  onRestore,
+  onInputChange,
+  onAdd,
+  onRemove,
+  emptyHint = '',
+  targetMode = false,
+  targetPlatformChoice = 'auto',
+  onTargetPlatformChange,
+}) {
+  function handleKeyDown(e) {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+      e.preventDefault()
+      onAdd()
+    }
+  }
+  return (
+    <div className="cfg-entry-col">
+      <div className="cfg-section-head">
+        <div className="cfg-section-title-wrap">
+          <span className="cfg-section-title">{title}</span>
+          {hint && <span className="cfg-section-hint">{hint}</span>}
+        </div>
+        {restoreLabel && items.length === 0 && (
+          <button type="button" className="weekly-hot-text-btn" onClick={onRestore}>
+            <Sparkles size={12}/>{restoreLabel}
+          </button>
+        )}
+      </div>
+
+      {targetMode ? (
+        <div className="cfg-target-add">
+          <select
+            className="cfg-select"
+            aria-label="目标类型或平台"
+            value={targetPlatformChoice}
+            onChange={e => onTargetPlatformChange(e.target.value)}
+          >
+            {TARGET_PLATFORM_CHOICES.map(ch => (
+              <option key={ch.key} value={ch.key}>{ch.label}</option>
+            ))}
+          </select>
+          <input
+            type="text"
+            className="cfg-input"
+            aria-label={inputAriaLabel}
+            placeholder={inputPlaceholder}
+            value={inputValue}
+            onChange={e => onInputChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+          <Button type="button" size="sm" variant="outline" disabled={!inputValue.trim()} onClick={onAdd}>
+            <Plus size={13}/>添加
+          </Button>
+        </div>
+      ) : (
+        <div className="cfg-entry-add">
+          <input
+            type="text"
+            className="cfg-input"
+            maxLength={inputMaxLength}
+            aria-label={inputAriaLabel}
+            placeholder={inputPlaceholder}
+            value={inputValue}
+            onChange={e => onInputChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+          <Button type="button" size="sm" variant="outline" disabled={!inputValue.trim()} onClick={onAdd}>
+            <Plus size={13}/>添加
+          </Button>
+        </div>
+      )}
+
+      {items.length > 0 ? (
+        <div className="cfg-entry-list">
+          {items.map(item => (
+            <div key={item.key} className={'cfg-entry-row' + (targetMode ? ' is-target' : '')}>
+              {targetMode && <span className="cfg-entry-plat">{item.platformLabel}</span>}
+              <span className="cfg-entry-val">{item.text}</span>
+              <button
+                type="button"
+                className="cfg-entry-remove"
+                aria-label={item.removeAriaLabel}
+                onClick={() => onRemove(item.removeKey)}
+              >
+                移除
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : emptyHint ? (
+        <p className="cfg-helper">{emptyHint}</p>
+      ) : null}
+    </div>
+  )
+}
+
+function RuleAdvanced({
+  ruleDraft,
+  advancedOpen,
+  onToggleOpen,
+  onUpdateThreshold,
+  onBlurThreshold,
+  onUpdateFeedSteps,
+  onBlurFeedSteps,
+  onUpdateJitter,
+  onBlurJitter,
+}) {
+  const showPublishWindow = ['search', 'feed', 'target'].includes(ruleDraft.mode)
+  const currentWindowDays = Number(ruleDraft.thresholds.publishWindowDays)
+  const windowChoices = WINDOW_PRESETS.includes(currentWindowDays)
+    ? WINDOW_PRESETS.map(d => ({ value: d, label: `近 ${d} 天` }))
+    : [
+      ...WINDOW_PRESETS.map(d => ({ value: d, label: `近 ${d} 天` })),
+      ...(Number.isFinite(currentWindowDays) && currentWindowDays >= 1 && currentWindowDays <= 365
+        ? [{ value: currentWindowDays, label: `近 ${currentWindowDays} 天` }]
+        : []),
+    ]
+  const summaryParts = []
+  if (showPublishWindow) summaryParts.push(`近 ${ruleDraft.thresholds.publishWindowDays} 天`)
+  summaryParts.push(`单次最多 ${ruleDraft.thresholds.maxItemsPerRun} 条`)
+  if (Number(ruleDraft.scheduleJitterMinutes) > 0) {
+    summaryParts.push(`浮动 ±${ruleDraft.scheduleJitterMinutes} 分钟`)
+  }
+
+  return (
+    <div className="weekly-hot-advanced-box">
+      <button
+        type="button"
+        className="weekly-hot-advanced-toggle"
+        aria-expanded={advancedOpen}
+        onClick={onToggleOpen}
+      >
+        <ChevronRight size={14} className={'weekly-hot-adv-arrow' + (advancedOpen ? ' is-open' : '')}/>
+        <span>高级选项</span>
+        <small>{summaryParts.join('，')}</small>
+      </button>
+
+      {advancedOpen && (
+        <div className="weekly-hot-advanced-body">
+          {showPublishWindow && (
+            <FieldRow label="原帖发布时间" stackNarrow>
+              <SegmentGroup
+                options={windowChoices}
+                value={currentWindowDays}
+                onChange={days => onUpdateThreshold('publishWindowDays', days)}
+                ariaLabel="原帖发布时间范围"
+                className="cfg-freq-seg"
+                buttonClassName="weekly-hot-freq-btn"
+              />
+            </FieldRow>
+          )}
+
+          <NumberField
+            label="单次最多入库"
+            value={ruleDraft.thresholds.maxItemsPerRun}
+            min={1}
+            max={500}
+            unit="条"
+            ariaLabel="单次总入库上限"
+            onChange={v => onUpdateThreshold('maxItemsPerRun', v)}
+            onBlur={() => onBlurThreshold('maxItemsPerRun', 1, 500, 50)}
+          />
+
+          {ruleDraft.mode === 'search' && (
+            <NumberField
+              label="海外单平台刷流条数"
+              value={ruleDraft.overseas?.feedStepsPerPlatform ?? 25}
+              min={3}
+              max={60}
+              unit="条"
+              ariaLabel="海外单平台刷流条数"
+              onChange={onUpdateFeedSteps}
+              onBlur={onBlurFeedSteps}
+            />
+          )}
+
+          <NumberField
+            label="时间随机浮动"
+            symbol="±"
+            value={ruleDraft.scheduleJitterMinutes}
+            min={0}
+            max={240}
+            unit="分钟"
+            ariaLabel="定时随机浮动分钟数"
+            onChange={onUpdateJitter}
+            onBlur={onBlurJitter}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DealPreview({ activeDealsSummary, savedWindowDays, draftWindowDays }) {
+  if (!activeDealsSummary) {
+    return (
+      <div className="ops-curation-deals-note">
+        <p className="cfg-helper">尚未获取到商单数据，保存后将按当前窗口同步。</p>
+      </div>
+    )
+  }
+  const serverWindowDays = Number(activeDealsSummary.windowDays || savedWindowDays || 30)
+  const draftDaysNum = Number(draftWindowDays)
+  const isStaleWindow = Number.isFinite(draftDaysNum) && draftDaysNum > 0 && draftDaysNum !== serverWindowDays
+  return (
+    <div className="ops-curation-deals-note">
+      {isStaleWindow && (
+        <p className="cfg-deals-stale">当前为已保存的 {serverWindowDays} 天结果，保存后更新</p>
+      )}
+      {activeDealsSummary.count > 0 ? (
+        <>
+          <div className="cfg-deals-head">
+            <span>当前已保存范围内的商单（{activeDealsSummary.count} 单）</span>
+            <span>交付日期</span>
+          </div>
+          <div className="cfg-deals-list">
+            {(activeDealsSummary.items || []).map((d, idx) => (
+              <div key={d.id || `${d.client || d.title}-${idx}`} className="cfg-deals-row">
+                <span className="cfg-deals-name">
+                  {d.client && d.title && d.client !== d.title
+                    ? `${d.client} · ${d.title}`
+                    : (d.client || d.title)}
+                </span>
+                <span className="cfg-deals-date numeric">{d.deliveryDate || '—'}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      ) : (
+        <p className="cfg-helper">
+          当前未来 {serverWindowDays} 天窗口内暂无已排期待拍商单；在商单看板填好交付日期与简报后会自动参与匹配。
+        </p>
+      )}
+    </div>
+  )
+}
+
+function WeightRows({ categoryWeights, onChange, onRestore }) {
+  return (
+    <div className="cfg-section">
+      <div className="cfg-section-head">
+        <span className="cfg-section-title">6 大类选品权重</span>
+        <button type="button" className="weekly-hot-text-btn" onClick={onRestore}>
+          恢复默认权重
+        </button>
+      </div>
+      <div className="cfg-weights-list">
+        {CURATION_CATEGORY_KEYS.map(catKey => {
+          const level = categoryWeights?.[catKey] || DEFAULT_CATEGORY_WEIGHTS[catKey]
+          return (
+            <div key={catKey} className="cfg-weight">
+              <span className="cfg-weight-cat">{catKey}</span>
+              <SegmentGroup
+                options={WEIGHT_LEVEL_OPTIONS}
+                value={level}
+                ariaLabel={`${catKey}权重`}
+                onChange={nextLevel => onChange(catKey, nextLevel)}
+              />
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function QuotaFields({ draft, onChangeField, onBlurField }) {
+  return (
+    <>
+      <div className="cfg-section">
+        <div className="cfg-section-head">
+          <span className="cfg-section-title">每轮配额与匹配</span>
+          <span className="cfg-section-hint">评分满分 5 分</span>
+        </div>
+        <div className="cfg-pair">
+          <NumberField
+            label="单轮最终保留"
+            value={draft.keepPerRun}
+            min={1}
+            max={50}
+            unit="条"
+            ariaLabel="单轮最终保留条数"
+            onChange={v => onChangeField('keepPerRun', v)}
+            onBlur={() => onBlurField('keepPerRun', 1, 50, 10)}
+          />
+          <NumberField
+            label="最低账号匹配分"
+            symbol="≥"
+            value={draft.minMatchScore}
+            min={1}
+            max={5}
+            unit="分"
+            ariaLabel="最低账号匹配分"
+            onChange={v => onChangeField('minMatchScore', v)}
+            onBlur={() => onBlurField('minMatchScore', 1, 5, 3)}
+          />
+          <NumberField
+            label="高热稳妥位"
+            value={draft.hotSlots}
+            min={0}
+            max={50}
+            unit="条"
+            ariaLabel="高热稳妥位名额"
+            onChange={v => onChangeField('hotSlots', v)}
+            onBlur={() => onBlurField('hotSlots', 0, 50, 7)}
+          />
+          <NumberField
+            label="高匹配黑马位"
+            value={draft.darkHorseSlots}
+            min={0}
+            max={50}
+            unit="条"
+            ariaLabel="高匹配黑马位名额"
+            onChange={v => onChangeField('darkHorseSlots', v)}
+            onBlur={() => onBlurField('darkHorseSlots', 0, 50, 3)}
+          />
+        </div>
+      </div>
+
+      <div className="cfg-section">
+        <div className="cfg-section-head">
+          <span className="cfg-section-title">其他灵感</span>
+          <span className="cfg-section-hint">仅保留最优内容</span>
+        </div>
+        <div className="cfg-pair">
+          <NumberField
+            label="占比上限"
+            symbol="≤"
+            value={draft.otherInspirationMaxPercent}
+            min={0}
+            max={100}
+            unit="%"
+            ariaLabel="其他灵感占比上限"
+            onChange={v => onChangeField('otherInspirationMaxPercent', v)}
+            onBlur={() => onBlurField('otherInspirationMaxPercent', 0, 100, 20)}
+          />
+          <NumberField
+            label="最多条数"
+            symbol="≤"
+            value={draft.maxOtherInspiration}
+            min={0}
+            max={50}
+            unit="条"
+            ariaLabel="其他灵感最多保留条数"
+            onChange={v => onChangeField('maxOtherInspiration', v)}
+            onBlur={() => onBlurField('maxOtherInspiration', 0, 50, 2)}
+          />
+          <NumberField
+            label="最低精选分"
+            symbol="≥"
+            value={draft.otherInspirationMinScore}
+            min={1}
+            max={5}
+            unit="分"
+            ariaLabel="其他灵感最低精选分"
+            onChange={v => onChangeField('otherInspirationMinScore', v)}
+            onBlur={() => onBlurField('otherInspirationMinScore', 1, 5, 4)}
+          />
+        </div>
+      </div>
+    </>
+  )
+}
+
+function CurationOverview({
+  savedAiCuration,
+  activeDealsSummary,
+  highCats,
+  medCats,
+  lowCats,
+  savedNotice,
+  onOpenModal,
+}) {
+  let dealsText = '已关闭'
+  if (savedAiCuration.linkActiveDeals) {
+    if (!activeDealsSummary) {
+      dealsText = `未来 ${savedAiCuration.dealWindowDays} 天（尚未获取）`
+    } else if (activeDealsSummary.count > 0) {
+      const previewNames = (activeDealsSummary.items || [])
+        .slice(0, 3)
+        .map(d => d.client || d.title)
+        .join('、')
+      const suffix = activeDealsSummary.count > 3 ? ` 等 ${activeDealsSummary.count} 单` : ''
+      dealsText = `未来 ${savedAiCuration.dealWindowDays} 天 ${activeDealsSummary.count} 单（${previewNames}${suffix}）`
+    } else {
+      dealsText = `未来 ${savedAiCuration.dealWindowDays} 天暂无待拍商单`
+    }
+  }
+
+  return (
+    <>
+      <div className="ops-curation-module-head">
+        <div className="ops-curation-module-title">
+          <i className={'ops-lamp-dot ' + (savedAiCuration.enabled ? 'is-green' : 'is-idle')} aria-hidden="true"/>
+          <strong>AI 选品与排序策略</strong>
+          <span className={'ops-curation-module-status' + (!savedAiCuration.enabled ? ' is-off' : '')}>
+            {savedAiCuration.enabled ? '已开启' : '已关闭'}
+          </span>
+          {savedNotice && (
+            <span className="ops-minimal-rule-saved" role="status">{savedNotice}</span>
+          )}
+        </div>
+        <Button type="button" size="xs" variant="outline" onClick={onOpenModal}>
+          <SlidersHorizontal size={12}/>AI 选品标准
+        </Button>
+      </div>
+
+      <div className="ops-curation-body">
+        {!savedAiCuration.enabled && (
+          <p className="ops-curation-off-note">AI 精筛已关闭，以下为已保存设置</p>
+        )}
+
+        <div className="ops-curation-grid is-top">
+          <div className="ops-curation-col">
+            <p className="ops-curation-lead" data-curation-key="quota">
+              每轮留 {savedAiCuration.keepPerRun} 条（{savedAiCuration.hotSlots} 高热 + {savedAiCuration.darkHorseSlots} 黑马）
+            </p>
+            <dl className="ops-curation-dl">
+              <div className="ops-curation-kv" data-curation-key="match">
+                <dt>账号匹配</dt>
+                <dd>≥{savedAiCuration.minMatchScore} 分</dd>
+              </div>
+              <div className="ops-curation-kv" data-curation-key="other">
+                <dt>其他灵感</dt>
+                <dd>
+                  ≤{savedAiCuration.otherInspirationMaxPercent}% · 最多 {savedAiCuration.maxOtherInspiration} 条 · 精选 ≥{savedAiCuration.otherInspirationMinScore} 分
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <dl className="ops-curation-dl" aria-label="6 大类选品权重总览">
+            <div className="ops-curation-kv" data-curation-key="weight-high">
+              <dt>高权重</dt>
+              <dd>{highCats.length > 0 ? highCats.join(' · ') : '无'}</dd>
+            </div>
+            <div className="ops-curation-kv" data-curation-key="weight-medium">
+              <dt>中权重</dt>
+              <dd>{medCats.length > 0 ? medCats.join(' · ') : '无'}</dd>
+            </div>
+            <div className="ops-curation-kv" data-curation-key="weight-low">
+              <dt>低权重</dt>
+              <dd>{lowCats.length > 0 ? lowCats.join(' · ') : '无'}</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="ops-curation-grid is-bottom">
+          <dl className="ops-curation-dl">
+            <div className="ops-curation-kv" data-curation-key="model">
+              <dt>精筛模型</dt>
+              <dd>{formatAiModelLabel(savedAiCuration.model)}</dd>
+            </div>
+            <div className="ops-curation-kv" data-curation-key="deals">
+              <dt>商单联动</dt>
+              <dd>{dealsText}</dd>
+            </div>
+          </dl>
+
+          <dl className="ops-curation-dl">
+            <div className="ops-curation-kv" data-curation-key="feed-filter">
+              <dt>刷流初筛</dt>
+              <dd>{savedAiCuration.skipFeedKeywordFilter ? '仅按赞初筛' : '按关键词初筛'}</dd>
+            </div>
+            <div className="ops-curation-kv" data-curation-key="prompt">
+              <dt>选品手册</dt>
+              <dd>{savedAiCuration.profilePrompt.length} / 6000 字</dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </>
+  )
 }
 
 export default function WeeklyHotConfigPanel({
@@ -1213,8 +2198,16 @@ export default function WeeklyHotConfigPanel({
   const freqChoices = ruleDraft.frequency === 'every_3_days'
     ? [...CORE_FREQUENCY_OPTIONS, { value: 'every_3_days', label: '每3天' }]
     : CORE_FREQUENCY_OPTIONS
-  const enabledRulesCount = rulesList.filter(r => r.enabled).length
+  const enabledRules = rulesList.filter(r => r.enabled)
+  const enabledRulesCount = enabledRules.length
+  const opsRulesSummary = enabledRulesCount === 0
+    ? '已暂停'
+    : enabledRulesCount === 1
+      ? `已启用 1 / ${rulesList.length} 条 · ${formatRuleScheduleText(enabledRules[0])}`
+      : `已启用 ${enabledRulesCount} / ${rulesList.length} 条`
   const hasDomesticInDraft = ruleDraft.platforms.some(k => ['xiaohongshu', 'douyin', 'bilibili', 'youtube'].includes(k))
+  const showGeneralKeywords = hasDomesticInDraft || !ruleDraft.platforms.includes('x')
+  const showXKeywords = ruleDraft.platforms.includes('x')
 
   return (
     <>
@@ -1227,95 +2220,40 @@ export default function WeeklyHotConfigPanel({
               aria-expanded={rulesExpanded}
               onClick={() => setRulesExpanded(v => !v)}
             >
+              <ChevronRight size={14} className="ops-fold-arrow" aria-hidden="true"/>
               <span className="ops-minimal-rule-left">
                 <i className={'ops-lamp-dot ' + (enabledRulesCount > 0 ? 'is-green' : 'is-yellow')} aria-hidden="true"/>
-                <strong>任务配置</strong>
-                <span className="ops-minimal-rule-time numeric">{formatWeeklyHotSchedule(savedConfig)}</span>
+                <strong>采集规则与定时任务</strong>
+                <span className="ops-minimal-rule-time">{opsRulesSummary}</span>
                 {savedNotice && !open && (
-                  <span className="ops-minimal-rule-saved" role="status">已保存</span>
+                  <span className="ops-minimal-rule-saved" role="status">{savedNotice}</span>
                 )}
               </span>
-              <ChevronRight size={14} className="ops-fold-arrow"/>
             </button>
 
             <div className="ops-minimal-rule-actions">
-              <Button type="button" size="xs" variant="outline"
-                onClick={() => openCreateRuleModal('search')}>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => openCreateRuleModal('search')}
+              >
                 <Plus size={12}/>新建规则
               </Button>
             </div>
           </div>
 
           {!open && error && (
-            <p className="ops-monitor-error" role="alert" style={{ margin: '0 15px 10px' }}>{error}</p>
+            <p className="ops-monitor-error" role="alert" style={{ margin: '0 16px 10px' }}>{error}</p>
           )}
 
           {rulesExpanded && (
-            <div className="ops-parallel-rules-list">
-              {rulesList.map(rule => {
-                const modeLabel = rule.mode === 'feed'
-                  ? '慢速刷流'
-                  : rule.mode === 'favorites'
-                    ? '点赞 / 收藏'
-                    : rule.mode === 'trending'
-                      ? '开源榜单'
-                      : rule.mode === 'target'
-                        ? '特定博主 / 网站'
-                        : rule.mode === 'summary'
-                          ? '选题总结'
-                          : '关键词检索'
-                const likeBrief = (rule.mode === 'target' || rule.mode === 'summary')
-                  ? ''
-                  : (rule.platforms || [])
-                    .map(k => {
-                      const unit = k === 'github' ? '新增星' : k === 'hellogithub' ? '星标' : '赞'
-                      return `${ALL_PLATFORM_LABELS[k] || k}≥${formatCompactCount(rule.thresholds?.minLikes?.[k] ?? 0)}${unit}`
-                    })
-                    .join(' · ')
-                return (
-                  <div key={rule.id} className={'ops-parallel-rule-row' + (!rule.enabled ? ' is-paused' : '')}>
-                    <div className="ops-parallel-rule-main">
-                      <div className="ops-parallel-rule-title">
-                        <i className={'ops-lamp-dot ' + (rule.enabled ? 'is-green' : 'is-idle')} aria-hidden="true"/>
-                        <strong>{rule.name}</strong>
-                        <span className={'ops-rule-mode-badge is-' + rule.mode}>{modeLabel}</span>
-                      </div>
-                      <div className="ops-parallel-rule-meta numeric">
-                        <span>{formatRuleSchedule(rule)}</span>
-                        <span>·</span>
-                        <span>{formatRuleScopeBrief(rule)}</span>
-                        {likeBrief && (
-                          <>
-                            <span>·</span>
-                            <span>{likeBrief}</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="ops-parallel-rule-btns">
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={togglingRuleId === rule.id}
-                        onClick={() => void quickToggleRuleEnabled(rule)}
-                      >
-                        {rule.enabled ? '已启用' : '已暂停'}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() => openEditRuleModal(rule)}
-                      >
-                        配置
-                      </Button>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+            <RuleList
+              rules={rulesList}
+              togglingRuleId={togglingRuleId}
+              onToggle={rule => void quickToggleRuleEnabled(rule)}
+              onEdit={openEditRuleModal}
+            />
           )}
         </div>
       ) : (
@@ -1362,663 +2300,422 @@ export default function WeeklyHotConfigPanel({
         </div>
       )}
 
-      <Dialog.Root open={open} onOpenChange={nextOpen => { if (!saving) setOpen(nextOpen) }}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="dialog-overlay"/>
-          <Dialog.Content className="dialog-content weekly-hot-dialog">
-            <div className="weekly-hot-dialog-top">
-              <div className="dialog-head">
-                <Dialog.Title>{editingIsNew ? (ruleDraft.mode === 'summary' ? '新建任务规则' : '新建抓取任务规则') : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}</Dialog.Title>
-                <Dialog.Description className={ruleDraft.mode === 'summary' ? 'sr-only' : undefined}>
-                  {formatRuleSchedule(ruleDraft)}
-                  {activePlatformSummaries.length > 0 ? ` · ${activePlatformSummaries.join(' · ')}` : ''}
-                </Dialog.Description>
-              </div>
-              <label className={'weekly-hot-switch' + (ruleDraft.enabled ? ' is-on' : '')}>
-                <input type="checkbox" checked={ruleDraft.enabled}
-                  onChange={e => { setSavedNotice(''); setRuleDraft(cur => ({ ...cur, enabled: e.target.checked })) }}/>
-                <span>{ruleDraft.enabled ? '该规则已启用' : '已暂停'}</span>
-              </label>
-            </div>
-            <Dialog.Close className="icon-button dialog-close" aria-label={ruleDraft.mode === 'summary' ? '关闭任务规则弹窗' : '关闭抓取规则弹窗'}><X size={18}/></Dialog.Close>
+      <ConfigDialogFrame
+        open={open}
+        onOpenChange={nextOpen => { if (!saving) setOpen(nextOpen) }}
+        formAriaLabel={ruleDraft.mode === 'summary' ? '任务规则设置' : '抓取任务规则设置'}
+        onSubmit={saveConfig}
+        title={editingIsNew
+          ? (ruleDraft.mode === 'summary' ? '新建任务规则' : '新建抓取任务规则')
+          : `配置规则 · ${ruleDraft.name || defaultRuleName(ruleDraft.mode)}`}
+        description={ruleDraft.mode === 'summary' ? (
+          <span className="cfg-head-meta">
+            <span className="cfg-head-meta-item">{formatRuleSchedule(ruleDraft)}</span>
+            <span className="cfg-head-meta-item">{formatRuleScopeBrief(ruleDraft)}</span>
+          </span>
+        ) : (
+          <span className="cfg-head-meta">
+            <span className="cfg-head-meta-item">{formatRuleSchedule(ruleDraft)}</span>
+            {activePlatformSummaries.map((item, idx) => (
+              <span key={`head-plat-${idx}`} className="cfg-head-meta-item">
+                {item}{idx < activePlatformSummaries.length - 1 ? '、' : ''}
+              </span>
+            ))}
+          </span>
+        )}
+        switchChecked={ruleDraft.enabled}
+        switchLabel={ruleDraft.enabled ? '启用规则' : '已暂停'}
+        onSwitchChange={checked => {
+          setSavedNotice('')
+          setRuleDraft(cur => ({ ...cur, enabled: checked }))
+        }}
+        closeAriaLabel={ruleDraft.mode === 'summary' ? '关闭任务规则弹窗' : '关闭抓取规则弹窗'}
+        error={error}
+        statusNotice={savedNotice}
+        footerLeft={(
+          <>
+            {!editingIsNew && rulesList.length > 1 && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={saving}
+                className="weekly-hot-delete-rule-btn"
+                onClick={() => void handleDeleteCurrentRule()}
+              >
+                <Trash2 size={13}/>删除规则
+              </Button>
+            )}
+            {variant !== 'ops-minimal' && canViewMonitor && (
+              <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
+                查看抓取机状态与队列 →
+              </a>
+            )}
+          </>
+        )}
+        footerActions={(
+          <>
+            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
+              关闭
+            </Button>
+            <Button type="submit" size="sm" disabled={saving || !isDirty}>
+              <Check size={14}/>{saving ? '保存中…' : (ruleDraft.mode === 'summary' ? '保存规则' : '保存抓取规则')}
+            </Button>
+          </>
+        )}
+      >
+        <div className="cfg-section">
+          <div className="cfg-section-head">
+            <span className="cfg-section-title">任务类型</span>
+          </div>
+          <RuleModePicker mode={ruleDraft.mode} onSelect={switchRuleMode}/>
+          <FieldRow label="规则名称">
+            <input
+              type="text"
+              className="cfg-input"
+              maxLength={60}
+              aria-label="规则名称"
+              placeholder={defaultRuleName(ruleDraft.mode)}
+              value={ruleDraft.name}
+              onChange={e => {
+                setSavedNotice('')
+                setRuleDraft(cur => ({ ...cur, name: e.target.value }))
+              }}
+            />
+          </FieldRow>
+        </div>
 
-            <form className="weekly-hot-config-form" onSubmit={saveConfig} aria-label="任务规则设置">
-              {/* 0. 规则类型 Tab + 规则名称 */}
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-mode-tabs" role="tablist" aria-label="任务类型切换">
-                  {RULE_MODE_OPTIONS.map(tab => (
-                    <button
-                      key={tab.value}
-                      type="button"
-                      role="tab"
-                      aria-selected={ruleDraft.mode === tab.value}
-                      className={'weekly-hot-mode-tab' + (ruleDraft.mode === tab.value ? ' is-active' : '')}
-                      onClick={() => switchRuleMode(tab.value)}
-                    >
-                      <strong>{tab.label}</strong>
-                    </button>
-                  ))}
-                </div>
+        <RuleSchedule
+          title={ruleDraft.mode === 'summary' ? '运行时间' : '抓取时间'}
+          enabled={ruleDraft.enabled}
+          frequency={ruleDraft.frequency}
+          freqChoices={freqChoices}
+          showWeekdays={showWeekdays}
+          weekdays={ruleDraft.weekdays}
+          runTime={ruleDraft.runTime}
+          onFrequencyChange={handleFrequencyChange}
+          onToggleWeekday={toggleWeekday}
+          onRunTimeChange={val => {
+            setSavedNotice('')
+            setRuleDraft(cur => ({ ...cur, runTime: val }))
+          }}
+        />
 
-                <div className="weekly-hot-rule-name-row">
-                  <span>规则名称</span>
-                  <input
-                    type="text"
-                    maxLength={60}
-                    aria-label="规则名称"
-                    placeholder={defaultRuleName(ruleDraft.mode)}
-                    value={ruleDraft.name}
-                    onChange={e => { setSavedNotice(''); setRuleDraft(cur => ({ ...cur, name: e.target.value })) }}
+        {ruleDraft.mode === 'search' && (
+          <>
+            <PlatformRows
+              title="检索平台"
+              options={SEARCH_PLATFORM_OPTIONS}
+              selectedKeys={ruleDraft.platforms}
+              minLikes={ruleDraft.thresholds.minLikes}
+              step={100}
+              thresholdAriaSuffix="最低点赞门槛"
+              onToggle={togglePlatform}
+              onChangeMinLikes={updateMinLikes}
+              onBlurMinLikes={blurMinLikes}
+            />
+
+            <div className="cfg-section">
+              <div className={showGeneralKeywords && showXKeywords ? 'cfg-pair' : ''}>
+                {showGeneralKeywords && (
+                  <EntryList
+                    title={`搜索关键词（${ruleDraft.keywords.length}）`}
+                    items={ruleDraft.keywords.map(kw => ({
+                      key: kw,
+                      text: kw,
+                      removeKey: kw,
+                      removeAriaLabel: `移除关键词 ${kw}`,
+                    }))}
+                    inputValue={keywordInput}
+                    inputMaxLength={300}
+                    inputAriaLabel="新增搜索关键词"
+                    inputPlaceholder="输入新词，回车或点添加"
+                    restoreLabel="恢复默认词"
+                    onRestore={() => {
+                      setSavedNotice('')
+                      setRuleDraft(cur => ({ ...cur, keywords: [...DEFAULT_WEEKLY_HOT_CONFIG.keywords] }))
+                    }}
+                    onInputChange={setKeywordInput}
+                    onAdd={() => appendKeywords(keywordInput)}
+                    onRemove={removeKeyword}
                   />
-                </div>
-              </div>
+                )}
 
-              {/* 1. 运行时间（每条规则独立设定） */}
-              <div className={'weekly-hot-clean-group' + (!ruleDraft.enabled ? ' is-muted' : '')}>
-                <div className="weekly-hot-group-title">{ruleDraft.mode === 'summary' ? '运行时间' : '抓取时间'}</div>
-                <div className="weekly-hot-inline-schedule">
-                  <div className="weekly-hot-seg" role="radiogroup" aria-label="抓取频率">
-                    {freqChoices.map(opt => (
-                      <button key={opt.value} type="button"
-                        className={'weekly-hot-freq-btn' + (ruleDraft.frequency === opt.value ? ' is-active' : '')}
-                        aria-pressed={ruleDraft.frequency === opt.value}
-                        onClick={() => handleFrequencyChange(opt.value)}>
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  {showWeekdays && (
-                    <div className="weekly-hot-weekdays" role="group" aria-label="执行星期">
-                      {WEEKDAY_OPTIONS.map(day => {
-                        const active = ruleDraft.weekdays.includes(day.value)
-                        return (
-                          <button key={day.value} type="button"
-                            className={'weekly-hot-day-chip' + (active ? ' is-active' : '')}
-                            aria-pressed={active}
-                            title={day.full}
-                            onClick={() => toggleWeekday(day.value)}>
-                            {day.short}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                  <input type="time" className="weekly-hot-time-input" aria-label="执行时间" value={ruleDraft.runTime}
-                    onChange={e => { setSavedNotice(''); setRuleDraft(cur => ({ ...cur, runTime: e.target.value || '09:00' })) }}/>
-                </div>
-              </div>
-
-              {/* 2A. 关键词检索 Tab 专属表单 */}
-              {ruleDraft.mode === 'search' && (
-                <>
-                  <div className="weekly-hot-clean-group">
-                    <div className="weekly-hot-group-title">检索平台与最低点赞门槛</div>
-                    <div className="weekly-hot-plat-rows">
-                      {SEARCH_PLATFORM_OPTIONS.map(plat => {
-                        const enabled = ruleDraft.platforms.includes(plat.key)
-                        return (
-                          <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
-                            <label className="weekly-hot-plat-check">
-                              <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
-                              <strong>{plat.label}</strong>
-                              <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
-                            </label>
-                            {enabled ? (
-                              <label className="weekly-hot-plat-threshold">
-                                <span>最低</span>
-                                <input type="number" min={0} max={10000000} step={100}
-                                  aria-label={`${plat.label}最低点赞门槛`}
-                                  placeholder={plat.placeholder}
-                                  value={ruleDraft.thresholds.minLikes[plat.key]}
-                                  onChange={e => updateMinLikes(plat.key, e.target.value)}
-                                  onBlur={() => blurMinLikes(plat.key, 0)}/>
-                                <span>赞</span>
-                              </label>
-                            ) : (
-                              <span className="weekly-hot-plat-off-hint">未启用</span>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  {(hasDomesticInDraft || !ruleDraft.platforms.includes('x')) && (
-                    <div className="weekly-hot-clean-group">
-                      <div className="weekly-hot-group-head">
-                        <div className="weekly-hot-group-title">搜索关键词（{ruleDraft.keywords.length}）</div>
-                        {ruleDraft.keywords.length === 0 && (
-                          <button type="button" className="weekly-hot-text-btn"
-                            onClick={() => setRuleDraft(cur => ({ ...cur, keywords: [...DEFAULT_WEEKLY_HOT_CONFIG.keywords] }))}>
-                            <Sparkles size={12}/>恢复默认词
-                          </button>
-                        )}
-                      </div>
-                      <div className="weekly-hot-kw-list">
-                        {ruleDraft.keywords.map(kw => (
-                          <span key={kw} className="weekly-hot-kw-tag">
-                            <span>{kw}</span>
-                            <button type="button" aria-label={`移除关键词 ${kw}`} onClick={() => removeKeyword(kw)}>
-                              <X size={11}/>
-                            </button>
-                          </span>
-                        ))}
-                        <div className="weekly-hot-kw-inline-add">
-                          <input type="text" maxLength={300}
-                            aria-label="新增搜索关键词"
-                            placeholder="输入新词回车添加…"
-                            value={keywordInput}
-                            onChange={e => setKeywordInput(e.target.value)}
-                            onKeyDown={e => {
-                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                                e.preventDefault()
-                                appendKeywords(keywordInput)
-                              }
-                            }}/>
-                          {keywordInput.trim() && (
-                            <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendKeywords(keywordInput)}>
-                              <Plus size={12}/>添加
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {ruleDraft.platforms.includes('x') && (
-                    <div className="weekly-hot-clean-group">
-                      <div className="weekly-hot-group-head">
-                        <div className="weekly-hot-group-title">
-                          X 高赞搜索词（{(ruleDraft.overseas?.xSearchKeywords || []).length}，单轮最多轮换 3 词防风控）
-                        </div>
-                        {(ruleDraft.overseas?.xSearchKeywords || []).length === 0 && (
-                          <button type="button" className="weekly-hot-text-btn"
-                            onClick={() => setRuleDraft(cur => ({
-                              ...cur,
-                              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), xSearchKeywords: [...DEFAULT_OVERSEAS.xSearchKeywords] },
-                            }))}>
-                            <Sparkles size={12}/>恢复默认 X 搜索词
-                          </button>
-                        )}
-                      </div>
-                      <div className="weekly-hot-kw-list">
-                        {(ruleDraft.overseas?.xSearchKeywords || []).map(kw => (
-                          <span key={kw} className="weekly-hot-kw-tag">
-                            <span>{kw}</span>
-                            <button type="button" aria-label={`移除 X 关键词 ${kw}`} onClick={() => removeXKeyword(kw)}>
-                              <X size={11}/>
-                            </button>
-                          </span>
-                        ))}
-                        <div className="weekly-hot-kw-inline-add">
-                          <input type="text" maxLength={200}
-                            aria-label="新增 X 搜索关键词"
-                            placeholder="输入 X 英文/中文检索词回车添加…"
-                            value={xKeywordInput}
-                            onChange={e => setXKeywordInput(e.target.value)}
-                            onKeyDown={e => {
-                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                                e.preventDefault()
-                                appendXKeywords(xKeywordInput)
-                              }
-                            }}/>
-                          {xKeywordInput.trim() && (
-                            <button type="button" className="weekly-hot-kw-confirm" onClick={() => appendXKeywords(xKeywordInput)}>
-                              <Plus size={12}/>添加
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {/* 2B. 慢速刷流 Tab 专属表单 */}
-              {ruleDraft.mode === 'feed' && (
-                <>
-                  <div className="weekly-hot-clean-group">
-                    <div className="weekly-hot-group-title">刷流平台与最低点赞门槛</div>
-                    <div className="weekly-hot-plat-rows">
-                      {FEED_PLATFORM_OPTIONS.map(plat => {
-                        const enabled = ruleDraft.platforms.includes(plat.key)
-                        return (
-                          <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
-                            <label className="weekly-hot-plat-check">
-                              <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
-                              <strong>{plat.label}</strong>
-                              <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
-                            </label>
-                            {enabled ? (
-                              <label className="weekly-hot-plat-threshold">
-                                <span>最低</span>
-                                <input type="number" min={0} max={10000000} step={100}
-                                  aria-label={`${plat.label}最低点赞门槛`}
-                                  placeholder={plat.placeholder}
-                                  value={ruleDraft.thresholds.minLikes[plat.key]}
-                                  onChange={e => updateMinLikes(plat.key, e.target.value)}
-                                  onBlur={() => blurMinLikes(plat.key, 0)}/>
-                                <span>赞</span>
-                              </label>
-                            ) : (
-                              <span className="weekly-hot-plat-off-hint">未启用</span>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="weekly-hot-clean-group">
-                    <div className="weekly-hot-group-title">刷流与养号动作</div>
-                    <div className="weekly-hot-feed-controls">
-                      <label className="weekly-hot-check-row">
-                        <input type="checkbox"
-                          checked={Boolean(ruleDraft.overseas?.autoBookmark ?? true)}
-                          onChange={e => {
-                            setSavedNotice('')
-                            setRuleDraft(cur => ({
-                              ...cur,
-                              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), autoBookmark: e.target.checked },
-                            }))
-                          }}/>
-                        <span>刷到高赞达标内容时，顺手在原站点收藏 / 书签（养号训算法并同步入参考库）</span>
-                      </label>
-                      <div className="weekly-hot-adv-row">
-                        <span>单平台每次刷流条数（按不重复作品数计数）</span>
-                        <label className="weekly-hot-plat-threshold">
-                          <input type="number" min={3} max={60} aria-label="单平台每次刷流条数"
-                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 25}
-                            onChange={e => {
-                              setSavedNotice('')
-                              const v = sanitizeDigitDraft(e.target.value)
-                              setRuleDraft(cur => ({
-                                ...cur,
-                                overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), feedStepsPerPlatform: v },
-                              }))
-                            }}
-                            onBlur={() => {
-                              setRuleDraft(cur => ({
-                                ...cur,
-                                overseas: {
-                                  ...(cur.overseas || DEFAULT_OVERSEAS),
-                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 25),
-                                },
-                              }))
-                            }}/>
-                          <span>条 / 轮</span>
-                        </label>
-                      </div>
-                      <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
-                        建议每天建 2 条错峰刷流规则各刷 25 条（凑齐每天 50 条更防风控）；若已开启 AI 精筛，可先关掉原站收藏避免喂歪推荐流。
-                      </small>
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {/* 2B1. 点赞 / 收藏同步 Tab 专属表单 */}
-              {ruleDraft.mode === 'favorites' && (
-                <>
-                  <div className="weekly-hot-clean-group">
-                    <div className="weekly-hot-group-title">账号点赞与收藏同步（需在节点登录对应账号）</div>
-                    <div className="weekly-hot-plat-rows">
-                      {FAVORITES_PLATFORM_OPTIONS.map(plat => {
-                        const enabled = ruleDraft.platforms.includes(plat.key)
-                        return (
-                          <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
-                            <label className="weekly-hot-plat-check">
-                              <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
-                              <strong>{plat.label}</strong>
-                              <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
-                            </label>
-                            {enabled ? (
-                              <label className="weekly-hot-plat-threshold">
-                                <span>最低</span>
-                                <input type="number" min={0} max={10000000} step={100}
-                                  aria-label={`${plat.label}最低点赞门槛`}
-                                  placeholder={plat.placeholder}
-                                  value={ruleDraft.thresholds.minLikes[plat.key]}
-                                  onChange={e => updateMinLikes(plat.key, e.target.value)}
-                                  onBlur={() => blurMinLikes(plat.key, 0)}/>
-                                <span>赞</span>
-                              </label>
-                            ) : (
-                              <span className="weekly-hot-plat-off-hint">未启用</span>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="weekly-hot-clean-group">
-                    <div className="weekly-hot-group-title">同步筛选范围</div>
-                    <div className="weekly-hot-feed-controls">
-                      <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
-                        <input type="checkbox"
-                          checked={Boolean(ruleDraft.overseas?.skipThemeFilter ?? false)}
-                          onChange={e => {
-                            setSavedNotice('')
-                            setRuleDraft(cur => ({
-                              ...cur,
-                              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), skipThemeFilter: e.target.checked },
-                            }))
-                          }}/>
-                        <span>不过滤 AI 六大主题词（同步「赞过的视频」与「稍后观看」中全部达标视频）</span>
-                      </label>
-                      <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
-                        入库后会自动标记为「YouTube 点赞与收藏」来源，与桌面端「一键读取收藏夹」自动跨通道去重。
-                      </small>
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {/* 2B2. 开源榜单 Tab 专属表单 */}
-              {ruleDraft.mode === 'trending' && (
-                <div className="weekly-hot-clean-group">
-                  <div className="weekly-hot-group-title">开源与技术趋势榜单（免扫码公开抓取）</div>
-                  <div className="weekly-hot-plat-rows">
-                    {TRENDING_PLATFORM_OPTIONS.map(plat => {
-                      const enabled = ruleDraft.platforms.includes(plat.key)
-                      return (
-                        <div key={plat.key} className={'weekly-hot-plat-row' + (enabled ? ' is-enabled' : '')}>
-                          <label className="weekly-hot-plat-check">
-                            <input type="checkbox" checked={enabled} onChange={() => togglePlatform(plat.key)}/>
-                            <strong>{plat.label}</strong>
-                            <small style={{ color: 'var(--muted-foreground)', fontWeight: 450, marginLeft: 4 }}>{plat.modeHint}</small>
-                          </label>
-                          {enabled ? (
-                            <label className="weekly-hot-plat-threshold">
-                              <span>最低</span>
-                              <input type="number" min={0} max={10000000} step={50}
-                                aria-label={`${plat.label}最低星标门槛`}
-                                placeholder={plat.placeholder}
-                                value={ruleDraft.thresholds.minLikes[plat.key]}
-                                onChange={e => updateMinLikes(plat.key, e.target.value)}
-                                onBlur={() => blurMinLikes(plat.key, 0)}/>
-                              <span>{plat.unit || '星标'}</span>
-                            </label>
-                          ) : (
-                            <span className="weekly-hot-plat-off-hint">未启用</span>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                  <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
-                    自动过滤掉底层纯代码库，结合「AI 选品与排序策略」仅入库与 AIGC、Vibe Coding、设计视觉、办公效率相关的开源项目。
-                  </small>
-                </div>
-              )}
-
-              {/* 2C. 特定博主 / 网站 Tab 专属表单 */}
-              {ruleDraft.mode === 'target' && (
-                <div className="weekly-hot-clean-group">
-                  <div className="weekly-hot-group-head">
-                    <div className="weekly-hot-group-title">监控博主主页或特定网站（{ruleDraft.targets.length}）</div>
-                  </div>
-                  <div className="weekly-hot-target-add-bar">
-                    <select
-                      className="weekly-hot-target-select"
-                      aria-label="目标类型或平台"
-                      value={targetPlatformChoice}
-                      onChange={e => setTargetPlatformChoice(e.target.value)}
-                    >
-                      {TARGET_PLATFORM_CHOICES.map(ch => (
-                        <option key={ch.key} value={ch.key}>{ch.label}</option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      className="weekly-hot-target-input"
-                      aria-label="新增博主或网站地址"
-                      placeholder="粘贴博主主页链接、@账号名或特定网站 URL 回车添加…"
-                      value={targetInput}
-                      onChange={e => setTargetInput(e.target.value)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                          e.preventDefault()
-                          appendTargets(targetInput)
-                        }
-                      }}
-                    />
-                    <Button type="button" size="xs" variant="outline"
-                      disabled={!targetInput.trim()}
-                      onClick={() => appendTargets(targetInput)}>
-                      <Plus size={12}/>添加
-                    </Button>
-                  </div>
-
-                  {ruleDraft.targets.length > 0 ? (
-                    <div className="weekly-hot-kw-list">
-                      {ruleDraft.targets.map(tgt => (
-                        <span key={tgt.id} className="weekly-hot-kw-tag">
-                          <Globe size={11}/>
-                          <span>{ALL_PLATFORM_LABELS[tgt.platform] || tgt.platform} · {tgt.value}</span>
-                          <button type="button" aria-label={`移除目标 ${tgt.value}`} onClick={() => removeTarget(tgt.id)}>
-                            <X size={11}/>
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <small style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>
-                      可添加多位特定创作者主页或垂直网站，系统将按此规则独立排期巡检并收录进参考库。
-                    </small>
-                  )}
-                </div>
-              )}
-
-              {/* 2D. 选题分析总结 Tab 专属表单 */}
-              {ruleDraft.mode === 'summary' && (
-                <div className="weekly-hot-clean-group">
-                  <div className="weekly-hot-group-title">选题总结范围与产出</div>
-                  <div className="weekly-hot-feed-controls">
-                    <div className="weekly-hot-adv-row">
-                      <span>分析素材范围</span>
-                      <div className="weekly-hot-seg" role="radiogroup" aria-label="选题总结分析范围">
-                        {SUMMARY_SCOPE_OPTIONS.map(opt => {
-                          const curScope = ruleDraft.summaryConfig?.scope || 'current_week'
-                          return (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              className={'weekly-hot-freq-btn' + (curScope === opt.value ? ' is-active' : '')}
-                              aria-pressed={curScope === opt.value}
-                              onClick={() => {
-                                setSavedNotice('')
-                                setRuleDraft(cur => ({
-                                  ...cur,
-                                  summaryConfig: {
-                                    ...normalizeSummaryConfigObj(cur.summaryConfig),
-                                    scope: opt.value,
-                                  },
-                                }))
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="weekly-hot-adv-row">
-                      <span>每次生成候选选题提案</span>
-                      <label className="weekly-hot-plat-threshold">
-                        <input
-                          type="number"
-                          min={2}
-                          max={12}
-                          aria-label="每次生成选题提案数"
-                          value={ruleDraft.summaryConfig?.proposalCount ?? 5}
-                          onChange={e => {
-                            setSavedNotice('')
-                            const v = sanitizeDigitDraft(e.target.value)
-                            setRuleDraft(cur => ({
-                              ...cur,
-                              summaryConfig: {
-                                ...(cur.summaryConfig || DEFAULT_SUMMARY_CONFIG),
-                                proposalCount: v,
-                              },
-                            }))
-                          }}
-                          onBlur={() => {
-                            setRuleDraft(cur => ({
-                              ...cur,
-                              summaryConfig: {
-                                ...normalizeSummaryConfigObj(cur.summaryConfig),
-                                proposalCount: clampIntValue(cur.summaryConfig?.proposalCount, 2, 12, 5),
-                              },
-                            }))
-                          }}
-                        />
-                        <span>个</span>
-                      </label>
-                    </div>
-
-                    <label className="weekly-hot-check-row">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(ruleDraft.summaryConfig?.includeHistoryRecall ?? true)}
-                        onChange={e => {
-                          setSavedNotice('')
-                          setRuleDraft(cur => ({
-                            ...cur,
-                            summaryConfig: {
-                              ...normalizeSummaryConfigObj(cur.summaryConfig),
-                              includeHistoryRecall: e.target.checked,
-                            },
-                          }))
-                        }}
-                      />
-                      <span>顺带召回半年内高表现老参考做互补组合（自动与正式选题库排重并联动近期商单）</span>
-                    </label>
-                  </div>
-                </div>
-              )}
-
-              {/* 3. 渐进式披露：高级选项仅对外部平台抓取规则显示 */}
-              {ruleDraft.mode !== 'summary' && (
-              <div className="weekly-hot-advanced-box">
-                <button type="button" className="weekly-hot-advanced-toggle"
-                  aria-expanded={advancedOpen}
-                  onClick={() => setAdvancedOpen(v => !v)}>
-                  <ChevronRight size={14} className={'weekly-hot-adv-arrow' + (advancedOpen ? ' is-open' : '')}/>
-                  <span>高级选项</span>
-                  <small>
-                    {ruleDraft.mode !== 'trending' && ruleDraft.mode !== 'favorites' ? `近 ${ruleDraft.thresholds.publishWindowDays} 天新帖 · ` : ''}单次最多 {ruleDraft.thresholds.maxItemsPerRun} 条
-                    {Number(ruleDraft.scheduleJitterMinutes) > 0 ? ` · ±${ruleDraft.scheduleJitterMinutes}分防风控浮动` : ''}
-                  </small>
-                </button>
-
-                {advancedOpen && (
-                  <div className="weekly-hot-advanced-body">
-                    {ruleDraft.mode !== 'trending' && ruleDraft.mode !== 'favorites' && (
-                      <div className="weekly-hot-adv-row">
-                        <span>原帖发布时间</span>
-                        <div className="weekly-hot-seg">
-                          {WINDOW_PRESETS.map(days => (
-                            <button key={days} type="button"
-                              className={'weekly-hot-freq-btn' + (Number(ruleDraft.thresholds.publishWindowDays) === days ? ' is-active' : '')}
-                              onClick={() => updateThresholdField('publishWindowDays', days)}>
-                              近 {days} 天
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {ruleDraft.mode !== 'summary' && (
-                      <div className="weekly-hot-adv-row">
-                        <span>单次最多入库</span>
-                        <label className="weekly-hot-plat-threshold">
-                          <input type="number" min={1} max={500} aria-label="单次总入库上限"
-                            value={ruleDraft.thresholds.maxItemsPerRun}
-                            onChange={e => updateThresholdField('maxItemsPerRun', e.target.value)}
-                            onBlur={() => blurThresholdField('maxItemsPerRun', 1, 500, 50)}/>
-                          <span>条</span>
-                        </label>
-                      </div>
-                    )}
-                    {ruleDraft.mode === 'search' && (
-                      <div className="weekly-hot-adv-row">
-                        <span>海外单平台刷流条数</span>
-                        <label className="weekly-hot-plat-threshold">
-                          <input type="number" min={3} max={60} aria-label="海外单平台刷流条数"
-                            value={ruleDraft.overseas?.feedStepsPerPlatform ?? 25}
-                            onChange={e => {
-                              setSavedNotice('')
-                              const v = sanitizeDigitDraft(e.target.value)
-                              setRuleDraft(cur => ({
-                                ...cur,
-                                overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), feedStepsPerPlatform: v },
-                              }))
-                            }}
-                            onBlur={() => {
-                              setRuleDraft(cur => ({
-                                ...cur,
-                                overseas: {
-                                  ...(cur.overseas || DEFAULT_OVERSEAS),
-                                  feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 25),
-                                },
-                              }))
-                            }}/>
-                          <span>条 / 轮</span>
-                        </label>
-                      </div>
-                    )}
-                    <div className="weekly-hot-adv-row">
-                      <span>时间随机浮动</span>
-                      <label className="weekly-hot-plat-threshold">
-                        <span>±</span>
-                        <input type="number" min={0} max={240} aria-label="定时随机浮动分钟数"
-                          value={ruleDraft.scheduleJitterMinutes}
-                          onChange={e => updateTopInt('scheduleJitterMinutes', e.target.value)}
-                          onBlur={() => blurTopInt('scheduleJitterMinutes', 0, 240, 30)}/>
-                        <span>分钟</span>
-                      </label>
-                    </div>
-                  </div>
+                {showXKeywords && (
+                  <EntryList
+                    title={`X 高赞搜索词（${(ruleDraft.overseas?.xSearchKeywords || []).length}）`}
+                    hint="单轮最多轮换 3 词"
+                    items={(ruleDraft.overseas?.xSearchKeywords || []).map(kw => ({
+                      key: kw,
+                      text: kw,
+                      removeKey: kw,
+                      removeAriaLabel: `移除 X 关键词 ${kw}`,
+                    }))}
+                    inputValue={xKeywordInput}
+                    inputMaxLength={200}
+                    inputAriaLabel="新增 X 搜索关键词"
+                    inputPlaceholder="输入 X 英文/中文检索词"
+                    restoreLabel="恢复默认 X 搜索词"
+                    onRestore={() => {
+                      setSavedNotice('')
+                      setRuleDraft(cur => ({
+                        ...cur,
+                        overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), xSearchKeywords: [...DEFAULT_OVERSEAS.xSearchKeywords] },
+                      }))
+                    }}
+                    onInputChange={setXKeywordInput}
+                    onAdd={() => appendXKeywords(xKeywordInput)}
+                    onRemove={removeXKeyword}
+                  />
                 )}
               </div>
-              )}
+            </div>
+          </>
+        )}
 
-              {error && <p className="form-error" role="alert">{error}</p>}
+        {ruleDraft.mode === 'feed' && (
+          <>
+            <PlatformRows
+              title="刷流平台"
+              options={FEED_PLATFORM_OPTIONS}
+              selectedKeys={ruleDraft.platforms}
+              minLikes={ruleDraft.thresholds.minLikes}
+              step={100}
+              thresholdAriaSuffix="最低点赞门槛"
+              onToggle={togglePlatform}
+              onChangeMinLikes={updateMinLikes}
+              onBlurMinLikes={blurMinLikes}
+            />
 
-              <div className="weekly-hot-config-foot">
-                <div className="weekly-hot-foot-meta">
-                  {!editingIsNew && rulesList.length > 1 && (
-                    <Button type="button" size="xs" variant="ghost"
-                      disabled={saving}
-                      className="weekly-hot-delete-rule-btn"
-                      onClick={() => void handleDeleteCurrentRule()}>
-                      <Trash2 size={13}/>删除规则
-                    </Button>
-                  )}
-                  {savedNotice ? (
-                    <span className="weekly-hot-saved-inline" role="status"><Check size={14}/>{savedNotice}</span>
-                  ) : variant !== 'ops-minimal' && canViewMonitor ? (
-                    <a href="#monitor" className="weekly-hot-monitor-link" onClick={() => setOpen(false)}>
-                      查看抓取机状态与队列 →
-                    </a>
-                  ) : null}
-                </div>
-
-                <div className="weekly-hot-foot-actions">
-                  <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
-                    关闭
-                  </Button>
-                  <Button type="submit" size="sm" disabled={saving || !isDirty}>
-                    <Check size={14}/>{saving ? '保存中…' : (ruleDraft.mode === 'summary' ? '保存规则' : '保存抓取规则')}
-                  </Button>
-                </div>
+            <div className="cfg-section">
+              <div className="cfg-section-head">
+                <span className="cfg-section-title">刷流与养号动作</span>
               </div>
-            </form>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
+              <CheckRow
+                checked={Boolean(ruleDraft.overseas?.autoBookmark ?? true)}
+                onChange={checked => {
+                  setSavedNotice('')
+                  setRuleDraft(cur => ({
+                    ...cur,
+                    overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), autoBookmark: checked },
+                  }))
+                }}
+                label="高赞达标内容顺手在原站收藏 / 书签（YouTube 为稍后观看）"
+                hint="若已开启 AI 精筛，可先关闭原站收藏以免干扰推荐流。"
+              />
+              <NumberField
+                label="每平台每次刷流"
+                value={ruleDraft.overseas?.feedStepsPerPlatform ?? 25}
+                min={3}
+                max={60}
+                unit="条"
+                ariaLabel="单平台每次刷流条数"
+                onChange={v => {
+                  setSavedNotice('')
+                  setRuleDraft(cur => ({
+                    ...cur,
+                    overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), feedStepsPerPlatform: sanitizeDigitDraft(v) },
+                  }))
+                }}
+                onBlur={() => {
+                  setRuleDraft(cur => ({
+                    ...cur,
+                    overseas: {
+                      ...(cur.overseas || DEFAULT_OVERSEAS),
+                      feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 25),
+                    },
+                  }))
+                }}
+              />
+              <p className="cfg-helper">
+                按不重复作品计数。建议每天建 2 条错峰刷流规则各刷 25 条；YouTube 首页推荐流需在抓取机登录对应账号。
+              </p>
+            </div>
+          </>
+        )}
+
+        {ruleDraft.mode === 'favorites' && (
+          <>
+            <PlatformRows
+              title="点赞与收藏来源"
+              options={FAVORITES_PLATFORM_OPTIONS}
+              selectedKeys={ruleDraft.platforms}
+              minLikes={ruleDraft.thresholds.minLikes}
+              step={100}
+              thresholdAriaSuffix="最低点赞门槛"
+              onToggle={togglePlatform}
+              onChangeMinLikes={updateMinLikes}
+              onBlurMinLikes={blurMinLikes}
+            />
+
+            <div className="cfg-section">
+              <div className="cfg-section-head">
+                <span className="cfg-section-title">同步筛选范围</span>
+              </div>
+              <CheckRow
+                checked={Boolean(ruleDraft.overseas?.skipThemeFilter ?? false)}
+                onChange={checked => {
+                  setSavedNotice('')
+                  setRuleDraft(cur => ({
+                    ...cur,
+                    overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), skipThemeFilter: checked },
+                  }))
+                }}
+                label="不限六大主题词（同步赞过视频与稍后观看中全部达标视频）"
+              />
+              <p className="cfg-helper">
+                入库后标记为「YouTube 点赞与收藏」来源，与桌面端「一键读取收藏夹」自动跨通道去重。
+              </p>
+            </div>
+          </>
+        )}
+
+        {ruleDraft.mode === 'trending' && (
+          <PlatformRows
+            title="开源与技术趋势榜单（免登录公开抓取）"
+            options={TRENDING_PLATFORM_OPTIONS}
+            selectedKeys={ruleDraft.platforms}
+            minLikes={ruleDraft.thresholds.minLikes}
+            step={50}
+            thresholdAriaSuffix="最低星标门槛"
+            helperText="自动过滤底层纯代码库，结合「AI 选品与排序策略」仅入库与 AIGC、Vibe Coding、设计视觉、办公效率相关的开源项目。"
+            onToggle={togglePlatform}
+            onChangeMinLikes={updateMinLikes}
+            onBlurMinLikes={blurMinLikes}
+          />
+        )}
+
+        {ruleDraft.mode === 'target' && (
+          <div className="cfg-section">
+            <EntryList
+              targetMode
+              title={`监控博主主页或特定网站（${ruleDraft.targets.length}）`}
+              items={ruleDraft.targets.map(tgt => ({
+                key: tgt.id,
+                platformLabel: ALL_PLATFORM_LABELS[tgt.platform] || tgt.platform,
+                text: tgt.value,
+                removeKey: tgt.id,
+                removeAriaLabel: `移除目标 ${tgt.value}`,
+              }))}
+              targetPlatformChoice={targetPlatformChoice}
+              onTargetPlatformChange={setTargetPlatformChoice}
+              inputValue={targetInput}
+              inputAriaLabel="新增博主或网站地址"
+              inputPlaceholder="粘贴博主主页链接、@账号名或网站 URL"
+              onInputChange={setTargetInput}
+              onAdd={() => appendTargets(targetInput)}
+              onRemove={removeTarget}
+              emptyHint="支持 X 博主、YouTube 频道和公开网站 / RSS 地址，按此规则独立排期巡检收录。"
+            />
+          </div>
+        )}
+
+        {ruleDraft.mode === 'summary' && (
+          <div className="cfg-section">
+            <div className="cfg-section-head">
+              <span className="cfg-section-title">选题总结范围与产出</span>
+            </div>
+            <FieldRow label="分析范围" stackNarrow>
+              <SegmentGroup
+                options={[
+                  { value: 'current_week', label: '本周' },
+                  { value: 'recent_7d', label: '近 7 天' },
+                  { value: 'recent_14d', label: '近 14 天' },
+                ]}
+                value={ruleDraft.summaryConfig?.scope || 'current_week'}
+                ariaLabel="选题总结分析范围"
+                className="cfg-freq-seg"
+                buttonClassName="weekly-hot-freq-btn"
+                onChange={nextScope => {
+                  setSavedNotice('')
+                  setRuleDraft(cur => ({
+                    ...cur,
+                    summaryConfig: {
+                      ...normalizeSummaryConfigObj(cur.summaryConfig),
+                      scope: nextScope,
+                    },
+                  }))
+                }}
+              />
+            </FieldRow>
+            <p className="cfg-helper">本周按周四至周三计算。</p>
+            <NumberField
+              label="每次生成提案"
+              value={ruleDraft.summaryConfig?.proposalCount ?? 5}
+              min={2}
+              max={12}
+              unit="个"
+              ariaLabel="每次生成选题提案数"
+              onChange={v => {
+                setSavedNotice('')
+                setRuleDraft(cur => ({
+                  ...cur,
+                  summaryConfig: {
+                    ...(cur.summaryConfig || DEFAULT_SUMMARY_CONFIG),
+                    proposalCount: sanitizeDigitDraft(v),
+                  },
+                }))
+              }}
+              onBlur={() => {
+                setRuleDraft(cur => ({
+                  ...cur,
+                  summaryConfig: {
+                    ...normalizeSummaryConfigObj(cur.summaryConfig),
+                    proposalCount: clampIntValue(cur.summaryConfig?.proposalCount, 2, 12, 5),
+                  },
+                }))
+              }}
+            />
+            <CheckRow
+              checked={Boolean(ruleDraft.summaryConfig?.includeHistoryRecall ?? true)}
+              onChange={checked => {
+                setSavedNotice('')
+                setRuleDraft(cur => ({
+                  ...cur,
+                  summaryConfig: {
+                    ...normalizeSummaryConfigObj(cur.summaryConfig),
+                    includeHistoryRecall: checked,
+                  },
+                }))
+              }}
+              label="补充半年内高表现老参考做互补组合"
+              hint="自动与正式选题库排重并联动近期商单。"
+            />
+          </div>
+        )}
+
+        {ruleDraft.mode !== 'summary' && (
+        <RuleAdvanced
+          ruleDraft={ruleDraft}
+          advancedOpen={advancedOpen}
+          onToggleOpen={() => setAdvancedOpen(v => !v)}
+          onUpdateThreshold={updateThresholdField}
+          onBlurThreshold={blurThresholdField}
+          onUpdateFeedSteps={v => {
+            setSavedNotice('')
+            setRuleDraft(cur => ({
+              ...cur,
+              overseas: { ...(cur.overseas || DEFAULT_OVERSEAS), feedStepsPerPlatform: sanitizeDigitDraft(v) },
+            }))
+          }}
+          onBlurFeedSteps={() => {
+            setRuleDraft(cur => ({
+              ...cur,
+              overseas: {
+                ...(cur.overseas || DEFAULT_OVERSEAS),
+                feedStepsPerPlatform: clampIntValue(cur.overseas?.feedStepsPerPlatform, 3, 60, 25),
+              },
+            }))
+          }}
+          onUpdateJitter={v => updateTopInt('scheduleJitterMinutes', v)}
+          onBlurJitter={() => blurTopInt('scheduleJitterMinutes', 0, 240, 30)}
+        />
+        )}
+
+        {variant === 'ops-minimal' && ruleDraft.mode !== 'summary' && (
+          <p className="cfg-helper">保存后，Mac mini 下次心跳或领单时自动同步最新规则。</p>
+        )}
+      </ConfigDialogFrame>
     </>
   )
 }
@@ -2031,14 +2728,17 @@ export function AiCurationMonitorModule({ config, activeDealsSummary = null, ref
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState(() => normalizeAiCurationObj(savedAiCuration))
   const [baselineJson, setBaselineJson] = useState('')
+  const [customModelMode, setCustomModelMode] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [savedNotice, setSavedNotice] = useState('')
+  const modelInputRef = useRef(null)
 
   function openModal() {
     const clean = normalizeAiCurationObj(savedAiCuration)
     setDraft(clean)
     setBaselineJson(JSON.stringify(clean))
+    setCustomModelMode(!AI_MODEL_PRESETS.some(p => p.value === clean.model))
     setError('')
     setSavedNotice('')
     setOpen(true)
@@ -2058,6 +2758,9 @@ export function AiCurationMonitorModule({ config, activeDealsSummary = null, ref
     () => CURATION_CATEGORY_KEYS.filter(k => (savedAiCuration.categoryWeights?.[k] || DEFAULT_CATEGORY_WEIGHTS[k]) === 'low'),
     [savedAiCuration],
   )
+
+  const activePreset = !customModelMode ? AI_MODEL_PRESETS.find(p => p.value === draft.model) : null
+  const selectModelValue = activePreset ? activePreset.value : '__custom__'
 
   async function handleSave(event) {
     event.preventDefault()
@@ -2121,6 +2824,7 @@ export function AiCurationMonitorModule({ config, activeDealsSummary = null, ref
       const synced = normalizeAiCurationObj(nextCfg.aiCuration)
       setDraft(synced)
       setBaselineJson(JSON.stringify(synced))
+      setCustomModelMode(!AI_MODEL_PRESETS.some(p => p.value === synced.model))
       setSavedNotice('已保存')
       setOpen(false)
     } catch (err) {
@@ -2132,312 +2836,177 @@ export function AiCurationMonitorModule({ config, activeDealsSummary = null, ref
 
   return (
     <div className="ops-curation-module" aria-label="AI 选品与排序策略模块">
-      <div className="ops-curation-module-head">
-        <div className="ops-curation-module-title">
-          <i className={'ops-lamp-dot ' + (savedAiCuration.enabled ? 'is-green' : 'is-idle')} aria-hidden="true"/>
-          <strong>AI 选品与排序策略</strong>
-          <span className="ops-curation-module-status">
-            {savedAiCuration.enabled ? 'AI 精筛排序已开启' : '已关闭'}
-          </span>
-          {savedNotice && !open && (
-            <span className="ops-minimal-rule-saved" role="status">{savedNotice}</span>
+      <CurationOverview
+        savedAiCuration={savedAiCuration}
+        activeDealsSummary={activeDealsSummary}
+        highCats={highCats}
+        medCats={medCats}
+        lowCats={lowCats}
+        savedNotice={!open ? savedNotice : ''}
+        onOpenModal={openModal}
+      />
+
+      <ConfigDialogFrame
+        open={open}
+        onOpenChange={nextOpen => { if (!saving) setOpen(nextOpen) }}
+        dialogClassName="ops-curation-dialog"
+        formAriaLabel="AI 选品标准设置"
+        onSubmit={handleSave}
+        title="AI 选品标准与排序策略"
+        description="保存后下次刷流或定时任务自动同步至 Mac mini。"
+        switchChecked={draft.enabled}
+        switchLabel="启用 AI 精筛"
+        onSwitchChange={checked => setDraft(cur => ({ ...cur, enabled: checked }))}
+        closeAriaLabel="关闭 AI 选品配置弹窗"
+        error={error}
+        footerLeft={null}
+        footerActions={(
+          <>
+            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
+              关闭
+            </Button>
+            <Button type="submit" size="sm" disabled={saving || !isDirty}>
+              <Check size={14}/>{saving ? '保存中…' : '保存选品策略'}
+            </Button>
+          </>
+        )}
+      >
+        <div className="cfg-section">
+          <div className="cfg-section-head">
+            <span className="cfg-section-title">初筛与商单</span>
+          </div>
+          <div className="cfg-checks-inline">
+            <CheckRow
+              checked={Boolean(draft.skipFeedKeywordFilter)}
+              onChange={checked => setDraft(cur => ({ ...cur, skipFeedKeywordFilter: checked }))}
+              label="刷流仅按最低赞初筛"
+              hint="取消勾选则按关键词初筛"
+            />
+            <CheckRow
+              checked={Boolean(draft.linkActiveDeals)}
+              onChange={checked => setDraft(cur => ({ ...cur, linkActiveDeals: checked }))}
+              label="联动待拍商单"
+              hint="匹配客户需求的案例走绿色通道保留"
+            />
+          </div>
+
+          {draft.linkActiveDeals && (
+            <>
+              <NumberField
+                label="提前匹配"
+                value={draft.dealWindowDays}
+                min={7}
+                max={90}
+                unit="天"
+                ariaLabel="提前匹配未来商单天数"
+                onChange={v => setDraft(cur => ({ ...cur, dealWindowDays: sanitizeDigitDraft(v) }))}
+                onBlur={() => setDraft(cur => ({ ...cur, dealWindowDays: clampIntValue(cur.dealWindowDays, 7, 90, 30) }))}
+              />
+              <DealPreview
+                activeDealsSummary={activeDealsSummary}
+                savedWindowDays={savedAiCuration.dealWindowDays}
+                draftWindowDays={draft.dealWindowDays}
+              />
+            </>
           )}
         </div>
-        <Button type="button" size="xs" variant="outline" onClick={openModal}>
-          <SlidersHorizontal size={12}/>AI 选品标准
-        </Button>
-      </div>
 
-      <div className="ops-curation-strip">
-        <div className="ops-curation-strip-main">
-          <span className="ops-curation-pill">模型：{formatAiModelLabel(savedAiCuration.model)}</span>
-          <span className="ops-curation-pill">
-            刷流初筛：{savedAiCuration.skipFeedKeywordFilter ? '仅按赞初筛（去死板词）' : '按关键词初筛'}
-          </span>
-          <span className="ops-curation-pill numeric">
-            每轮留 {savedAiCuration.keepPerRun} 条（{savedAiCuration.hotSlots} 高热 + {savedAiCuration.darkHorseSlots} 黑马）
-          </span>
-          <span className="ops-curation-pill numeric">
-            匹配 ≥{savedAiCuration.minMatchScore} 分
-          </span>
-          <span className="ops-curation-pill numeric">
-            其他灵感 ≤{savedAiCuration.otherInspirationMaxPercent}% · ≤{savedAiCuration.maxOtherInspiration} 条 · ≥{savedAiCuration.otherInspirationMinScore} 分
-          </span>
-          <span className={'ops-curation-pill' + (savedAiCuration.linkActiveDeals ? ' is-accent' : '')}>
-            {savedAiCuration.linkActiveDeals
-              ? (activeDealsSummary && activeDealsSummary.count > 0
-                ? `商单联动：近 ${savedAiCuration.dealWindowDays} 天 ${activeDealsSummary.count} 单（${activeDealsSummary.items.slice(0, 3).map(d => d.client || d.title).join('、')}${activeDealsSummary.count > 3 ? '…' : ''}）`
-                : `商单联动：已开（近 ${savedAiCuration.dealWindowDays} 天暂无待拍单）`)
-              : '商单联动：已关闭'}
-          </span>
+        <WeightRows
+          categoryWeights={draft.categoryWeights}
+          onChange={(catKey, nextLevel) => setDraft(cur => ({
+            ...cur,
+            categoryWeights: {
+              ...DEFAULT_CATEGORY_WEIGHTS,
+              ...(cur.categoryWeights || {}),
+              [catKey]: nextLevel,
+            },
+          }))}
+          onRestore={() => setDraft(cur => ({ ...cur, categoryWeights: { ...DEFAULT_CATEGORY_WEIGHTS } }))}
+        />
+
+        <div className="cfg-section">
+          <div className="cfg-section-head">
+            <span className="cfg-section-title">精筛模型</span>
+          </div>
+          <FieldRow label="模型预设" stackNarrow>
+            <select
+              className="cfg-select"
+              aria-label="选择精筛模型"
+              value={selectModelValue}
+              onChange={e => {
+                const val = e.target.value
+                if (val === '__custom__') {
+                  setCustomModelMode(true)
+                  setTimeout(() => {
+                    modelInputRef.current?.focus()
+                    modelInputRef.current?.select?.()
+                  }, 0)
+                } else {
+                  setCustomModelMode(false)
+                  setDraft(cur => ({ ...cur, model: val }))
+                }
+              }}
+            >
+              {AI_MODEL_PRESETS.map(p => (
+                <option key={p.value} value={p.value}>{p.label}</option>
+              ))}
+              <option value="__custom__">自定义模型名</option>
+            </select>
+          </FieldRow>
+          <FieldRow label="模型名称" stackNarrow>
+            <input
+              ref={modelInputRef}
+              type="text"
+              className="cfg-input"
+              maxLength={80}
+              aria-label="精筛模型名称"
+              placeholder="输入模型名（如 gemini-3.1-pro-preview）"
+              value={draft.model}
+              onChange={e => {
+                const v = e.target.value
+                setDraft(cur => ({ ...cur, model: v }))
+                setCustomModelMode(!AI_MODEL_PRESETS.some(p => p.value === v))
+              }}
+            />
+          </FieldRow>
+          <p className="cfg-helper">
+            {activePreset ? activePreset.hint : '可填写任意已配置的模型标识，最长 80 字。'}
+          </p>
         </div>
 
-        <div className="ops-curation-weights-summary" aria-label="6 大类选品权重总览">
-          <div className="ops-curation-weight-group">
-            <span className="ops-curation-weight-label is-high">高权重</span>
-            <span className="ops-curation-weight-tags">{highCats.length > 0 ? highCats.join(' · ') : '无'}</span>
-          </div>
-          <div className="ops-curation-weight-group">
-            <span className="ops-curation-weight-label is-medium">中权重</span>
-            <span className="ops-curation-weight-tags">{medCats.length > 0 ? medCats.join(' · ') : '无'}</span>
-          </div>
-          <div className="ops-curation-weight-group">
-            <span className="ops-curation-weight-label is-low">低权重 / 控量</span>
-            <span className="ops-curation-weight-tags">{lowCats.length > 0 ? lowCats.join(' · ') : '无'}</span>
-          </div>
-        </div>
+        <QuotaFields
+          draft={draft}
+          onChangeField={(field, val) => setDraft(cur => ({ ...cur, [field]: sanitizeDigitDraft(val) }))}
+          onBlurField={(field, min, max, fb) => setDraft(cur => ({ ...cur, [field]: clampIntValue(cur[field], min, max, fb) }))}
+        />
 
-        <div className="ops-curation-strip-prompt">
-          <span className="ops-curation-prompt-preview">
-            选品手册（{savedAiCuration.profilePrompt.length} / 6000 字）：
-            {savedAiCuration.profilePrompt.replace(/\s+/g, ' ').slice(0, 96)}…
-          </span>
-          <button type="button" className="ops-curation-edit-link" onClick={openModal}>
-            查看 / 修改全部配置
-          </button>
-        </div>
-      </div>
-
-      <Dialog.Root open={open} onOpenChange={nextOpen => { if (!saving) setOpen(nextOpen) }}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="dialog-overlay"/>
-          <Dialog.Content className="dialog-content weekly-hot-dialog ops-curation-dialog">
-            <div className="weekly-hot-dialog-top">
-              <div className="dialog-head">
-                <Dialog.Title>AI 选品标准与排序策略</Dialog.Title>
-                <Dialog.Description>
-                  所有选品权重、其他灵感比例门槛、双轨配额、待拍商单联动与选品手册均在此统一配置，保存后自动同步 Mac mini。
-                </Dialog.Description>
-              </div>
-              <label className={'weekly-hot-switch' + (draft.enabled ? ' is-on' : '')}>
-                <input type="checkbox" checked={Boolean(draft.enabled)}
-                  onChange={e => setDraft(cur => ({ ...cur, enabled: e.target.checked }))}/>
-                <span>{draft.enabled ? 'AI 精筛已启用' : '已关闭'}</span>
-              </label>
+        <div className="cfg-section">
+          <div className="cfg-section-head">
+            <div className="cfg-section-title-wrap">
+              <span className="cfg-section-title">黄白账号选品手册</span>
+              <span className="cfg-char-count numeric">
+                {String(draft.profilePrompt || '').length} / 6000 字
+              </span>
             </div>
-            <Dialog.Close className="icon-button dialog-close" aria-label="关闭 AI 选品配置弹窗"><X size={18}/></Dialog.Close>
-
-            <form className="weekly-hot-config-form" onSubmit={handleSave} aria-label="AI 选品标准设置">
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-title">初筛与商单联动</div>
-                <div className="weekly-hot-feed-controls">
-                  <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
-                    <input type="checkbox"
-                      checked={Boolean(draft.skipFeedKeywordFilter)}
-                      onChange={e => setDraft(cur => ({ ...cur, skipFeedKeywordFilter: e.target.checked }))}/>
-                    <span>刷流阶段去掉死板关键词过滤，仅按各平台最低赞初筛后交给 AI 看片判断</span>
-                  </label>
-                  <label className="weekly-hot-plat-check" style={{ fontSize: 12.5 }}>
-                    <input type="checkbox"
-                      checked={Boolean(draft.linkActiveDeals)}
-                      onChange={e => setDraft(cur => ({ ...cur, linkActiveDeals: e.target.checked }))}/>
-                    <span>联动未来待拍商单简报（刷到适配客户需求的案例走绿色通道保留并打商单标签）</span>
-                  </label>
-                  {draft.linkActiveDeals && (
-                    <div className="weekly-hot-adv-row">
-                      <span>提前匹配未来商单范围</span>
-                      <label className="weekly-hot-plat-threshold">
-                        <span>近</span>
-                        <input type="number" min={7} max={90} aria-label="提前匹配未来商单天数"
-                          value={draft.dealWindowDays}
-                          onChange={e => setDraft(cur => ({ ...cur, dealWindowDays: sanitizeDigitDraft(e.target.value) }))}
-                          onBlur={() => setDraft(cur => ({ ...cur, dealWindowDays: clampIntValue(cur.dealWindowDays, 7, 90, 30) }))}/>
-                        <span>天内待拍商单</span>
-                      </label>
-                    </div>
-                  )}
-                  {draft.linkActiveDeals && activeDealsSummary && (
-                    <small className="ops-curation-deals-note">
-                      {activeDealsSummary.count > 0
-                        ? `当前自动带入 ${activeDealsSummary.count} 个待拍商单：${activeDealsSummary.items.map(d => `${d.client || d.title}${d.deliveryDate ? `(${d.deliveryDate})` : ''}`).join('、')}`
-                        : '当前未来窗口内暂无已排期待拍商单；在商单看板填好交付日期与简报后会自动参与匹配。'}
-                    </small>
-                  )}
-                </div>
-              </div>
-
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-head">
-                  <div className="weekly-hot-group-title">6 大类选品权重</div>
-                  <button type="button" className="weekly-hot-text-btn"
-                    onClick={() => setDraft(cur => ({ ...cur, categoryWeights: { ...DEFAULT_CATEGORY_WEIGHTS } }))}>
-                    恢复默认权重
-                  </button>
-                </div>
-                <div className="ops-curation-weights-grid">
-                  {CURATION_CATEGORY_KEYS.map(catKey => {
-                    const level = draft.categoryWeights?.[catKey] || DEFAULT_CATEGORY_WEIGHTS[catKey]
-                    return (
-                      <div key={catKey} className="ops-curation-weight-row">
-                        <span className="ops-curation-weight-cat">{catKey}</span>
-                        <div className="weekly-hot-seg" role="radiogroup" aria-label={`${catKey}权重`}>
-                          {WEIGHT_LEVEL_OPTIONS.map(opt => (
-                            <button key={opt.value} type="button"
-                              className={'weekly-hot-freq-btn' + (level === opt.value ? ' is-active' : '')}
-                              aria-pressed={level === opt.value}
-                              onClick={() => setDraft(cur => ({
-                                ...cur,
-                                categoryWeights: {
-                                  ...DEFAULT_CATEGORY_WEIGHTS,
-                                  ...(cur.categoryWeights || {}),
-                                  [catKey]: opt.value,
-                                },
-                              }))}>
-                              {opt.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-title">精筛模型、双轨配额与「其他灵感」约束</div>
-                <div className="weekly-hot-adv-row">
-                  <span>Mac mini 精筛模型</span>
-                  <div className="ops-curation-model-pick">
-                    <select
-                      aria-label="选择精筛模型"
-                      value={AI_MODEL_PRESETS.some(p => p.value === draft.model) ? draft.model : '__custom__'}
-                      onChange={e => {
-                        const val = e.target.value
-                        if (val !== '__custom__') setDraft(cur => ({ ...cur, model: val }))
-                      }}
-                    >
-                      {AI_MODEL_PRESETS.map(p => (
-                        <option key={p.value} value={p.value}>{p.label}</option>
-                      ))}
-                      <option value="__custom__">自定义模型名</option>
-                    </select>
-                    <input
-                      type="text"
-                      maxLength={80}
-                      aria-label="精筛模型名称"
-                      placeholder="输入模型名（如 neon 或 gemini-3.1-pro-preview）"
-                      value={draft.model}
-                      onChange={e => setDraft(cur => ({ ...cur, model: e.target.value }))}
-                    />
-                  </div>
-                </div>
-
-                <div className="ops-curation-quotas-grid">
-                  <div className="weekly-hot-adv-row">
-                    <span>单轮最终保留</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <input type="number" min={1} max={50} aria-label="单轮最终保留条数"
-                        value={draft.keepPerRun}
-                        onChange={e => setDraft(cur => ({ ...cur, keepPerRun: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, keepPerRun: clampIntValue(cur.keepPerRun, 1, 50, 10) }))}/>
-                      <span>条</span>
-                    </label>
-                  </div>
-                  <div className="weekly-hot-adv-row">
-                    <span>最低账号匹配分</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <span>≥</span>
-                      <input type="number" min={1} max={5} aria-label="最低账号匹配分"
-                        value={draft.minMatchScore}
-                        onChange={e => setDraft(cur => ({ ...cur, minMatchScore: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, minMatchScore: clampIntValue(cur.minMatchScore, 1, 5, 3) }))}/>
-                      <span>分（满分 5）</span>
-                    </label>
-                  </div>
-                  <div className="weekly-hot-adv-row">
-                    <span>高热稳妥位</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <input type="number" min={0} max={50} aria-label="高热稳妥位名额"
-                        value={draft.hotSlots}
-                        onChange={e => setDraft(cur => ({ ...cur, hotSlots: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, hotSlots: clampIntValue(cur.hotSlots, 0, 50, 7) }))}/>
-                      <span>条</span>
-                    </label>
-                  </div>
-                  <div className="weekly-hot-adv-row">
-                    <span>高匹配黑马位</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <input type="number" min={0} max={50} aria-label="高匹配黑马位名额"
-                        value={draft.darkHorseSlots}
-                        onChange={e => setDraft(cur => ({ ...cur, darkHorseSlots: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, darkHorseSlots: clampIntValue(cur.darkHorseSlots, 0, 50, 3) }))}/>
-                      <span>条</span>
-                    </label>
-                  </div>
-                  <div className="weekly-hot-adv-row">
-                    <span>「其他灵感」占比上限</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <span>≤</span>
-                      <input type="number" min={0} max={100} aria-label="其他灵感占比上限"
-                        value={draft.otherInspirationMaxPercent}
-                        onChange={e => setDraft(cur => ({ ...cur, otherInspirationMaxPercent: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, otherInspirationMaxPercent: clampIntValue(cur.otherInspirationMaxPercent, 0, 100, 20) }))}/>
-                      <span>%</span>
-                    </label>
-                  </div>
-                  <div className="weekly-hot-adv-row">
-                    <span>「其他灵感」最多条数</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <span>≤</span>
-                      <input type="number" min={0} max={50} aria-label="其他灵感最多保留条数"
-                        value={draft.maxOtherInspiration}
-                        onChange={e => setDraft(cur => ({ ...cur, maxOtherInspiration: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, maxOtherInspiration: clampIntValue(cur.maxOtherInspiration, 0, 50, 2) }))}/>
-                      <span>条</span>
-                    </label>
-                  </div>
-                  <div className="weekly-hot-adv-row">
-                    <span>「其他灵感」最低精选分</span>
-                    <label className="weekly-hot-plat-threshold">
-                      <span>≥</span>
-                      <input type="number" min={1} max={5} aria-label="其他灵感最低精选分"
-                        value={draft.otherInspirationMinScore}
-                        onChange={e => setDraft(cur => ({ ...cur, otherInspirationMinScore: sanitizeDigitDraft(e.target.value) }))}
-                        onBlur={() => setDraft(cur => ({ ...cur, otherInspirationMinScore: clampIntValue(cur.otherInspirationMinScore, 1, 5, 4) }))}/>
-                      <span>分（仅选最优）</span>
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              <div className="weekly-hot-clean-group">
-                <div className="weekly-hot-group-head">
-                  <div className="weekly-hot-group-title">黄白账号选品手册（系统提示词 · {String(draft.profilePrompt || '').length} / 6000 字）</div>
-                  <button type="button" className="weekly-hot-text-btn"
-                    onClick={() => setDraft(cur => ({ ...cur, profilePrompt: DEFAULT_HUANGBAI_PROFILE_PROMPT }))}>
-                    <Sparkles size={12}/>恢复黄白默认画像
-                  </button>
-                </div>
-                <textarea
-                  className="ops-curation-prompt-textarea"
-                  rows={10}
-                  maxLength={6000}
-                  aria-label="黄白账号选品手册提示词"
-                  value={draft.profilePrompt}
-                  onChange={e => setDraft(cur => ({ ...cur, profilePrompt: e.target.value }))}
-                  placeholder="描述黄白账号定位、6 大类偏好、允许优秀非教程案例等…"
-                />
-              </div>
-
-              {error && <p className="form-error" role="alert">{error}</p>}
-
-              <div className="weekly-hot-config-foot">
-                <div className="weekly-hot-foot-meta">
-                  <span className="muted" style={{ fontSize: 12 }}>保存后下次刷流或定时任务自动同步给 Mac mini</span>
-                </div>
-                <div className="weekly-hot-foot-actions">
-                  <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
-                    关闭
-                  </Button>
-                  <Button type="submit" size="sm" disabled={saving || !isDirty}>
-                    <Check size={14}/>{saving ? '保存中…' : '保存选品策略'}
-                  </Button>
-                </div>
-              </div>
-            </form>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
+            <button
+              type="button"
+              className="weekly-hot-text-btn"
+              onClick={() => setDraft(cur => ({ ...cur, profilePrompt: DEFAULT_HUANGBAI_PROFILE_PROMPT }))}
+            >
+              <Sparkles size={12}/>恢复黄白默认画像
+            </button>
+          </div>
+          <textarea
+            className="ops-curation-prompt-textarea"
+            rows={10}
+            maxLength={6000}
+            aria-label="黄白账号选品手册提示词"
+            value={draft.profilePrompt}
+            onChange={e => setDraft(cur => ({ ...cur, profilePrompt: e.target.value }))}
+            placeholder="描述黄白账号定位、6 大类偏好、允许优秀非教程案例等…"
+          />
+        </div>
+      </ConfigDialogFrame>
     </div>
   )
 }

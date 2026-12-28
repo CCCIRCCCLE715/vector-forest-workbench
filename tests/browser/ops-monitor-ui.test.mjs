@@ -298,8 +298,8 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       await until(() => find('.ops-monitor-workspace') && find('.ops-clean-rule-card'), 'jumped to ops monitor from topics')
     }
     const outerBarText = find('.ops-clean-rule-card')?.innerText || ''
-    if (!outerBarText.includes('任务配置') || outerBarText.includes('小红书 ≥') || outerBarText.includes('±30分浮动')) {
-      issues.push('outer minimal rule card should be named 任务配置 and hide detailed thresholds/jitter: ' + outerBarText)
+    if (!outerBarText.includes('采集规则与定时任务') || outerBarText.includes('小红书 ≥') || outerBarText.includes('±30分浮动')) {
+      issues.push('outer minimal rule card should be named 采集规则与定时任务 and hide detailed thresholds/jitter: ' + outerBarText)
     }
     // 验证设备与服务折叠卡片三行触发栏高度严格一致（消除 Card 默认 gap 导致的火山云服务器高度不一致 Bug）
     const infraTriggers = Array.from(document.querySelectorAll('.ops-fold-card .ops-fold-trigger'))
@@ -371,27 +371,39 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       closeBtn?.click()
       await until(() => !find('.weekly-hot-dialog'), 'weekly hot config dialog closed')
 
-      // 3.7 核验运维监控独立「AI 选品与排序策略」模块完整可见，且可修改 6 大类权重、其他灵感比例与保留条数
+      // 3.7 核验运维监控独立「AI 选品与排序策略」模块两列键值展示完整可见，且可修改 6 大类权重、其他灵感比例与保留条数
       const modEl = find('.ops-curation-module')
       if (!modEl) {
         issues.push('ops-curation-module missing in ops monitor')
       } else {
         const modTxt = modEl.innerText || ''
+        const kvText = key => {
+          const row = modEl.querySelector('[data-curation-key="' + key + '"]')
+          return row ? { dt: row.querySelector('dt')?.innerText?.trim() || '', dd: row.querySelector('dd')?.innerText?.trim() || row.innerText.trim() } : null
+        }
+        const otherRow = kvText('other')
+        const highRow = kvText('weight-high')
+        const dealsRow = kvText('deals')
+        const feedFilterRow = kvText('feed-filter')
+        const promptRow = kvText('prompt')
         if (
           !modTxt.includes('AI 选品与排序策略') ||
-          !modTxt.includes('仅按赞初筛') ||
           !modTxt.includes('7 高热 + 3 黑马') ||
-          !modTxt.includes('AIGC教程 · VibeCoding教程') ||
-          !modTxt.includes('其他灵感 ≤20%') ||
-          !modTxt.includes('即梦联名测试') ||
-          !modTxt.includes('选品手册')
+          feedFilterRow?.dd !== '仅按赞初筛' ||
+          !highRow?.dd.includes('AIGC教程 · VibeCoding教程') ||
+          otherRow?.dt !== '其他灵感' ||
+          !otherRow?.dd.includes('≤20%') ||
+          !dealsRow?.dd.includes('即梦联名测试') ||
+          promptRow?.dt !== '选品手册'
         ) {
-          issues.push('ops-curation-module missing expected config summary: ' + modTxt)
+          issues.push('ops-curation-module missing expected structured summary: ' + modTxt)
         }
       }
       const openCurationBtn = Array.from(document.querySelectorAll('.ops-curation-module-head button')).find(b => b.textContent.includes('AI 选品标准'))
       openCurationBtn?.click()
       await until(() => find('.ops-curation-dialog'), 'curation dialog open')
+      if (document.fonts?.ready) await document.fonts.ready
+      await frame()
       const dealsNoteTxt = find('.ops-curation-deals-note')?.innerText || ''
       if (!dealsNoteTxt.includes('即梦联名测试')) {
         issues.push('curation dialog missing active deals note: ' + dealsNoteTxt)
@@ -399,6 +411,46 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       const promptTa = find('textarea[aria-label="黄白账号选品手册提示词"]')
       if (!promptTa || !promptTa.value.includes('我是黄白')) {
         issues.push('default huangbai profile prompt missing in curation dialog')
+      }
+      // 像素级对齐检查：6 行权重同行同高同列，7 个数字输入框按列左对齐
+      const weightRows = Array.from(document.querySelectorAll('.ops-curation-dialog .cfg-weight'))
+      if (weightRows.length !== 6) {
+        issues.push('expected 6 weight rows, got ' + weightRows.length)
+      } else {
+        const colLefts = [null, null, null]
+        weightRows.forEach((row, rIdx) => {
+          const btns = Array.from(row.querySelectorAll('.cfg-seg > button'))
+          if (btns.length !== 3) {
+            issues.push('weight row ' + rIdx + ' expected 3 buttons, got ' + btns.length)
+            return
+          }
+          const rects = btns.map(b => b.getBoundingClientRect())
+          for (let i = 1; i < rects.length; i++) {
+            if (Math.abs(rects[i].top - rects[0].top) > 1.2 || Math.abs(rects[i].height - rects[0].height) > 1.2) {
+              issues.push('weight row ' + rIdx + ' button wrapped/misaligned: ' + JSON.stringify(rects.map(r => ({ t: Math.round(r.top), h: Math.round(r.height) }))))
+            }
+          }
+          rects.forEach((r, cIdx) => {
+            if (colLefts[cIdx] === null) colLefts[cIdx] = r.left
+            else if (Math.abs(r.left - colLefts[cIdx]) > 1.2) {
+              issues.push('weight col ' + cIdx + ' left edge misaligned on row ' + rIdx + ': ' + r.left + ' vs ' + colLefts[cIdx])
+            }
+          })
+        })
+      }
+      const quotaInputs = Array.from(document.querySelectorAll('.ops-curation-dialog .cfg-pair .cfg-number input'))
+      if (quotaInputs.length !== 7) {
+        issues.push('expected 7 quota numeric inputs, got ' + quotaInputs.length)
+      } else {
+        const leftBuckets = []
+        for (const inp of quotaInputs) {
+          const r = inp.getBoundingClientRect()
+          const bucket = leftBuckets.find(b => Math.abs(b - r.left) <= 1.5)
+          if (bucket === undefined) leftBuckets.push(r.left)
+        }
+        if (leftBuckets.length > 2) {
+          issues.push('quota numeric inputs misaligned across >2 columns: ' + leftBuckets.map(v => Math.round(v)).join(', '))
+        }
       }
       const designHighBtn = Array.from(document.querySelectorAll('[aria-label="设计教程权重"] button')).find(b => b.textContent.includes('高权重'))
       designHighBtn?.click()
@@ -414,9 +466,17 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       const saveCurBtn = Array.from(document.querySelectorAll('.ops-curation-dialog button')).find(b => b.textContent.includes('保存选品策略'))
       saveCurBtn?.click()
       await until(() => {
-        const t = find('.ops-curation-module')?.innerText || ''
-        return !find('.ops-curation-dialog') && t.includes('每轮留 15 条') && t.includes('其他灵感 ≤30%') && t.includes('AIGC教程 · VibeCoding教程 · 设计教程')
+        const mod = find('.ops-curation-module')
+        if (!mod || find('.ops-curation-dialog')) return false
+        const quotaTxt = mod.querySelector('[data-curation-key="quota"]')?.innerText || ''
+        const otherDd = mod.querySelector('[data-curation-key="other"] dd')?.innerText || ''
+        const highDd = mod.querySelector('[data-curation-key="weight-high"] dd')?.innerText || ''
+        return quotaTxt.includes('每轮留 15 条') && otherDd.includes('≤30%') && highDd.includes('AIGC教程 · VibeCoding教程 · 设计教程')
       }, 'curation config saved and reflected in ops monitor module')
+      // 跨卡回归：保存 AI 选品策略后，原有采集规则数量与平台门槛均完好保留
+      if (document.querySelectorAll('.ops-parallel-rule-row').length < 2) {
+        issues.push('saving AI curation unexpectedly altered parallel rules list')
+      }
     }
 
     // 3.8 模拟 Mac mini 上报 1 小时浮动心跳，并在运维页点击「派发抓取」加入队列
@@ -1078,21 +1138,100 @@ test('WebKit 全栈验证：每周高赞卡片筛选展示 + 侧边栏 #ef4444 �
       find('.ops-minimal-rule-toggle')?.click()
       await until(() => find('.ops-parallel-rule-row'), 'parallel rules expanded for responsive test')
     }
+    // 回归校验 R1-B1：外层公开频道、采集规则范围列与 AI 选品键值不得因 nowrap 横向溢出
+    for (const sel of ['.ops-clean-pub-tile', '.ops-clean-pub-status', '.ops-parallel-rule-row', '.ops-rule-col-scope', '.ops-curation-module', '.ops-curation-kv dd']) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (el.scrollWidth > el.clientWidth + 1.5) {
+          issues.push('outer element overflow at ' + window.innerWidth + ' (' + sel + '): ' + el.scrollWidth + ' > ' + el.clientWidth)
+        }
+      }
+    }
+    const checkDialogBounds = (dlg, label) => {
+      const dr = dlg.getBoundingClientRect()
+      const form = dlg.querySelector('.weekly-hot-config-form')
+      const body = dlg.querySelector('.cfg-body')
+      const foot = dlg.querySelector('.cfg-foot')
+      for (const [name, el] of [['dlg', dlg], ['form', form], ['body', body], ['foot', foot]]) {
+        if (el && el.scrollWidth > el.clientWidth + 1.5) {
+          issues.push(label + ' ' + name + ' overflow at ' + window.innerWidth + ': ' + el.scrollWidth + '/' + el.clientWidth)
+        }
+      }
+      for (const btn of dlg.querySelectorAll('.cfg-head .dialog-close, .cfg-foot button')) {
+        const br = btn.getBoundingClientRect()
+        if (br.right > dr.right + 1.5 || br.left < dr.left - 1.5) {
+          issues.push(label + ' button outside bounds at ' + window.innerWidth + ': ' + btn.textContent.trim())
+        }
+      }
+    }
     const cfgBtn = Array.from(document.querySelectorAll('.ops-parallel-rule-row button')).find(b => b.textContent.includes('配置'))
     cfgBtn?.click()
     await until(() => find('.weekly-hot-dialog .weekly-hot-config-form'), 'weekly hot dialog open')
-    const hotDlg = find('.weekly-hot-dialog')
-    const hotForm = find('.weekly-hot-config-form')
-    if (hotDlg.scrollWidth > hotDlg.clientWidth + 1 || hotForm.scrollWidth > hotForm.clientWidth + 1) {
-      issues.push('weekly-hot-dialog overflow at ' + window.innerWidth + ': dlg=' + hotDlg.scrollWidth + '/' + hotDlg.clientWidth + ' form=' + hotForm.scrollWidth + '/' + hotForm.clientWidth)
+    if (document.fonts?.ready) await document.fonts.ready
+    await frame()
+    checkDialogBounds(find('.weekly-hot-dialog'), 'rule-dialog')
+    // 回归校验 R1-B2：桌面端启用 X 形成双列关键词时，两列顶部必须齐平（差 ≤ 1px）
+    if (window.innerWidth >= 1175) {
+      const xCheck = Array.from(document.querySelectorAll('.weekly-hot-dialog .cfg-plat-check')).find(el => el.innerText.includes('X (Twitter)'))?.querySelector('input')
+      if (xCheck && !xCheck.checked) {
+        xCheck.click()
+        await frame()
+      }
+      const entryCols = Array.from(document.querySelectorAll('.weekly-hot-dialog .cfg-pair .cfg-entry-col'))
+      if (entryCols.length === 2) {
+        const top0 = entryCols[0].getBoundingClientRect().top
+        const top1 = entryCols[1].getBoundingClientRect().top
+        if (Math.abs(top0 - top1) > 1.2) {
+          issues.push('dual keyword columns top misaligned at ' + window.innerWidth + ': ' + top0 + ' vs ' + top1)
+        }
+      }
+      if (xCheck && xCheck.checked) {
+        xCheck.click()
+        await frame()
+      }
     }
     find('.weekly-hot-dialog [aria-label="关闭抓取规则弹窗"]')?.click()
     await until(() => !find('.weekly-hot-dialog'), 'weekly hot dialog closed')
 
+    const openCurBtn = Array.from(document.querySelectorAll('.ops-curation-module-head button')).find(b => b.textContent.includes('AI 选品标准'))
+    openCurBtn?.click()
+    await until(() => find('.ops-curation-dialog .weekly-hot-config-form'), 'curation dialog open for responsive test')
+    await frame()
+    const curDlg = find('.ops-curation-dialog')
+    checkDialogBounds(curDlg, 'curation-dialog')
+    const curWeightRows = Array.from(curDlg.querySelectorAll('.cfg-weight'))
+    const colLefts = [null, null, null]
+    curWeightRows.forEach((row, rIdx) => {
+      const btns = Array.from(row.querySelectorAll('.cfg-seg > button'))
+      const rects = btns.map(b => b.getBoundingClientRect())
+      for (let i = 1; i < rects.length; i++) {
+        if (Math.abs(rects[i].top - rects[0].top) > 1.2 || Math.abs(rects[i].height - rects[0].height) > 1.2) {
+          issues.push('curation weight row ' + rIdx + ' wrapped at ' + window.innerWidth)
+        }
+      }
+      rects.forEach((r, cIdx) => {
+        if (colLefts[cIdx] === null) colLefts[cIdx] = r.left
+        else if (Math.abs(r.left - colLefts[cIdx]) > 1.2) {
+          issues.push('curation weight col ' + cIdx + ' misaligned at ' + window.innerWidth)
+        }
+      })
+    })
+    const curQuotaInputs = Array.from(curDlg.querySelectorAll('.cfg-pair .cfg-number input'))
+    const qBuckets = []
+    for (const inp of curQuotaInputs) {
+      const r = inp.getBoundingClientRect()
+      if (!qBuckets.some(b => Math.abs(b - r.left) <= 1.5)) qBuckets.push(r.left)
+    }
+    const maxCols = curDlg.querySelector('.cfg-body').clientWidth >= 600 ? 2 : 1
+    if (qBuckets.length > maxCols) {
+      issues.push('curation quota inputs misaligned at ' + window.innerWidth + ': buckets=' + qBuckets.map(v => Math.round(v)).join(','))
+    }
+    find('.ops-curation-dialog [aria-label="关闭 AI 选品配置弹窗"]')?.click()
+    await until(() => !find('.ops-curation-dialog'), 'curation dialog closed')
+
     window.navigationIssues = issues
   `
   await writeFile(responsiveScriptFile, responsiveScript, 'utf8')
-  for (const width of ['320', '390', '768', '1175', '1240']) {
+  for (const width of ['320', '390', '640', '641', '768', '1175', '1240', '1440']) {
     const res = await run(runner, [base + '/#monitor', responsiveScriptFile, width])
     assert.deepEqual(JSON.parse(res.stdout), [], `Responsive UI issues at ${width}px: ${res.stdout}`)
   }
