@@ -33,7 +33,7 @@ export function createPageStore() {
 }
 
 const resources = { deals: 'deals', topics: 'topics', skills: 'skills', analytics: 'analytics', expenses: 'ops', attendance: 'ops', monitor: 'opsMonitor' }
-export const PRELOAD_ORDER = ['topics', 'deals', 'skills', 'ops', 'analytics', 'opsMonitor']
+export const PRELOAD_ORDER = ['topics', 'skills', 'ops', 'analytics', 'opsMonitor']
 
 export function resourceKeyForPage(page) {
   return resources[page] || null
