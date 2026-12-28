@@ -860,6 +860,73 @@
   background: var(--vf-warning-soft, #fffbeb);
 }
 
+.ops-clean-pub-section {
+  margin-top: 4px;
+  padding-top: 11px;
+  border-top: 1px dashed var(--border);
+  display: grid;
+  gap: 8px;
+}
+
+.ops-clean-pub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.ops-clean-pub-head > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.ops-clean-pub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 164px), 1fr));
+  gap: 9px;
+}
+
+.ops-clean-pub-tile {
+  padding: 10px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 38%, var(--background));
+  color: var(--foreground);
+  text-align: left;
+  display: grid;
+  gap: 4px;
+  transition: border-color 0.14s, background 0.14s;
+  min-width: 0;
+}
+
+.ops-clean-pub-tile:hover {
+  border-color: var(--ring);
+  background: var(--accent);
+}
+
+.ops-clean-pub-tile.is-err {
+  border-color: var(--vf-danger-border, #fecaca);
+  background: var(--vf-danger-soft, #fef2f2);
+}
+
+.ops-pub-free-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  border: 1px solid var(--vf-success-border, #a7f3d0);
+  background: var(--vf-success-soft, #ecfdf5);
+  color: var(--vf-success, #047857);
+}
+
 .ops-clean-acc-title {
   display: inline-flex;
   align-items: center;
@@ -1277,6 +1344,12 @@
   border-color: color-mix(in srgb, #7c3aed 28%, var(--border));
   background: color-mix(in srgb, #7c3aed 9%, var(--card));
   color: #6d28d9;
+}
+
+.ops-rule-mode-badge.is-trending {
+  border-color: var(--vf-success-border, #a7f3d0);
+  background: var(--vf-success-soft, #ecfdf5);
+  color: var(--vf-success, #047857);
 }
 
 .ops-rule-mode-badge.is-target {
@@ -2004,6 +2077,8 @@
 .ops-dispatch-mini-tabs {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 3px;
   padding: 2px;
   border-radius: 7px;
@@ -2028,13 +2103,20 @@
 
 /* 弹窗 D：运行记录查看详情大弹窗（含参考库同款卡片） */
 .ops-run-detail-modal {
-  width: min(880px, calc(100vw - 24px));
-  max-width: min(880px, calc(100vw - 24px));
+  width: min(880px, calc(100vw - 20px));
+  max-width: min(880px, calc(100vw - 20px));
   max-height: 86dvh;
   overflow: hidden;
+  box-sizing: border-box;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto minmax(0, 1fr);
   gap: 12px;
+}
+
+.ops-run-detail-modal > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ops-run-modal-filters {
@@ -2043,6 +2125,7 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .ops-run-modal-pills {
@@ -2050,9 +2133,15 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ops-run-filter-pill {
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
   display: inline-flex;
   align-items: center;
   gap: 6px;

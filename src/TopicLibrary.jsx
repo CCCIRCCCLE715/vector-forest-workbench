@@ -31,7 +31,7 @@ import { categories, platforms as allPlatforms, todayDate, topicDecisions } from
 import { CategoryChecks, OwnerChecks, OwnerOptions, options } from './editors.jsx'
 import {
   TOPIC_TYPE_TAGS, cleanScrapedTitleNoise, displayCardTypeTags, extractVideoShare, formatLikes,
-  isAiProposedTopic, isAutoSyncedTopic, isGenericSystemRecommendationText,
+  isAiProposedTopic, isAutoSyncedTopic, isGenericSystemRecommendationText, isOpenSourceTopic,
   isOverseasFeedTopic, isOverseasTopic, isPlayableTopicMedia, isSystemTopicSourceType, isTopicFavorited,
   isWeeklyHotTopic, itemActiveMonths, itemActiveWeeks, itemCollectedDate, itemMonth, itemWeekStart,
   matchesAccount, matchesTopicMember, matchesTopicScope, matchesTopicSourceChannel,
@@ -60,8 +60,18 @@ function TopicPermanentLinks({ item, compact = false }) {
   const [copied, setCopied] = useState(false)
   if (!item) return null
   const isXhs = (item.sourcePostId || '').startsWith('xiaohongshu:') || /xiaohongshu\.com|xhslink\.com/i.test(item.url || '')
+  const isRepo = isOpenSourceTopic(item)
+  const isHelloGithubWithRepoLink = Boolean(
+    isRepo &&
+    item.permanentSearchUrl &&
+    /github\.com\//i.test(item.permanentSearchUrl) &&
+    !/^https?:\/\/(?:www\.)?github\.com\//i.test(item.url || '')
+  )
   const pid = item.postId || ((item.sourcePostId || '').includes(':') ? item.sourcePostId.split(':').slice(1).join(':') : '')
-  const showSearch = Boolean(item.permanentSearchUrl && (isXhs || !hasValidXsecInUrl(item.resolvedUrl || item.url)))
+  const showSearch = Boolean(
+    item.permanentSearchUrl &&
+    (isHelloGithubWithRepoLink || (!isRepo && (isXhs || !hasValidXsecInUrl(item.resolvedUrl || item.url))))
+  )
   const showDeeplink = Boolean(item.appDeeplink)
   if (!pid && !showSearch && !showDeeplink) return null
 
@@ -76,8 +86,8 @@ function TopicPermanentLinks({ item, compact = false }) {
   return <span className={'topic-perm-links' + (compact ? ' is-compact' : '')} onClick={e => e.stopPropagation()}>
     {showSearch && (
       <a href={item.permanentSearchUrl} target="_blank" rel="noopener noreferrer" className="topic-perm-btn"
-        title="旧临时链接失效时，按标题与作者一键搜索定位原帖">
-        <Search size={11}/>搜原帖
+        title={isHelloGithubWithRepoLink ? '直达该项目在 GitHub 的源码仓库主页' : '旧临时链接失效时，按标题与作者一键搜索定位原帖'}>
+        {isHelloGithubWithRepoLink ? <><ArrowUpRight size={11}/>GitHub仓库</> : <><Search size={11}/>搜原帖</>}
       </a>
     )}
     {showDeeplink && (
@@ -106,17 +116,21 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
   )
   if (!hasBreakdown) return null
 
+  const isRepo = isOpenSourceTopic(item)
   const likesText = item.likesLabel || formatLikes(item.likes)
   const commentsText = formatLikes(item.sourceComments)
   const viewsText = formatLikes(item.sourceViews)
+  const formattedLikesBadge = likesText
+    ? (isRepo ? (/star|星/i.test(likesText) ? likesText : `${likesText} Star`) : `${likesText} 赞`)
+    : ''
 
   return <div className={'topic-breakdown-panel' + (dark ? ' is-dark' : '')}>
     <div className="topic-breakdown-head">
-      <strong><Sparkles size={13}/>深度看片拆解与原帖档案</strong>
+      <strong><Sparkles size={13}/>{isRepo ? '开源项目拆解与原帖档案' : '深度看片拆解与原帖档案'}</strong>
       <TopicPermanentLinks item={item}/>
     </div>
 
-    {(normalizedBreakdownTypeTags.length > 0 || item.toolsMentioned?.length > 0 || likesText || commentsText || viewsText || breakdownRecommenders.length > 0) && (
+    {(normalizedBreakdownTypeTags.length > 0 || item.toolsMentioned?.length > 0 || formattedLikesBadge || commentsText || viewsText || breakdownRecommenders.length > 0) && (
       <div className="topic-breakdown-badges">
         {normalizedBreakdownTypeTags.map(t => (
           <button key={t} type="button" className="topic-type-chip is-clickable"
@@ -126,9 +140,9 @@ function TopicBreakdownBlock({ item, dark = false, onSelectTag }) {
           <button key={tool} type="button" className="topic-tool-chip"
             onClick={() => onSelectTag?.(tool, 'query')}><Wrench size={10}/>{tool}</button>
         ))}
-        {likesText && <span className="topic-stat-chip"><Heart size={11}/>{likesText} 赞</span>}
+        {formattedLikesBadge && <span className="topic-stat-chip">{isRepo ? <Star size={11}/> : <Heart size={11}/>}{formattedLikesBadge}</span>}
         {commentsText && <span className="topic-stat-chip"><MessageCircle size={11}/>{commentsText} 评</span>}
-        {viewsText && <span className="topic-stat-chip"><Eye size={11}/>{viewsText} 播</span>}
+        {viewsText && <span className="topic-stat-chip"><Eye size={11}/>{viewsText} {isRepo ? '总星/热度' : '播'}</span>}
         {breakdownRecommenders.length > 0 && <span className="topic-stat-chip">推荐人：{breakdownRecommenders.join('、')}</span>}
       </div>
     )}
@@ -265,7 +279,11 @@ function inferDefaultCoverAspect(item) {
   if (cached) return cached
   const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
   const u = String(item.url || '').toLowerCase()
-  if (sp.startsWith('bilibili') || sp.startsWith('youtube') || u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com') || u.includes('youtu.be')) {
+  if (
+    sp.startsWith('bilibili') || sp.startsWith('youtube') || sp.startsWith('github') || sp.startsWith('hellogithub') ||
+    u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com') || u.includes('youtu.be') ||
+    u.includes('github.com') || u.includes('hellogithub.com')
+  ) {
     return 'landscape'
   }
   return 'portrait'
@@ -279,7 +297,7 @@ function classifyNaturalAspect(width, height) {
   return 'portrait'                     // 3:4、9:16 等竖屏封面
 }
 
-function TopicThumbBox({ item, index = 999, isTopic, isImageNote, hasPreview }) {
+function TopicThumbBox({ item, index = 999, isTopic, isImageNote, isRepoNote = false, hasPreview }) {
   const sources = useMemo(
     () => resolveTopicCoverSources(item),
     [item?.id, item?.hasThumb, item?.thumbKey, item?.thumbUrl, item?.thumbnail, item?.thumbPreview, item?.thumbUpdatedAt],
@@ -370,11 +388,13 @@ function TopicThumbBox({ item, index = 999, isTopic, isImageNote, hasPreview }) 
         <span className="topic-thumb-placeholder">
           {item.parseStatus === 'parsing' ? <RefreshCw size={18} className="spin"/>
             : isImageNote ? <ImageIcon size={20}/>
+            : isRepoNote ? <Layers size={20}/>
             : isTopic && !item.url ? <Lightbulb size={20}/>
             : <Film size={20}/>}
         </span>
       ) : null}
       {isImageNote && <span className="topic-thumb-kind">图文</span>}
+      {!isImageNote && isRepoNote && <span className="topic-thumb-kind">开源</span>}
     </div>
   )
 }
@@ -888,6 +908,10 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
   const overseasFeedInScopeCount = useMemo(() =>
     partitionScoped.filter(item => isWeeklyHotTopic(item) && isOverseasFeedTopic(item)).length,
+  [partitionScoped])
+
+  const openSourceInScopeCount = useMemo(() =>
+    partitionScoped.filter(item => isOpenSourceTopic(item)).length,
   [partitionScoped])
 
   const activeSourceChannel = activePartition === '选题' ? '' : sourceChannel
@@ -1607,6 +1631,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <Select aria-label="入库来源筛选" className="topic-filter-select" data-active={Boolean(sourceChannel) || undefined} value={sourceChannel} onChange={event => setSourceChannel(event.target.value)}>
               <option value="">全部来源</option>
               <option value="weekly_hot">每周高赞（全部）{weeklyHotInScopeCount > 0 ? `（${weeklyHotInScopeCount}）` : ''}</option>
+              <option value="open_source">开源项目榜{openSourceInScopeCount > 0 ? `（${openSourceInScopeCount}）` : ''}</option>
               <option value="overseas_hot">海外高赞（全部）{overseasHotInScopeCount > 0 ? `（${overseasHotInScopeCount}）` : ''}</option>
               <option value="overseas_feed">海外刷流推荐{overseasFeedInScopeCount > 0 ? `（${overseasFeedInScopeCount}）` : ''}</option>
               <option value="domestic_hot">国内搜索高赞</option>
@@ -1663,6 +1688,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
           {visibleItems.map((item, idx) => {
             const isTopic = item.category === '选题'
             const isImageNote = item.mediaType === 'image'
+            const isRepoNote = item.mediaType === 'repo' || isOpenSourceTopic(item)
             const isWeeklyHot = isWeeklyHotTopic(item)
             const isFav = isTopicFavorited(item, user)
             const cardMembers = topicMemberNames(item)
@@ -1698,7 +1724,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 if (hasActiveTextSelection()) return
                 setSelectedId(item.id)
               }}>
-              <TopicThumbBox item={item} index={idx} isTopic={isTopic} isImageNote={isImageNote} hasPreview={hasPreview}/>
+              <TopicThumbBox item={item} index={idx} isTopic={isTopic} isImageNote={isImageNote} isRepoNote={isRepoNote} hasPreview={hasPreview}/>
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
@@ -1710,7 +1736,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                   />
                   <span className="topic-platform-chip">{sourceLabel(item.url, item)}</span>
                   {item.sourceAuthor && <span className="topic-author-chip">@{String(item.sourceAuthor).replace(/^@+/, '')}</span>}
-                  {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}><Heart size={11}/>{likesText}</span>}
+                  {likesText && <span className={'topic-stat-chip' + (isWeeklyHot || (item.likes >= 50000) ? ' is-hot-likes' : '')}>{isRepoNote ? <Star size={11}/> : <Heart size={11}/>}{likesText}</span>}
                   {cardTypeTags.map(t => (
                     <button key={t} type="button"
                       className={'topic-type-chip is-clickable' + (effectiveTypeTagFilter === t ? ' is-selected' : '')}
@@ -1882,7 +1908,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                       <span>{sourceLabel(playingItem.url, playingItem)}</span>
                       {meaningfulWeeklyKeywords(playingItem).map(kw => <span key={kw}>关键词：{kw}</span>)}
                       {playingItem.sourceAuthor && <span>@{String(playingItem.sourceAuthor).replace(/^@+/, '')}</span>}
-                      {(playingItem.likesLabel || formatLikes(playingItem.likes)) && <span><Heart size={12}/>{playingItem.likesLabel || formatLikes(playingItem.likes)}</span>}
+                      {(playingItem.likesLabel || formatLikes(playingItem.likes)) && <span>{isOpenSourceTopic(playingItem) ? <Star size={12}/> : <Heart size={12}/>}{playingItem.likesLabel || formatLikes(playingItem.likes)}</span>}
                       {(playingItem.publishedAt || playingItem.publishedLabel) && <span>发布 {playingItem.publishedAt || playingItem.publishedLabel}</span>}
                     </div>
                   </div>
@@ -1939,9 +1965,9 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         <Dialog.Overlay className="dialog-overlay"/>
         <Dialog.Content
           className="dialog-content topic-detail"
-          onDragOver={e => { if (selected && !selected.deletedAt && selected.mediaType !== 'image') e.preventDefault() }}
+          onDragOver={e => { if (selected && !selected.deletedAt && selected.mediaType !== 'image' && !isOpenSourceTopic(selected)) e.preventDefault() }}
           onDrop={e => {
-            if (!selected || selected.deletedAt || selected.mediaType === 'image') return
+            if (!selected || selected.deletedAt || selected.mediaType === 'image' || isOpenSourceTopic(selected)) return
             const f = e.dataTransfer?.files?.[0]
             if (f) {
               e.preventDefault()
@@ -1953,7 +1979,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <div className="dialog-head">
               <Dialog.Title>{resolveDisplayTopicTitle(selected) || (selected.category === '选题' ? '正式选题详情' : '参考素材详情')}</Dialog.Title>
               <Dialog.Description>
-                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : '参考库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
+                {primaryOwner(selected)} · {selected.category === '选题' ? '选题库' : selected.mediaType === 'image' ? '参考图文' : isOpenSourceTopic(selected) ? '开源项目' : '参考库'} · {sourceLabel(selected.url, selected)} · {itemCollectedDate(selected)}
                 {selected.mediaStatus === 'ready' ? ' · 已转存云端秒播' : ''}
               </Dialog.Description>
             </div>
@@ -1963,12 +1989,19 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               <OriginalTopicLink className="topic-detail-source" item={selected}>
                 <Link2 size={15}/><span>{(selected.url || '无外链原创选题').split('?xsec_token=')[0]}</span>{selected.url && <ArrowUpRight size={15}/>}
               </OriginalTopicLink>
-              {(selected.mediaStatus === 'ready' || Boolean(selected.mediaKey)) && (
-                <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; setSelectedId(null); setPlayingId(id) }}>
-                  <Play size={13}/>播放已存视频
+              {isOpenSourceTopic(selected) && selected.permanentSearchUrl && selected.permanentSearchUrl !== selected.url && (
+                <Button asChild size="sm" variant="outline">
+                  <a href={selected.permanentSearchUrl} target="_blank" rel="noopener noreferrer">
+                    GitHub 仓库<ArrowUpRight size={13}/>
+                  </a>
                 </Button>
               )}
-              {!selected.deletedAt && selected.mediaType !== 'image' && (
+              {(selected.mediaStatus === 'ready' || Boolean(selected.mediaKey) || Boolean(selected.embedUrl && !isOpenSourceTopic(selected))) && (
+                <Button type="button" size="sm" variant="outline" onClick={() => { const id = selected.id; setSelectedId(null); setPlayingId(id) }}>
+                  <Play size={13}/>{selected.mediaStatus === 'ready' || selected.mediaKey ? '播放已存视频' : '站内预览播放'}
+                </Button>
+              )}
+              {!selected.deletedAt && selected.mediaType !== 'image' && !isOpenSourceTopic(selected) && (
                 <>
                   <input
                     ref={detailVideoInputRef}

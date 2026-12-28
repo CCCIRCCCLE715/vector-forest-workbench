@@ -4984,7 +4984,12 @@ def compute_heartbeat_delay_seconds(config: dict) -> int:
     return random.randint(low, high)
 
 
+PUBLIC_COOKIE_FREE_PLATFORMS = {"youtube", "github", "hellogithub", "website"}
+
+
 def is_platform_locally_blocked(platform: str, xhs_slots: dict, plat_state: dict, server_worker: dict | None = None) -> bool:
+    if platform in PUBLIC_COOKIE_FREE_PLATFORMS:
+        return False
     if platform == "xiaohongshu":
         s1 = (xhs_slots.get("default") or {}).get("status") if isinstance(xhs_slots.get("default"), dict) else ""
         s2 = (xhs_slots.get("xhs-backup") or {}).get("status") if isinstance(xhs_slots.get("xhs-backup"), dict) else ""
@@ -5193,6 +5198,8 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
 
 
 def _is_platform_confirmed_on_server_worker(platform: str, server_worker: dict | None) -> bool:
+    if platform in PUBLIC_COOKIE_FREE_PLATFORMS:
+        return True
     if not isinstance(server_worker, dict):
         return False
     if platform == "xiaohongshu":
@@ -5370,7 +5377,7 @@ def run_scheduled_scrape_job(
         "triggerSource": "schedule",
         "title": f"定时抓取 · {rule_name}" if rule_name else f"定时高赞抓取 ({slot_key})",
         "platforms": runnable_platforms,
-        "keywords": [] if rule_mode in ("feed", "target") else (effective_cfg.get("keywords") or []),
+        "keywords": [] if rule_mode in ("feed", "target", "trending") else (effective_cfg.get("keywords") or []),
         **({"targets": rule_targets} if rule_targets else {}),
         "thresholds": effective_cfg.get("thresholds") or {},
         "overseas": effective_cfg.get("overseas") or {},

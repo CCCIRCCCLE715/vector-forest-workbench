@@ -21,4 +21,18 @@ export function playbackPost(raw) {
   if (['x.com','twitter.com'].includes(host) && status) return {platform:'x',id:status[2],link:'https://x.com/'+status[1]+'/status/'+status[2],embed:'https://platform.twitter.com/embed/Tweet.html?id='+status[2]}
   const clip = path.match(/^\/(\@[\w.-]+)\/video\/(\d{15,22})(?:\/|$)/)
   if (host==='tiktok.com' && clip) return {platform:'tiktok',id:clip[2],link:'https://www.tiktok.com/'+clip[1]+'/video/'+clip[2],embed:'https://www.tiktok.com/player/v1/'+clip[2]+'?autoplay=1'}
+  if (host === 'youtu.be') {
+    const ytId = path.slice(1).split('/')[0]
+    if (/^[A-Za-z0-9_-]{11}$/.test(ytId)) {
+      return { platform: 'youtube', id: ytId, link: 'https://www.youtube.com/watch?v=' + ytId, embed: 'https://www.youtube.com/embed/' + ytId + '?autoplay=1&rel=0' }
+    }
+  }
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    const ytId = path === '/watch'
+      ? url.searchParams.get('v')
+      : path.match(/^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/)?.[1]
+    if (/^[A-Za-z0-9_-]{11}$/.test(ytId || '')) {
+      return { platform: 'youtube', id: ytId, link: 'https://www.youtube.com/watch?v=' + ytId, embed: 'https://www.youtube.com/embed/' + ytId + '?autoplay=1&rel=0' }
+    }
+  }
 }

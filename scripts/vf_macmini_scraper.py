@@ -91,6 +91,29 @@ except Exception:
             if m:
                 return "tiktok", f"tiktok:{m.group(1)}"
             plat = "tiktok"
+        elif "youtube.com" in host or host == "youtu.be" or plat == "youtube":
+            if host == "youtu.be":
+                vid = path.lstrip("/").split("/")[0]
+            elif path.startswith(("/shorts/", "/embed/", "/live/")):
+                segs = [s for s in path.split("/") if s]
+                vid = segs[1] if len(segs) >= 2 else ""
+            else:
+                vid = (urllib.parse.parse_qs(parsed.query or "").get("v") or [""])[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                return "youtube", f"youtube:{vid}"
+            plat = "youtube"
+        elif "hellogithub.com" in host or plat == "hellogithub":
+            m = re.search(r"/repository/([^/#?]+/[^/#?]+|[^/#?]+)", path)
+            if m:
+                slug = re.sub(r"\.git$", "", m.group(1).rstrip("/"), flags=re.I).rstrip("/").lower()
+                return "hellogithub", f"hellogithub:{slug}"
+            plat = "hellogithub"
+        elif "github.com" in host or plat == "github":
+            segs = [s for s in path.split("/") if s]
+            if len(segs) >= 2 and segs[0].lower() not in {"trending", "topics", "search", "explore", "orgs", "settings", "login", "marketplace"}:
+                repo_clean = re.sub(r"\.git$", "", segs[1].rstrip("/"), flags=re.I).rstrip("/")
+                return "github", f"github:{segs[0].lower()}/{repo_clean.lower()}"
+            plat = "github"
         plat = plat or "web"
         digest = _fb_hashlib.sha1(u.encode("utf-8")).hexdigest()[:16]
         return plat, f"{plat}:{digest}"
@@ -155,6 +178,12 @@ from vf_overseas_collector import (  # noqa: E402
     resolve_overseas_ego_slot,
     run_overseas_ego,
     snapshot_slot_cookie_presence,
+)
+from vf_public_channels_collector import (  # noqa: E402
+    scrape_github_weekly_trending,
+    scrape_hellogithub_relevant,
+    scrape_youtube_channel_target,
+    scrape_youtube_keyword,
 )
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
@@ -668,12 +697,20 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
         url = url.replace("/search_result/", "/explore/")
         url = re.sub(r"xsec_source=(&|$)", r"xsec_source=pc_search\1", url)
     url = normalize_douyin_modal_url(url)
-    plat, cid = canonical_key(url, raw_plat_hint)
+    if raw.get("sourcePostId") and str(raw.get("sourcePostId")).startswith(("youtube:", "github:", "hellogithub:")):
+        cid = str(raw["sourcePostId"]).strip()
+        plat = cid.split(":", 1)[0]
+    else:
+        plat, cid = canonical_key(url, raw_plat_hint)
     title = _clean_scraped_title_noise((raw.get("title") or "").strip())
     author = (raw.get("author") or "").strip()
     if is_own_video(author, url):
         return None
     post_id, app_deeplink, perm_search_url = compute_permanent_fields(plat, cid, url, title, author)
+    if raw.get("postId"):
+        post_id = str(raw["postId"]).strip()
+    if raw.get("permanent_search_url") or raw.get("permanentSearchUrl"):
+        perm_search_url = str(raw.get("permanent_search_url") or raw.get("permanentSearchUrl")).strip()
     now_iso = datetime.now(SH_TZ).isoformat()
     today = datetime.now(SH_TZ).strftime("%Y-%m-%d")
 
@@ -726,6 +763,13 @@ def normalize_scraped_item(raw: dict[str, Any], keyword: str) -> dict[str, Any] 
         "collectedOn": today,
         "month": today[:7],
         "capturedAt": now_iso,
+        **({"mediaType": str(raw["mediaType"])} if raw.get("mediaType") else {}),
+        **({"sourceViews": int(raw["views"])} if isinstance(raw.get("views"), (int, float)) else {}),
+        **({"sourceComments": int(raw["comments"])} if isinstance(raw.get("comments"), (int, float)) else {}),
+        **({"duration": int(raw["duration"])} if isinstance(raw.get("duration"), (int, float)) and raw["duration"] > 0 else {}),
+        **({"typeTags": list(raw["type_tags"])} if isinstance(raw.get("type_tags"), list) and raw["type_tags"] else {}),
+        **({"toolsMentioned": list(raw["tools_mentioned"])} if isinstance(raw.get("tools_mentioned"), list) and raw["tools_mentioned"] else {}),
+        **({"hashtags": list(raw["hashtags"])} if isinstance(raw.get("hashtags"), list) and raw["hashtags"] else {}),
         **({"bookmarked": True} if any_bm else {}),
         **({"alreadyBookmarked": True} if already_bm else {}),
         **({"newlyBookmarked": True} if newly_bm else {}),
@@ -963,6 +1007,9 @@ def main() -> int:
         "x": 500,
         "tiktok": 5000,
         "instagram": 2000,
+        "youtube": 500,
+        "github": 200,
+        "hellogithub": 50,
         **(thresholds.get("minLikes") or {}),
     }
     days = max(1, min(365, int(thresholds.get("publishWindowDays") or 7)))
@@ -1040,9 +1087,15 @@ def main() -> int:
             log("❌ " + msg)
 
     overseas_set = {"x", "tiktok", "instagram"}
-    domestic_count = sum(1 for p in platforms if p not in overseas_set)
+    public_cookie_free_set = {"youtube", "github", "hellogithub"}
+    domestic_count = sum(1 for p in platforms if p not in overseas_set and p not in public_cookie_free_set)
     overseas_count = sum(1 for p in platforms if p in overseas_set)
-    total_steps = max(1, domestic_count * max(1, len(keywords or [])) + overseas_count)
+    public_steps_count = (
+        (max(1, len(keywords or x_search_keywords or ["AI"])) if "youtube" in platforms else 0)
+        + (1 if "github" in platforms else 0)
+        + (1 if "hellogithub" in platforms else 0)
+    )
+    total_steps = max(1, domestic_count * max(1, len(keywords or [])) + overseas_count + public_steps_count)
     step_done = 0
 
     def Boolean_status_terminated(st: str) -> bool:
@@ -1259,8 +1312,32 @@ def main() -> int:
                         platform_logs.append({"platform": "x", "slot": ov_slot, "keyword": f"博主:@{x_handle}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
                     continue
 
+                if t_plat == "youtube":
+                    if args.dry_run:
+                        platform_logs.append({"platform": "youtube", "keyword": f"频道:{t_label}", "status": "ok", "found": 0, "kept": 0})
+                        continue
+                    plat_min = int(min_likes_map.get("youtube", 0)) if enforce_min else 0
+                    call_max = min(max_per_kw, max_per_run - len(collected_by_id))
+                    yt_res = scrape_youtube_channel_target(t_val, min_likes=plat_min, max_items=call_max, days=max(days, 14))
+                    if yt_res.get("status") != "ok":
+                        err_y = yt_res.get("error") or "YouTube 频道采集失败"
+                        exec_errors.append(f"[youtube] {err_y}")
+                        platform_logs.append({"platform": "youtube", "keyword": f"频道:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": err_y})
+                    else:
+                        kept_y = 0
+                        for raw_row in yt_res.get("items") or []:
+                            if len(collected_by_id) >= max_per_run or kept_y >= call_max:
+                                break
+                            norm = normalize_scraped_item(raw_row, raw_row.get("keyword") or f"频道:{t_label}")
+                            if norm and norm["sourcePostId"] not in collected_by_id:
+                                collected_by_id[norm["sourcePostId"]] = norm
+                                kept_y += 1
+                        platform_logs.append({"platform": "youtube", "keyword": f"频道:{t_label}", "status": "ok", "found": int(yt_res.get("scanned") or kept_y), "kept": kept_y})
+                        log(f"✅ [youtube] 定点「{t_label}」扫描 {yt_res.get('scanned', 0)} 条，收录 {kept_y} 条")
+                    continue
+
                 if t_plat in ("xiaohongshu", "douyin", "bilibili", "tiktok", "instagram"):
-                    err_msg = f"[{t_plat}] 定点追更当前支持 X 博主（@账号或主页）与公开网站/RSS，暂不支持 {t_plat} 主页免登录直抓"
+                    err_msg = f"[{t_plat}] 定点追更当前支持 X 博主、YouTube 频道与公开网站/RSS，暂不支持 {t_plat} 主页免登录直抓"
                     exec_errors.append(err_msg)
                     platform_logs.append({"platform": t_plat, "keyword": f"定点:{t_label}", "status": "failed", "found": 0, "kept": 0, "error": err_msg})
                     continue
@@ -1308,8 +1385,8 @@ def main() -> int:
             if task_stopped or len(collected_by_id) >= candidate_pool_cap:
                 break
 
-            # P0-1 & P2-13: 每次读取实时最新平台状态——若处于 blocked / pending_verify / offline，验证通过前拒绝访问原站
-            if plat != "xiaohongshu":
+            # P0-1 & P2-13: 每次读取实时最新平台状态——若处于 blocked / pending_verify / offline，验证通过前拒绝访问原站（免登录公开渠道除外）
+            if plat != "xiaohongshu" and plat not in public_cookie_free_set:
                 cur_plat_state = load_platform_state()
                 prev_p = cur_plat_state.get(plat) if isinstance(cur_plat_state.get(plat), dict) else {}
                 if prev_p.get("status") in ("blocked", "pending_verify", "offline"):
@@ -1320,13 +1397,126 @@ def main() -> int:
                     log("⚠️ " + msg)
                     continue
 
-            if p_idx > 0 and step_done > 0:
+            if p_idx > 0 and step_done > 0 and plat not in public_cookie_free_set:
                 cool = random.uniform(30.0, 44.0)
                 log(f"平台切换防风控冷却 {cool:.1f}s...")
                 time.sleep(cool)
 
-            raw_plat_min = min_likes_map.get(plat, 2000)
-            plat_min = max(0, int(raw_plat_min if raw_plat_min is not None else 2000)) if enforce_min else 0
+            default_min_for_plat = 500 if plat == "youtube" else (200 if plat == "github" else (50 if plat == "hellogithub" else 2000))
+            raw_plat_min = min_likes_map.get(plat, default_min_for_plat)
+            plat_min = max(0, int(raw_plat_min if raw_plat_min is not None else default_min_for_plat)) if enforce_min else 0
+
+            # 免登录公开三渠道（YouTube / GitHub 周榜 / HelloGitHub 精选）
+            if plat in public_cookie_free_set:
+                if plat == "youtube":
+                    yt_kws = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+                    if not yt_kws:
+                        yt_kws = [str(k).strip() for k in (x_search_keywords or []) if str(k).strip()] or ["AI video tutorial", "Vibe Coding", "AI workflow"]
+                    for y_idx, y_kw in enumerate(yt_kws[:6]):
+                        rem_run = candidate_pool_cap - len(collected_by_id)
+                        if rem_run <= 0 or task_stopped:
+                            break
+                        if y_idx > 0 and not args.dry_run:
+                            time.sleep(1.2)
+                        step_done += 1
+                        pct = min(90, 15 + int(75 * step_done / total_steps))
+                        if report_progress_and_check_cancel(f"正在免登录检索 [YouTube] 关键词「{y_kw}」({step_done}/{total_steps})", pct):
+                            task_stopped = True
+                            break
+                        if args.dry_run:
+                            platform_logs.append({"platform": "youtube", "keyword": y_kw, "status": "ok", "found": 0, "kept": 0})
+                            continue
+                        call_max = min(max_per_kw, rem_run)
+                        yt_res = scrape_youtube_keyword(y_kw, min_likes=plat_min, max_items=call_max, days=days)
+                        if yt_res.get("status") != "ok":
+                            err_y = yt_res.get("error") or "YouTube 检索失败"
+                            exec_errors.append(f"[youtube] {err_y}")
+                            platform_logs.append({"platform": "youtube", "keyword": y_kw, "status": "failed", "found": 0, "kept": 0, "error": err_y})
+                            log(f"❌ [youtube]「{y_kw}」失败: {err_y}")
+                            continue
+                        kept_y = 0
+                        for raw_row in yt_res.get("items") or []:
+                            norm = normalize_scraped_item(raw_row, y_kw)
+                            if norm and norm["sourcePostId"] not in collected_by_id:
+                                collected_by_id[norm["sourcePostId"]] = norm
+                                kept_y += 1
+                                if kept_y >= call_max or len(collected_by_id) >= candidate_pool_cap:
+                                    break
+                        platform_logs.append({
+                            "platform": "youtube",
+                            "keyword": y_kw,
+                            "status": "ok",
+                            "found": int(yt_res.get("scanned") or kept_y),
+                            "kept": kept_y,
+                        })
+                        log(f"✅ [youtube]「{y_kw}」扫描 {yt_res.get('scanned', 0)} 条，达标收录 {kept_y} 条")
+                elif plat == "github":
+                    step_done += 1
+                    pct = min(90, 15 + int(75 * step_done / total_steps))
+                    if report_progress_and_check_cancel(f"正在读取 [GitHub 周榜] 本周星标飙升项目 (门槛 +{plat_min} 星)", pct):
+                        task_stopped = True
+                        break
+                    if args.dry_run:
+                        platform_logs.append({"platform": "github", "keyword": "GitHub每周星标榜", "status": "ok", "found": 0, "kept": 0})
+                        continue
+                    call_max = min(max(max_per_kw, 12), candidate_pool_cap - len(collected_by_id))
+                    gh_res = scrape_github_weekly_trending(min_weekly_stars=plat_min, max_items=max(1, call_max), keywords=keywords or None)
+                    if gh_res.get("status") != "ok":
+                        err_g = gh_res.get("error") or "GitHub 周榜读取失败"
+                        exec_errors.append(f"[github] {err_g}")
+                        platform_logs.append({"platform": "github", "keyword": "GitHub每周星标榜", "status": "failed", "found": 0, "kept": 0, "error": err_g})
+                        log(f"❌ [github] 周榜失败: {err_g}")
+                        continue
+                    kept_g = 0
+                    for raw_row in gh_res.get("items") or []:
+                        norm = normalize_scraped_item(raw_row, "GitHub每周星标榜")
+                        if norm and norm["sourcePostId"] not in collected_by_id:
+                            collected_by_id[norm["sourcePostId"]] = norm
+                            kept_g += 1
+                            if kept_g >= call_max or len(collected_by_id) >= candidate_pool_cap:
+                                break
+                    platform_logs.append({
+                        "platform": "github",
+                        "keyword": "GitHub每周星标榜",
+                        "status": "ok",
+                        "found": int(gh_res.get("scanned") or kept_g),
+                        "kept": kept_g,
+                    })
+                    log(f"✅ [github] 周榜扫描 {gh_res.get('scanned', 0)} 个项目，相关达标收录 {kept_g} 个")
+                elif plat == "hellogithub":
+                    step_done += 1
+                    pct = min(90, 15 + int(75 * step_done / total_steps))
+                    if report_progress_and_check_cancel("正在筛选 [HelloGitHub] 与我们相关的精选开源项目", pct):
+                        task_stopped = True
+                        break
+                    if args.dry_run:
+                        platform_logs.append({"platform": "hellogithub", "keyword": "HelloGitHub相关精选", "status": "ok", "found": 0, "kept": 0})
+                        continue
+                    call_max = min(max(max_per_kw, 10), candidate_pool_cap - len(collected_by_id))
+                    hg_res = scrape_hellogithub_relevant(min_stars=plat_min, max_items=max(1, call_max), keywords=keywords or None)
+                    if hg_res.get("status") != "ok":
+                        err_h = hg_res.get("error") or "HelloGitHub 读取失败"
+                        exec_errors.append(f"[hellogithub] {err_h}")
+                        platform_logs.append({"platform": "hellogithub", "keyword": "HelloGitHub相关精选", "status": "failed", "found": 0, "kept": 0, "error": err_h})
+                        log(f"❌ [hellogithub] 失败: {err_h}")
+                        continue
+                    kept_h = 0
+                    for raw_row in hg_res.get("items") or []:
+                        norm = normalize_scraped_item(raw_row, "HelloGitHub相关精选")
+                        if norm and norm["sourcePostId"] not in collected_by_id:
+                            collected_by_id[norm["sourcePostId"]] = norm
+                            kept_h += 1
+                            if kept_h >= call_max or len(collected_by_id) >= candidate_pool_cap:
+                                break
+                    platform_logs.append({
+                        "platform": "hellogithub",
+                        "keyword": "HelloGitHub相关精选",
+                        "status": "ok",
+                        "found": int(hg_res.get("scanned") or kept_h),
+                        "kept": kept_h,
+                    })
+                    log(f"✅ [hellogithub] 扫描 {hg_res.get('scanned', 0)} 个项目，相关精选收录 {kept_h} 个")
+                continue
 
             # 海外三平台
             if plat in overseas_set:

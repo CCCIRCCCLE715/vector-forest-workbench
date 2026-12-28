@@ -1,4 +1,4 @@
-import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, normalizeDouyinModalUrl, screenFavorite } from './src/favorite-rules.js'
+import { canonicalPostKey, extractUrlHandle, redNoteUrl, favoriteKey, instagramCode, isOwnAuthor, normalizeDouyinModalUrl, openSourceRepoSlug, screenFavorite } from './src/favorite-rules.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
@@ -29,7 +29,7 @@ import { assertTaskAttemptActive, commitJobRunAtomic, inspectBatchBeforeWrite, i
 
 const path = storagePrefix + 'topics.json'
 const empty = () => ({ revision: 0, items: [] })
-const videoPlatformHost = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com)$/i
+const videoPlatformHost = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|iesdouyin\.com|bilibili\.com|b23\.tv|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|x\.com|twitter\.com|github\.com|hellogithub\.com)$/i
 const PARSING_TIMEOUT_MS = 45000
 let writes = Promise.resolve()
 const activeVideoCacheJobs = new Map()
@@ -122,13 +122,17 @@ export function enqueueTopicVideoCache(topicId, options = {}) {
   return promise
 }
 
+function isNonVideoTopicItem(item) {
+  return Boolean(item?.mediaType === 'image' || item?.mediaType === 'repo' || openSourceRepoSlug(item))
+}
+
 export async function cacheTopicVideoById(topicId, { force = false, expectedDir = '' } = {}) {
   const id = cleanText(topicId, 80)
   if (cloud || !id) return null
   if (expectedDir && expectedDir !== getDataDirectory()) return null
   const current = (await readJson(path, empty)).data
   const target = (current.items || []).find(row => row.id === id && !row.deletedAt)
-  if (!target || !target.url || target.mediaType === 'image') return null
+  if (!target || !target.url || isNonVideoTopicItem(target)) return null
   if (!force && target.mediaStatus === 'ready' && target.mediaKey) return target
 
   const commit = commitTopicVideo(target, { expectedDir })
@@ -483,6 +487,8 @@ function inferPlatformFromUrlHost(rawUrl) {
     if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
     if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram'
     if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) return 'hellogithub'
+    if (host === 'github.com' || host.endsWith('.github.com')) return 'github'
     if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
     if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
     if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
@@ -526,11 +532,25 @@ function resolveWeeklyHotUrl(row, platform) {
     const handle = String(row?.author || row?.sourceAuthor || '').trim().replace(/^@+/, '')
     return handle ? `https://www.tiktok.com/@${handle}/video/${id}` : `https://www.tiktok.com/video/${id}`
   }
+  if (plat === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(id)) {
+    return `https://www.youtube.com/watch?v=${id}`
+  }
+  if (plat === 'github' && /^[\w.-]+\/[\w.-]+$/.test(id)) {
+    return `https://github.com/${id}`
+  }
+  if (plat === 'hellogithub' && /^([\w.-]+\/[\w.-]+|[\da-f]{16,40})$/i.test(id)) {
+    return `https://hellogithub.com/repository/${id}`
+  }
   return ''
 }
 
 function deriveBilibiliEmbedUrl(key) {
-  if (typeof key !== 'string' || !key.startsWith('bilibili:BV')) return ''
+  if (typeof key !== 'string') return ''
+  if (key.startsWith('youtube:')) {
+    const ytId = key.slice('youtube:'.length)
+    return /^[A-Za-z0-9_-]{11}$/.test(ytId) ? `https://www.youtube.com/embed/${ytId}?autoplay=1&rel=0` : ''
+  }
+  if (!key.startsWith('bilibili:BV')) return ''
   const rest = key.slice('bilibili:'.length)
   const [bvid, pagePart] = rest.split(':p')
   if (!/^BV[A-Za-z0-9]{10}$/.test(bvid)) return ''
@@ -551,7 +571,7 @@ function normalizeWeeklyCover(rawCover) {
     return { dataUrl: `data:${mime};base64,${match[2]}`, bytes }
   }
   if (trimmed.length <= 2048 && isSafePublicUrl(trimmed)) {
-    const normalized = /^http:\/\/[a-z\d.-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com|byteimg\.com|hdslb\.com|bilivideo\.com|twimg\.com|cdninstagram\.com|tiktokcdn\.com|tiktokcdn-us\.com)\//i.test(trimmed)
+    const normalized = /^http:\/\/[a-z\d.-]+\.(?:xhscdn\.com|douyinpic\.com|douyincdn\.com|byteimg\.com|hdslb\.com|bilivideo\.com|twimg\.com|cdninstagram\.com|tiktokcdn\.com|tiktokcdn-us\.com|ytimg\.com|githubassets\.com|githubusercontent\.com)\//i.test(trimmed)
       ? trimmed.replace(/^http:/i, 'https:')
       : trimmed
     return { coverUrl: normalized }
@@ -685,12 +705,18 @@ export async function importWeeklyHot(input = {}) {
     const isProtectedOrManualCard = item => isCardProtectedOrEdited(item, linkedProjectTopicIds, linkedReferenceTopicIds)
     const knownByKey = new Map()
     const knownByUrl = new Map()
+    const knownByRepoSlug = new Map()
     for (const item of data.items) {
       if (!item?.deletedAt) continue
       const k = canonicalPostKey(item)
       if (k) knownByKey.set(k, item)
+      const slug = openSourceRepoSlug(item)
+      if (slug) knownByRepoSlug.set(slug, item)
       if (item.url) knownByUrl.set(item.url, item)
       if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+      if (item.permanentSearchUrl && /^https?:\/\/(?:www\.)?github\.com\//i.test(item.permanentSearchUrl)) {
+        knownByUrl.set(item.permanentSearchUrl, item)
+      }
       if (Array.isArray(item.aliasUrls)) {
         for (const au of item.aliasUrls) if (au) knownByUrl.set(au, item)
       }
@@ -699,8 +725,13 @@ export async function importWeeklyHot(input = {}) {
       if (!item || item.deletedAt) continue
       const k = canonicalPostKey(item)
       if (k) knownByKey.set(k, item)
+      const slug = openSourceRepoSlug(item)
+      if (slug) knownByRepoSlug.set(slug, item)
       if (item.url) knownByUrl.set(item.url, item)
       if (item.resolvedUrl) knownByUrl.set(item.resolvedUrl, item)
+      if (item.permanentSearchUrl && /^https?:\/\/(?:www\.)?github\.com\//i.test(item.permanentSearchUrl)) {
+        knownByUrl.set(item.permanentSearchUrl, item)
+      }
       if (Array.isArray(item.aliasUrls)) {
         for (const au of item.aliasUrls) if (au) knownByUrl.set(au, item)
       }
@@ -782,7 +813,12 @@ export async function importWeeklyHot(input = {}) {
         continue
       }
 
-      const { likes, likesLabel } = parseWeeklyLikes(row.likes ?? row.likesLabel)
+      const parsedPrimaryLikes = parseWeeklyLikes(row.likes ?? row.likesLabel ?? row.likes_label)
+      const likes = parsedPrimaryLikes.likes
+      const rawExplicitLikesLabel = cleanText(row.likesLabel ?? row.likes_label, 48)
+      const likesLabel = rawExplicitLikesLabel && rawExplicitLikesLabel !== String(likes ?? '')
+        ? rawExplicitLikesLabel
+        : parsedPrimaryLikes.likesLabel
       const { publishedAt, publishedLabel } = parseWeeklyPublished(row.publishedAt, row.publishedLabel)
       const keyword = cleanText(row.keyword, 80)
       const postId = cleanText(
@@ -810,6 +846,15 @@ export async function importWeeklyHot(input = {}) {
         : []
       const rawDur = Number(row.duration ?? row.duration_sec)
       const duration = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : null
+      const rawViews = Number(row.sourceViews ?? row.views)
+      const sourceViews = Number.isFinite(rawViews) && rawViews >= 0 ? Math.floor(rawViews) : null
+      const rawComments = Number(row.sourceComments ?? row.comments)
+      const sourceComments = Number.isFinite(rawComments) && rawComments >= 0 ? Math.floor(rawComments) : null
+      const rawMediaType = cleanText(row.mediaType || row.media_type, 24)
+      const isOpenSourceRepoPlatform = platform === 'github' || platform === 'hellogithub'
+      const mediaType = ['video', 'image', 'repo'].includes(rawMediaType)
+        ? rawMediaType
+        : (isOpenSourceRepoPlatform ? 'repo' : '')
       const rawAnalysisStatus = cleanText(row.analysisStatus || row.analysis_status, 32)
       const analysisStatus = ['analyzed', 'pending', 'unavailable', 'failed'].includes(rawAnalysisStatus)
         ? rawAnalysisStatus
@@ -824,8 +869,12 @@ export async function importWeeklyHot(input = {}) {
           ? 'existing'
           : ''
       const rawCapMode = cleanText(row.captureMode || row.capture_mode, 32)
-      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram'
-      const captureMode = rawCapMode || (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
+      const isOverseasPlatform = platform === 'x' || platform === 'tiktok' || platform === 'instagram' || platform === 'youtube'
+      const captureMode = rawCapMode || (
+        isOpenSourceRepoPlatform
+          ? 'trending_weekly'
+          : (isOverseasPlatform ? (/刷流/.test(keyword) ? 'feed_scroll' : 'weekly_search') : 'weekly_search')
+      )
       const capturedAt = resolveEffectiveRowCapturedIso(row, input?.finishedAt, now)
       const attemptsNum = Number(row.filterVerifyAttempts)
       const filterVerifyAttempts = Number.isFinite(attemptsNum) && attemptsNum >= 0 ? Math.floor(attemptsNum) : null
@@ -835,7 +884,7 @@ export async function importWeeklyHot(input = {}) {
       const requiredMinLikes = platform && Number.isFinite(minLikesByPlatform[platform]) ? minLikesByPlatform[platform] : 0
       const passesLikesThreshold = !enforceMinLikes || requiredMinLikes <= 0 || (likes !== null && likes >= requiredMinLikes)
       let passesPublishWindow = true
-      if (publishWindowDays > 0 && publishedAt) {
+      if (!isOpenSourceRepoPlatform && publishWindowDays > 0 && publishedAt) {
         const refDateStr = shanghaiDate(Date.parse(capturedAt) || Date.now())
         const cutoffDateStr = new Date(Date.parse(refDateStr + 'T00:00:00Z') - publishWindowDays * 86400 * 1000).toISOString().slice(0, 10)
         if (publishedAt < cutoffDateStr) {
@@ -844,8 +893,15 @@ export async function importWeeklyHot(input = {}) {
       }
       const rowQualifiesThreshold = passesLikesThreshold && passesPublishWindow
 
+      const repoSlug = openSourceRepoSlug({
+        url,
+        permanentSearchUrl,
+        sourcePostId: key || row.sourcePostId,
+        postId,
+        platform,
+      })
       const byKey = key ? knownByKey.get(key) : null
-      const byUrl = knownByUrl.get(url) || null
+      const byUrl = knownByUrl.get(url) || (repoSlug ? knownByRepoSlug.get(repoSlug) : null) || null
       let existing = byKey || byUrl
       if (byKey && byUrl && byKey !== byUrl && !byKey.deletedAt && !byUrl.deletedAt) {
         const keyProtected = isProtectedOrManualCard(byKey)
@@ -899,7 +955,11 @@ export async function importWeeklyHot(input = {}) {
           if (mergedAliases.length > 0) winner.aliasUrls = mergedAliases
           if (donor.sourceBookmarked && !winner.sourceBookmarked) winner.sourceBookmarked = true
           if (donor.sourceBookmarkType && !winner.sourceBookmarkType) winner.sourceBookmarkType = donor.sourceBookmarkType
+          if (!winner.mediaType && donor.mediaType) winner.mediaType = donor.mediaType
           if ((winner.likes === null || winner.likes === undefined) && donor.likes != null) winner.likes = donor.likes
+          if (!winner.likesLabel && donor.likesLabel) winner.likesLabel = donor.likesLabel
+          if ((winner.sourceViews === null || winner.sourceViews === undefined) && donor.sourceViews != null) winner.sourceViews = donor.sourceViews
+          if ((winner.sourceComments === null || winner.sourceComments === undefined) && donor.sourceComments != null) winner.sourceComments = donor.sourceComments
           if (!winner.publishedAt && donor.publishedAt) winner.publishedAt = donor.publishedAt
           if (!winner.sourceAuthor && donor.sourceAuthor) winner.sourceAuthor = donor.sourceAuthor
           if (!winner.description && donor.description) winner.description = donor.description
@@ -993,8 +1053,12 @@ export async function importWeeklyHot(input = {}) {
             if (pu.id === donor.id) pu.id = winner.id
           }
           if (key) knownByKey.set(key, winner)
+          if (repoSlug) knownByRepoSlug.set(repoSlug, winner)
           for (const [uKey, target] of knownByUrl.entries()) {
             if (target === donor) knownByUrl.set(uKey, winner)
+          }
+          for (const [sKey, target] of knownByRepoSlug.entries()) {
+            if (target === donor) knownByRepoSlug.set(sKey, winner)
           }
           if (winner.url) knownByUrl.set(winner.url, winner)
           for (const au of (winner.aliasUrls || [])) knownByUrl.set(au, winner)
@@ -1048,6 +1112,18 @@ export async function importWeeklyHot(input = {}) {
           }
           for (const au of nextAliases) knownByUrl.set(au, existing)
           if (existing.url) knownByUrl.set(existing.url, existing)
+          if (repoSlug) {
+            knownByRepoSlug.set(repoSlug, existing)
+            if (!existing.permanentSearchUrl && /^https?:\/\/(?:www\.)?hellogithub\.com\//i.test(existing.url || '') && /^https?:\/\/(?:www\.)?github\.com\//i.test(url)) {
+              existing.permanentSearchUrl = url
+              mutatedExisting = true
+            }
+          }
+          if (mediaType && !existing.mediaType) {
+            existing.mediaType = mediaType
+            if (mediaType === 'repo' && existing.mediaStatus === 'pending') existing.mediaStatus = 'none'
+            mutatedExisting = true
+          }
           if (
             title &&
             existing.category !== '选题' &&
@@ -1087,12 +1163,27 @@ export async function importWeeklyHot(input = {}) {
             mutatedExisting = true
           }
           const existingManuallyEdited = Boolean(existing.manuallyEditedBy) || Boolean(existing.manuallyEditedAt)
+          let likesIncreased = false
           if (likes !== null && (existing.likes === null || existing.likes === undefined || (existing.category !== '选题' && !existingManuallyEdited && likes > existing.likes))) {
+            likesIncreased = existing.likes != null && likes > existing.likes
             existing.likes = likes
             mutatedExisting = true
           }
-          if (likesLabel && !existing.likesLabel && existing.likes == null) {
-            existing.likesLabel = likesLabel
+          if (likesLabel) {
+            if (!existing.likesLabel || (existing.category !== '选题' && !existingManuallyEdited && (likesIncreased || existing.likesLabel !== likesLabel))) {
+              existing.likesLabel = likesLabel
+              mutatedExisting = true
+            }
+          } else if (likesIncreased && existing.likesLabel) {
+            delete existing.likesLabel
+            mutatedExisting = true
+          }
+          if (sourceViews !== null && (existing.sourceViews === null || existing.sourceViews === undefined || (existing.category !== '选题' && !existingManuallyEdited && sourceViews > existing.sourceViews))) {
+            existing.sourceViews = sourceViews
+            mutatedExisting = true
+          }
+          if (sourceComments !== null && (existing.sourceComments === null || existing.sourceComments === undefined || (existing.category !== '选题' && !existingManuallyEdited && sourceComments > existing.sourceComments))) {
+            existing.sourceComments = sourceComments
             mutatedExisting = true
           }
           if (publishedAt && !existing.publishedAt) {
@@ -1277,9 +1368,15 @@ export async function importWeeklyHot(input = {}) {
         : aiCurationSlot === 'hot'
           ? ' · 高热精选'
           : ''
-      const recBadge = (isOverseasPlatform
-        ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
-        : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')) + slotSuffix + dealSuffix
+      const recBadge = (platform === 'github'
+        ? `GitHub 每周星标榜自动收录${likesLabel ? ` · ${likesLabel}` : ''}`
+        : platform === 'hellogithub'
+          ? `HelloGitHub 相关精选自动收录${likesLabel ? ` · ${likesLabel}` : ''}`
+          : platform === 'youtube'
+            ? `${captureMode === 'target_watch' ? 'YouTube 频道追更收录' : 'YouTube 每周高赞收录'}${keyword ? ` · 「${keyword}」` : ''}`
+            : isOverseasPlatform
+              ? `${isFeedMode ? '海外低频刷流收录' : '海外每周高赞收录'}${bookmarkedOnSource ? '（已同步原站收藏）' : ''}${keyword ? ` · 「${keyword}」` : ''}`
+              : (keyword ? `每周高赞自动收录 · 命中关键词「${keyword}」` : '每周高赞自动收录')) + slotSuffix + dealSuffix
 
       const item = {
         id,
@@ -1290,6 +1387,7 @@ export async function importWeeklyHot(input = {}) {
         ...(permanentSearchUrl ? { permanentSearchUrl } : {}),
         category: '参考',
         topicSource: 'weekly_hot',
+        ...(mediaType ? { mediaType } : {}),
         ...(isOverseasPlatform ? { isOverseasHot: true } : {}),
         ...(captureMode ? { captureMode } : {}),
         ...(bookmarkedOnSource ? { sourceBookmarked: true } : {}),
@@ -1308,6 +1406,8 @@ export async function importWeeklyHot(input = {}) {
         ...(toolsMentioned.length > 0 ? { toolsMentioned } : {}),
         ...(hashtags.length > 0 ? { hashtags } : {}),
         ...(duration !== null ? { duration } : {}),
+        ...(sourceViews !== null ? { sourceViews } : {}),
+        ...(sourceComments !== null ? { sourceComments } : {}),
         ...(analysisStatus ? { analysisStatus } : {}),
         ...(analysisBasis ? { analysisBasis } : {}),
         ...(aiMatchScore !== null ? { aiMatchScore } : {}),
@@ -1326,7 +1426,7 @@ export async function importWeeklyHot(input = {}) {
         ...(filterVerifyAttempts !== null ? { filterVerifyAttempts } : {}),
         ...(embedUrl ? { embedUrl } : {}),
         parseStatus: hasCoreFields && hasPersistedCoverNow ? 'done' : 'partial',
-        mediaStatus: embedUrl ? 'link_only' : 'pending',
+        mediaStatus: mediaType === 'repo' ? 'none' : (embedUrl ? 'link_only' : 'pending'),
         owner: { id: 'weekly-hot', name: 'AI' },
         collectedOn,
         weekStart,
@@ -1364,10 +1464,16 @@ export async function importWeeklyHot(input = {}) {
       if (shouldAutoParse && (!hasCoreFields || !hasAnyCover)) {
         pendingEnrichIds.push(id)
       }
-      addedVideoIds.push(id)
+      if (!isOpenSourceRepoPlatform && mediaType !== 'image' && mediaType !== 'repo') {
+        addedVideoIds.push(id)
+      }
 
       if (key) knownByKey.set(key, item)
+      if (repoSlug) knownByRepoSlug.set(repoSlug, item)
       knownByUrl.set(url, item)
+      if (permanentSearchUrl && /^https?:\/\/(?:www\.)?github\.com\//i.test(permanentSearchUrl)) {
+        knownByUrl.set(permanentSearchUrl, item)
+      }
       addedItemSourceIndex.set(item, rowIdx)
       addedItems.push(item)
       recordChannelIngest(platform, rowSlot, 'added')
@@ -2072,11 +2178,14 @@ export function addTopic(input, actor) {
     const weekEnd = topicWeekEnd(weekStart)
     if (isOwnAuthor(shareAuthor) || excludedPost(data, url.href, sourceAuthor)) fail(ownMessage)
     const key = canonicalPostKey({ url: url.href })
+    const incomingRepoSlug = openSourceRepoSlug({ url: url.href, sourcePostId: key })
     const matchesTarget = item =>
       item.url === url.href ||
       item.resolvedUrl === url.href ||
+      (item.permanentSearchUrl && item.permanentSearchUrl === url.href) ||
       (Array.isArray(item.aliasUrls) && item.aliasUrls.includes(url.href)) ||
-      (key && canonicalPostKey(item) === key)
+      (key && canonicalPostKey(item) === key) ||
+      Boolean(incomingRepoSlug && openSourceRepoSlug(item) === incomingRepoSlug)
     const existing = data.items.find(item => !item.deletedAt && matchesTarget(item))
       || data.items.find(item => Boolean(item.deletedAt) && matchesTarget(item))
     const wasDeleted = Boolean(existing?.deletedAt)
@@ -2093,6 +2202,9 @@ export function addTopic(input, actor) {
       if (wasDeleted) delete existing.deletedAt
       if (url.href && url.href !== existing.url) {
         existing.aliasUrls = [...new Set([...(existing.aliasUrls || []), url.href].filter(u => u && u !== existing.url))].slice(0, 12)
+        if (incomingRepoSlug && !existing.permanentSearchUrl && /^https?:\/\/(?:www\.)?hellogithub\.com\//i.test(existing.url || '') && /^https?:\/\/(?:www\.)?github\.com\//i.test(url.href)) {
+          existing.permanentSearchUrl = url.href
+        }
       }
       if (key.startsWith('xiaohongshu:') && !hasValidXsecToken(existing.resolvedUrl || existing.url) && url.searchParams.has('xsec_token')) {
         existing.resolvedUrl = redNoteUrl(key.split(':')[1], url.searchParams.get('xsec_token'), url.searchParams.get('xsec_source') || '')
@@ -2110,11 +2222,14 @@ export function addTopic(input, actor) {
       if (existing.itemRevision) existing.itemRevision++
     } else {
       targetId = randomUUID()
+      const preIsRepo = Boolean(incomingRepoSlug)
       data.items.unshift({
         id: targetId,
         url: url.href,
         ...(preNormalizedHref !== url.href ? { aliasUrls: [preNormalizedHref] } : {}),
         ...(key ? { sourcePostId: key } : {}),
+        ...(preIsRepo ? { mediaType: 'repo' } : {}),
+        ...(preIsRepo && /^https?:\/\/(?:www\.)?hellogithub\.com\//i.test(url.href) ? { permanentSearchUrl: `https://github.com/${incomingRepoSlug}` } : {}),
         category: rawCategory,
         ...(rawCategory === '选题' && description ? { description } : {}),
         ...(title ? { title } : {}),
@@ -2124,7 +2239,7 @@ export function addTopic(input, actor) {
         ...(angle ? { angle } : {}),
         ...(meetingDecision ? { meetingDecision } : {}),
         ...(meetingNote ? { meetingNote } : {}),
-        ...(shouldAutoParse ? { parseStatus: 'parsing', parsingStartedAt: now, mediaStatus: 'pending' } : {}),
+        ...(shouldAutoParse ? { parseStatus: 'parsing', parsingStartedAt: now, mediaStatus: preIsRepo ? 'none' : 'pending' } : {}),
         owner: { id: actor.id, name: actor.name },
         collectedOn,
         weekStart,
@@ -2142,7 +2257,12 @@ export function addTopic(input, actor) {
     }
     data.revision++
     await writeJson(path, data, etag)
-    if (process.env.VF_DISABLE_ASYNC_ENRICH !== '1' && shouldAutoParse && targetId && (!existing || !existing.videoUrl || existing.mediaStatus !== 'ready')) {
+    if (
+      process.env.VF_DISABLE_ASYNC_ENRICH !== '1' &&
+      shouldAutoParse &&
+      targetId &&
+      (!existing || (incomingRepoSlug ? !existing.hasThumb : (!existing.videoUrl || existing.mediaStatus !== 'ready')))
+    ) {
       void enrichTopic({ id: targetId }).catch(() => {})
     }
     return {
@@ -2209,9 +2329,14 @@ export async function enrichTopic(input) {
       return { ...libraryView(data), excludedOwn: true, excludedId: id }
     }
     const resolvedKey = canonicalPostKey({ url: resolved })
-    // 短链解开后若发现库内已有同一原帖卡片：两卡均受保护/人工编辑/被引用时保留两卡；仅单卡受保护时保留受保护卡并迁移引用
-    if (resolvedKey) {
-      const existingSame = data.items.find(row => row.id !== id && !row.deletedAt && canonicalPostKey(row) === resolvedKey)
+    const resolvedRepoSlug = openSourceRepoSlug({ url: resolved, permanentSearchUrl: meta.permanentSearchUrl, sourcePostId: resolvedKey })
+    // 短链解开或跨站识别同一开源仓库后若发现库内已有同源卡片：两卡均受保护/人工编辑/被引用时保留两卡；仅单卡受保护时保留受保护卡并迁移引用
+    if (resolvedKey || resolvedRepoSlug) {
+      const existingSame = data.items.find(row =>
+        row.id !== id &&
+        !row.deletedAt &&
+        ((resolvedKey && canonicalPostKey(row) === resolvedKey) || (resolvedRepoSlug && openSourceRepoSlug(row) === resolvedRepoSlug))
+      )
       if (existingSame) {
         const existingProtected = isCardProtectedOrEdited(existingSame, linked, linkedRefs)
         if (!(protectedTopic && existingProtected)) {
@@ -2256,8 +2381,11 @@ export async function enrichTopic(input) {
     if (meta.sourceAuthor && !item.sourceAuthor) item.sourceAuthor = meta.sourceAuthor.slice(0, 120)
     if (meta.sourceDescription && !item.sourceDescription) item.sourceDescription = meta.sourceDescription.slice(0, 1000)
     if (meta.mediaType && (!preserveVerified || !item.mediaType)) item.mediaType = meta.mediaType
+    if (meta.permanentSearchUrl && isSafePublicUrl(meta.permanentSearchUrl) && (!preserveVerified || !item.permanentSearchUrl)) {
+      item.permanentSearchUrl = meta.permanentSearchUrl
+    }
     if (meta.likes !== null && meta.likes !== undefined && (!preserveVerified || item.likes == null)) item.likes = meta.likes
-    if (meta.likesLabel && (!preserveVerified || (!item.likesLabel && item.likes == null))) item.likesLabel = meta.likesLabel
+    if (meta.likesLabel && (!preserveVerified || !item.likesLabel)) item.likesLabel = meta.likesLabel
     const originalKey = resolvedKey || favoriteKey({ url: resolved })
     if (originalKey) {
       if (!preserveVerified || !item.sourcePostId) item.sourcePostId = originalKey
@@ -2285,7 +2413,7 @@ export async function enrichTopic(input) {
       delete item.videoUrlFetchedAt
     }
     if (meta.embedUrl && (!preserveVerified || !item.embedUrl)) item.embedUrl = meta.embedUrl
-    if (item.mediaType === 'image') {
+    if (isNonVideoTopicItem(item)) {
       item.mediaStatus = 'none'
     } else if (item.mediaKey && !force) {
       item.mediaStatus = 'ready'
@@ -2669,7 +2797,7 @@ export function setTopicDeleted(input, actor) {
         delete item.mediaKey
         delete item.mediaSize
         delete item.mediaCachedAt
-        item.mediaStatus = item.url && item.mediaType !== 'image' ? 'link_only' : 'none'
+        item.mediaStatus = item.url && !isNonVideoTopicItem(item) ? 'link_only' : 'none'
       }
     }
     data.revision++

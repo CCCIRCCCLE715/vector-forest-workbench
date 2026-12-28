@@ -123,11 +123,22 @@ function inferHostPlatform(rawUrl) {
     if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
     if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram'
     if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) return 'hellogithub'
+    if (host === 'github.com' || host.endsWith('.github.com')) return 'github'
     if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
     if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
     if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
   } catch {}
   return ''
+}
+
+export function isOpenSourceTopic(item) {
+  if (!item) return false
+  if (item.mediaType === 'repo') return true
+  const hostPlat = inferHostPlatform(item.resolvedUrl || item.url)
+  if (hostPlat === 'github' || hostPlat === 'hellogithub') return true
+  const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
+  return sp === 'github' || sp.startsWith('github:') || sp === 'hellogithub' || sp.startsWith('hellogithub:')
 }
 
 export function isOverseasTopic(item) {
@@ -152,9 +163,10 @@ export function isOverseasFeedTopic(item) {
 export function matchesTopicSourceChannel(item, channel) {
   if (!channel || channel === 'all') return true
   if (channel === 'weekly_hot') return isWeeklyHotTopic(item)
+  if (channel === 'open_source') return isOpenSourceTopic(item)
   if (channel === 'overseas_hot') return isWeeklyHotTopic(item) && isOverseasTopic(item)
   if (channel === 'overseas_feed') return isWeeklyHotTopic(item) && isOverseasFeedTopic(item)
-  if (channel === 'domestic_hot') return isWeeklyHotTopic(item) && !isOverseasTopic(item)
+  if (channel === 'domestic_hot') return isWeeklyHotTopic(item) && !isOverseasTopic(item) && !isOpenSourceTopic(item)
   if (channel === 'favorite_sync') return Boolean(item?.favoriteTheme)
   if (channel === 'manual') return !isWeeklyHotTopic(item) && !item?.favoriteTheme
   return true
@@ -239,6 +251,9 @@ const playableHostPattern = /(?:^|\.)(xiaohongshu\.com|xhslink\.com|douyin\.com|
 export function isPlayableTopicMedia(item) {
   if (!item || item.mediaType === 'image') return false
   if (item.mediaStatus === 'ready' || item.mediaKey) return true
+  if (item.mediaType === 'repo' || isOpenSourceTopic(item)) {
+    return Boolean(item.videoUrl || item.embedUrl)
+  }
   if (!item.url) return false
   if (item.videoUrl || item.embedUrl) return true
   try {
@@ -385,6 +400,9 @@ export function topicCategoryLabel(category) {
 }
 
 export function sourceLabel(link, item = null) {
+  const sp = String(item?.sourcePlatform || '').toLowerCase()
+  if (sp === 'hellogithub') return 'HelloGitHub'
+  if (sp === 'github') return 'GitHub'
   if (!link) return '原创选题'
   try {
     const host = new URL(link).hostname.replace(/^www\./, '').toLowerCase()
@@ -392,6 +410,8 @@ export function sourceLabel(link, item = null) {
     if (/(^|\.)(xiaohongshu\.com|xhslink\.com)$/.test(host)) return item?.mediaType === 'image' ? '小红书图文' : '小红书'
     if (/(^|\.)(bilibili\.com|b23\.tv)$/.test(host)) return '哔哩哔哩'
     if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return 'YouTube'
+    if (/(^|\.)hellogithub\.com$/.test(host)) return 'HelloGitHub'
+    if (/(^|\.)github\.com$/.test(host)) return 'GitHub'
     if (/(^|\.)instagram\.com$/.test(host)) return 'Instagram'
     if (/(^|\.)tiktok\.com$/.test(host)) return 'TikTok'
     if (/(^|\.)(x\.com|twitter\.com)$/.test(host)) return 'X'
@@ -518,7 +538,7 @@ export function resolveDisplayTopicTitle(item) {
   if (clean && !isPlaceholderShareTitle(clean)) return clean
   const plat = sourceLabel(item.url, item)
   const author = item.sourceAuthor ? ` @${String(item.sourceAuthor).replace(/^@+/, '')}` : ''
-  return `${plat}${author} 参考视频`.trim()
+  return `${plat}${author} ${isOpenSourceTopic(item) ? '开源项目' : '参考视频'}`.trim()
 }
 
 export function resolveTopicAiSummary(item) {
@@ -537,7 +557,7 @@ export function resolveTopicAiSummary(item) {
 export function isGenericSystemRecommendationText(rawText, item = null) {
   const t = typeof rawText === 'string' ? rawText.trim() : ''
   if (!t) return true
-  if (/^(?:收藏夹自动收录|每周高赞自动收录|海外(?:低频刷流|每周高赞)收录|原帖(?:摘要|文案)\s*·|团队(?:参考库精选|选题总库合并)收录)/.test(t)) {
+  if (/^(?:收藏夹自动收录|每周高赞自动收录|海外(?:低频刷流|每周高赞)收录|YouTube\s*(?:每周高赞|频道追更)收录|GitHub\s*每周星标榜自动收录|HelloGitHub\s*相关精选自动收录|原帖(?:摘要|文案)\s*·|团队(?:参考库精选|选题总库合并)收录)/.test(t)) {
     return true
   }
   if (item) {

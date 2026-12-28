@@ -61,12 +61,15 @@ export function isReservedOpsRunId(rawId) {
 const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
-export const VALID_RULE_MODES = new Set(['search', 'feed', 'target'])
-export const ALL_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram']
-export const SEARCH_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x']
+export const VALID_RULE_MODES = new Set(['search', 'feed', 'trending', 'target'])
+export const ALL_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
+export const SEARCH_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
+export const TRENDING_ALLOWED_PLATFORMS = ['github', 'hellogithub']
 export const FEED_ALLOWED_PLATFORMS = ['x', 'tiktok', 'instagram']
-export const TARGET_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'website']
-export const OVERSEAS_PLATFORMS = new Set(['x', 'tiktok', 'instagram'])
+export const TARGET_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub', 'website']
+export const PUBLIC_COOKIE_FREE_PLATFORMS = new Set(['youtube', 'github', 'hellogithub', 'website'])
+export const GENERAL_KEYWORD_SEARCH_PLATFORMS = new Set(['xiaohongshu', 'douyin', 'bilibili', 'youtube'])
+export const OVERSEAS_PLATFORMS = new Set(['x', 'tiktok', 'instagram', 'youtube'])
 const MAX_CAPTURE_RULES = 24
 const ACTIVE_DEAL_STATUSES = new Set(['待提案', '已发提案', '客户反馈中', '已定题'])
 
@@ -295,6 +298,9 @@ export function defaultWeeklyHotConfig() {
         x: 500,
         tiktok: 5000,
         instagram: 2000,
+        youtube: 500,
+        github: 200,
+        hellogithub: 50,
       },
       publishWindowDays: 7,
       maxItemsPerKeyword: 10,
@@ -325,6 +331,12 @@ export const MONITORED_PLATFORMS = [
   { key: 'instagram', label: 'Instagram' },
 ]
 
+export const PUBLIC_MONITORED_CHANNELS = [
+  { key: 'youtube', label: 'YouTube', url: 'https://www.youtube.com/', desc: '免登录检索每周高赞视频与频道追更' },
+  { key: 'github', label: 'GitHub 周榜', url: 'https://github.com/trending?since=weekly', desc: '每周新增 Star 最多的开源项目榜' },
+  { key: 'hellogithub', label: 'HelloGitHub', url: 'https://hellogithub.com/', desc: 'HelloGitHub 中与 AI / 设计 / 编程相关的精选项目' },
+]
+
 const PLATFORM_LABELS = {
   xiaohongshu: '小红书',
   douyin: '抖音',
@@ -332,6 +344,9 @@ const PLATFORM_LABELS = {
   x: 'X',
   tiktok: 'TikTok',
   instagram: 'Instagram',
+  youtube: 'YouTube',
+  github: 'GitHub 周榜',
+  hellogithub: 'HelloGitHub',
   website: '特定网站',
 }
 
@@ -1877,16 +1892,19 @@ function inferTargetPlatformAndType(rawValue, rawPlat = '', rawType = '') {
       if (host === 'x.com' || host === 'twitter.com') return { platform: 'x', type: 'creator' }
       if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return { platform: 'tiktok', type: 'creator' }
       if (host === 'instagram.com' || host.endsWith('.instagram.com')) return { platform: 'instagram', type: 'creator' }
+      if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return { platform: 'youtube', type: 'creator' }
+      if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) return { platform: 'hellogithub', type: 'website' }
+      if (host === 'github.com' || host.endsWith('.github.com')) return { platform: 'github', type: 'website' }
     } catch {}
     return {
       platform: explicitPlat && explicitPlat !== 'website' ? explicitPlat : 'website',
-      type: rawType === 'creator' ? 'creator' : 'website',
+      type: rawType === 'creator' || explicitPlat === 'youtube' || explicitPlat === 'x' ? 'creator' : 'website',
     }
   }
   const plat = explicitPlat && TARGET_ALLOWED_PLATFORMS.includes(explicitPlat) ? explicitPlat : 'x'
   return {
     platform: plat,
-    type: plat === 'website' ? 'website' : 'creator',
+    type: (plat === 'website' || plat === 'github' || plat === 'hellogithub') ? 'website' : 'creator',
   }
 }
 
@@ -1922,7 +1940,7 @@ export function parseRuleTargetsList(raw, strict = false) {
       isObj ? item.type : '',
     )
     if (strict && ['xiaohongshu', 'douyin', 'bilibili', 'tiktok', 'instagram'].includes(platform)) {
-      fail('特定博主与网站规则目前支持 X 博主（@账号或主页链接）及公开网站 / RSS 地址；其他平台请使用关键词检索或慢速刷流规则')
+      fail('特定博主与网站规则目前支持 X 博主、YouTube 频道及公开网站 / RSS 地址；其他平台请使用关键词检索或慢速刷流规则')
     }
     const dedupeKey = `${platform}::${cleanValue.toLowerCase()}`
     if (seen.has(dedupeKey)) continue
@@ -1937,13 +1955,14 @@ export function parseRuleTargetsList(raw, strict = false) {
 
 function defaultRuleNameByMode(mode) {
   if (mode === 'feed') return '海外慢速刷流'
+  if (mode === 'trending') return '开源榜单周精选'
   if (mode === 'target') return '特定博主与网站追更'
   return '关键词高赞检索'
 }
 
 export function deriveRulesFromLegacyConfig(flatCfg = {}) {
   const baseThresh = flatCfg.thresholds || {
-    minLikes: { xiaohongshu: 2000, douyin: 2000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 },
+    minLikes: { xiaohongshu: 2000, douyin: 2000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000, youtube: 500, github: 200, hellogithub: 50 },
     publishWindowDays: 7,
     maxItemsPerKeyword: 10,
     maxItemsPerRun: 50,
@@ -1957,10 +1976,13 @@ export function deriveRulesFromLegacyConfig(flatCfg = {}) {
   const plats = Array.isArray(flatCfg.platforms) ? flatCfg.platforms : ['xiaohongshu', 'douyin', 'bilibili']
   const kws = Array.isArray(flatCfg.keywords) ? flatCfg.keywords : []
   const xKws = Array.isArray(baseOverseas.xSearchKeywords) ? baseOverseas.xSearchKeywords : []
-  const hasDomestic = plats.some(p => !OVERSEAS_PLATFORMS.has(p))
+  const hasDomestic = plats.some(p => GENERAL_KEYWORD_SEARCH_PLATFORMS.has(p))
   const hasXSearch = plats.includes('x') && xKws.length > 0
-  const searchPlats = plats.filter(p => SEARCH_ALLOWED_PLATFORMS.includes(p) && (p !== 'x' || hasXSearch))
+  const searchPlats = plats.filter(p =>
+    ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube'].includes(p) && (p !== 'x' || hasXSearch)
+  )
   const feedPlats = plats.filter(p => FEED_ALLOWED_PLATFORMS.includes(p))
+  const trendingPlats = plats.filter(p => TRENDING_ALLOWED_PLATFORMS.includes(p))
   const hasFeedIntent = plats.some(p => p === 'tiktok' || p === 'instagram') || (plats.includes('x') && (!hasXSearch || plats.some(p => p === 'tiktok' || p === 'instagram') || !hasDomestic))
 
   const scheduleFields = {
@@ -2004,14 +2026,32 @@ export function deriveRulesFromLegacyConfig(flatCfg = {}) {
     },
   }
 
-  return [searchRule, feedRule]
+  const trendingRule = {
+    id: 'rule-trending-default',
+    name: '开源榜单周精选',
+    mode: 'trending',
+    enabled: Boolean(flatCfg.enabled !== false && trendingPlats.length > 0),
+    ...scheduleFields,
+    runTime: '10:30',
+    platforms: trendingPlats.length > 0 ? trendingPlats : ['github', 'hellogithub'],
+    keywords: [],
+    targets: [],
+    thresholds: JSON.parse(JSON.stringify(baseThresh)),
+    overseas: {
+      autoBookmark: false,
+      feedStepsPerPlatform: 25,
+      xSearchKeywords: [],
+    },
+  }
+
+  return [searchRule, feedRule, trendingRule]
 }
 
 export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   const fallbackBase = base || deriveRulesFromLegacyConfig({})[0]
   const rawMode = typeof input.mode === 'string' ? input.mode.trim() : (fallbackBase.mode || 'search')
   if (strict && !VALID_RULE_MODES.has(rawMode)) {
-    fail('请选择有效的规则类型（关键词检索、慢速刷流或特定博主/网站）')
+    fail('请选择有效的规则类型（关键词检索、慢速刷流、开源榜单或特定博主/网站）')
   }
   const mode = VALID_RULE_MODES.has(rawMode) ? rawMode : 'search'
   const id = cleanIdentifier(input.id || fallbackBase.id || '', 64, '') || ('rule-' + randomUUID().slice(0, 8))
@@ -2050,9 +2090,11 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
 
   const allowedForMode = mode === 'feed'
     ? FEED_ALLOWED_PLATFORMS
-    : mode === 'search'
-      ? SEARCH_ALLOWED_PLATFORMS
-      : ALL_ALLOWED_PLATFORMS
+    : mode === 'trending'
+      ? TRENDING_ALLOWED_PLATFORMS
+      : mode === 'search'
+        ? SEARCH_ALLOWED_PLATFORMS
+        : ALL_ALLOWED_PLATFORMS
 
   let platforms = []
   if (mode === 'target') {
@@ -2062,21 +2104,26 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
       fail(`规则「${name}」：启用特定博主/网站规则时，请至少添加一个博主或网站地址`)
     }
   } else {
-    const defaultModePlats = mode === 'feed' ? ['x', 'tiktok', 'instagram'] : ['xiaohongshu', 'douyin', 'bilibili']
+    const defaultModePlats = mode === 'feed'
+      ? ['x', 'tiktok', 'instagram']
+      : mode === 'trending'
+        ? ['github', 'hellogithub']
+        : ['xiaohongshu', 'douyin', 'bilibili']
     const rawPlats = Array.isArray(input.platforms)
       ? input.platforms
       : (Array.isArray(fallbackBase.platforms) ? fallbackBase.platforms : defaultModePlats)
     const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedForMode.includes(p)))
     platforms = allowedForMode.filter(p => platSet.has(p))
     if (strict && enabled && platforms.length === 0) {
-      fail(`规则「${name}」：启用时请至少勾选一个${mode === 'feed' ? '刷流' : '检索'}平台`)
+      const modeVerb = mode === 'feed' ? '刷流' : mode === 'trending' ? '榜单' : '检索'
+      fail(`规则「${name}」：启用时请至少勾选一个${modeVerb}平台`)
     }
   }
 
-  const hasDomesticInRule = mode === 'search' && platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
-  const keywords = mode === 'search' && hasDomesticInRule
+  const hasGeneralKeywordInRule = mode === 'search' && platforms.some(p => GENERAL_KEYWORD_SEARCH_PLATFORMS.has(p))
+  const keywords = (mode === 'search' && hasGeneralKeywordInRule)
     ? (input.keywords !== undefined ? parseKeywordsList(input.keywords) : parseKeywordsList(fallbackBase.keywords || []))
-    : []
+    : (mode === 'trending' && input.keywords !== undefined ? parseKeywordsList(input.keywords) : [])
 
   const inOverseas = (input.overseas && typeof input.overseas === 'object') ? input.overseas : {}
   const baseOverseas = (fallbackBase.overseas && typeof fallbackBase.overseas === 'object') ? fallbackBase.overseas : {
@@ -2094,15 +2141,15 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
     : []
 
   if (mode === 'search' && strict && enabled) {
-    if (hasDomesticInRule && keywords.length === 0) {
-      fail(`规则「${name}」：开启国内检索平台时，请至少添加一个搜索关键词`)
+    if (hasGeneralKeywordInRule && keywords.length === 0) {
+      fail(`规则「${name}」：开启检索平台时，请至少添加一个搜索关键词`)
     }
-    if (!hasDomesticInRule && platforms.includes('x') && xSearchKeywords.length === 0) {
+    if (!hasGeneralKeywordInRule && platforms.includes('x') && xSearchKeywords.length === 0) {
       fail(`规则「${name}」：仅开启 X 关键词检索时，请至少添加一个 X 搜索词`)
     }
   }
 
-  const defaultMinLikes = { xiaohongshu: 2000, douyin: 2000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000 }
+  const defaultMinLikes = { xiaohongshu: 2000, douyin: 2000, bilibili: 2000, x: 500, tiktok: 5000, instagram: 2000, youtube: 500, github: 200, hellogithub: 50 }
   const baseThresh = fallbackBase.thresholds || { minLikes: defaultMinLikes, publishWindowDays: 7, maxItemsPerKeyword: 10, maxItemsPerRun: 50, enforceMinLikes: true }
   const inThresh = (input.thresholds && typeof input.thresholds === 'object') ? input.thresholds : {}
   const inMinLikes = (inThresh.minLikes && typeof inThresh.minLikes === 'object') ? inThresh.minLikes : {}
@@ -2121,6 +2168,9 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
     x: resolveLike('x', 'X'),
     tiktok: resolveLike('tiktok', 'TikTok'),
     instagram: resolveLike('instagram', 'Instagram'),
+    youtube: resolveLike('youtube', 'YouTube'),
+    github: resolveLike('github', 'GitHub 周榜'),
+    hellogithub: resolveLike('hellogithub', 'HelloGitHub'),
   }
   const resolveNum = (field, min, max, fallback, label) => {
     const rawVal = inThresh[field] !== undefined ? inThresh[field] : (baseThresh[field] ?? fallback)
@@ -2290,7 +2340,7 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     fail('启用自动抓取时，请至少勾选一个抓取平台')
   }
 
-  const hasDomesticSearchPlat = platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
+  const hasDomesticSearchPlat = platforms.some(p => GENERAL_KEYWORD_SEARCH_PLATFORMS.has(p))
   const keywords = input.keywords !== undefined
     ? parseKeywordsList(input.keywords)
     : parseKeywordsList(merged.keywords)
@@ -2320,6 +2370,9 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
     x: resolveLike('x', 'X'),
     tiktok: resolveLike('tiktok', 'TikTok'),
     instagram: resolveLike('instagram', 'Instagram'),
+    youtube: resolveLike('youtube', 'YouTube'),
+    github: resolveLike('github', 'GitHub 周榜'),
+    hellogithub: resolveLike('hellogithub', 'HelloGitHub'),
   }
 
   const resolveNum = (field, min, max, label) => {
@@ -2435,6 +2488,9 @@ export function normalizePlatformKey(raw) {
   if (clean === 'x' || clean === 'twitter' || clean === '推特') return 'x'
   if (clean === 'tiktok' || clean === 'tt') return 'tiktok'
   if (clean === 'instagram' || clean === 'ins' || clean === 'ig') return 'instagram'
+  if (clean === 'youtube' || clean === 'yt' || clean === '油管') return 'youtube'
+  if (clean === 'github' || clean === 'gh' || clean === 'github周榜' || clean === 'github 周榜') return 'github'
+  if (clean === 'hellogithub' || clean === 'hgh' || clean === 'hello-github') return 'hellogithub'
   if (clean === 'website' || clean === 'web' || clean === '网站' || clean === '特定网站') return 'website'
   const safe = clean.replace(/[^a-z0-9_-]/g, '').slice(0, 32)
   return safe
@@ -3368,6 +3424,88 @@ function buildPlatformSummaries(runs = [], xhsHealth = null, douyinHealth = null
       filterVerifyAttempts: latestEntry.filterVerifyAttempts,
       ...(key === 'xiaohongshu' && xhsHealth?.level === 'ok' ? { xhsSummary: xhsHealth.summary } : {}),
       ...(hbSummary ? { accountSummary: hbSummary } : {}),
+    }
+  })
+}
+
+function buildPublicChannelSummaries(runs = []) {
+  return PUBLIC_MONITORED_CHANNELS.map(({ key, label, url, desc }) => {
+    let latestEntry = null
+    let latestRun = null
+    for (const run of runs) {
+      const matches = (run.platformResults || []).filter(r => r.platform === key)
+      if (matches.length > 0) {
+        latestRun = run
+        const errRow = matches.find(r => r.status !== 'ok' || r.error) || matches[0]
+        const sumFound = matches.reduce((s, r) => s + (Number(r.found) || 0), 0)
+        const sumAbove = matches.reduce((s, r) => s + (Number(r.aboveThreshold) || 0), 0)
+        const sumAdded = matches.reduce((s, r) => s + (Number(r.added) || 0), 0)
+        latestEntry = {
+          status: errRow.status || 'ok',
+          error: errRow.error || '',
+          found: sumFound,
+          aboveThreshold: sumAbove,
+          added: sumAdded,
+        }
+        break
+      }
+      if (Array.isArray(run.platforms) && run.platforms.includes(key)) {
+        latestRun = run
+        latestEntry = {
+          status: run.hasError ? (run.status === 'ok' ? 'failed' : run.status) : 'ok',
+          error: run.hasError ? (run.errorSummary || '') : '',
+          found: 0,
+          aboveThreshold: 0,
+          added: 0,
+        }
+        break
+      }
+    }
+    const unresolvedForChannel = runs.filter(run =>
+      run.hasError && !run.acknowledgedAt && (
+        (run.platformResults || []).some(r => r.platform === key && (r.status !== 'ok' || r.error)) ||
+        (!(run.platformResults?.length) && Array.isArray(run.platforms) && run.platforms.includes(key))
+      )
+    ).length
+    if (!latestEntry) {
+      return {
+        platform: key,
+        label,
+        url,
+        desc,
+        cookieFree: true,
+        status: 'idle',
+        healthy: true,
+        lamp: 'idle',
+        lastRunAt: null,
+        lastRunId: '',
+        unresolvedErrors: 0,
+        error: '',
+        found: 0,
+        aboveThreshold: 0,
+        added: 0,
+      }
+    }
+    const isError = latestEntry.status !== 'ok' || Boolean(latestEntry.error)
+    const isAcknowledged = Boolean(isError && unresolvedForChannel === 0)
+    return {
+      platform: key,
+      label,
+      url,
+      desc,
+      cookieFree: true,
+      status: isAcknowledged ? 'idle' : latestEntry.status,
+      healthy: !isError || isAcknowledged,
+      lamp: unresolvedForChannel > 0 ? 'red' : (isError ? 'idle' : 'green'),
+      acknowledged: isAcknowledged,
+      lastRunAt: latestRun?.finishedAt || latestRun?.startedAt || null,
+      lastRunId: latestRun?.runId || '',
+      unresolvedErrors: unresolvedForChannel,
+      error: isAcknowledged ? '' : latestEntry.error,
+      lastAcknowledgedError: isAcknowledged ? latestEntry.error : '',
+      found: latestEntry.found,
+      aboveThreshold: latestEntry.aboveThreshold,
+      added: latestEntry.added,
     }
   })
 }
@@ -5195,6 +5333,7 @@ function evaluateWorkerStatus(data, nowMs = Date.now(), config = null) {
 }
 
 function isPlatformBlockedOnWorker(plat, worker, data = null) {
+  if (PUBLIC_COOKIE_FREE_PLATFORMS.has(plat)) return false
   if (!worker) return false
   if (plat === 'xiaohongshu') {
     const map = worker.xhsAccounts && typeof worker.xhsAccounts === 'object' ? worker.xhsAccounts : {}
@@ -5815,22 +5954,49 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     fail('找不到指定的抓取规则，请刷新后重试')
   }
 
+  // 单独派发 YouTube 且未显式指定模式或搜索词时，若全局仅配置了 YouTube 频道定点规则且无检索规则，自动复用该频道定点目标
+  const hasExplicitInputRuleMode = VALID_RULE_MODES.has(input.ruleMode)
+  const hasExplicitInputPlats = Array.isArray(input.platforms) && input.platforms.length > 0
+  const isSingleYoutubeQuickDispatch = (
+    !matchedRule &&
+    !hasExplicitInputRuleMode &&
+    hasExplicitInputPlats &&
+    input.platforms.length === 1 &&
+    normalizePlatformKey(input.platforms[0]) === 'youtube' &&
+    !(input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim()))
+  )
+  const configuredRulesList = Array.isArray(config.rules) ? config.rules.filter(Boolean) : []
+  const ytSearchRule = isSingleYoutubeQuickDispatch
+    ? (configuredRulesList.find(r => r.enabled && r.mode === 'search' && (r.platforms || []).includes('youtube') && (r.keywords || []).length > 0)
+      || configuredRulesList.find(r => r.mode === 'search' && (r.platforms || []).includes('youtube') && (r.keywords || []).length > 0))
+    : null
+  const ytTargetRule = (isSingleYoutubeQuickDispatch && !ytSearchRule && (!Array.isArray(config.keywords) || config.keywords.length === 0))
+    ? (configuredRulesList.find(r => r.enabled && r.mode === 'target' && (r.targets || []).some(t => t && t.platform === 'youtube'))
+      || configuredRulesList.find(r => r.mode === 'target' && (r.targets || []).some(t => t && t.platform === 'youtube')))
+    : null
+
   const ruleMode = matchedRule
     ? matchedRule.mode
-    : (VALID_RULE_MODES.has(input.ruleMode) ? input.ruleMode : '')
-  const ruleId = matchedRule ? matchedRule.id : ''
-  const ruleName = matchedRule ? matchedRule.name : sanitizeOpsText(input.ruleName || '', 80)
+    : ytTargetRule
+      ? 'target'
+      : (hasExplicitInputRuleMode ? input.ruleMode : '')
+  const ruleId = matchedRule ? matchedRule.id : (ytTargetRule ? ytTargetRule.id : '')
+  const ruleName = matchedRule ? matchedRule.name : (ytTargetRule ? ytTargetRule.name : sanitizeOpsText(input.ruleName || '', 80))
 
   const defaultKind = ruleMode === 'feed'
     ? 'overseas_feed'
     : ruleMode === 'target'
       ? 'target_watch'
       : 'weekly_hot'
-  const kind = cleanIdentifier(input.kind, 40, defaultKind)
+  const kind = ytTargetRule ? 'target_watch' : cleanIdentifier(input.kind, 40, defaultKind)
   const allowedOrder = ALL_ALLOWED_PLATFORMS
 
   const targets = ruleMode === 'target' || kind === 'target_watch'
-    ? (matchedRule ? matchedRule.targets : parseRuleTargetsList(input.targets, true))
+    ? (matchedRule
+      ? matchedRule.targets
+      : ytTargetRule
+        ? (ytTargetRule.targets || []).filter(t => t && t.platform === 'youtube')
+        : parseRuleTargetsList(input.targets, true))
     : []
   if ((ruleMode === 'target' || kind === 'target_watch') && targets.length === 0) {
     fail('请至少添加一个要抓取的特定博主或网站地址')
@@ -5840,36 +6006,48 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     ? matchedRule.platforms
     : (kind === 'overseas_feed' || ruleMode === 'feed')
       ? ['x', 'tiktok', 'instagram']
-      : (ruleMode === 'target' || kind === 'target_watch')
-        ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
-        : config.platforms
-  const rawPlats = Array.isArray(input.platforms) && input.platforms.length > 0 ? input.platforms : defaultPlats
+      : ruleMode === 'trending'
+        ? ['github', 'hellogithub']
+        : (ruleMode === 'target' || kind === 'target_watch')
+          ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
+          : config.platforms
+  const rawPlats = hasExplicitInputPlats ? input.platforms : defaultPlats
   const modeAllowedPlats = ruleMode === 'feed'
     ? FEED_ALLOWED_PLATFORMS
-    : ruleMode === 'search'
-      ? SEARCH_ALLOWED_PLATFORMS
-      : allowedOrder
+    : ruleMode === 'trending'
+      ? TRENDING_ALLOWED_PLATFORMS
+      : ruleMode === 'search'
+        ? [...SEARCH_ALLOWED_PLATFORMS, ...TRENDING_ALLOWED_PLATFORMS]
+        : allowedOrder
   const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => modeAllowedPlats.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
   if ((kind === 'weekly_hot' || kind === 'overseas_feed') && ruleMode !== 'target' && platforms.length === 0) {
     fail('请至少选择一个要执行的平台')
   }
 
-  const hasDomesticPlat = platforms.some(p => !OVERSEAS_PLATFORMS.has(p))
+  const hasGeneralKeywordPlat = platforms.some(p => GENERAL_KEYWORD_SEARCH_PLATFORMS.has(p))
   const hasExplicitKeywords = input.keywords !== undefined && (Array.isArray(input.keywords) ? input.keywords.length > 0 : String(input.keywords).trim())
-  const baseKeywords = matchedRule ? matchedRule.keywords : config.keywords
-  const keywords = ruleMode === 'feed' || ruleMode === 'target'
-    ? []
-    : (hasExplicitKeywords ? parseKeywordsList(input.keywords) : baseKeywords)
-  if (kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'target' && hasDomesticPlat && keywords.length === 0) {
-    fail('包含国内搜索平台时，请至少配置一个搜索关键词')
+  let baseKeywords = matchedRule ? matchedRule.keywords : (ytSearchRule ? ytSearchRule.keywords : config.keywords)
+  if (
+    (!Array.isArray(baseKeywords) || baseKeywords.length === 0) &&
+    platforms.every(p => p === 'youtube') &&
+    !matchedRule
+  ) {
+    const xKws = Array.isArray(config.overseas?.xSearchKeywords) ? config.overseas.xSearchKeywords : []
+    baseKeywords = xKws.length > 0 ? xKws : ['AI video tutorial', 'Vibe Coding', 'AI workflow']
+  }
+  const keywords = ruleMode === 'feed' || ruleMode === 'target' || ruleMode === 'trending'
+    ? (ruleMode === 'trending' && hasExplicitKeywords ? parseKeywordsList(input.keywords) : [])
+    : (hasExplicitKeywords ? parseKeywordsList(input.keywords) : (hasGeneralKeywordPlat ? baseKeywords : []))
+  if (kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'target' && ruleMode !== 'trending' && hasGeneralKeywordPlat && keywords.length === 0) {
+    fail('包含检索平台时，请至少配置一个搜索关键词')
   }
 
   // 对入队的 thresholds / overseas 覆盖项执行与保存规则一致的归一化校验
-  const sourceThresh = matchedRule ? matchedRule.thresholds : config.thresholds
+  const sourceThresh = matchedRule ? matchedRule.thresholds : (ytSearchRule ? ytSearchRule.thresholds : (ytTargetRule ? ytTargetRule.thresholds : config.thresholds))
   const sourceOverseas = matchedRule ? matchedRule.overseas : config.overseas
   const taskOverseasBase = { ...sourceOverseas }
-  if (ruleMode === 'feed') {
+  if (ruleMode === 'feed' || ruleMode === 'trending') {
     taskOverseasBase.xSearchKeywords = []
   } else if (hasExplicitKeywords && platforms.includes('x') && (!input.overseas || input.overseas.xSearchKeywords === undefined)) {
     taskOverseasBase.xSearchKeywords = keywords
@@ -5888,17 +6066,31 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     },
   }, { ...config, thresholds: sourceThresh, overseas: taskOverseasBase }, false)
 
-  const allOverseasOnly = platforms.length > 0 && platforms.every(p => OVERSEAS_PLATFORMS.has(p))
+  if (
+    kind === 'weekly_hot' &&
+    ruleMode === 'search' &&
+    !hasGeneralKeywordPlat &&
+    platforms.includes('x') &&
+    keywords.length === 0 &&
+    (normalizedTaskCfg.overseas?.xSearchKeywords || []).length === 0
+  ) {
+    fail('仅勾选 X 关键词检索时，请至少填写一个搜索关键词')
+  }
+
+  const allFeedOverseasOnly = platforms.length > 0 && platforms.every(p => FEED_ALLOWED_PLATFORMS.includes(p))
+  const allTrendingOnly = platforms.length > 0 && platforms.every(p => TRENDING_ALLOWED_PLATFORMS.includes(p))
   const platText = platforms.map(platformDisplayName).join(' / ')
   let defaultTitle = 'Mac mini 调度任务'
   if (matchedRule) {
     defaultTitle = `${matchedRule.name}${platText ? `（${platText}）` : (targets.length ? `（${targets.length} 个目标）` : '')}`
   } else if (ruleMode === 'target' || kind === 'target_watch') {
     defaultTitle = `定点抓取（${targets.length} 个博主/网站目标）`
-  } else if (kind === 'overseas_feed' || ruleMode === 'feed' || (allOverseasOnly && !ruleMode)) {
+  } else if (ruleMode === 'trending' || allTrendingOnly) {
+    defaultTitle = `开源榜单抓取（${platText}）`
+  } else if (kind === 'overseas_feed' || ruleMode === 'feed' || (allFeedOverseasOnly && !ruleMode)) {
     defaultTitle = `海外低频刷流与收藏（${platText}）`
   } else if (kind === 'weekly_hot') {
-    defaultTitle = `高赞抓取（${platText}${hasDomesticPlat ? ` · ${keywords.length} 个词` : ''}）`
+    defaultTitle = `高赞抓取（${platText}${hasGeneralKeywordPlat ? ` · ${keywords.length} 个词` : ''}）`
   }
   const title = sanitizeOpsText(input.title || '', 120) || defaultTitle
 
@@ -7757,6 +7949,7 @@ async function formatMonitorView(data, { limit = DEFAULT_Returned_RUNS, nowMs = 
     ...(config ? { config } : {}),
     ...(activeDealsSummary ? { activeDealsSummary } : {}),
     platforms: buildPlatformSummaries(runs, xhsHealth, douyinHealth, bilibiliHealth, workerState.overseasAccounts),
+    publicChannels: buildPublicChannelSummaries(runs),
     jobs: buildJobsSummary(runs, overdueAlert),
     runs: runs.slice(0, Math.max(1, Math.min(200, limit))),
   }

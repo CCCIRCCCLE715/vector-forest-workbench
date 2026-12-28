@@ -55,6 +55,52 @@ function normalizeBilibiliVideoId(rawId) {
   return ''
 }
 
+function stripRepoGitSuffix(rawSlug) {
+  return String(rawSlug || '').trim().replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase()
+}
+
+// 统一提取开源项目 owner/repo 跨渠道唯一标识（支持 GitHub 与 HelloGitHub 跨站识别同一仓库）。
+export function openSourceRepoSlug(input) {
+  const item = typeof input === 'string' ? { url: input } : input
+  if (!item || typeof item !== 'object') return ''
+  const reservedGh = new Set(['trending', 'topics', 'search', 'explore', 'orgs', 'settings', 'login', 'signup', 'marketplace', 'features', 'notifications', 'pulls', 'issues', 'sponsors', 'collections', 'events', 'about', 'pricing'])
+  for (const raw of [item.resolvedUrl, item.url, item.permanentSearchUrl]) {
+    if (typeof raw !== 'string' || !raw) continue
+    let u
+    try { u = new URL(raw) } catch { continue }
+    const host = u.hostname.replace(/^(?:www|m|mobile)\./i, '').toLowerCase()
+    if (host === 'github.com') {
+      const segs = u.pathname.split('/').filter(Boolean)
+      if (segs.length >= 2 && !reservedGh.has(segs[0].toLowerCase())) {
+        const owner = segs[0].toLowerCase()
+        const repo = stripRepoGitSuffix(segs[1])
+        if (/^[\w.-]+$/.test(owner) && /^[\w.-]+$/.test(repo)) return `${owner}/${repo}`
+      }
+    }
+    if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) {
+      const m = u.pathname.match(/^\/repository\/([\w.-]+)\/([\w.-]+)(?:\/|$)/i)
+      if (m) {
+        const owner = m[1].toLowerCase()
+        const repo = stripRepoGitSuffix(m[2])
+        if (/^[\w.-]+$/.test(owner) && /^[\w.-]+$/.test(repo)) return `${owner}/${repo}`
+      }
+    }
+  }
+  for (const rawId of [item.sourcePostId, item.postId]) {
+    if (typeof rawId !== 'string' || !rawId.trim()) continue
+    const m = rawId.trim().match(/^(?:(?:github|hellogithub):)?([\w.-]+)\/([\w.-]+)\/?$/i)
+    if (m) {
+      const plat = normalizePlatformAlias(item.platform || item.sourcePlatform || (rawId.includes(':') ? rawId.split(':')[0] : ''))
+      if (rawId.toLowerCase().startsWith('github:') || rawId.toLowerCase().startsWith('hellogithub:') || plat === 'github' || plat === 'hellogithub') {
+        const owner = m[1].toLowerCase()
+        const repo = stripRepoGitSuffix(m[2])
+        if (/^[\w.-]+$/.test(owner) && /^[\w.-]+$/.test(repo)) return `${owner}/${repo}`
+      }
+    }
+  }
+  return ''
+}
+
 function normalizePlatformAlias(raw) {
   const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
   if (clean === 'xiaohongshu' || clean === 'xhs' || clean === 'red' || clean === '小红书') return 'xiaohongshu'
@@ -63,6 +109,9 @@ function normalizePlatformAlias(raw) {
   if (clean === 'x' || clean === 'twitter' || clean === '推特') return 'x'
   if (clean === 'tiktok' || clean === 'tt') return 'tiktok'
   if (clean === 'instagram' || clean === 'ins' || clean === 'ig') return 'instagram'
+  if (clean === 'youtube' || clean === 'yt' || clean === '油管') return 'youtube'
+  if (clean === 'github' || clean === 'gh' || clean === 'github周榜') return 'github'
+  if (clean === 'hellogithub' || clean === 'hgh' || clean === 'hello-github') return 'hellogithub'
   return clean
 }
 
@@ -74,6 +123,8 @@ function inferKnownUrlPlatform(rawUrl) {
     if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) return 'tiktok'
     if (host === 'instagram.com' || host.endsWith('.instagram.com') || host === 'instagr.am') return 'instagram'
     if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube'
+    if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) return 'hellogithub'
+    if (host === 'github.com' || host.endsWith('.github.com')) return 'github'
     if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com') || host === 'xhslink.com') return 'xiaohongshu'
     if (host === 'douyin.com' || host.endsWith('.douyin.com') || host === 'iesdouyin.com') return 'douyin'
     if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bilibili'
@@ -124,10 +175,22 @@ export function canonicalPostKey(input) {
       const id = url.pathname.match(/\/(?:@[\w.-]+\/)?(?:video|photo)\/(\d{15,24})(?:\/|$)/)?.[1]
       if (id) return 'tiktok:' + id
     }
+    if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) {
+      const repoMatch = url.pathname.match(/^\/repository\/([\w.-]+\/[\w.-]+|[\da-f]{16,40})(?:\/|$)/i)?.[1]
+      if (repoMatch) return 'hellogithub:' + stripRepoGitSuffix(repoMatch)
+    }
+    if (host === 'github.com') {
+      const segs = url.pathname.split('/').filter(Boolean)
+      const reserved = new Set(['trending', 'topics', 'search', 'explore', 'orgs', 'settings', 'login', 'signup', 'marketplace', 'features', 'notifications', 'pulls', 'issues', 'sponsors', 'collections', 'events', 'about', 'pricing'])
+      if (segs.length >= 2 && !reserved.has(segs[0].toLowerCase()) && /^[\w.-]+$/.test(segs[0]) && /^[\w.-]+$/.test(segs[1])) {
+        const cleanRepo = stripRepoGitSuffix(segs[1])
+        return 'github:' + segs[0].toLowerCase() + '/' + cleanRepo
+      }
+    }
   }
 
   if (typeof item.sourcePostId === 'string') {
-    const prefixed = item.sourcePostId.trim().match(/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):([\w:-]+)$/i)
+    const prefixed = item.sourcePostId.trim().match(/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok|github|hellogithub):([\w./:-]+)$/i)
     if (prefixed) {
       const plat = prefixed[1].toLowerCase()
       const rest = prefixed[2]
@@ -137,6 +200,9 @@ export function canonicalPostKey(input) {
           const normBili = normalizeBilibiliVideoId(rest)
           return 'bilibili:' + (normBili || rest)
         }
+        if (plat === 'github' || plat === 'hellogithub') {
+          return plat + ':' + stripRepoGitSuffix(rest)
+        }
         return plat + ':' + rest
       }
     }
@@ -144,7 +210,7 @@ export function canonicalPostKey(input) {
 
   const rawSourceTrimmed = typeof item.sourcePostId === 'string' ? item.sourcePostId.trim() : ''
   const rawPostTrimmed = typeof item.postId === 'string' ? item.postId.trim() : ''
-  const usableSourceTrimmed = rawSourceTrimmed && !/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok):/i.test(rawSourceTrimmed)
+  const usableSourceTrimmed = rawSourceTrimmed && !/^(douyin|xiaohongshu|instagram|bilibili|youtube|x|tiktok|github|hellogithub):/i.test(rawSourceTrimmed)
     ? rawSourceTrimmed
     : ''
   const fallbackIdRaw = usableSourceTrimmed || rawPostTrimmed
@@ -160,6 +226,15 @@ export function canonicalPostKey(input) {
     if (plat === 'bilibili' || (!detectedUrlHostPlat && /^BV[A-Za-z0-9]{10}(?::p\d+)?$/i.test(rawId))) {
       const normBili = normalizeBilibiliVideoId(rawId)
       if (normBili) return 'bilibili:' + normBili
+    }
+    if (plat === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(rawId)) {
+      return 'youtube:' + rawId
+    }
+    if (plat === 'github' && /^[\w.-]+\/[\w.-]+\/?$/.test(rawId)) {
+      return 'github:' + stripRepoGitSuffix(rawId)
+    }
+    if (plat === 'hellogithub' && /^([\w.-]+\/[\w.-]+|[\da-f]{16,40})\/?$/i.test(rawId)) {
+      return 'hellogithub:' + stripRepoGitSuffix(rawId)
     }
     if (plat === 'x' && /^\d{10,24}$/.test(rawId)) {
       return 'x:' + rawId
@@ -221,6 +296,18 @@ export function extractUrlHandle(url) {
         return { platform: 'instagram', handle: h.toLowerCase() }
       }
       return { platform: 'instagram', handle: '' }
+    }
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      const h = u.pathname.match(/^\/@([\w.-]+)/i)?.[1] || ''
+      return { platform: 'youtube', handle: h.toLowerCase() }
+    }
+    if (host === 'github.com') {
+      const segs = u.pathname.split('/').filter(Boolean)
+      if (segs.length >= 2) return { platform: 'github', handle: segs[0].toLowerCase() }
+    }
+    if (host === 'hellogithub.com' || host.endsWith('.hellogithub.com')) {
+      const h = u.pathname.match(/^\/repository\/([\w.-]+)\/[\w.-]+/i)?.[1] || ''
+      return { platform: 'hellogithub', handle: h.toLowerCase() }
     }
   } catch {}
   return { platform: '', handle: '' }

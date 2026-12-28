@@ -75,6 +75,9 @@ export function platformReferer(rawUrl) {
     if (/(?:cdninstagram\.com|fbcdn\.net|instagram\.com)$/.test(host)) return 'https://www.instagram.com/'
     if (/(?:twimg\.com|twitter\.com|x\.com)$/.test(host)) return 'https://x.com/'
     if (/(?:^|\.)tiktok(?:cdn(?:-[a-z0-9]+)?)?\.com$/.test(host)) return 'https://www.tiktok.com/'
+    if (/(?:ytimg\.com|youtube\.com|youtu\.be)$/.test(host)) return 'https://www.youtube.com/'
+    if (/(?:githubassets\.com|githubusercontent\.com|github\.com)$/.test(host)) return 'https://github.com/'
+    if (/(?:hellogithub\.com|cheatsheet\.store)$/.test(host)) return 'https://hellogithub.com/'
   } catch {}
   return ''
 }
@@ -251,11 +254,114 @@ function selectBestMuxedMp4(formats) {
   return muxed[0].url
 }
 
+async function parseGitHubRepo(url) {
+  if (!isSafePublicUrl(url)) return {}
+  let owner = ''
+  let repo = ''
+  try {
+    const segs = new URL(url).pathname.split('/').filter(Boolean)
+    if (segs.length >= 2) {
+      owner = segs[0]
+      repo = segs[1].replace(/\.git$/i, '')
+    }
+  } catch {}
+  if (!owner || !repo) return {}
+  const fullName = `${owner}/${repo}`
+  const fallbackCover = `https://opengraph.githubassets.com/1/${fullName}`
+  try {
+    const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+      headers: { 'User-Agent': DESKTOP_UA, Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (res.ok) {
+      const info = await res.json()
+      const desc = typeof info.description === 'string' ? info.description.trim() : ''
+      const stars = Number.isFinite(info.stargazers_count) ? Math.floor(info.stargazers_count) : null
+      return {
+        mediaType: 'repo',
+        title: desc ? `${fullName}：${desc.slice(0, 120)}` : fullName,
+        sourceAuthor: info.owner?.login || owner,
+        sourceDescription: desc.slice(0, 1000),
+        likes: stars,
+        likesLabel: stars !== null ? `${stars >= 1000 ? `${(stars / 1000).toFixed(1).replace(/\.0$/, '')}k` : stars} Star` : '',
+        publishedAt: typeof info.pushed_at === 'string' ? info.pushed_at.slice(0, 10) : '',
+        thumbnail: fallbackCover,
+      }
+    }
+  } catch {}
+  return {
+    mediaType: 'repo',
+    title: fullName,
+    sourceAuthor: owner,
+    thumbnail: fallbackCover,
+  }
+}
+
+async function parseHelloGitHubRepo(url) {
+  if (!isSafePublicUrl(url)) return {}
+  let urlSlug = ''
+  try {
+    const m = new URL(url).pathname.match(/^\/repository\/([\w.-]+\/[\w.-]+)(?:\/|$)/i)
+    if (m) urlSlug = m[1].replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '')
+  } catch {}
+  const fallbackGithubUrl = urlSlug.includes('/') ? `https://github.com/${urlSlug}` : ''
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': DESKTOP_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
+      signal: AbortSignal.timeout(9000),
+    })
+    const html = await res.text()
+    const ogImage = html.match(/<meta\s+(?:name|property)="og:image"\s+content="(https?:[^"]+)"/i)?.[1] || ''
+    const nextDataRaw = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i)?.[1]
+    if (nextDataRaw) {
+      const parsed = JSON.parse(nextDataRaw)
+      const repo = parsed?.props?.pageProps?.repo
+      if (repo && typeof repo === 'object') {
+        const fullName = String(repo.full_name || repo.name || urlSlug || '').trim().replace(/\/+$/, '').replace(/\.git$/i, '')
+        const headline = String(repo.title || '').trim()
+        const stars = Number.isFinite(repo.stars) ? Math.floor(repo.stars) : null
+        const repoUrl = (typeof repo.url === 'string' && isSafePublicUrl(repo.url.trim()))
+          ? repo.url.trim()
+          : (fullName.includes('/') ? `https://github.com/${fullName}` : fallbackGithubUrl)
+        return {
+          mediaType: 'repo',
+          title: (fullName && headline ? `${repo.name || fullName}：${headline}` : (headline || fullName)).slice(0, 200),
+          sourceAuthor: String(repo.author || fullName.split('/')[0] || '').trim(),
+          sourceDescription: String(repo.summary || repo.description || '').trim().slice(0, 1200),
+          likes: stars,
+          likesLabel: stars !== null ? `${stars >= 1000 ? `${(stars / 1000).toFixed(1).replace(/\.0$/, '')}k` : stars} Star` : '',
+          publishedAt: typeof repo.updated_at === 'string' ? repo.updated_at.slice(0, 10) : '',
+          thumbnail: ogImage || (fullName.includes('/') ? `https://opengraph.githubassets.com/1/${fullName}` : ''),
+          ...(repoUrl ? { permanentSearchUrl: repoUrl } : {}),
+        }
+      }
+    }
+    const ogTitle = html.match(/<meta\s+(?:name|property)="og:title"\s+content="([^"]{1,200})"/i)?.[1] || ''
+    return {
+      mediaType: 'repo',
+      title: ogTitle.replace(/\s*[-|]\s*HelloGitHub.*$/i, '').trim() || urlSlug,
+      ...(urlSlug.includes('/') ? { sourceAuthor: urlSlug.split('/')[0] } : {}),
+      thumbnail: ogImage || (urlSlug.includes('/') ? `https://opengraph.githubassets.com/1/${urlSlug}` : ''),
+      ...(fallbackGithubUrl ? { permanentSearchUrl: fallbackGithubUrl } : {}),
+    }
+  } catch {
+    return {
+      mediaType: 'repo',
+      ...(urlSlug ? { title: urlSlug } : {}),
+      ...(urlSlug.includes('/') ? { sourceAuthor: urlSlug.split('/')[0], thumbnail: `https://opengraph.githubassets.com/1/${urlSlug}` } : {}),
+      ...(fallbackGithubUrl ? { permanentSearchUrl: fallbackGithubUrl } : {}),
+    }
+  }
+}
+
 async function runYtDlp(url) {
   if (!isSafePublicUrl(url)) return {}
   const env = mediaPathEnv()
+  const proxyEnv = (process.env.VF_TOPIC_HTTP_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '').trim()
+  const needsOverseasProxy = /(?:youtube\.com|youtu\.be|x\.com|twitter\.com|tiktok\.com|instagram\.com)/i.test(url)
+  const proxyArgs = proxyEnv && needsOverseasProxy ? ['--proxy', proxyEnv] : []
   try {
-    const { stdout } = await runFile('yt-dlp', ['--dump-single-json', '--no-download', '--no-warnings', url], {
+    const { stdout } = await runFile('yt-dlp', ['--dump-single-json', '--no-download', '--no-warnings', ...proxyArgs, url], {
       encoding: 'utf8',
       timeout: 18000,
       maxBuffer: 8 * 1024 * 1024,
@@ -329,6 +435,10 @@ export async function parseTopicMetadata(rawUrl, skipUrl) {
       ...ytdlp,
       embedUrl: parseYouTubeEmbed(finalUrl),
     })
+  } else if (host.includes('hellogithub.com')) {
+    Object.assign(result, await parseHelloGitHubRepo(finalUrl))
+  } else if (host === 'github.com' || host.endsWith('.github.com')) {
+    Object.assign(result, await parseGitHubRepo(finalUrl))
   } else {
     const ytdlp = await runYtDlp(finalUrl)
     Object.assign(result, ytdlp)
