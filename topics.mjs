@@ -2980,6 +2980,7 @@ export async function applyBatchTopicEnrichments(input = {}) {
           ? [...new Set(rawHashtags.map(h => cleanText(String(h || ''), 60)).filter(Boolean))].slice(0, 20)
           : []
 
+        const hadLongBefore = Boolean(String(item.longDescription || '').trim())
         if (nextLong && (forceSummary || !item.longDescription)) {
           item.longDescription = nextLong
           summariesUpdated++
@@ -3001,7 +3002,8 @@ export async function applyBatchTopicEnrichments(input = {}) {
           item.spokenAndVisualNotes = nextNotes
           itemChanged = true
         }
-        if (nextTypeTags.length > 0 && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0)) {
+        const canUpgradeSeededFavoriteTags = Boolean(item.favoriteTheme && !hadLongBefore && !item.manuallyEditedBy && !item.manuallyEditedAt)
+        if (nextTypeTags.length > 0 && (forceSummary || !Array.isArray(item.typeTags) || item.typeTags.length === 0 || canUpgradeSeededFavoriteTags)) {
           item.typeTags = nextTypeTags
           itemChanged = true
         }
