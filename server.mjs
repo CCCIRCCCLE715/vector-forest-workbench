@@ -37,7 +37,7 @@ import { materialKind } from './src/project-material.js'
 import { analyzeScheduleImpact, analyzeStageImpact, categories, defaultStageKinds, projectOwnerIds, projectStates, shiftStageSlots, stageStates, kinds, release, halfNumber, todayDate } from './src/model.js'
 import { linkedStepKey, stageReviewLocks } from './src/studio-model.js'
 import {
-  applyBatchTopicEnrichments, cleanupTopicMedia, importFavorites, importWeeklyHot, addTopic,
+  applyBatchTopicEnrichments, cleanupTopicMedia, healTopicCoversAndPreviews, importFavorites, importWeeklyHot, addTopic,
   addTopicComment, enrichTopic, findTopicById, getTopicMediaUrlPayload, getTopicsAgentIndex,
   listPendingTopicEnrichments, markTopicPromoted, readTopics, readTopicsRevision,
   readTopicsWithMeta, setTopicDeleted, toggleTopicFavorite, updateTopic, uploadTopicLocalVideo,
@@ -1059,12 +1059,16 @@ export async function api(request, response) {
       body?.action === 'topics.importWeeklyHot' ||
       body?.action === 'topics.listPendingEnrichment' ||
       body?.action === 'topics.applyBatchEnrichment' ||
+      body?.action === 'topics.healCovers' ||
       body?.action === 'ops.reportJobRun'
     ) {
       actor = verifyAutomationKey(request)
       const payload = body.input && typeof body.input === 'object' ? body.input : body
       if (body.action === 'topics.listPendingEnrichment') {
         return json(response, 200, await listPendingTopicEnrichments(payload))
+      }
+      if (body.action === 'topics.healCovers') {
+        return json(response, 200, await healTopicCoversAndPreviews(payload))
       }
       activityAction = body.action
       if (body.action === 'topics.applyBatchEnrichment') {

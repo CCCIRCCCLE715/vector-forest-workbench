@@ -200,13 +200,40 @@ if (cfg.action === "finish") {
         if (!leaf) return false;
         return /active|selected|checked/i.test(`${leaf.className || ""} ${leaf.parentElement?.className || ""}`);
       };
+      const normalizeCardCoverUrl = raw => {
+        const s = String(raw || "").trim();
+        if (!s || s.startsWith("data:image/svg")) return "";
+        if (s.startsWith("//")) return "https:" + s;
+        return /^https?:\/\//i.test(s) || s.startsWith("data:image/") ? s : "";
+      };
+      const extractBgUrl = el => {
+        if (!el) return "";
+        const bg = el.style?.backgroundImage || getComputedStyle(el).backgroundImage || "";
+        const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+        return m ? normalizeCardCoverUrl(m[1]) : "";
+      };
       const cards = [...document.querySelectorAll("section.note-item")].slice(0, 20).map(sec => {
         const title = (sec.querySelector("a.title span, .title")?.innerText || "").trim();
         const author = (sec.querySelector(".author .name, .name")?.innerText || "").trim();
         const timeText = (sec.querySelector(".time, .author .time")?.innerText || "").trim();
         const likeText = (sec.querySelector(".like-wrapper .count, .count")?.innerText || "").trim();
         const href = sec.querySelector("a.cover, a[href*='/search_result/'], a[href*='/explore/']")?.href || "";
-        return { title, author, published_label: timeText, likes_label: likeText, url: href };
+        const isAvatarImg = im =>
+          !im ||
+          !!im.closest(".author, .author-wrapper, .user-info, .footer") ||
+          /avatar|profile|icon|emoji/i.test(`${im.className || ""} ${im.alt || ""} ${im.src || ""}`) ||
+          ((im.width > 0 && im.width <= 64) || (im.height > 0 && im.height <= 64));
+        const coverImg = [sec.querySelector("a.cover img"), ...sec.querySelectorAll("img")].find(im => im && !isAvatarImg(im));
+        const cover_url =
+          normalizeCardCoverUrl(
+            coverImg?.currentSrc ||
+              coverImg?.src ||
+              coverImg?.dataset?.src ||
+              coverImg?.getAttribute("data-src") ||
+              coverImg?.getAttribute("src") ||
+              ""
+          ) || extractBgUrl(sec.querySelector("a.cover"));
+        return { title, author, published_label: timeText, likes_label: likeText, url: href, cover_url };
       }).filter(c => c.title && c.url);
       const isFiltered = [...document.querySelectorAll(".filter, div, span")].some(
         n => (n.innerText || "").trim() === "已筛选" && n.getClientRects().length
@@ -321,10 +348,57 @@ if (cfg.action === "finish") {
         const leaf = nodes.reverse().find(n => n.children.length === 0) || nodes[0];
         return leaf ? { outerHTML: leaf.outerHTML, cls: leaf.className || "", color: getComputedStyle(leaf).color } : null;
       };
+      const normalizeDyCoverUrl = raw => {
+        const s = String(raw || "").trim();
+        if (!s || s.startsWith("data:image/svg")) return "";
+        if (s.startsWith("//")) return "https:" + s;
+        return /^https?:\/\//i.test(s) || s.startsWith("data:image/") ? s : "";
+      };
+      const isDySmallOrAvatarImg = im => {
+        if (!im) return true;
+        if (im.closest("[class*='avatar' i], [class*='author' i], [class*='user-info' i]")) return true;
+        const meta = `${im.className || ""} ${im.alt || ""} ${im.src || ""}`;
+        if (/avatar|emoji|icon|profile|badge/i.test(meta)) return true;
+        const r = im.getBoundingClientRect();
+        if ((r.width > 0 && r.width <= 64) || (r.height > 0 && r.height <= 64)) return true;
+        if ((im.naturalWidth > 0 && im.naturalWidth <= 64) || (im.naturalHeight > 0 && im.naturalHeight <= 64)) return true;
+        return false;
+      };
+      const extractDyCardCover = (anchor, vid) => {
+        const readImg = root => {
+          if (!root) return "";
+          for (const im of root.querySelectorAll("img")) {
+            if (isDySmallOrAvatarImg(im)) continue;
+            const u = normalizeDyCoverUrl(
+              im.currentSrc || im.src || im.dataset?.src || im.getAttribute("data-src") || im.getAttribute("src") || ""
+            );
+            if (u) return u;
+          }
+          for (const box of root.querySelectorAll("[style*='background-image']")) {
+            const m = (box.getAttribute("style") || "").match(/url\(["']?([^"')]+)["']?\)/i);
+            const u = m ? normalizeDyCoverUrl(m[1]) : "";
+            if (u) return u;
+          }
+          return "";
+        };
+        const direct = readImg(anchor);
+        if (direct) return direct;
+        let cur = anchor.parentElement;
+        for (let depth = 0; depth < 3 && cur; depth++, cur = cur.parentElement) {
+          const otherLinks = [...cur.querySelectorAll("a[href*='/video/']")];
+          const allSame = otherLinks.every(lk => (lk.href.match(/\/video\/(\d+)/)?.[1] || "") === vid);
+          if (!allSame) break;
+          const found = readImg(cur);
+          if (found) return found;
+        }
+        return "";
+      };
       const cards = [...document.querySelectorAll("a[href]")]
         .filter(a => /\/video\/\d+/.test(a.href) && a.innerText.trim())
         .slice(0, 20)
         .map(a => {
+          const cleanHref = a.href.split("?")[0];
+          const vid = cleanHref.match(/\/video\/(\d+)/)?.[1] || "";
           const lines = a.innerText.split("\n").map(s => s.trim()).filter(Boolean);
           const durIdx = lines.findIndex(s => /^(?:\d{1,2}:)?\d{1,2}:\d{2}$/.test(s));
           const likes_label = durIdx !== -1 ? (lines[durIdx + 1] || "") : "";
@@ -332,7 +406,8 @@ if (cfg.action === "finish") {
           const title = authorIdx > durIdx + 2 ? lines.slice(durIdx + 2, authorIdx).join(" ") : (lines[0] || "");
           const author = authorIdx !== -1 ? lines[authorIdx].replace(/^@/, "") : "";
           const published_label = lines[lines.length - 1] || "";
-          return { url: a.href.split("?")[0], title, author, likes_label, published_label };
+          const cover_url = extractDyCardCover(a, vid);
+          return { url: cleanHref, title, author, likes_label, published_label, cover_url };
         });
       return {
         sortOpt: inspect("最多点赞"),

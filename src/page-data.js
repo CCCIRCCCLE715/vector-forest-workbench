@@ -1,4 +1,5 @@
 import { emptySnapshot } from './analytics-data.js'
+import { DEFAULT_COVER_PRELOAD_COUNT, preloadTopicCovers } from './topic-cover-preloader.js'
 
 // One store per signed-in account. Expenses and attendance read the same snapshot.
 export function createPageStore() {
@@ -462,6 +463,12 @@ function commitPagePayload(store, key, raw, { markPrepared = true, versions } = 
     entry.fromCache = false
     entry.preloaded = true
     if (markPrepared) entry.prepared = true
+    if (key === 'topics') {
+      const existingTopics = entry.read()
+      if (Array.isArray(existingTopics?.items)) {
+        preloadTopicCovers(existingTopics.items, { maxCount: DEFAULT_COVER_PRELOAD_COUNT })
+      }
+    }
     return true
   }
   let result = pageResult(key, raw)
@@ -483,6 +490,9 @@ function commitPagePayload(store, key, raw, { markPrepared = true, versions } = 
   entry.fromCache = false
   entry.preloaded = true
   entry.write(result)
+  if (key === 'topics' && Array.isArray(result?.items)) {
+    preloadTopicCovers(result.items, { maxCount: DEFAULT_COVER_PRELOAD_COUNT })
+  }
   if (key === 'analytics') {
     const modeEntry = store('analytics.mode')
     if (modeEntry.read() === null || versions?.startModeVersion === undefined || modeEntry.version === versions.startModeVersion) {

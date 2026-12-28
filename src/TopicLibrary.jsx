@@ -9,6 +9,13 @@ import { Button } from './components/ui/button.jsx'
 import { Card } from './components/ui/card.jsx'
 import { Input, Select, Textarea, Tooltip } from './components/ui/controls.jsx'
 import { MemberAvatar, MemberAvatarGroup } from './components/MemberAvatar.jsx'
+import {
+  COVER_RETRY_DELAYS_MS,
+  DEFAULT_COVER_PRELOAD_COUNT,
+  preloadTopicCovers,
+  resolveCoverAttemptUrl,
+  resolveTopicCoverSources,
+} from './topic-cover-preloader.js'
 import './topics.css'
 import TopicPlayer, { OriginalTopicLink, uploadTopicSupplementVideo } from './TopicPlayer.jsx'
 import FavoriteSync from './FavoriteSync.jsx'
@@ -251,6 +258,9 @@ function getTopicSearchHaystack(item) {
 
 function inferDefaultCoverAspect(item) {
   if (!item) return 'portrait'
+  if (item.thumbAspect === 'portrait' || item.thumbAspect === 'landscape' || item.thumbAspect === 'square') {
+    return item.thumbAspect
+  }
   const cached = item.id ? thumbAspectCache.get(item.id) : ''
   if (cached) return cached
   const sp = String(item.sourcePlatform || item.sourcePostId || '').toLowerCase()
@@ -269,50 +279,98 @@ function classifyNaturalAspect(width, height) {
   return 'portrait'                     // 3:4、9:16 等竖屏封面
 }
 
-function TopicThumbBox({ item, isTopic, isImageNote, hasPreview }) {
+function TopicThumbBox({ item, index = 999, isTopic, isImageNote, hasPreview }) {
+  const sources = useMemo(
+    () => resolveTopicCoverSources(item),
+    [item?.id, item?.hasThumb, item?.thumbKey, item?.thumbUrl, item?.thumbnail, item?.thumbPreview, item?.thumbUpdatedAt],
+  )
   const [aspect, setAspect] = useState(() => inferDefaultCoverAspect(item))
-  const fallbackSrc = '/api/workbench?topicThumb=1&id=' + encodeURIComponent(item.id) + (item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : '')
-  const directSrc = item.thumbUrl || ''
-  const [useFallback, setUseFallback] = useState(false)
-  const [failed, setFailed] = useState(false)
-  const activeSrc = (!useFallback && directSrc) ? directSrc : fallbackSrc
+  const [attempt, setAttempt] = useState(0)
+  const [hdLoaded, setHdLoaded] = useState(false)
+  const [hdFailed, setHdFailed] = useState(false)
+  const retryTimerRef = useRef(null)
+
+  const activeSrc = resolveCoverAttemptUrl(sources, attempt)
+  const canTryHighRes = Boolean((hasPreview || sources.hasHighResCandidate) && activeSrc && !hdFailed)
 
   useEffect(() => {
-    setUseFallback(false)
-    setFailed(false)
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+    setAttempt(0)
+    setHdLoaded(false)
+    setHdFailed(false)
     setAspect(inferDefaultCoverAspect(item))
-  }, [item.id, directSrc, fallbackSrc])
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
+    }
+  }, [item.id, item.thumbAspect, sources.directSrc, sources.fallbackSrc])
+
+  const handleImgRef = el => {
+    if (el && el.complete && el.naturalWidth > 0) {
+      if (el.naturalWidth >= 24 && el.naturalHeight >= 24) {
+        const detected = classifyNaturalAspect(el.naturalWidth, el.naturalHeight)
+        if (item.id) thumbAspectCache.set(item.id, detected)
+        if (detected !== aspect) setAspect(detected)
+      }
+      if (!hdLoaded) setHdLoaded(true)
+    }
+  }
 
   return (
     <div className={`topic-row-thumb is-${aspect}`} aria-hidden="true">
-      {hasPreview && !failed ? (
+      {sources.previewSrc && (
+        <span
+          className={'topic-thumb-lqip' + (hdLoaded ? ' is-hidden' : '')}
+          style={{ backgroundImage: `url("${sources.previewSrc}")` }}
+        />
+      )}
+      {canTryHighRes ? (
         <img
+          key={`${item.id}:${attempt}`}
+          ref={handleImgRef}
+          className={'topic-thumb-hd' + ((hdLoaded || !sources.previewSrc) ? ' is-loaded' : '')}
           src={activeSrc}
           alt={item.title || '封面'}
-          loading="lazy"
+          loading={index < 24 ? 'eager' : 'lazy'}
+          fetchPriority={index < 8 ? 'high' : undefined}
           decoding="async"
           onLoad={e => {
             const w = e.currentTarget.naturalWidth
             const h = e.currentTarget.naturalHeight
-            if (w > 0 && h > 0) {
+            if (w >= 24 && h >= 24) {
               const detected = classifyNaturalAspect(w, h)
               if (item.id) thumbAspectCache.set(item.id, detected)
               if (detected !== aspect) setAspect(detected)
             }
+            setHdLoaded(true)
           }}
           onError={() => {
-            if (!useFallback && directSrc) setUseFallback(true)
-            else setFailed(true)
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+            if (attempt < COVER_RETRY_DELAYS_MS.length) {
+              const nextAttempt = attempt + 1
+              const delay = COVER_RETRY_DELAYS_MS[attempt]
+              retryTimerRef.current = setTimeout(() => {
+                retryTimerRef.current = null
+                setAttempt(nextAttempt)
+              }, delay)
+            } else {
+              setHdFailed(true)
+            }
           }}
         />
-      ) : (
+      ) : !sources.previewSrc ? (
         <span className="topic-thumb-placeholder">
           {item.parseStatus === 'parsing' ? <RefreshCw size={18} className="spin"/>
             : isImageNote ? <ImageIcon size={20}/>
             : isTopic && !item.url ? <Lightbulb size={20}/>
             : <Film size={20}/>}
         </span>
-      )}
+      ) : null}
       {isImageNote && <span className="topic-thumb-kind">图文</span>}
     </div>
   )
@@ -970,6 +1028,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     setVisibleLimit(PAGE_BATCH_SIZE)
   }, [activePartition, periodMode, selectedWeek, selectedMonth, selectedMember, platformFilter, effectiveTypeTagFilter, activeSourceChannel, decisionFilter, sortBy, query, agentResult])
 
+  useEffect(() => {
+    if (shown.length > 0) {
+      preloadTopicCovers(shown, {
+        maxCount: DEFAULT_COVER_PRELOAD_COUNT,
+        preserveOrder: true,
+        prioritize: true,
+      })
+    }
+  }, [shown])
+
   const visibleItems = shown.slice(0, visibleLimit)
   const playingItem = allItems.find(item => item.id === playingId) || null
   const selected = allItems.find(item => item.id === selectedId) || null
@@ -1589,7 +1657,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
         )}
 
         <div className="topic-feed">
-          {visibleItems.map(item => {
+          {visibleItems.map((item, idx) => {
             const isTopic = item.category === '选题'
             const isImageNote = item.mediaType === 'image'
             const isWeeklyHot = isWeeklyHotTopic(item)
@@ -1606,7 +1674,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               || item.recommendations?.find(entry => !isSystemTopicSourceType(entry.sourceType))
             const matchedRec = manualRecEntry || item.recommendations?.[0]
             const likesText = item.likesLabel || formatLikes(item.likes)
-            const hasPreview = Boolean(item.hasThumb || item.thumbnail || item.thumbUrl)
+            const hasPreview = Boolean(item.hasThumb || item.thumbnail || item.thumbUrl || item.thumbPreview)
             const promotedList = linkedPromotedProjects(item, projects)
             const displayTitle = resolveDisplayTopicTitle(item)
             const aiSummary = resolveTopicAiSummary(item)
@@ -1627,7 +1695,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 if (hasActiveTextSelection()) return
                 setSelectedId(item.id)
               }}>
-              <TopicThumbBox item={item} isTopic={isTopic} isImageNote={isImageNote} hasPreview={hasPreview}/>
+              <TopicThumbBox item={item} index={idx} isTopic={isTopic} isImageNote={isImageNote} hasPreview={hasPreview}/>
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">

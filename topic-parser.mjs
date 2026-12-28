@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,7 +21,7 @@ import {
   putObject,
   uploadFileToObject,
 } from './volc-tos.mjs'
-import { favoriteKey } from './src/favorite-rules.js'
+import { favoriteKey, normalizeDouyinModalUrl } from './src/favorite-rules.js'
 import { shanghaiDate } from './src/topic-week.js'
 
 const runFile = promisify(execFile)
@@ -284,10 +284,11 @@ async function runYtDlp(url) {
 
 export async function parseTopicMetadata(rawUrl, skipUrl) {
   if (!isSafePublicUrl(rawUrl)) return { resolvedUrl: rawUrl }
-  let finalUrl = rawUrl
-  if (/xhslink\.com|v\.douyin\.com|b23\.tv|youtu\.be/i.test(rawUrl)) {
-    finalUrl = await resolveRedirect(rawUrl)
+  let finalUrl = normalizeDouyinModalUrl(rawUrl)
+  if (/xhslink\.com|v\.douyin\.com|b23\.tv|youtu\.be/i.test(finalUrl)) {
+    finalUrl = await resolveRedirect(finalUrl)
   }
+  finalUrl = normalizeDouyinModalUrl(finalUrl)
   if (!isSafePublicUrl(finalUrl)) return { resolvedUrl: rawUrl }
   const host = (() => { try { return new URL(finalUrl).hostname.toLowerCase() } catch { return '' } })()
   const result = { resolvedUrl: finalUrl }
@@ -354,6 +355,178 @@ export function imageType(bytes) {
   if (['ftypavif', 'ftypavis'].includes(bytes.toString('ascii', 4, 12))) return 'image/avif'
 }
 
+export function readImageDimensions(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) return null
+  if (bytes[0] === 0x89 && bytes.toString('ascii', 1, 4) === 'PNG' && bytes.length >= 24) {
+    const width = bytes.readUInt32BE(16)
+    const height = bytes.readUInt32BE(20)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' && bytes.length >= 25) {
+    const chunk = bytes.toString('ascii', 12, 16)
+    if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = bytes.readUInt16LE(26) & 0x3fff
+      const height = bytes.readUInt16LE(28) & 0x3fff
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    if (chunk === 'VP8L' && bytes.length >= 25) {
+      const b0 = bytes[21], b1 = bytes[22], b2 = bytes[23], b3 = bytes[24]
+      const width = 1 + (((b1 & 0x3f) << 8) | b0)
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6))
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    if (chunk === 'VP8X' && bytes.length >= 30) {
+      const width = 1 + bytes.readUIntLE(24, 3)
+      const height = 1 + bytes.readUIntLE(27, 3)
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let i = 2
+    while (i + 4 < bytes.length) {
+      if (bytes[i] !== 0xff) {
+        i++
+        continue
+      }
+      while (i < bytes.length && bytes[i] === 0xff) i++
+      if (i >= bytes.length) break
+      const marker = bytes[i++]
+      if (!marker || marker === 0xd9 || marker === 0xda) break
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+      if (i + 2 > bytes.length) break
+      const segLen = bytes.readUInt16BE(i)
+      if (segLen < 2 || i + segLen > bytes.length) break
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc && segLen >= 7) {
+        const height = bytes.readUInt16BE(i + 3)
+        const width = bytes.readUInt16BE(i + 5)
+        if (width > 0 && height > 0) return { width, height }
+      }
+      i += segLen
+    }
+  }
+  return null
+}
+
+export function classifyThumbAspect(width, height) {
+  if (!width || !height || width <= 0 || height <= 0) return ''
+  const ratio = width / height
+  if (ratio >= 1.14) return 'landscape'
+  if (ratio >= 0.88) return 'square'
+  return 'portrait'
+}
+
+function runFfmpegPipeThumbPreview(inputBytes, timeoutMs = 4500) {
+  return new Promise(resolve => {
+    let settled = false
+    const finish = val => {
+      if (settled) return
+      settled = true
+      resolve(val)
+    }
+    let child
+    try {
+      child = spawn(
+        'ffmpeg',
+        ['-v', 'error', '-i', 'pipe:0', '-vf', 'scale=48:-2', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '16', 'pipe:1'],
+        { env: mediaPathEnv(), stdio: ['pipe', 'pipe', 'ignore'] },
+      )
+    } catch {
+      finish(null)
+      return
+    }
+    const chunks = []
+    let total = 0
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+      finish(null)
+    }, timeoutMs)
+    child.stdout.on('data', chunk => {
+      total += chunk.length
+      if (total <= 16384) chunks.push(chunk)
+    })
+    child.on('error', () => {
+      clearTimeout(timer)
+      finish(null)
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      if (code !== 0 || total < 80 || total > 4096) {
+        finish(null)
+        return
+      }
+      const out = Buffer.concat(chunks)
+      finish(imageType(out) === 'image/jpeg' ? out : null)
+    })
+    child.stdin.on('error', () => {})
+    try {
+      child.stdin.end(inputBytes)
+    } catch {
+      clearTimeout(timer)
+      finish(null)
+    }
+  })
+}
+
+export async function buildThumbPreviewMeta(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 32 || !imageType(bytes)) {
+    return { thumbPreview: '', thumbAspect: '' }
+  }
+  const dims = readImageDimensions(bytes)
+  const hasRealDims = Boolean(dims && dims.width >= 24 && dims.height >= 24)
+  let thumbAspect = hasRealDims ? classifyThumbAspect(dims.width, dims.height) : ''
+  if (bytes.length <= 2400 && imageType(bytes) === 'image/jpeg') {
+    return {
+      thumbPreview: `data:image/jpeg;base64,${bytes.toString('base64')}`,
+      thumbAspect,
+    }
+  }
+  let previewBuf = await runFfmpegPipeThumbPreview(bytes)
+  if (!previewBuf) {
+    const tmpIn = join(tmpdir(), `vf-lqip-in-${randomUUID()}.img`)
+    const tmpOut = join(tmpdir(), `vf-lqip-out-${randomUUID()}.jpg`)
+    try {
+      await writeFile(tmpIn, bytes, { mode: 0o600 })
+      try {
+        await runFile('ffmpeg', ['-y', '-v', 'error', '-i', tmpIn, '-vf', 'scale=48:-2', '-frames:v', '1', '-q:v', '16', tmpOut], {
+          timeout: 5000,
+          env: mediaPathEnv(),
+        })
+      } catch {
+        await runFile('/usr/bin/sips', ['-Z', '48', '-s', 'format', 'jpeg', '-s', 'formatOptions', '38', tmpIn, '--out', tmpOut], {
+          timeout: 5000,
+        }).catch(() => {})
+      }
+      const cand = await readFile(tmpOut).catch(() => null)
+      if (cand && cand.length >= 80 && cand.length <= 4096 && imageType(cand) === 'image/jpeg') {
+        previewBuf = cand
+      }
+    } finally {
+      await unlink(tmpIn).catch(() => {})
+      await unlink(tmpOut).catch(() => {})
+    }
+  }
+  if (previewBuf && !thumbAspect) {
+    const pDims = readImageDimensions(previewBuf)
+    if (pDims) thumbAspect = classifyThumbAspect(pDims.width, pDims.height)
+  }
+  return {
+    thumbPreview: previewBuf ? `data:image/jpeg;base64,${previewBuf.toString('base64')}` : '',
+    thumbAspect,
+  }
+}
+
+const recentSavedThumbBytes = new Map()
+function rememberSavedThumbBytes(id, bytes) {
+  if (!id || !Buffer.isBuffer(bytes)) return
+  if (recentSavedThumbBytes.has(id)) recentSavedThumbBytes.delete(id)
+  recentSavedThumbBytes.set(id, bytes)
+  while (recentSavedThumbBytes.size > 64) {
+    const oldest = recentSavedThumbBytes.keys().next().value
+    if (oldest === undefined) break
+    recentSavedThumbBytes.delete(oldest)
+  }
+}
+
 async function readBoundedImageBytes(res, limit = MAX_IMAGE_BYTES, invalidMsg = '无效的封面图片') {
   if (!res.body) fail(invalidMsg)
   const chunks = []
@@ -381,6 +554,7 @@ export async function fetchFavoriteCover(value) {
 }
 
 export async function saveFavoriteCover(id, bytes) {
+  rememberSavedThumbBytes(id, bytes)
   if (isTosEnabled()) {
     const key = topicThumbObjectKey(id)
     await putObject(key, bytes, imageType(bytes) || 'image/jpeg')
@@ -401,6 +575,45 @@ export async function saveFavoriteCover(id, bytes) {
     sizeBytes: bytes.length,
   })
   return `topic-thumbs/${id}.jpg`
+}
+
+export async function readLocalTopicThumbBytes(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return null
+  try {
+    const buf = await readFile(thumbFile(id))
+    return buf && buf.length >= 32 && imageType(buf) ? buf : null
+  } catch {
+    return null
+  }
+}
+
+export async function readPersistedTopicThumbBytes(id) {
+  if (cloud || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)) return null
+  const mem = recentSavedThumbBytes.get(id)
+  if (mem && mem.length >= 32 && imageType(mem)) return mem
+  if (isTosEnabled()) {
+    try {
+      const obj = await getObjectStream(topicThumbObjectKey(id), { signal: AbortSignal.timeout(12000) })
+      if (obj?.stream) {
+        const chunks = []
+        let size = 0
+        for await (const chunk of obj.stream) {
+          size += chunk.length
+          if (size > MAX_IMAGE_BYTES) return null
+          chunks.push(chunk)
+        }
+        const buf = Buffer.concat(chunks)
+        if (buf.length >= 32 && imageType(buf)) return buf
+      }
+    } catch {}
+  }
+  return await readLocalTopicThumbBytes(id)
+}
+
+export async function buildSavedThumbPreviewMeta(id, explicitBytes = null) {
+  const bytes = Buffer.isBuffer(explicitBytes) ? explicitBytes : await readPersistedTopicThumbBytes(id)
+  if (!bytes) return { thumbPreview: '', thumbAspect: '' }
+  return await buildThumbPreviewMeta(bytes)
 }
 
 export async function hasPersistedTopicThumb(id) {
@@ -538,6 +751,9 @@ export async function sendCachedTopicThumbById(id, response, method = 'GET', ver
   }
   try {
     const buf = await readFile(thumbFile(id))
+    if (isTosEnabled() && buf.length >= 32 && imageType(buf)) {
+      void saveFavoriteCover(id, buf).catch(() => {})
+    }
     response.writeHead(200, {
       'Content-Type': imageType(buf) || 'image/jpeg',
       'Content-Length': buf.length,

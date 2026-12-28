@@ -1,0 +1,469 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+import { normalizeDouyinModalUrl } from '../src/favorite-rules.js'
+import {
+  DEFAULT_COVER_PRELOAD_COUNT,
+  createTopicCoverPreloader,
+  isSafeInlinePreviewDataUrl,
+  resolveCoverAttemptUrl,
+  resolveTopicCoverSources,
+  selectPriorityCoverItems,
+} from '../src/topic-cover-preloader.js'
+
+const runFile = promisify(execFile)
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
+
+async function generateRealJpegBuffer(width = 360, height = 480, color = '0x2563eb') {
+  const dir = await mkdtemp(join(tmpdir(), 'vf-test-jpg-'))
+  const out = join(dir, 'sample.jpg')
+  try {
+    await runFile('ffmpeg', [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', `color=c=${color}:s=${width}x${height}:d=0.1`,
+      '-frames:v', '1', '-q:v', '4',
+      out,
+    ], {
+      timeout: 8000,
+      env: {
+        ...process.env,
+        PATH: ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', process.env.PATH || ''].join(':'),
+      },
+    })
+    const { readFile } = await import('node:fs/promises')
+    return await readFile(out)
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+test('抖音弹窗链接规范化、封面来源解析、签名直链保护与 100 张预加载并发重试调度', async () => {
+  // 1. 抖音收藏夹/精选弹窗 modal_id 链接自动规范为标准 /video/<id>
+  assert.equal(
+    normalizeDouyinModalUrl('https://www.douyin.com/user/self?modal_id=7721222147373618097&showTab=favorite_collection'),
+    'https://www.douyin.com/video/7721222147373618097',
+  )
+  assert.equal(
+    normalizeDouyinModalUrl('https://www.douyin.com/jingxuan?modal_id=7400000000000000222'),
+    'https://www.douyin.com/video/7400000000000000222',
+  )
+  assert.equal(
+    normalizeDouyinModalUrl('https://www.douyin.com/note/7400000000000000333?modal_id=7400000000000000333'),
+    'https://www.douyin.com/note/7400000000000000333?modal_id=7400000000000000333',
+  )
+
+  // 2. CSS 内联背景安全校验：拒绝包含引号或闭合括号的非法字符串
+  assert.equal(isSafeInlinePreviewDataUrl('data:image/jpeg;base64,/9j/4AAQSkZJRg=='), true)
+  assert.equal(isSafeInlinePreviewDataUrl('data:image/jpeg;base64,abc");background:url(evil)'), false)
+  assert.equal(isSafeInlinePreviewDataUrl('https://evil.example.com/a.jpg'), false)
+
+  // 3. 4 步降级重试 URL 生成：绝不破坏带 X-Amz-Signature 的对象存储签名 URL，第 2 步起自动切回工作台接口并附带 retry 参数
+  const signedTosUrl = 'https://tos.example.com/topic-media/thumbs/t1.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef'
+  const sources = resolveTopicCoverSources({
+    id: 't1',
+    hasThumb: true,
+    thumbKey: 'topic-media/thumbs/t1.jpg',
+    thumbUrl: signedTosUrl,
+    thumbPreview: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+    thumbUpdatedAt: 1735350000000,
+  })
+  assert.equal(sources.hasCover, true)
+  assert.equal(sources.hasHighResCandidate, true)
+  assert.equal(resolveCoverAttemptUrl(sources, 0), signedTosUrl)
+  assert.equal(resolveCoverAttemptUrl(sources, 1), signedTosUrl, '首次重试直链不得追加任何查询参数破坏签名')
+  assert.match(resolveCoverAttemptUrl(sources, 2), /^\/api\/workbench\?topicThumb=1&id=t1&t=1735350000000&retry=2$/)
+  assert.match(resolveCoverAttemptUrl(sources, 3), /^\/api\/workbench\?topicThumb=1&id=t1&t=1735350000000&retry=3$/)
+
+  // 4. 默认预加载挑选恰好 100 张有效封面（优先正式选题 + 最新周参考视频，跳过已删除与纯无图项）
+  const mockPool = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: `topic-${i}`,
+      category: '选题',
+      hasThumb: true,
+      thumbUrl: `https://cdn.example.com/topic-${i}.jpg`,
+      weekStart: '2026-12-22',
+    })),
+    ...Array.from({ length: 130 }, (_, i) => ({
+      id: `ref-${i}`,
+      category: '参考',
+      hasThumb: true,
+      thumbUrl: `https://cdn.example.com/ref-${i}.jpg`,
+      weekStart: i < 60 ? '2026-12-22' : '2026-12-15',
+    })),
+    { id: 'deleted-1', category: '参考', deletedAt: '2026-12-27T00:00:00Z', hasThumb: true, thumbUrl: 'https://cdn.example.com/del.jpg' },
+    { id: 'no-cover-1', category: '参考', hasThumb: false },
+  ]
+  const picked = selectPriorityCoverItems(mockPool)
+  assert.equal(picked.length, DEFAULT_COVER_PRELOAD_COUNT)
+  assert.equal(picked.length, 100)
+  assert.equal(picked.filter(x => x.category === '选题').length, 12)
+  assert.equal(picked.some(x => x.id === 'deleted-1' || x.id === 'no-cover-1'), false)
+
+  // 5. 并发 6 路预加载器 + 瞬态失败自动切回退接口成功加载
+  let currentInflight = 0
+  let peakInflight = 0
+  const requestedUrls = []
+  const transientFailOnce = new Set(['https://cdn.example.com/topic-0.jpg'])
+  const directAlwaysDead = new Set(['https://cdn.example.com/topic-1.jpg'])
+
+  class FakeImage {
+    set src(url) {
+      this._src = url
+      requestedUrls.push(url)
+      currentInflight++
+      if (currentInflight > peakInflight) peakInflight = currentInflight
+      setTimeout(() => {
+        currentInflight--
+        if (transientFailOnce.has(url)) {
+          transientFailOnce.delete(url)
+          this.onerror?.()
+          return
+        }
+        if (directAlwaysDead.has(url)) {
+          this.onerror?.()
+          return
+        }
+        this.onload?.()
+      }, 4)
+    }
+  }
+
+  const preloader = createTopicCoverPreloader({
+    concurrency: 6,
+    retryDelaysMs: [5, 8],
+    ImageCtor: FakeImage,
+  })
+  const scheduled = preloader.preload(mockPool, { maxCount: 100 })
+  assert.equal(scheduled, 100)
+  await preloader.whenIdle()
+  assert.ok(peakInflight <= 6, `并发峰值不应超过 6，实际 ${peakInflight}`)
+  assert.equal(preloader.isLoaded(mockPool[0]), true, '首次失败的 topic-0 应在自动重试后加载成功')
+  assert.equal(preloader.isLoaded(mockPool[1]), true, '直链失效的 topic-1 应在切回 /api/workbench?topicThumb=1 后加载成功')
+  assert.equal(
+    requestedUrls.some(u => u.includes('/api/workbench?topicThumb=1&id=topic-1') && u.includes('retry=2')),
+    true,
+    '直链连续失败后应自动切回工作台封面接口重试',
+  )
+})
+
+test('服务端封面回执确认、48px 低清预览直出、比例识别与 healCovers 本地孤儿封面修复', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'vf-cover-pipeline-srv-'))
+  const prevEnv = {
+    WORKBENCH_DATA: process.env.WORKBENCH_DATA,
+    VF_AUTOMATION_API_KEY: process.env.VF_AUTOMATION_API_KEY,
+    VF_DISABLE_ASYNC_ENRICH: process.env.VF_DISABLE_ASYNC_ENRICH,
+  }
+  process.env.WORKBENCH_DATA = dataDir
+  process.env.VF_AUTOMATION_API_KEY = 'vf-cover-pipeline-test-secret'
+  process.env.VF_DISABLE_ASYNC_ENRICH = '1'
+
+  const { api } = await import('../server.mjs')
+  const { closeDatabase } = await import('../db.mjs')
+  const server = createServer((req, res) => api(req, res))
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  let cookie = ''
+
+  async function req(actionOrQuery, input = {}, useAutoKey = false) {
+    if (actionOrQuery.startsWith('?')) {
+      const r = await fetch(`${base}/api/workbench${actionOrQuery}`, {
+        headers: cookie ? { Cookie: cookie } : {},
+      })
+      return { status: r.status, body: await r.json() }
+    }
+    const headers = { 'Content-Type': 'application/json' }
+    if (useAutoKey) headers['X-VF-Automation-Key'] = 'vf-cover-pipeline-test-secret'
+    else if (cookie) headers.Cookie = cookie
+    const r = await fetch(`${base}/api/workbench`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: actionOrQuery, input }),
+    })
+    return { status: r.status, body: await r.json(), headers: r.headers }
+  }
+
+  try {
+    const reg = await req('account.register', {
+      name: '黄白',
+      email: 'cover-pipeline@test.local',
+      password: 'password123',
+    })
+    assert.equal(reg.status, 200)
+    cookie = (reg.headers.get('set-cookie') || '').split(';')[0]
+
+    const portraitJpg = await generateRealJpegBuffer(360, 480, '0xe11d48')
+    const landscapeJpg = await generateRealJpegBuffer(640, 360, '0x0284c7')
+    const portraitDataUrl = `data:image/jpeg;base64,${portraitJpg.toString('base64')}`
+    const landscapeDataUrl = `data:image/jpeg;base64,${landscapeJpg.toString('base64')}`
+
+    // 1. importWeeklyHot 带 includeCoverReceipts 返回明确落盘回执，并自动生成 <=4KB 的 thumbPreview 与准确 thumbAspect
+    const imp = await req('topics.importWeeklyHot', {
+      runId: 'cov-pipe-run-01',
+      includeAddedKeys: true,
+      includeCoverReceipts: true,
+      items: [
+        {
+          platform: 'instagram',
+          postId: 'CovPipeIg01',
+          url: 'https://www.instagram.com/reel/CovPipeIg01/',
+          title: '竖屏封面低清直出与落盘回执测试',
+          author: 'ig_artist',
+          likes: 52000,
+          thumbnail: portraitDataUrl,
+        },
+        {
+          platform: 'bilibili',
+          postId: 'BV1covPipe02',
+          url: 'https://www.bilibili.com/video/BV1covPipe02',
+          title: '横屏封面比例预锁定测试',
+          author: 'bili_creator',
+          likes: 18000,
+          thumbnail: landscapeDataUrl,
+        },
+        {
+          platform: 'xiaohongshu',
+          postId: '6b24aabbccddeeff00112233',
+          url: 'https://www.xiaohongshu.com/explore/6b24aabbccddeeff00112233',
+          title: '无 token 的每周高赞小红书缺图待补抓测试',
+          author: 'xhs_creator',
+          likes: 9600,
+        },
+      ],
+    }, true)
+    assert.equal(imp.status, 200)
+    assert.equal(imp.body.added, 3)
+    assert.equal(imp.body.savedCoverIds.length, 2)
+    assert.deepEqual(
+      new Set(imp.body.savedCoverPostIds),
+      new Set(['instagram:CovPipeIg01', 'bilibili:BV1covPipe02']),
+    )
+    assert.deepEqual(imp.body.failedCoverIds, [])
+
+    const list1 = (await req('?topics=1')).body.items
+    const igCard = list1.find(x => x.sourcePostId === 'instagram:CovPipeIg01')
+    const biliCard = list1.find(x => x.sourcePostId === 'bilibili:BV1covPipe02')
+    const xhsNoTok = list1.find(x => x.sourcePostId === 'xiaohongshu:6b24aabbccddeeff00112233')
+
+    assert.equal(igCard.hasThumb, true)
+    assert.equal(igCard.thumbAspect, 'portrait')
+    assert.ok(igCard.thumbPreview?.startsWith('data:image/jpeg;base64,'), '应自动生成低清直出预览 thumbPreview')
+    assert.ok(igCard.thumbPreview.length < 6000, `低清预览体积应足够小，实际长度 ${igCard.thumbPreview.length}`)
+
+    assert.equal(biliCard.hasThumb, true)
+    assert.equal(biliCard.thumbAspect, 'landscape')
+    assert.ok(biliCard.thumbPreview?.startsWith('data:image/jpeg;base64,'))
+
+    // 2. 手动提交抖音收藏弹窗链接 user/self?modal_id=... 自动规范为 /video/<id> 并进入待补封面队列
+    const addDy = await req('topics.add', {
+      category: '参考',
+      url: 'https://www.douyin.com/user/self?modal_id=7721222147373618097&showTab=favorite_collection',
+      title: '抖音收藏弹窗链接封面补抓测试',
+      recommendation: '开头节奏与画面转场非常值得参考',
+    })
+    assert.equal(addDy.status, 200)
+    const dyAdded = addDy.body.items.find(x => x.id === addDy.body.collectedId)
+    assert.equal(dyAdded.url, 'https://www.douyin.com/video/7721222147373618097')
+    assert.equal(dyAdded.sourcePostId, 'douyin:7721222147373618097')
+
+    // 3. listPendingEnrichment 同时纳入抖音条目与近期/高赞无 token 小红书缺封面条目
+    const pendingRes = await req('topics.listPendingEnrichment', { onlyMissingCover: true, limit: 20 }, true)
+    assert.equal(pendingRes.status, 200)
+    const pendingPostIds = new Set(pendingRes.body.items.map(x => x.sourcePostId))
+    assert.equal(pendingPostIds.has('douyin:7721222147373618097'), true)
+    assert.equal(pendingPostIds.has('xiaohongshu:6b24aabbccddeeff00112233'), true)
+
+    // 4. 模拟历史收藏同步遗留在磁盘 data/topic-thumbs/<id>.jpg 但 hasThumb 为空且无 thumbPreview 的孤儿封面，验证 topics.healCovers 一键修复
+    await mkdir(join(dataDir, 'topic-thumbs'), { recursive: true })
+    await writeFile(join(dataDir, 'topic-thumbs', `${xhsNoTok.id}.jpg`), portraitJpg)
+
+    const healRes = await req('topics.healCovers', { limit: 50 }, true)
+    assert.equal(healRes.status, 200)
+    assert.ok(healRes.body.healedHasThumb >= 1)
+    assert.ok(healRes.body.previewsGenerated >= 1)
+
+    const list2 = (await req('?topics=1')).body.items
+    const healedXhs = list2.find(x => x.id === xhsNoTok.id)
+    assert.equal(healedXhs.hasThumb, true)
+    assert.equal(healedXhs.thumbAspect, 'portrait')
+    assert.ok(healedXhs.thumbPreview?.startsWith('data:image/jpeg;base64,'))
+
+    // 5. applyBatchEnrichment 返回明确 savedCoverIds / savedCoverPostIds / unmatchedKeys，并对已存在封面的重传幂等返回确认回执
+    const batchRes = await req('topics.applyBatchEnrichment', {
+      includeCoverReceipts: true,
+      items: [
+        {
+          id: dyAdded.id,
+          sourcePostId: 'douyin:7721222147373618097',
+          cover: portraitDataUrl,
+        },
+        {
+          id: healedXhs.id,
+          sourcePostId: healedXhs.sourcePostId,
+          cover: portraitDataUrl,
+          resolvedUrl: 'https://www.xiaohongshu.com/explore/6b24aabbccddeeff00112233?xsec_token=FreshRecoveredTok99&xsec_source=pc_search',
+        },
+        {
+          sourcePostId: 'x:non_existent_post_99999',
+          cover: portraitDataUrl,
+        },
+      ],
+    }, true)
+    assert.equal(batchRes.status, 200)
+    assert.equal(batchRes.body.savedCoverIds.includes(dyAdded.id), true)
+    assert.equal(batchRes.body.savedCoverIds.includes(healedXhs.id), true, '已有封面的重传请求也必须返回确认回执以便客户端移出重传队列')
+    assert.equal(batchRes.body.unmatchedKeys?.includes('x:non_existent_post_99999'), true)
+
+    const list3 = (await req('?topics=1')).body.items
+    const updatedXhs = list3.find(x => x.id === healedXhs.id)
+    assert.match(updatedXhs.resolvedUrl || '', /xsec_token=FreshRecoveredTok99/)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    closeDatabase(dataDir)
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    await rm(dataDir, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+test('Python 抓取端抖音封面注入、大图多级压缩防丢图与本地持久化封面持续重传队列', async () => {
+  const tmpQueueDir = await mkdtemp(join(tmpdir(), 'vf-py-cover-queue-'))
+  const queueFile = join(tmpQueueDir, 'pending-cover-uploads.json')
+  try {
+    const pyScript = `
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, ${JSON.stringify(join(REPO_ROOT, 'scripts'))})
+os.environ["VF_PENDING_COVER_QUEUE_PATH"] = ${JSON.stringify(queueFile)}
+
+import egolite_keyword_search as eks
+import vf_macmini_scraper as sc
+import vf_overseas_collector as oc
+import vf_topic_ai_analyzer as az
+
+# 1. 验证 egolite_keyword_search.py 原生包含小红书与抖音 cover_url 提取，且旧版脚本走结构化注入也能自动补上抖音 cover_url
+assert "extractDyCardCover" in eks.EGO_STEP_JS
+assert "cover_url" in eks.EGO_STEP_JS
+legacy_dy_js = 'const cards = list.map(a => { return { url: a.href.split("?")[0], title, author, likes_label, published_label }; });'
+patched_dy_js = sc._enforce_structural_search_risk_guards(legacy_dy_js)
+assert "cover_url" in patched_dy_js, patched_dy_js
+
+# 2. 验证抖音 modal_id 规范化
+assert az.normalize_douyin_modal_url("https://www.douyin.com/user/self?modal_id=7721222147373618097&showTab=favorite_collection") == "https://www.douyin.com/video/7721222147373618097"
+norm_item = sc.normalize_scraped_item({
+    "platform": "douyin",
+    "url": "https://www.douyin.com/user/self?modal_id=7721222147373618097",
+    "title": "抖音弹窗作品",
+    "author": "测试作者",
+    "likes": 8800,
+    "_skip_cover_inline": True,
+}, "AI视频")
+assert norm_item["url"] == "https://www.douyin.com/video/7721222147373618097"
+assert norm_item["sourcePostId"] == "douyin:7721222147373618097"
+
+# 3. 验证高细节大图（单次 480px q62 可能超体积或复杂格式）通过多级阶梯压缩稳定产出 <=135KB DataURL，绝不丢图变空字符串
+with tempfile.TemporaryDirectory() as td:
+    noisy_png = Path(td) / "noisy.png"
+    ffmpeg_bin = az.resolve_ffmpeg_bin()
+    if ffmpeg_bin:
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x960:rate=1", "-frames:v", "1", str(noisy_png)],
+            check=True,
+            timeout=10,
+        )
+        raw_bytes = noisy_png.read_bytes()
+        d_url = az.compress_image_bytes_to_jpeg_data_url(raw_bytes, max_dim=540, quality=68, max_bytes=45_000)
+        assert d_url.startswith("data:image/jpeg;base64,"), "阶梯降维压缩必须在严格体积上限下依然产出有效封面"
+        raw_out = base64.b64decode(d_url.split(";base64,", 1)[1])
+        assert 300 <= len(raw_out) <= 45_000, len(raw_out)
+
+# 4. 验证持久化封面重传队列：入库异常 / 回执未确认 -> 自动落盘入队 -> 后续轮询持续重传 -> 服务端确认后自动清空队列
+sample_cov = "data:image/jpeg;base64," + base64.b64encode(b"\\xff\\xd8\\xff\\xe0" + b"\\x00" * 400).decode("ascii")
+
+call_count = 0
+def flaky_post(base_url, api_key, action, payload, timeout_s=45):
+    global call_count
+    call_count += 1
+    if call_count == 1:
+        raise RuntimeError("HTTP 502 Bad Gateway")
+    if call_count == 2:
+        # 模拟服务端仅确认了第 1 张，第 2 张 TOS 写入瞬断未确认
+        return {
+            "ok": True,
+            "updated": 1,
+            "coversSaved": 1,
+            "savedCoverIds": ["id-cov-1"],
+            "savedCoverPostIds": ["x:1001"],
+            "failedCoverIds": ["id-cov-2"],
+            "failedCoverPostIds": ["x:1002"],
+        }
+    return {
+        "ok": True,
+        "updated": 1,
+        "coversSaved": 1,
+        "savedCoverIds": ["id-cov-2"],
+        "savedCoverPostIds": ["x:1002"],
+        "failedCoverIds": [],
+        "failedCoverPostIds": [],
+    }
+
+orig_post = az._post_workbench_https
+az._post_workbench_https = flaky_post
+try:
+    batch = [
+        {"id": "id-cov-1", "sourcePostId": "x:1001", "cover": sample_cov},
+        {"id": "id-cov-2", "sourcePostId": "x:1002", "cover": sample_cov},
+    ]
+    # 第 1 次提交抛 502，2 张封面全部持久化落盘
+    failed_once = False
+    try:
+        az._submit_backfill_batch_with_cover_retry("https://127.0.0.1:4173", "k", batch, log_fn=lambda *a: None)
+    except RuntimeError:
+        failed_once = True
+    assert failed_once is True
+    q1 = az.load_pending_cover_uploads()
+    assert set(q1.keys()) == {"x:1001", "x:1002"}, q1
+
+    # 第 2 次 flush：x:1001 确认移出队列，x:1002 未确认保留在队列并递增 attempts
+    r1 = az.flush_pending_cover_uploads("https://127.0.0.1:4173", "k", ignore_backoff=True, log_fn=lambda *a: None)
+    assert r1 == {"due": 2, "confirmed": 1, "remaining": 1}, r1
+    q2 = az.load_pending_cover_uploads()
+    assert set(q2.keys()) == {"x:1002"}, q2
+    assert q2["x:1002"]["attempts"] >= 1
+
+    # 第 3 次 flush：x:1002 成功确认，队列彻底清空
+    r2 = az.flush_pending_cover_uploads("https://127.0.0.1:4173", "k", ignore_backoff=True, log_fn=lambda *a: None)
+    assert r2 == {"due": 1, "confirmed": 1, "remaining": 0}, r2
+    assert az.has_pending_cover_uploads() is False
+finally:
+    az._post_workbench_https = orig_post
+
+print("PY_COVER_PIPELINE_OK")
+`
+    const { stdout } = await runFile('python3', ['-c', pyScript], {
+      cwd: REPO_ROOT,
+      timeout: 25000,
+      env: {
+        ...process.env,
+        PATH: ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', process.env.PATH || ''].join(':'),
+      },
+    })
+    assert.match(stdout, /PY_COVER_PIPELINE_OK/)
+  } finally {
+    await rm(tmpQueueDir, { recursive: true, force: true }).catch(() => {})
+  }
+})

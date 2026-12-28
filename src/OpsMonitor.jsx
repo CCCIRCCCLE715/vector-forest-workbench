@@ -7,6 +7,7 @@ import {
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
 import { MemberAvatarGroup } from './components/MemberAvatar.jsx'
+import { COVER_RETRY_DELAYS_MS, resolveCoverAttemptUrl, resolveTopicCoverSources } from './topic-cover-preloader.js'
 import { useAccount, usePageState } from './Account.jsx'
 import {
   buildAccountHistory, formatOpsTime, inferSlotFromLegacyText, inferXhsSlotFromLegacyText,
@@ -173,16 +174,40 @@ function RunTopicThumb({ item, onPlay }) {
   const isImageNote = item?.mediaType === 'image'
   const sp = String(item?.sourcePlatform || item?.sourcePostId || '').toLowerCase()
   const u = String(item?.url || '').toLowerCase()
-  const defaultAspect = (sp.startsWith('bilibili') || sp.startsWith('youtube') || u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com'))
-    ? 'landscape'
-    : 'portrait'
+  const defaultAspect = (item?.thumbAspect === 'portrait' || item?.thumbAspect === 'landscape' || item?.thumbAspect === 'square')
+    ? item.thumbAspect
+    : ((sp.startsWith('bilibili') || sp.startsWith('youtube') || u.includes('bilibili.com') || u.includes('b23.tv') || u.includes('youtube.com') || u.includes('youtu.be'))
+      ? 'landscape'
+      : 'portrait')
+  const sources = useMemo(
+    () => resolveTopicCoverSources(item),
+    [item?.id, item?.hasThumb, item?.thumbKey, item?.thumbUrl, item?.thumbnail, item?.thumbPreview, item?.thumbUpdatedAt],
+  )
   const [aspect, setAspect] = useState(defaultAspect)
+  const [attempt, setAttempt] = useState(0)
+  const [hdLoaded, setHdLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
-  const hasPreview = Boolean(item?.hasThumb || item?.thumbnail || item?.thumbUrl)
-  const src = (typeof item?.thumbnail === 'string' && (item.thumbnail.startsWith('data:') || item.thumbnail.startsWith('http')))
-    ? item.thumbnail
-    : `/api/workbench?topicThumb=1&id=${encodeURIComponent(item.id)}${item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : ''}`
+  const retryTimerRef = useRef(null)
+  const src = resolveCoverAttemptUrl(sources, attempt)
+  const canTryHighRes = Boolean(sources.hasHighResCandidate && src && !failed)
   const playable = isPlayableTopicMedia(item)
+
+  useEffect(() => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+    setAttempt(0)
+    setHdLoaded(false)
+    setFailed(false)
+    setAspect(defaultAspect)
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
+    }
+  }, [item?.id, defaultAspect, sources.directSrc, sources.fallbackSrc])
 
   return (
     <div
@@ -195,26 +220,48 @@ function RunTopicThumb({ item, onPlay }) {
       }}
       title={playable ? '点击预览播放' : undefined}
     >
-      {hasPreview && !failed ? (
+      {sources.previewSrc && (
+        <span
+          className={'topic-thumb-lqip' + (hdLoaded ? ' is-hidden' : '')}
+          style={{ backgroundImage: `url("${sources.previewSrc}")` }}
+        />
+      )}
+      {canTryHighRes ? (
         <img
+          key={`${item?.id || 'run'}:${attempt}`}
+          className={'topic-thumb-hd' + ((hdLoaded || !sources.previewSrc) ? ' is-loaded' : '')}
           src={src}
-          alt={item.title || '封面'}
-          loading="lazy"
+          alt={item?.title || '封面'}
+          loading="eager"
+          decoding="async"
           onLoad={e => {
             const w = e.currentTarget.naturalWidth
             const h = e.currentTarget.naturalHeight
-            if (w && h) {
+            if (w >= 24 && h >= 24) {
               const r = w / h
               setAspect(r >= 1.14 ? 'landscape' : r >= 0.88 ? 'square' : 'portrait')
             }
+            setHdLoaded(true)
           }}
-          onError={() => setFailed(true)}
+          onError={() => {
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+            if (attempt < COVER_RETRY_DELAYS_MS.length) {
+              const nextAttempt = attempt + 1
+              const delay = COVER_RETRY_DELAYS_MS[attempt]
+              retryTimerRef.current = setTimeout(() => {
+                retryTimerRef.current = null
+                setAttempt(nextAttempt)
+              }, delay)
+            } else {
+              setFailed(true)
+            }
+          }}
         />
-      ) : (
+      ) : !sources.previewSrc ? (
         <div className="topic-thumb-placeholder">
           {isImageNote ? <ImageIcon size={18}/> : <Film size={18}/>}
         </div>
-      )}
+      ) : null}
       <span className="topic-thumb-kind">{isImageNote ? '图文' : '视频'}</span>
     </div>
   )
