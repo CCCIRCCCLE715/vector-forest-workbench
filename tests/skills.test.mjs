@@ -16,9 +16,10 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
 
   const { api } = await import('../server.mjs')
   const {
-    computeGitBlobSha1, createZipBuffer, getActiveSkillEntryText, getActiveSkillMarkdown,
-    parseGithubRepoUrl, parseSkillFrontmatter, parseZipBuffer,
+    checkGithubSkillUpdates, computeGitBlobSha1, createZipBuffer, getActiveSkillEntryText,
+    getActiveSkillMarkdown, parseGithubRepoUrl, parseSkillFrontmatter, parseZipBuffer,
   } = await import('../skills.mjs')
+  const { readJson: rawReadJson, writeJson: rawWriteJson } = await import('../storage.mjs')
 
   const server = createServer(api)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -856,6 +857,235 @@ test('内容工具 Skill 库：四大分类、仅管理员维护、完整包拉�
       assert.ok(bindCreateOk.data.saved.githubCommit)
       assert.equal(bindCreateOk.data.saved.contentHash, origBackfillHash)
       assert.match(bindCreateOk.data.saved.skillMarkdown, /补推测试正文/)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  await t.test('线上历史未推包哈希自愈、后台防旧提交回滚、空仓禁强推自动快进补推与大二进制文件分批推送', async () => {
+    const realFetch = globalThis.fetch
+    // 1. 构造线上真实历史现场：
+    // - builtin-huangbai-cover-and-copy 已落盘新包（githubCommit=""，远端仍有旧提交 old_cover_sha）
+    // - builtin-short-video-cover-generator 已落盘含 >2MB 大文件的包（contentHash="" 缺失、githubCommit=""，远端为 0 提交空仓且禁止 force push）
+    const pkgDir = join(directory, 'skill-packages')
+    await mkdir(pkgDir, { recursive: true })
+
+    const newerLocalCoverZip = createZipBuffer([
+      {
+        path: 'huangbai-cover-and-copy/SKILL.md',
+        data: Buffer.from('---\nname: huangbai-cover-and-copy\ndescription: 线上待补推新版封面指令\n---\n# 封面设计与文案新版未推稿\n', 'utf8'),
+      },
+      {
+        path: 'huangbai-cover-and-copy/assets/ref.txt',
+        data: Buffer.from('newer-local-workbench-asset\n', 'utf8'),
+      },
+    ])
+    const bigFontBytes = Buffer.alloc(2.3 * 1024 * 1024, 0x42) // > 2 MB binary asset to exercise largeBlobs batching
+    const emptyRepoCoverZip = createZipBuffer([
+      {
+        path: 'short-video-cover-generator/SKILL.md',
+        data: Buffer.from('---\nname: short-video-cover-generator\ndescription: 独立创意封面含大字体包\n---\n# 短视频独立创意封面完整版\n', 'utf8'),
+      },
+      {
+        path: 'short-video-cover-generator/assets/SourceHanSans.otf',
+        data: bigFontBytes,
+      },
+    ])
+
+    await writeFile(join(pkgDir, 'builtin-huangbai-cover-and-copy.zip'), newerLocalCoverZip)
+    await writeFile(join(pkgDir, 'builtin-short-video-cover-generator.zip'), emptyRepoCoverZip)
+
+    const { data: rawSkillsDoc, etag } = await rawReadJson('skills.json', { items: [] }, true)
+    rawSkillsDoc.items = rawSkillsDoc.items.map(it => {
+      if (it.id === 'builtin-huangbai-cover-and-copy') {
+        return { ...it, githubCommit: '', contentHash: '', updatedAt: '2026-12-28T12:42:42.199Z' }
+      }
+      if (it.id === 'builtin-short-video-cover-generator') {
+        return { ...it, githubCommit: '', contentHash: '', updatedAt: '2026-12-03T03:34:31.997Z' }
+      }
+      return it
+    })
+    await rawWriteJson('skills.json', rawSkillsDoc, etag)
+
+    // 首次读取自动回填两个历史落盘包的真实 contentHash
+    const hydratedRead = await get('?skills=1', adminCookie)
+    assert.equal(hydratedRead.status, 200)
+    const hydCover = hydratedRead.data.items.find(i => i.id === 'builtin-huangbai-cover-and-copy')
+    const hydShort = hydratedRead.data.items.find(i => i.id === 'builtin-short-video-cover-generator')
+    assert.ok(hydCover.contentHash, '已落盘包缺少 contentHash 时应自动回填')
+    assert.ok(hydShort.contentHash, '27MB 创意封面历史包缺少 contentHash 时应自动回填')
+    assert.equal(hydCover.githubCommit, '')
+    assert.equal(hydShort.githubCommit, '')
+
+    const origCoverHash = hydCover.contentHash
+    const origShortHash = hydShort.contentHash
+
+    let coverRemoteHead = '606df4e000000000000000000000000000009999'
+    let shortBootstrapped = false
+    let shortRemoteHead = ''
+    let shortHeadTree = 'short_tree_0'
+    const shortTrees = new Map([['short_tree_0', []]])
+    const shortCommitParents = []
+    let sawForceRejected = false
+    let largeBlobUploaded = false
+
+    const oldRemoteCoverZip = createZipBuffer([
+      {
+        path: 'huangbai-cover-and-copy-master/SKILL.md',
+        data: Buffer.from('---\nname: huangbai-cover-and-copy\ndescription: 远端十二月初旧版\n---\n# 远端旧版封面\n', 'utf8'),
+      },
+    ])
+
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url)
+      const method = String(init.method || 'GET').toUpperCase()
+      if (target.startsWith('http://127.0.0.1:')) return realFetch(url, init)
+
+      if (target === 'https://api.github.com/user') {
+        return new Response(JSON.stringify({ login: 'huangbai-AI' }), { status: 200 })
+      }
+
+      // 1) huangbai-cover-and-copy (existing master branch with stale remote commit)
+      if (target === 'https://github.com/huangbai-AI/huangbai-cover-and-copy.git/info/refs?service=git-upload-pack') {
+        const body = `001e# service=git-upload-pack\n00000062${coverRemoteHead} HEAD\0symref=HEAD:refs/heads/master\n0041${coverRemoteHead} refs/heads/master\n0000`
+        return new Response(body, { status: 200 })
+      }
+      if (target === 'https://codeload.github.com/huangbai-AI/huangbai-cover-and-copy/zip/master') {
+        return new Response(oldRemoteCoverZip, { status: 200, headers: { 'Content-Type': 'application/zip' } })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy' && method === 'GET') {
+        return new Response(JSON.stringify({
+          full_name: 'huangbai-AI/huangbai-cover-and-copy',
+          default_branch: 'master',
+          permissions: { push: true },
+        }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/ref/heads/master' && method === 'GET') {
+        return new Response(JSON.stringify({ ref: 'refs/heads/master', object: { sha: coverRemoteHead } }), { status: 200 })
+      }
+      if (target === `https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/commits/${coverRemoteHead}` && method === 'GET') {
+        return new Response(JSON.stringify({ sha: coverRemoteHead, tree: { sha: 'old_cover_tree' } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/trees/old_cover_tree?recursive=1' && method === 'GET') {
+        return new Response(JSON.stringify({ sha: 'old_cover_tree', truncated: false, tree: [] }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/blobs' && method === 'POST') {
+        const raw = Buffer.from(JSON.parse(init.body).content, 'base64')
+        return new Response(JSON.stringify({ sha: computeGitBlobSha1(raw) }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/trees' && method === 'POST') {
+        return new Response(JSON.stringify({ sha: 'pushed_cover_tree_v2' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/commits' && method === 'POST') {
+        return new Response(JSON.stringify({ sha: 'f1e2d3c44556677889900aabbccddeeff1122334' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/huangbai-cover-and-copy/git/refs/heads/master' && method === 'PATCH') {
+        coverRemoteHead = JSON.parse(init.body).sha
+        return new Response(JSON.stringify({ ref: 'refs/heads/master', object: { sha: coverRemoteHead } }), { status: 200 })
+      }
+
+      // 2) short-video-cover-generator-skill (0-commit empty repo + force-push ruleset block + >2MB blob)
+      if (target === 'https://github.com/huangbai-AI/short-video-cover-generator-skill.git/info/refs?service=git-upload-pack') {
+        if (!shortBootstrapped) return new Response('001e# service=git-upload-pack\n0000', { status: 200 })
+        const body = `001e# service=git-upload-pack\n00000060${shortRemoteHead} HEAD\0symref=HEAD:refs/heads/main\n003f${shortRemoteHead} refs/heads/main\n0000`
+        return new Response(body, { status: 200 })
+      }
+      if (target.startsWith('https://codeload.github.com/huangbai-AI/short-video-cover-generator-skill/zip/')) {
+        return new Response('Not Found', { status: 404 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill' && method === 'GET') {
+        return new Response(JSON.stringify({
+          full_name: 'huangbai-AI/short-video-cover-generator-skill',
+          default_branch: 'main',
+          permissions: { push: true },
+        }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/commits/main' && method === 'GET') {
+        if (!shortBootstrapped) {
+          return new Response(JSON.stringify({ message: 'Git Repository is empty.' }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ sha: shortRemoteHead }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/ref/heads/main' && method === 'GET') {
+        if (!shortBootstrapped) {
+          return new Response(JSON.stringify({ message: 'Git Repository is empty.' }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ ref: 'refs/heads/main', object: { sha: shortRemoteHead } }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/contents/SKILL.md' && method === 'PUT') {
+        shortBootstrapped = true
+        shortRemoteHead = '2222222000000000000000000000000000000222'
+        shortHeadTree = 'short_tree_boot'
+        shortTrees.set(shortHeadTree, [])
+        return new Response(JSON.stringify({ commit: { sha: shortRemoteHead } }), { status: 201 })
+      }
+      if (target.startsWith('https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/commits/') && method === 'GET') {
+        return new Response(JSON.stringify({ sha: shortRemoteHead, tree: { sha: shortHeadTree } }), { status: 200 })
+      }
+      if (target.startsWith('https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/trees/') && method === 'GET') {
+        return new Response(JSON.stringify({ sha: shortHeadTree, truncated: false, tree: shortTrees.get(shortHeadTree) || [] }), { status: 200 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/blobs' && method === 'POST') {
+        const raw = Buffer.from(JSON.parse(init.body).content, 'base64')
+        if (raw.length > 2 * 1024 * 1024) largeBlobUploaded = true
+        return new Response(JSON.stringify({ sha: computeGitBlobSha1(raw) }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/trees' && method === 'POST') {
+        shortTrees.set('short_tree_full', JSON.parse(init.body).tree)
+        return new Response(JSON.stringify({ sha: 'short_tree_full' }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/commits' && method === 'POST') {
+        const body = JSON.parse(init.body)
+        shortCommitParents.push(body.parents)
+        const cSha = body.parents?.length
+          ? 'd9c8b7a000000000000000000000000000000999'
+          : '0000000111111111111111111111111111111000'
+        return new Response(JSON.stringify({ sha: cSha }), { status: 201 })
+      }
+      if (target === 'https://api.github.com/repos/huangbai-AI/short-video-cover-generator-skill/git/refs/heads/main' && method === 'PATCH') {
+        const body = JSON.parse(init.body)
+        if (body.force) {
+          sawForceRejected = true
+          return new Response(JSON.stringify({ message: 'Repository rule violations found: Cannot force-push to this branch' }), { status: 422 })
+        }
+        shortRemoteHead = body.sha
+        shortHeadTree = 'short_tree_full'
+        return new Response(JSON.stringify({ ref: 'refs/heads/main', object: { sha: shortRemoteHead } }), { status: 200 })
+      }
+
+      // 其他内置仓库模拟网络不可达以便聚焦验证这两个待补推项
+      return new Response('offline', { status: 503 })
+    }
+
+    try {
+      // A. 后台非强制检查（force: false）：绝不能用远端旧包回滚未推送的工作台新版，且 0 提交空仓不应把本地已存包刷坏
+      await checkGithubSkillUpdates({ force: false })
+      const afterBg = await get('?skills=1', adminCookie)
+      const bgCover = afterBg.data.items.find(i => i.id === 'builtin-huangbai-cover-and-copy')
+      const bgShort = afterBg.data.items.find(i => i.id === 'builtin-short-video-cover-generator')
+      assert.equal(bgCover.contentHash, origCoverHash, '后台检查绝不能用远端旧提交回滚工作台未推新包')
+      assert.equal(bgCover.githubCommit, '', '未推送前保持 githubCommit 为空以便前端显示“未推 GitHub · 立即推送”')
+      assert.match(bgCover.skillMarkdown, /封面设计与文案新版未推稿/)
+      assert.equal(bgShort.contentHash, origShortHash)
+      assert.equal(bgShort.githubCommit, '')
+
+      // B. 手动点击「检查 GitHub」（skills.checkGithub -> force: true）：自动将两个历史未推包补推至 GitHub！
+      const manualSync = await post('skills.checkGithub', {}, adminCookie)
+      assert.equal(manualSync.status, 200)
+      assert.equal(manualSync.data.pushedCount, 2)
+      assert.ok(manualSync.data.pushedNames.includes('封面设计与文案'))
+      assert.ok(manualSync.data.pushedNames.includes('短视频独立创意封面'))
+      assert.equal(sawForceRejected, true, '应命中空仓禁止 force push 分支并自动回退为快进子提交')
+      assert.equal(largeBlobUploaded, true, '超过 2MB 的二进制大文件应走分批大文件通道成功上传')
+      assert.equal(shortCommitParents.length, 2)
+      assert.deepEqual(shortCommitParents[1], ['2222222000000000000000000000000000000222'])
+
+      const pushedCover = manualSync.data.items.find(i => i.id === 'builtin-huangbai-cover-and-copy')
+      const pushedShort = manualSync.data.items.find(i => i.id === 'builtin-short-video-cover-generator')
+      assert.equal(pushedCover.githubCommit, 'f1e2d3c')
+      assert.equal(pushedShort.githubCommit, 'd9c8b7a')
+      assert.equal(pushedCover.contentHash, origCoverHash)
+      assert.equal(pushedShort.contentHash, origShortHash)
     } finally {
       globalThis.fetch = realFetch
     }

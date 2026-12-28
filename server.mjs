@@ -1889,6 +1889,9 @@ export async function api(request, response) {
     if (body.action === 'skills.checkGithub') {
       assertModuleAccess(actor, 'skills')
       const result = await checkGithubSkillUpdates({ force: true, actor })
+      if (result.pushedCount > 0) {
+        await recordActivity(actor, 'skills.update', `补推 Skill 至 GitHub：${result.pushedNames.join('、')}`).catch(() => {})
+      }
       if (result.updatedCount > 0) {
         await recordActivity(actor, 'skills.update', `同步 GitHub 更新：${result.updatedNames.join('、')}`).catch(() => {})
       }
