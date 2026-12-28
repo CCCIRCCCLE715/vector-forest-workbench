@@ -451,6 +451,10 @@ test('WebKit 多宽度实机校验：「本周」标签零截断、平台与来�
       if (br.right > countR.left + 1 || br.right > btnR.right) {
         issues.push('本周 badge overlaps count or button edge: badgeRight=' + br.right + ' countLeft=' + countR.left)
       }
+      const dateLbl = weekBadge.closest('.topic-period-item').querySelector('.topic-period-item-label')
+      if (window.innerWidth >= 1024 && dateLbl && dateLbl.scrollWidth > dateLbl.clientWidth + 1) {
+        issues.push('desktop week date label truncated: scrollW=' + dateLbl.scrollWidth + ' clientW=' + dateLbl.clientWidth)
+      }
     }
 
     // 2. 核验卡片底部不再有零散的「详情」「编辑」按钮，统一移入右侧 .topic-row-side
@@ -533,6 +537,11 @@ test('WebKit 多宽度实机校验：「本周」标签零截断、平台与来�
       if (!modal) {
         issues.push('clicking 详情 / 编辑 did not open .topic-detail modal')
       } else {
+        const h2Rect = modal.querySelector('.dialog-head h2')?.getBoundingClientRect()
+        const closeRect = modal.querySelector('.dialog-close')?.getBoundingClientRect()
+        if (h2Rect && closeRect && parseFloat(getComputedStyle(modal.querySelector('.dialog-head h2')).paddingRight) < 30) {
+          issues.push('detail dialog h2 missing right padding guard for close button')
+        }
         const editTab = Array.from(modal.querySelectorAll('.topic-detail-mode-tabs button[role="tab"]'))
           .find(b => b.textContent.includes('编辑信息'))
         if (!editTab) {

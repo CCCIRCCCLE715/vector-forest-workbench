@@ -962,7 +962,8 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     const pool = activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
-      matchesTopicSourceChannel(item, activeSourceChannel)
+      matchesTopicSourceChannel(item, activeSourceChannel) &&
+      (!effectivePlatformFilter || topicPlatformFilterLabel(item) === effectivePlatformFilter)
     )
     for (const item of pool) {
       for (const wk of itemActiveWeeks(item)) {
@@ -973,14 +974,15 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       weeksList: [...counts.keys()].sort((a, b) => b.localeCompare(a)),
       weekCounts: counts,
     }
-  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, currentWeek])
+  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, effectivePlatformFilter, currentWeek])
 
   const { monthsList, monthCounts } = useMemo(() => {
     const counts = new Map()
     const pool = activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
-      matchesTopicSourceChannel(item, activeSourceChannel)
+      matchesTopicSourceChannel(item, activeSourceChannel) &&
+      (!effectivePlatformFilter || topicPlatformFilterLabel(item) === effectivePlatformFilter)
     )
     for (const item of pool) {
       for (const m of itemActiveMonths(item)) {
@@ -991,15 +993,16 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       monthsList: [...counts.keys()].sort((a, b) => b.localeCompare(a)),
       monthCounts: counts,
     }
-  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel])
+  }, [activeItems, activePartition, selectedMember, members, activeSourceChannel, effectivePlatformFilter])
 
   const sidebarTotalActiveCount = useMemo(() =>
     activeItems.filter(item =>
       (!activePartition || item.category === activePartition) &&
       matchesTopicMember(item, selectedMember, members) &&
-      matchesTopicSourceChannel(item, activeSourceChannel)
+      matchesTopicSourceChannel(item, activeSourceChannel) &&
+      (!effectivePlatformFilter || topicPlatformFilterLabel(item) === effectivePlatformFilter)
     ).length,
-  [activeItems, activePartition, selectedMember, members, activeSourceChannel])
+  [activeItems, activePartition, selectedMember, members, activeSourceChannel, effectivePlatformFilter])
 
   const platformsList = useMemo(
     () => sortPlatformFilterOptions(partitionScoped.map(item => topicPlatformFilterLabel(item)).filter(Boolean)),
@@ -2689,13 +2692,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                       )}
                     </div>
 
-                    <div className="topic-detail-meta-chips">
-                      <span className="topic-stat-chip">入库来源：{topicSourceOriginLabel(selected)}</span>
-                      {selected.sourceAuthor && <span className="topic-stat-chip">作者：@{String(selected.sourceAuthor).replace(/^@+/, '')}</span>}
-                      {meaningfulWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
-                      {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
-                      {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
-                    </div>
+                    {(selected.sourceAuthor || meaningfulWeeklyKeywords(selected).length > 0 || selected.publishedAt || selected.publishedLabel || selected.capturedAt) && (
+                      <div className="topic-detail-meta-chips">
+                        {selected.sourceAuthor && <span className="topic-stat-chip">作者：@{String(selected.sourceAuthor).replace(/^@+/, '')}</span>}
+                        {meaningfulWeeklyKeywords(selected).map(kw => <span key={kw} className="topic-keyword-chip">关键词：{kw}</span>)}
+                        {(selected.publishedAt || selected.publishedLabel) && <span className="topic-stat-chip">发布 {selected.publishedAt || selected.publishedLabel}</span>}
+                        {selected.capturedAt && <span className="topic-stat-chip">抓取于 {itemCollectedDate({ createdAt: selected.capturedAt })}</span>}
+                      </div>
+                    )}
                   </div>
                 </div>
                 {supplementErr && <p className="form-error" role="alert">{supplementErr}</p>}

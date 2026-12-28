@@ -68,7 +68,7 @@
 .topic-avatar { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; border-radius:50%; background:var(--secondary); border:1px solid var(--border); color:var(--secondary-foreground); font-size:10.5px; font-weight:620; line-height:1; letter-spacing:0; text-align:center; padding:0; flex-shrink:0; }
 .topic-error { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; border-radius:9px; background:var(--vf-danger-soft); border:1px solid var(--vf-danger-border); color:var(--vf-danger); font-size:12.5px; }
 
-.topic-board-layout { display:grid; grid-template-columns:238px minmax(0,1fr); gap:16px; align-items:start; min-width:0; }
+.topic-board-layout { display:grid; grid-template-columns:258px minmax(0,1fr); gap:16px; align-items:start; min-width:0; }
 .topic-period-nav { padding:12px 11px; display:grid; gap:10px; min-width:0; }
 .topic-period-mobile-toggle { display:none; }
 .topic-period-body { display:grid; gap:10px; min-width:0; }
@@ -286,6 +286,7 @@
 /* 详情、内联编辑、立项列表、推荐理由与评论共享组件 */
 .topic-detail { width:min(640px, calc(100vw - 24px)); max-width:min(640px, calc(100vw - 24px)); max-height:88dvh; overflow-y:auto; overflow-x:hidden; box-sizing:border-box; display:grid; grid-template-columns:minmax(0, 1fr); gap:12px; }
 .topic-detail > * { min-width:0; max-width:100%; }
+.topic-detail .dialog-head h2 { padding-right:36px; line-height:1.38; overflow-wrap:anywhere; }
 .topic-detail-mode-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding-bottom:10px; border-bottom:1px solid var(--border); }
 .topic-detail-mode-tabs { display:inline-flex; align-items:center; gap:3px; padding:3px; border-radius:8px; background:var(--muted); }
 .topic-detail-mode-tabs button { display:inline-flex; align-items:center; gap:5px; padding:5px 11px; border-radius:6px; font-size:12px; color:var(--muted-foreground); white-space:nowrap; cursor:pointer; }
