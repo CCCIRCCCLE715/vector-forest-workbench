@@ -74,7 +74,6 @@ export function Editor({ editor, data, close, save, onUploaded }) {
     return editor.record.kind !== release && !allSelectableKinds.includes(editor.record.kind)
   })
   const [syncMonthToDate, setSyncMonthToDate] = useState(true)
-  const [syncDealDelivery, setSyncDealDelivery] = useState(true)
   const [statusTouched, setStatusTouched] = useState(false)
 
   const [form, setForm] = useState(() => {
@@ -181,24 +180,13 @@ export function Editor({ editor, data, close, save, onUploaded }) {
     derivedDateMonth !== form.month
   )
 
-  const hasDealDeliveryChange = Boolean(
-    (editingProject && editor.record?.dealId && (
-      (form.end || '') !== (editor.record.end || '') ||
-      (form.end && (form.endPeriod || 'pm') !== (editor.record.endPeriod || 'pm'))
-    )) ||
-    (isRelease && project?.dealId && (
-      (form.end || '') !== (project.end || '') ||
-      (form.end && (form.endPeriod || 'pm') !== (project.endPeriod || 'pm'))
-    ))
-  )
-
   const matchingUnscheduledStage = !editingProject && !editor.record && !customKindMode && project
     ? data.stages.find(st => st.projectId === project.id && st.kind === form.kind && !st.start && !st.end)
     : null
 
   async function deleteProject() {
     const { id, name } = editor.record
-    if (!confirm(`确定删除「${name}」？\n项目、排期、任务和审片记录将从团队工作台移除，已关联商单将自动解绑。外部文档不受影响。`)) return
+    if (!confirm(`确定删除「${name}」？\n项目、排期和审片记录将从团队工作台移除。外部文档不受影响。`)) return
     setPending('delete')
     setError('')
     try {
@@ -276,9 +264,6 @@ export function Editor({ editor, data, close, save, onUploaded }) {
           baseUpdatedAt: opened.updatedAt || '',
         }
       }
-      if (hasDealDeliveryChange && syncDealDelivery) {
-        payload = { ...payload, syncDealDelivery: true }
-      }
       payload = {
         ...payload,
         checkScheduleImpact: true,
@@ -329,10 +314,6 @@ export function Editor({ editor, data, close, save, onUploaded }) {
                 <span>排期已跨月，将归属月份同步更新为 {monthLabel(derivedDateMonth)}</span>
               </label>}
             </>}
-            {hasDealDeliveryChange && <label className="span-2 studio-inline-check">
-              <input type="checkbox" checked={syncDealDelivery} onChange={e => setSyncDealDelivery(e.target.checked)}/>
-              <span>同步更新关联商单的「客户要求交付日」</span>
-            </label>}
             {showField('platforms') && <fieldset className="span-2"><legend>分发平台</legend><div className="checks">
               {projectPlatforms.map(platform => <label key={platform} className={form.platforms.includes(platform) ? 'checked' : ''}>
                 <input type="checkbox" checked={form.platforms.includes(platform)} onChange={event => set('platforms', event.target.checked ? [...form.platforms, platform] : form.platforms.filter(p => p !== platform))}/>
@@ -387,10 +368,6 @@ export function Editor({ editor, data, close, save, onUploaded }) {
               {dateField('start', '开始日期')}
               {dateField('end', '节点日期')}
             </>}
-            {hasDealDeliveryChange && <label className="span-2 studio-inline-check">
-              <input type="checkbox" checked={syncDealDelivery} onChange={e => setSyncDealDelivery(e.target.checked)}/>
-              <span>同步更新关联商单的「客户要求交付日」</span>
-            </label>}
             {!isRelease && (effectiveStart || effectiveEnd) && (form.end || form.start) && (
               (effectiveStart && (form.start || form.end) < effectiveStart) ||
               (effectiveEnd && (form.end || form.start) > effectiveEnd)

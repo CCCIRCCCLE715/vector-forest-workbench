@@ -104,10 +104,12 @@ if (innerWidth > 860) {
   find('.install-guide-dialog .dialog-close')?.click()
   await until(() => !find('.install-guide-dialog'))
 }
-for (const hidden of ['deals', 'tasks']) {
+for (const hidden of ['deals', 'deals/legacy-99', 'tasks', 'tasks/sub-1']) {
   await click('review')
-  await until(() => active() === 'review')
+  await until(() => active() === 'review' && location.hash === '#review')
   location.hash = '#' + hidden
-  await until(() => active() === 'overview')
+  await until(() => active() === 'overview' && location.hash === '#overview')
+  history.back()
+  await until(() => active() === 'review' && location.hash === '#review')
 }
 window.navigationIssues = issues

@@ -87,7 +87,7 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'update_stage',
-    description: '更新某个项目阶段的排期日期或状态（会生成待确认修改卡片，由成员点击确认后同步到甘特图和任务进展）。',
+    description: '更新某个项目阶段的排期日期或状态（会生成待确认修改卡片，由成员点击确认后同步到排期甘特图）。',
     parameters: {
       type: 'object',
       properties: {

@@ -383,6 +383,7 @@ function App() {
     const before = previousRoute.current
     previousRoute.current = route
     if (currentRoute() !== route) history.pushState(null, '', '#' + route)
+    else if (location.hash && location.hash !== '#' + route) history.replaceState(null, '', '#' + route)
     if (before !== route && !isStudioStepChange(before, route)) {
       window.scrollTo(0, positions.get(route) || 0)
     }
@@ -401,7 +402,11 @@ function App() {
     history.scrollRestoration = 'manual'
     const changePage = () => {
       cancelOpen()
-      showRoute(currentRoute())
+      const next = currentRoute()
+      if (location.hash && location.hash !== '#' + next) {
+        history.replaceState(null, '', '#' + next)
+      }
+      showRoute(next)
     }
     const onPopState = () => {
       if (sheetHistoryPushed.current) {
