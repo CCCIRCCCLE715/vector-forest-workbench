@@ -5096,9 +5096,12 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
     ? rawInput.batteryCharging
     : (rawInput.batteryCharging === undefined ? (prevObj?.batteryCharging ?? null) : null)
   const chargeLimitPercent = safeMetricFloat(rawInput.chargeLimitPercent, 10, 100, 0)
+  const screenLocked = typeof rawInput.screenLocked === 'boolean'
+    ? rawInput.screenLocked
+    : (rawInput.screenLocked === undefined ? (prevObj?.screenLocked ?? null) : null)
 
   const hasAnyValidMetric = [
-    cpuPercent, loadAvg1m, memUsedGb, memTotalGb, memPercent, diskFreeGb, diskTotalGb, nasMounted, uptimeSeconds, egoProcessCount, batteryPercent,
+    cpuPercent, loadAvg1m, memUsedGb, memTotalGb, memPercent, diskFreeGb, diskTotalGb, nasMounted, uptimeSeconds, egoProcessCount, batteryPercent, screenLocked,
   ].some(v => v !== null)
   if (!hasAnyValidMetric) return prevObj || null
 
@@ -5127,6 +5130,7 @@ export function normalizeSystemMetrics(rawInput, prevObj = null) {
     ...(batteryPercent !== null ? { batteryPercent } : {}),
     ...(batteryCharging !== null ? { batteryCharging } : {}),
     ...(chargeLimitPercent !== null ? { chargeLimitPercent } : {}),
+    ...(screenLocked !== null ? { screenLocked } : {}),
     collectedAt,
   }
 }
@@ -5859,6 +5863,15 @@ export async function updateWorkerTask(input = {}, nowMs = Date.now()) {
       }
       if (input.systemMetrics) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
+      }
+      if (typeof input.screenLocked === 'boolean') {
+        data.worker.systemMetrics = {
+          ...(data.worker.systemMetrics && typeof data.worker.systemMetrics === 'object' ? data.worker.systemMetrics : {}),
+          screenLocked: input.screenLocked,
+        }
+      }
+      if ((!data.worker.workerId || data.worker.workerId === 'macmini') && data.macminiHost && data.worker.systemMetrics) {
+        data.macminiHost.systemMetrics = data.worker.systemMetrics
       }
       if (Array.isArray(input.services)) {
         const nextSvcs = normalizeStandbyServices(input.services, data.worker.services)
@@ -7500,6 +7513,9 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
     cmd.finishedAt = nowIso
     cmd.resultSummary = resultSummary
     cmd.error = errorText
+    if (typeof input.screenLocked === 'boolean') {
+      cmd.screenLocked = input.screenLocked
+    }
     if (isVerifiedLogin !== undefined) {
       cmd.verified = isVerifiedLogin
     }
@@ -7533,6 +7549,15 @@ export async function reportWorkerCommand(input = {}, nowMs = Date.now()) {
       if (input.host) data.worker.host = sanitizeOpsText(input.host, 80)
       if (input.systemMetrics) {
         data.worker.systemMetrics = normalizeSystemMetrics(input.systemMetrics, data.worker.systemMetrics)
+      }
+      if (typeof input.screenLocked === 'boolean') {
+        data.worker.systemMetrics = {
+          ...(data.worker.systemMetrics && typeof data.worker.systemMetrics === 'object' ? data.worker.systemMetrics : {}),
+          screenLocked: input.screenLocked,
+        }
+      }
+      if ((!data.worker.workerId || data.worker.workerId === 'macmini') && data.macminiHost && data.worker.systemMetrics) {
+        data.macminiHost.systemMetrics = data.worker.systemMetrics
       }
       if (Array.isArray(input.services)) {
         const nextSvcs = normalizeStandbyServices(input.services, data.worker.services)

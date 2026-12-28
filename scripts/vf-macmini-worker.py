@@ -1865,6 +1865,34 @@ def _probe_nas_disk_with_timeout(timeout_s: float = 2.5) -> dict:
     }
 
 
+def probe_screen_locked() -> bool | None:
+    """只读探测 macOS 控制台会话当前是否处于锁屏状态（CGSSessionScreenIsLocked）。"""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import plistlib
+
+        p = _ORIG_SUBPROCESS_RUN(
+            ["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"],
+            capture_output=True,
+            timeout=2,
+        )
+        if p.returncode != 0 or not p.stdout:
+            return None
+        pl = plistlib.loads(p.stdout)
+        users = pl.get("IOConsoleUsers") if isinstance(pl, dict) else None
+        if isinstance(users, list) and users:
+            dict_users = [u for u in users if isinstance(u, dict)]
+            cgs = next((u for u in dict_users if u.get("kCGSSessionOnConsoleKey") is True), None) or (dict_users[0] if dict_users else None)
+            if isinstance(cgs, dict):
+                if "CGSSessionScreenIsLocked" in cgs:
+                    return bool(cgs.get("CGSSessionScreenIsLocked"))
+                return False
+    except Exception:
+        return None
+    return None
+
+
 def collect_system_metrics() -> dict:
     """使用固定 C 语言环境与独立超时子进程采集 CPU/负载/内存/本机磁盘/外接 NAS 盘与 Ego Lite 进程占用。"""
     now_iso = datetime.now(SH_TZ).isoformat()
@@ -2000,6 +2028,8 @@ def collect_system_metrics() -> dict:
     except Exception:
         pass
 
+    screen_locked = probe_screen_locked()
+
     return {
         "cpuPercent": cpu_pct,
         "loadAvg1m": la1,
@@ -2016,6 +2046,7 @@ def collect_system_metrics() -> dict:
         "uptimeSeconds": uptime_seconds,
         "egoProcessCount": ego_proc_count,
         "egoMemMb": ego_mem_mb,
+        **({"screenLocked": screen_locked} if isinstance(screen_locked, bool) else {}),
         "collectedAt": now_iso,
     }
 
@@ -3182,15 +3213,25 @@ if (!isAllowedHttpsUrl(initialUrl)) {{
                 save_local_account_nickname(platform, clean_slot, discovered_nick)
 
     slot_label = "备用槽 (xhs-backup)" if clean_slot == "xhs-backup" else "默认槽 (default)"
+    screen_locked = probe_screen_locked() is True
     if already_logged_in:
         return {
             "alreadyLoggedIn": True,
+            "screenLocked": screen_locked,
             "finalUrl": final_url,
             **({"accountName": discovered_nick, "accountNameSlot": clean_slot} if discovered_nick else {}),
-            "summary": f"已在 Mac mini 前置打开 {slot_label} 的 {platform} 窗口，且实时检测到当前已正常登录无需扫码，已自动恢复绿灯",
+            "summary": f"已在 Mac mini 后台打开 {slot_label} 的 {platform} 页面，实时确认当前已正常登录无需解锁扫码，已自动恢复绿灯",
+        }
+    if screen_locked:
+        return {
+            "alreadyLoggedIn": False,
+            "screenLocked": True,
+            "finalUrl": final_url,
+            "summary": f"Mac mini 当前处于锁屏状态：已在后台备好 {slot_label} 的 {platform} 窗口，请用 ToDesk/远程桌面或现场解锁屏幕后查看（纯扫码可直接点「隔空扫码」）",
         }
     return {
         "alreadyLoggedIn": False,
+        "screenLocked": False,
         "finalUrl": final_url,
         "summary": f"已在 Mac mini 前置打开 {slot_label} 的 {platform} 窗口，可直接在屏幕扫码或验证",
     }
@@ -4572,6 +4613,8 @@ def handle_control_command(base_url: str, api_key: str, host: str, cmd_obj: dict
             open_res = open_platform_on_macmini(platform, slot)
             if isinstance(open_res, dict):
                 summary = str(open_res.get("summary") or "")
+                if isinstance(open_res.get("screenLocked"), bool):
+                    extra_fields["screenLocked"] = open_res["screenLocked"]
                 if open_res.get("alreadyLoggedIn"):
                     extra_fields["alreadyLoggedIn"] = True
                     extra_fields["verifiedAt"] = datetime.now(SH_TZ).isoformat()

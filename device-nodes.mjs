@@ -124,7 +124,7 @@ export const DEVICE_TOGGLE_CATALOG = [
   {
     id: 'taskReceiver',
     label: '接收团队派单',
-    desc: '允许在工作台向这台电脑派发本地智能体任务',
+    desc: '超级管理员可直接开关，开启时成员电脑无需点任何确认',
     scopes: ['personal', 'duty'],
     defaultPersonal: true,
     defaultDuty: true,
@@ -133,7 +133,7 @@ export const DEVICE_TOGGLE_CATALOG = [
   {
     id: 'autoAcceptTasks',
     label: '空闲自动接单',
-    desc: '指派给本人的任务无需手动点击确认，空闲时自动唤起执行',
+    desc: '收到派单免点接单，空闲时自动唤起本地智能体执行',
     scopes: ['personal', 'duty'],
     defaultPersonal: false,
     defaultDuty: false,
@@ -330,6 +330,10 @@ export function canActorControlOps(actor) {
   } catch {
     return false
   }
+}
+
+export function canManageTeamDevice(actor) {
+  return Boolean(actor?.id && (isSuperAdmin(actor) || canActorControlOps(actor)))
 }
 
 function projectDispatchForView(d) {
@@ -548,7 +552,7 @@ export async function updateDeviceConfig(input = {}, actor, nowMs = Date.now()) 
   const targetId = cleanId(input.targetId, 64, '')
   if (!targetId) fail('缺少目标设备标识')
 
-  const isAdminControl = canActorControlOps(actor)
+  const isTeamDeviceAdmin = canManageTeamDevice(actor)
   const isKnownDuty = targetId === 'macmini' || targetId === 'huangremote'
   const nowIso = new Date(nowMs).toISOString()
 
@@ -564,8 +568,8 @@ export async function updateDeviceConfig(input = {}, actor, nowMs = Date.now()) 
 
     if (isKnownDuty || clientDev?.role === 'duty' || input.role === 'duty') {
       assertOpsControlAccess(actor)
-    } else if (clientDev && clientDev.ownerId !== actor.id && !isAdminControl) {
-      fail('仅设备本人或运维管理员可修改该电脑的后台程序开关', 403)
+    } else if (clientDev && clientDev.ownerId !== actor.id && !isTeamDeviceAdmin) {
+      fail('仅超级管理员或该电脑成员可修改后台程序开关', 403)
     }
 
     if (clientDev && (input.role === 'duty' || input.role === 'personal')) {
@@ -678,9 +682,9 @@ export async function createAgentDispatch(input = {}, actor, nowMs = Date.now())
       targetOwnerName = dev.ownerName || targetOwnerName
     }
 
-    // 若派给他人电脑，需要具备运维/团队派单权限（派给自己名下的另一台电脑始终允许）
-    if (targetOwnerId && targetOwnerId !== actor.id) {
-      assertOpsControlAccess(actor)
+    // 若派给他人电脑，超级管理员或运维管理员可直接派发（派给自己名下的电脑始终允许）
+    if (targetOwnerId && targetOwnerId !== actor.id && !canManageTeamDevice(actor)) {
+      fail('仅超级管理员可向其他成员的工作电脑派发任务', 403)
     }
 
     const dispatch = {
@@ -783,7 +787,7 @@ export async function cancelOrRejectAgentDispatch(input = {}, actor, nowMs = Dat
   const op = input?.operation === 'reject' ? 'reject' : 'cancel'
   if (!dispatchId) fail('缺少任务编号 dispatchId')
 
-  const isAdmin = canActorControlOps(actor)
+  const isAdmin = canManageTeamDevice(actor)
   const nowIso = new Date(nowMs).toISOString()
 
   return queueDeviceStoreWrite(async () => {
@@ -851,7 +855,7 @@ export async function reportAgentDispatchResult(input = {}, { actor = null, disp
       const devOwnerId = (found.claimedByDeviceId && data.clientDevices?.[found.claimedByDeviceId]?.ownerId) ||
         (found.targetDeviceId && data.clientDevices?.[found.targetDeviceId]?.ownerId) || ''
       const isOwner = found.targetOwnerId === actor.id || devOwnerId === actor.id
-      if (!isOwner && !canActorControlOps(actor)) {
+      if (!isOwner && !canManageTeamDevice(actor)) {
         fail('无权提交该派单的执行结果', 403)
       }
     }
