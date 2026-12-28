@@ -61,7 +61,13 @@ export function isReservedOpsRunId(rawId) {
 const DEFAULT_XHS_SLOTS = ['default', 'xhs-backup']
 
 export const VALID_FREQUENCIES = new Set(['weekly', 'twice_weekly', 'every_3_days', 'daily'])
-export const VALID_RULE_MODES = new Set(['search', 'feed', 'trending', 'target'])
+export const VALID_RULE_MODES = new Set(['search', 'feed', 'trending', 'target', 'summary'])
+export const VALID_SUMMARY_SCOPES = new Set(['current_week', 'recent_7d', 'recent_14d'])
+export const DEFAULT_SUMMARY_CONFIG = {
+  scope: 'current_week',
+  includeHistoryRecall: true,
+  proposalCount: 5,
+}
 export const ALL_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'tiktok', 'instagram', 'youtube', 'github', 'hellogithub']
 export const SEARCH_ALLOWED_PLATFORMS = ['xiaohongshu', 'douyin', 'bilibili', 'x', 'youtube']
 export const TRENDING_ALLOWED_PLATFORMS = ['github', 'hellogithub']
@@ -1953,10 +1959,42 @@ export function parseRuleTargetsList(raw, strict = false) {
   return out
 }
 
+export function normalizeSummaryRuleConfig(input = {}, base = DEFAULT_SUMMARY_CONFIG, strict = false) {
+  const fallback = {
+    ...DEFAULT_SUMMARY_CONFIG,
+    ...(base && typeof base === 'object' ? base : {}),
+  }
+  const src = input && typeof input === 'object' ? input : {}
+  const rawScope = src.scope !== undefined ? String(src.scope || '').trim() : fallback.scope
+  if (strict && src.scope !== undefined && !VALID_SUMMARY_SCOPES.has(rawScope)) {
+    fail('请选择有效的总结分析范围（本周参考库、近 7 天或近 14 天）')
+  }
+  const scope = VALID_SUMMARY_SCOPES.has(rawScope) ? rawScope : (VALID_SUMMARY_SCOPES.has(fallback.scope) ? fallback.scope : 'current_week')
+  const includeHistoryRecall = parseStrictBoolean(
+    src.includeHistoryRecall,
+    fallback.includeHistoryRecall ?? true,
+    strict,
+    '顺带召回历史相关参考开关',
+  )
+  const rawCount = src.proposalCount !== undefined ? src.proposalCount : fallback.proposalCount
+  const proposalCount = (strict && src.proposalCount !== undefined)
+    ? parseBoundedInt(rawCount, 2, 12, '每次生成选题提案数')
+    : (Number.isFinite(Number(rawCount)) && Number(rawCount) >= 2 && Number(rawCount) <= 12
+      ? Math.floor(Number(rawCount))
+      : (Number.isFinite(Number(fallback.proposalCount)) ? Math.max(2, Math.min(12, Math.floor(Number(fallback.proposalCount)))) : 5))
+
+  return {
+    scope,
+    includeHistoryRecall,
+    proposalCount,
+  }
+}
+
 function defaultRuleNameByMode(mode) {
   if (mode === 'feed') return '海外慢速刷流'
   if (mode === 'trending') return '开源榜单周精选'
   if (mode === 'target') return '特定博主与网站追更'
+  if (mode === 'summary') return '本周选题分析总结'
   return '关键词高赞检索'
 }
 
@@ -2051,7 +2089,7 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   const fallbackBase = base || deriveRulesFromLegacyConfig({})[0]
   const rawMode = typeof input.mode === 'string' ? input.mode.trim() : (fallbackBase.mode || 'search')
   if (strict && !VALID_RULE_MODES.has(rawMode)) {
-    fail('请选择有效的规则类型（关键词检索、慢速刷流、开源榜单或特定博主/网站）')
+    fail('请选择有效的规则类型（关键词检索、慢速刷流、开源榜单、特定博主/网站或选题分析总结）')
   }
   const mode = VALID_RULE_MODES.has(rawMode) ? rawMode : 'search'
   const id = cleanIdentifier(input.id || fallbackBase.id || '', 64, '') || ('rule-' + randomUUID().slice(0, 8))
@@ -2073,20 +2111,25 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
   }
   const finalWeekdays = weekdays.length > 0 ? weekdays : [3]
 
-  const rawTime = typeof input.runTime === 'string' ? input.runTime.trim() : (fallbackBase.runTime || '09:00')
+  const defaultTimeForMode = mode === 'summary' ? '20:30' : '09:00'
+  const rawTime = typeof input.runTime === 'string' ? input.runTime.trim() : (base?.runTime || (mode === 'summary' ? '20:30' : fallbackBase.runTime) || defaultTimeForMode)
   if (strict && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime)) {
     fail(`规则「${name}」：请填写有效的执行时间（格式 HH:mm，如 09:00）`)
   }
-  const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : '09:00'
+  const runTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawTime) ? rawTime : defaultTimeForMode
 
-  const rawJitter = input.scheduleJitterMinutes !== undefined ? input.scheduleJitterMinutes : (fallbackBase.scheduleJitterMinutes ?? 30)
+  const defaultJitterForMode = mode === 'summary' ? 10 : 30
+  const rawJitter = input.scheduleJitterMinutes !== undefined
+    ? input.scheduleJitterMinutes
+    : (base?.scheduleJitterMinutes ?? (mode === 'summary' ? 10 : (fallbackBase.scheduleJitterMinutes ?? 30)))
   const scheduleJitterMinutes = (strict && input.scheduleJitterMinutes !== undefined)
     ? parseBoundedInt(rawJitter, 0, 240, `规则「${name}」定时随机浮动分钟数`)
-    : (Number.isFinite(Number(rawJitter)) && Number(rawJitter) >= 0 && Number(rawJitter) <= 240 ? Math.floor(Number(rawJitter)) : 30)
+    : (Number.isFinite(Number(rawJitter)) && Number(rawJitter) >= 0 && Number(rawJitter) <= 240 ? Math.floor(Number(rawJitter)) : defaultJitterForMode)
 
   const targets = mode === 'target'
     ? parseRuleTargetsList(input.targets !== undefined ? input.targets : (fallbackBase.targets || []), strict)
     : []
+  const summaryConfig = normalizeSummaryRuleConfig(input.summaryConfig, fallbackBase.summaryConfig, strict && mode === 'summary')
 
   const allowedForMode = mode === 'feed'
     ? FEED_ALLOWED_PLATFORMS
@@ -2094,10 +2137,14 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
       ? TRENDING_ALLOWED_PLATFORMS
       : mode === 'search'
         ? SEARCH_ALLOWED_PLATFORMS
-        : ALL_ALLOWED_PLATFORMS
+        : mode === 'summary'
+          ? []
+          : ALL_ALLOWED_PLATFORMS
 
   let platforms = []
-  if (mode === 'target') {
+  if (mode === 'summary') {
+    platforms = []
+  } else if (mode === 'target') {
     const derivedTargetPlats = [...new Set(targets.map(t => t.platform).filter(p => ALL_ALLOWED_PLATFORMS.includes(p)))]
     platforms = derivedTargetPlats
     if (strict && enabled && targets.length === 0) {
@@ -2191,6 +2238,7 @@ export function normalizeCaptureRule(input = {}, base = null, strict = false) {
     platforms,
     keywords,
     targets,
+    summaryConfig,
     thresholds: {
       minLikes,
       publishWindowDays: resolveNum('publishWindowDays', 1, 365, 7, '发布时间范围（天）'),
@@ -2336,7 +2384,10 @@ export function normalizeWeeklyHotConfig(input = {}, base = defaultWeeklyHotConf
   const allowedOrder = ALL_ALLOWED_PLATFORMS
   const platSet = new Set((Array.isArray(rawPlats) ? rawPlats : []).map(normalizePlatformKey).filter(p => allowedOrder.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
-  if (strict && enabled && platforms.length === 0) {
+  const hasPlatformlessActiveRule = input.platforms === undefined &&
+    Array.isArray(merged.rules) &&
+    merged.rules.some(r => r && r.enabled && (r.mode === 'summary' || r.mode === 'target'))
+  if (strict && enabled && platforms.length === 0 && !hasPlatformlessActiveRule) {
     fail('启用自动抓取时，请至少勾选一个抓取平台')
   }
 
@@ -2794,6 +2845,11 @@ function buildRunRecord(input = {}, extraStats = {}) {
   const ruleId = cleanIdentifier(input.ruleId, 64, '')
   const ruleName = sanitizeOpsText(input.ruleName || '', 80)
   const ruleMode = VALID_RULE_MODES.has(input.ruleMode) ? input.ruleMode : ''
+  const summaryId = cleanIdentifier(extraStats.summaryId ?? input.summaryId, 80, '')
+  const rawWeekStart = typeof (extraStats.weekStart ?? input.weekStart) === 'string'
+    ? String(extraStats.weekStart ?? input.weekStart).trim()
+    : ''
+  const weekStart = /^\d{4}-\d{2}-\d{2}$/.test(rawWeekStart) ? rawWeekStart : ''
   const cleanTopicIdList = list => Array.isArray(list)
     ? [...new Set(list.map(v => cleanIdentifier(String(v || ''), 80, '')).filter(Boolean))].slice(0, 500)
     : []
@@ -2809,6 +2865,8 @@ function buildRunRecord(input = {}, extraStats = {}) {
     ...(ruleId ? { ruleId } : {}),
     ...(ruleName ? { ruleName } : {}),
     ...(ruleMode ? { ruleMode } : {}),
+    ...(summaryId ? { summaryId } : {}),
+    ...(weekStart ? { weekStart } : {}),
     status,
     hasError,
     startedAt,
@@ -3090,6 +3148,8 @@ export async function commitJobRunAtomic(input = {}, extraStats = {}, customComm
           ...(record.ruleId || prev.ruleId ? { ruleId: record.ruleId || prev.ruleId } : {}),
           ...(record.ruleName || prev.ruleName ? { ruleName: record.ruleName || prev.ruleName } : {}),
           ...(record.ruleMode || prev.ruleMode ? { ruleMode: record.ruleMode || prev.ruleMode } : {}),
+          ...(record.summaryId || prev.summaryId ? { summaryId: record.summaryId || prev.summaryId } : {}),
+          ...(record.weekStart || prev.weekStart ? { weekStart: record.weekStart || prev.weekStart } : {}),
           ...(mergedAddedIds.length > 0 ? { addedTopicIds: mergedAddedIds } : {}),
           ...(mergedDuplicateIds.length > 0 ? { duplicateTopicIds: mergedDuplicateIds } : {}),
           attemptId: attemptId || prev.attemptId || undefined,
@@ -5975,11 +6035,12 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       || configuredRulesList.find(r => r.mode === 'target' && (r.targets || []).some(t => t && t.platform === 'youtube')))
     : null
 
-  const ruleMode = matchedRule
+  const rawRuleMode = matchedRule
     ? matchedRule.mode
     : ytTargetRule
       ? 'target'
-      : (hasExplicitInputRuleMode ? input.ruleMode : '')
+      : (hasExplicitInputRuleMode ? input.ruleMode : (input.kind === 'topic_summary' ? 'summary' : ''))
+  const ruleMode = rawRuleMode
   const ruleId = matchedRule ? matchedRule.id : (ytTargetRule ? ytTargetRule.id : '')
   const ruleName = matchedRule ? matchedRule.name : (ytTargetRule ? ytTargetRule.name : sanitizeOpsText(input.ruleName || '', 80))
 
@@ -5987,11 +6048,21 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     ? 'overseas_feed'
     : ruleMode === 'target'
       ? 'target_watch'
-      : 'weekly_hot'
-  const kind = ytTargetRule ? 'target_watch' : cleanIdentifier(input.kind, 40, defaultKind)
+      : ruleMode === 'summary'
+        ? 'topic_summary'
+        : 'weekly_hot'
+  const kind = ytTargetRule
+    ? 'target_watch'
+    : ruleMode === 'summary'
+      ? 'topic_summary'
+      : cleanIdentifier(input.kind, 40, defaultKind)
+  const isSummaryTask = ruleMode === 'summary' || kind === 'topic_summary'
+  const summaryConfig = isSummaryTask
+    ? normalizeSummaryRuleConfig(input.summaryConfig, matchedRule?.summaryConfig || DEFAULT_SUMMARY_CONFIG, Boolean(input.summaryConfig))
+    : null
   const allowedOrder = ALL_ALLOWED_PLATFORMS
 
-  const targets = ruleMode === 'target' || kind === 'target_watch'
+  const targets = (!isSummaryTask && (ruleMode === 'target' || kind === 'target_watch'))
     ? (matchedRule
       ? matchedRule.targets
       : ytTargetRule
@@ -6002,26 +6073,30 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
     fail('请至少添加一个要抓取的特定博主或网站地址')
   }
 
-  const defaultPlats = matchedRule
-    ? matchedRule.platforms
-    : (kind === 'overseas_feed' || ruleMode === 'feed')
-      ? ['x', 'tiktok', 'instagram']
+  const defaultPlats = isSummaryTask
+    ? []
+    : matchedRule
+      ? matchedRule.platforms
+      : (kind === 'overseas_feed' || ruleMode === 'feed')
+        ? ['x', 'tiktok', 'instagram']
+        : ruleMode === 'trending'
+          ? ['github', 'hellogithub']
+          : (ruleMode === 'target' || kind === 'target_watch')
+            ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
+            : config.platforms
+  const rawPlats = isSummaryTask ? [] : (hasExplicitInputPlats ? input.platforms : defaultPlats)
+  const modeAllowedPlats = isSummaryTask
+    ? []
+    : ruleMode === 'feed'
+      ? FEED_ALLOWED_PLATFORMS
       : ruleMode === 'trending'
-        ? ['github', 'hellogithub']
-        : (ruleMode === 'target' || kind === 'target_watch')
-          ? [...new Set(targets.map(t => t.platform).filter(p => allowedOrder.includes(p)))]
-          : config.platforms
-  const rawPlats = hasExplicitInputPlats ? input.platforms : defaultPlats
-  const modeAllowedPlats = ruleMode === 'feed'
-    ? FEED_ALLOWED_PLATFORMS
-    : ruleMode === 'trending'
-      ? TRENDING_ALLOWED_PLATFORMS
-      : ruleMode === 'search'
-        ? [...SEARCH_ALLOWED_PLATFORMS, ...TRENDING_ALLOWED_PLATFORMS]
-        : allowedOrder
+        ? TRENDING_ALLOWED_PLATFORMS
+        : ruleMode === 'search'
+          ? [...SEARCH_ALLOWED_PLATFORMS, ...TRENDING_ALLOWED_PLATFORMS]
+          : allowedOrder
   const platSet = new Set(rawPlats.map(normalizePlatformKey).filter(p => modeAllowedPlats.includes(p)))
   const platforms = allowedOrder.filter(p => platSet.has(p))
-  if ((kind === 'weekly_hot' || kind === 'overseas_feed') && ruleMode !== 'target' && platforms.length === 0) {
+  if (!isSummaryTask && (kind === 'weekly_hot' || kind === 'overseas_feed') && ruleMode !== 'target' && platforms.length === 0) {
     fail('请至少选择一个要执行的平台')
   }
 
@@ -6030,16 +6105,17 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
   let baseKeywords = matchedRule ? matchedRule.keywords : (ytSearchRule ? ytSearchRule.keywords : config.keywords)
   if (
     (!Array.isArray(baseKeywords) || baseKeywords.length === 0) &&
+    platforms.length > 0 &&
     platforms.every(p => p === 'youtube') &&
     !matchedRule
   ) {
     const xKws = Array.isArray(config.overseas?.xSearchKeywords) ? config.overseas.xSearchKeywords : []
     baseKeywords = xKws.length > 0 ? xKws : ['AI video tutorial', 'Vibe Coding', 'AI workflow']
   }
-  const keywords = ruleMode === 'feed' || ruleMode === 'target' || ruleMode === 'trending'
+  const keywords = isSummaryTask || ruleMode === 'feed' || ruleMode === 'target' || ruleMode === 'trending'
     ? (ruleMode === 'trending' && hasExplicitKeywords ? parseKeywordsList(input.keywords) : [])
     : (hasExplicitKeywords ? parseKeywordsList(input.keywords) : (hasGeneralKeywordPlat ? baseKeywords : []))
-  if (kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'target' && ruleMode !== 'trending' && hasGeneralKeywordPlat && keywords.length === 0) {
+  if (!isSummaryTask && kind === 'weekly_hot' && ruleMode !== 'feed' && ruleMode !== 'target' && ruleMode !== 'trending' && hasGeneralKeywordPlat && keywords.length === 0) {
     fail('包含检索平台时，请至少配置一个搜索关键词')
   }
 
@@ -6080,8 +6156,13 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
   const allFeedOverseasOnly = platforms.length > 0 && platforms.every(p => FEED_ALLOWED_PLATFORMS.includes(p))
   const allTrendingOnly = platforms.length > 0 && platforms.every(p => TRENDING_ALLOWED_PLATFORMS.includes(p))
   const platText = platforms.map(platformDisplayName).join(' / ')
+  const summaryScopeText = summaryConfig
+    ? (summaryConfig.scope === 'recent_14d' ? '近 14 天参考' : summaryConfig.scope === 'recent_7d' ? '近 7 天参考' : '本周参考')
+    : ''
   let defaultTitle = 'Mac mini 调度任务'
-  if (matchedRule) {
+  if (isSummaryTask) {
+    defaultTitle = `${matchedRule?.name || '本周选题分析总结'}（${summaryScopeText} · ${summaryConfig.proposalCount} 个提案）`
+  } else if (matchedRule) {
     defaultTitle = `${matchedRule.name}${platText ? `（${platText}）` : (targets.length ? `（${targets.length} 个目标）` : '')}`
   } else if (ruleMode === 'target' || kind === 'target_watch') {
     defaultTitle = `定点抓取（${targets.length} 个博主/网站目标）`
@@ -6114,6 +6195,10 @@ export async function enqueueWorkerTask(input = {}, actor, nowMs = Date.now()) {
       platforms,
       keywords,
       ...(targets.length > 0 ? { targets } : {}),
+      ...(summaryConfig ? { summaryConfig } : {}),
+      ...(typeof input.weekStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.weekStart.trim())
+        ? { weekStart: input.weekStart.trim() }
+        : {}),
       thresholds: normalizedTaskCfg.thresholds,
       overseas: normalizedTaskCfg.overseas,
       aiCuration: normalizeAiCurationConfig(input.aiCuration, config?.aiCuration || DEFAULT_AI_CURATION, false),

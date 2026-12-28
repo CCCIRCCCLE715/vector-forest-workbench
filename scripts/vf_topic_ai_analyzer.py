@@ -1514,6 +1514,168 @@ def run_backfill_once(
     }
 
 
+def call_gemini_weekly_summary(
+    ctx: dict[str, Any],
+    api_key: str = "",
+    proxy_url: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    gkey = (api_key or resolve_gemini_api_key()).strip()
+    if not gkey or os.environ.get("WORKBENCH_SKIP_AI_CLI") == "1":
+        return None, ""
+    eff_proxy = proxy_url or detect_local_proxy()
+    handlers: list[urllib.request.BaseHandler] = (
+        [urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}), _NoRedirectHandler()]
+        if eff_proxy
+        else [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
+    )
+    opener = urllib.request.build_opener(*handlers)
+
+    ai_cur = ctx.get("aiCuration") if isinstance(ctx.get("aiCuration"), dict) else {}
+    sum_cfg = ctx.get("summaryConfig") if isinstance(ctx.get("summaryConfig"), dict) else {}
+    proposal_count = max(2, min(12, int(sum_cfg.get("proposalCount") or 5)))
+    ordered_models = resolve_curation_model_chain(str(ai_cur.get("model") or ""))
+
+    weights_map = _resolve_category_weights(ai_cur)
+    weights_desc = "、".join(
+        f"{k}:{'高权重' if v == 'high' else '低权重' if v == 'low' else '中权重'}"
+        for k, v in weights_map.items()
+    )
+
+    prompt = "\n".join([
+        "你是黄白团队的资深选题策划主编。请通读本周选题中台【参考库】收录的高表现素材（以及补充召回的历史高赞参考），结合账号选品标准与待拍商单，生成一份高质量的《本周选题分析总结简报》。",
+        "",
+        "【硬性策划与表达要求】",
+        "1. 严格遵循黄白自然口语实操风格：严禁使用“接得住”“不会串”等生硬说法（改用“完全搞得定”“一直保持一致”“前后统一”等顺口大白话）。",
+        "2. 重点做「跨参考组合提案 + 历史排重」：优先将 2～3 条互补的参考组合起来（主参考借前 3 秒惊艳成果或反差钩子，辅助参考借 3 步实操方法、开源工具或对比验证环节）；单条素材极具爆款改编潜力时也可单条深挖。",
+        "3. 严格与【已有正式选题库】排重：已有正式选题拍过或定过题的相同切口必须换新场景或跳过。",
+        "4. 若【近期 30 天待拍商单】非空且有自然贴合切口，可安排 1～2 个 track='deal_match' 的合作选题并关联真实 matchedDeal；不贴合绝不硬凑。",
+        f"5. 共生成 {proposal_count} 个方向互补、可直接上选题会讨论定题的候选提案。",
+        "6. references 中的 topicId 必须 100% 原样取自下方参考池的 id，严禁编造！",
+        "",
+        f"【品类权重】{weights_desc}",
+        str(ai_cur.get("profilePrompt") or ""),
+        "",
+        f"【目标周表】{ctx.get('weekLabel') or ''}（本周参考 {ctx.get('analyzedRefCount') or 0} 条，历史补充 {ctx.get('historyRecallCount') or 0} 条）",
+        "【近期 30 天待拍商单】",
+        json.dumps(ctx.get("activeDeals") or [], ensure_ascii=False),
+        "【已有正式选题库（必须排重）】",
+        json.dumps(ctx.get("existingTopics") or [], ensure_ascii=False),
+        "【本周新增参考素材池】",
+        json.dumps(ctx.get("primaryReferences") or [], ensure_ascii=False),
+        "【历史补充参考池】",
+        json.dumps(ctx.get("historyReferences") or [], ensure_ascii=False),
+        "",
+        "请只输出合法 JSON 对象，字段包含 trendOverview (120-240字趋势风向)、hotKeywords (4-6个高频词数组)、proposals (提案数组，每项含 title, track, matchedDeal, typeTags, angle, description, tags, references:[{topicId, role, borrowPoint}])。",
+    ])
+
+    base_api = (os.environ.get("VF_GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    body_bytes = json.dumps(
+        {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.45, "responseMimeType": "application/json"},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    for model in ordered_models:
+        url = f"{base_api}/models/{urllib.parse.quote(model, safe='')}:generateContent?key={urllib.parse.quote(gkey, safe='')}"
+        req = urllib.request.Request(url, data=body_bytes, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with opener.open(req, timeout=45) as resp:
+                raw_payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parts = (((raw_payload.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+            text_out = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            parsed = _parse_json_object_from_text(text_out)
+            if isinstance(parsed, dict) and isinstance(parsed.get("proposals"), list) and len(parsed["proposals"]) > 0:
+                parsed["trendOverview"] = sanitize_huangbai_wording(str(parsed.get("trendOverview") or ""))
+                for prop in parsed["proposals"]:
+                    if isinstance(prop, dict):
+                        prop["title"] = sanitize_huangbai_wording(str(prop.get("title") or ""))
+                        prop["angle"] = sanitize_huangbai_wording(str(prop.get("angle") or ""))
+                        prop["description"] = sanitize_huangbai_wording(str(prop.get("description") or ""))
+                        if isinstance(prop.get("references"), list):
+                            for ref in prop["references"]:
+                                if isinstance(ref, dict) and "borrowPoint" in ref:
+                                    ref["borrowPoint"] = sanitize_huangbai_wording(str(ref.get("borrowPoint") or ""))
+                return parsed, model
+        except Exception:
+            continue
+    return None, ""
+
+
+def run_weekly_topic_summary_task(
+    base_url: str,
+    workbench_api_key: str,
+    task: dict[str, Any],
+    gemini_api_key: str = "",
+    log_fn=_flush_print,
+) -> dict[str, Any]:
+    task_id = str(task.get("id") or task.get("runId") or "").strip()
+    attempt_id = str(task.get("attemptId") or "").strip()
+    rule_id = str(task.get("ruleId") or "").strip()
+    rule_name = str(task.get("ruleName") or "本周选题分析总结").strip()
+    trigger_source = "schedule" if task.get("triggerSource") == "schedule" else "manual"
+    sum_cfg = task.get("summaryConfig") if isinstance(task.get("summaryConfig"), dict) else {}
+    week_start_req = str(task.get("weekStart") or "").strip()
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    ctx_req: dict[str, Any] = {
+        **({"ruleId": rule_id} if rule_id else {}),
+        **({"summaryConfig": sum_cfg} if sum_cfg else {}),
+        **({"weekStart": week_start_req} if week_start_req else {}),
+        **({"aiCuration": task["aiCuration"]} if isinstance(task.get("aiCuration"), dict) else {}),
+    }
+    ctx = _post_workbench_https(base_url, workbench_api_key, "topics.prepareWeeklySummaryContext", ctx_req)
+    analyzed_cnt = int(ctx.get("analyzedRefCount") or 0)
+    week_label = str(ctx.get("weekLabel") or ctx.get("weekStart") or "本周")
+
+    if callable(log_fn):
+        log_fn(f"已加载 {week_label} 参考素材上下文：主力参考 {analyzed_cnt} 条，历史召回 {ctx.get('historyRecallCount') or 0} 条")
+
+    ai_parsed = None
+    used_model = ""
+    if analyzed_cnt > 0:
+        ai_parsed, used_model = call_gemini_weekly_summary(ctx, api_key=gemini_api_key)
+
+    save_payload: dict[str, Any] = {
+        "runId": task_id,
+        "taskId": task_id if task_id.startswith("qtask-") else "",
+        **({"attemptId": attempt_id} if attempt_id else {}),
+        **({"ruleId": rule_id} if rule_id else {}),
+        "ruleName": rule_name,
+        "triggerSource": trigger_source,
+        "weekStart": ctx.get("weekStart") or week_start_req,
+        "summaryConfig": ctx.get("summaryConfig") or sum_cfg,
+        "startedAt": started_at,
+        "analyzedRefCount": analyzed_cnt,
+        "historyRecallCount": int(ctx.get("historyRecallCount") or 0),
+        "excludedExistingTopicsCount": int(ctx.get("excludedExistingTopicsCount") or 0),
+    }
+    if isinstance(ai_parsed, dict):
+        save_payload.update({
+            "generationMode": "ai",
+            "model": used_model,
+            "trendOverview": ai_parsed.get("trendOverview") or "",
+            "hotKeywords": ai_parsed.get("hotKeywords") or [],
+            "proposals": ai_parsed.get("proposals") or [],
+        })
+    else:
+        save_payload["generationMode"] = "heuristic"
+
+    saved = _post_workbench_https(base_url, workbench_api_key, "topics.saveWeeklySummary", save_payload)
+    summary_obj = saved.get("summary") if isinstance(saved.get("summary"), dict) else {}
+    proposals_out = summary_obj.get("proposals") if isinstance(summary_obj.get("proposals"), list) else []
+    return {
+        "ok": True,
+        "runId": saved.get("runId") or task_id,
+        "weekStart": summary_obj.get("weekStart") or ctx.get("weekStart"),
+        "weekLabel": summary_obj.get("weekLabel") or week_label,
+        "analyzedRefCount": analyzed_cnt,
+        "proposalCount": len(proposals_out),
+        "generationMode": summary_obj.get("generationMode") or save_payload["generationMode"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="向量森林选题参考视频 AI 看片总结与封面补全执行器")
     parser.add_argument("--url", default=os.environ.get("VF_WORKBENCH_URL", "").strip(), help="工作台 HTTPS 地址")

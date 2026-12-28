@@ -5006,7 +5006,8 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
     title = task.get("title", "抓取任务")
     platforms = task.get("platforms") or []
     keywords = task.get("keywords") or []
-    log(f"开始串行执行队列任务 {task_id} (attempt={attempt_id or '1'}): {title} | 平台={platforms} | 关键词数={len(keywords)}")
+    is_summary_task = bool(task.get("ruleMode") == "summary" or task.get("kind") == "topic_summary")
+    log(f"开始串行执行队列任务 {task_id} (attempt={attempt_id or '1'}): {title} | 模式={'选题总结' if is_summary_task else '抓取'} | 平台={platforms}")
 
     def _fail_unconfirmed_startup(reason: str) -> dict | None:
         log(f"⚠️ 队列任务 {task_id} 启动前向工作台确认失败 ({reason})，安全中止并按本次执行编号补报失败")
@@ -5027,11 +5028,16 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
         return None
 
     try:
+        start_progress_msg = (
+            "正在汇总本周参考库素材并生成候选选题简报…"
+            if is_summary_task
+            else f"已启动任务：{', '.join(platforms)}（共 {len(keywords)} 个关键词）"
+        )
         start_res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
             "taskId": task_id,
             **attempt_payload,
             "status": "running",
-            "progress": f"已启动任务：{', '.join(platforms)}（共 {len(keywords)} 个关键词）",
+            "progress": start_progress_msg,
             "progressPercent": 15,
         })
     except Exception as exc:
@@ -5064,6 +5070,45 @@ def execute_claimed_task(base_url: str, api_key: str, task: dict, scraper_cmd: s
         or (attempt_id and (not start_tatt or start_tatt != attempt_id))
     ):
         return _fail_unconfirmed_startup("启动回执缺少明确 ok=true 或活跃 task/attemptId 确认")
+
+    if is_summary_task:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from vf_topic_ai_analyzer import run_weekly_topic_summary_task  # type: ignore
+
+            sum_out = run_weekly_topic_summary_task(base_url, api_key, task, log_fn=log)
+            wk_lbl = str(sum_out.get("weekLabel") or "本周")
+            ref_cnt = int(sum_out.get("analyzedRefCount") or 0)
+            prop_cnt = int(sum_out.get("proposalCount") or 0)
+            summary_msg = f"已完成 {wk_lbl} 选题简报：分析 {ref_cnt} 条参考 · 生成 {prop_cnt} 个候选提案"
+            res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
+                "taskId": task_id,
+                **attempt_payload,
+                "linkedRunId": task_id,
+                "status": "succeeded",
+                "progress": summary_msg,
+                "resultSummary": summary_msg,
+                "progressPercent": 100,
+                **safe_collect_metrics_and_health(),
+                "claimNext": True,
+            })
+            log(f"队列选题总结任务 {task_id} 执行完成: {summary_msg}")
+            if isinstance(res, dict) and not res.get("ignoredTerminalUpdate"):
+                return res.get("nextTask")
+            return None
+        except Exception as exc:
+            safe_exc = sanitize_log_text(exc, 220)
+            res = post_workbench(base_url, api_key, "ops.updateWorkerTask", {
+                "taskId": task_id,
+                **attempt_payload,
+                "linkedRunId": task_id,
+                "status": "failed",
+                "error": f"选题分析总结执行失败：{safe_exc}",
+                **safe_collect_metrics_and_health(),
+                "claimNext": True,
+            })
+            log(f"队列选题总结任务 {task_id} 失败: {safe_exc}")
+            return res.get("nextTask") if isinstance(res, dict) else None
 
     if not scraper_cmd:
         time.sleep(1.0)
@@ -5236,6 +5281,56 @@ def run_scheduled_scrape_job(
         **({"ruleMode": rule_mode} if rule_mode else {}),
     }
     run_id = f"sched-{int(time.time())}" + (f"-{rule_id[:16]}" if rule_id else "")
+    if rule_mode == "summary":
+        try:
+            post_workbench(base_url, api_key, "ops.workerHeartbeat", {
+                "workerId": _ACTIVE_WORKER_ID,
+                "host": host,
+                "state": "busy",
+                "currentTaskId": run_id,
+                "progress": f"正在执行定时选题分析总结 ({rule_name or slot_key})",
+                **safe_collect_metrics_and_health(),
+                "claimNext": False,
+            })
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from vf_topic_ai_analyzer import run_weekly_topic_summary_task  # type: ignore
+
+            sum_out = run_weekly_topic_summary_task(
+                base_url,
+                api_key,
+                {
+                    "id": run_id,
+                    "runId": run_id,
+                    "kind": "topic_summary",
+                    **rule_meta,
+                    "triggerSource": "schedule",
+                    "summaryConfig": effective_cfg.get("summaryConfig") or {},
+                    "aiCuration": (cached_config.get("aiCuration") if isinstance(cached_config, dict) else {}) or {},
+                },
+                log_fn=log,
+            )
+            log(
+                f"定时选题总结 ({rule_name or slot_key}) 完成："
+                f"{sum_out.get('weekLabel')} · 分析 {sum_out.get('analyzedRefCount')} 条 · 生成 {sum_out.get('proposalCount')} 个提案"
+            )
+            return True
+        except Exception as exc:
+            safe_exc = sanitize_log_text(exc, 220)
+            log(f"定时选题总结异常 ({slot_key}): {safe_exc}")
+            try:
+                post_workbench(base_url, api_key, "ops.reportJobRun", {
+                    "runId": run_id,
+                    "jobName": "weekly_topic_summary",
+                    "triggerSource": "schedule",
+                    **rule_meta,
+                    "platforms": [],
+                    "status": "failed",
+                    "error": f"定时选题总结执行失败：{safe_exc}",
+                })
+            except Exception:
+                pass
+            return False
+
     if not scraper_cmd:
         log(f"定时点 {slot_key} 已触发（当前未配置 --scraper-cmd，跳过实际执行）")
         return True

@@ -49,6 +49,16 @@ import {
   sendWorkerCommand, standbyWorkerHeartbeat, updateWorkerTask, verifyAutomationKey, workerHeartbeat,
 } from './ops-monitor.mjs'
 import {
+  adoptWeeklySummaryProposal,
+  dismissWeeklySummaryProposal,
+  findWeeklySummaryByRunId,
+  generateWeeklyTopicSummary,
+  prepareWeeklySummaryContext,
+  readWeeklyTopicSummaries,
+  readWeeklyTopicSummariesRevision,
+  saveWeeklyTopicSummary,
+} from './topic-weekly-summary.mjs'
+import {
   cancelOrRejectAgentDispatch, claimAgentDispatch, clientDeviceHeartbeat,
   createAgentDispatch, reportAgentDispatchResult, updateDeviceConfig,
 } from './device-nodes.mjs'
@@ -623,10 +633,11 @@ export async function api(request, response) {
       if (query.has('opsRunTopics')) {
         assertModuleAccess(actor, 'monitor')
         const targetRunId = String(query.get('opsRunTopics') || '').trim()
-        if (!targetRunId) return json(response, 200, { ok: true, runId: '', items: [] })
-        const [runRecord, topicsData] = await Promise.all([
+        if (!targetRunId) return json(response, 200, { ok: true, runId: '', items: [], weeklySummary: null })
+        const [runRecord, topicsData, weeklySummary] = await Promise.all([
           findOpsRunById(targetRunId),
           readTopics(),
+          findWeeklySummaryByRunId(targetRunId),
         ])
         const allItems = Array.isArray(topicsData?.items) ? topicsData.items.filter(it => it && !it.deletedAt) : []
         const byId = new Map(allItems.map(it => [it.id, it]))
@@ -666,7 +677,12 @@ export async function api(request, response) {
           ok: true,
           runId: targetRunId,
           items: matched,
+          weeklySummary: weeklySummary || null,
         })
+      }
+      if (query.has('weeklySummaries')) {
+        assertAnyModuleAccess(actor, ['topics', 'monitor'])
+        return json(response, 200, { ok: true, ...(await readWeeklyTopicSummaries()) })
       }
       if (query.has('opsAlert')) {
         assertModuleAccess(actor, 'monitor')
@@ -692,19 +708,24 @@ export async function api(request, response) {
         assertModuleAccess(actor, 'topics')
         const sinceRevRaw = query.get('sinceRevision')
         const topicsMeta = !cloud ? kvReadRevision(storagePrefix + 'topics.json') : null
-        const [curRev, weeklyHotConfig] = await Promise.all([
+        const summariesMeta = !cloud ? kvReadRevision(storagePrefix + 'topic-weekly-summaries.json') : null
+        const [curRev, summariesRev, weeklyHotConfig] = await Promise.all([
           topicsMeta ? Promise.resolve(topicsMeta.exists ? topicsMeta.revision : 0) : readTopicsRevision(),
+          summariesMeta ? Promise.resolve(summariesMeta.exists ? summariesMeta.revision : 0) : readWeeklyTopicSummariesRevision(),
           readWeeklyHotConfig(),
         ])
         const cfgRev = Number(weeklyHotConfig?.revision || 0)
         if (sinceRevRaw !== null && sinceRevRaw !== '') {
           const sinceCfgRaw = query.get('sinceConfigRevision')
+          const sinceSumRaw = query.get('sinceSummariesRevision')
           const cfgUnchanged = sinceCfgRaw === null || sinceCfgRaw === '' || Number(sinceCfgRaw) === cfgRev
-          if (Number(sinceRevRaw) === curRev && cfgUnchanged) {
+          const sumUnchanged = sinceSumRaw === null || sinceSumRaw === '' || Number(sinceSumRaw) === summariesRev
+          if (Number(sinceRevRaw) === curRev && cfgUnchanged && sumUnchanged) {
             return json(response, 200, {
               unchanged: true,
               revision: curRev,
               configRevision: cfgRev,
+              summariesRevision: summariesRev,
             })
           }
         }
@@ -717,12 +738,21 @@ export async function api(request, response) {
               cached.etag === topicsMeta.etag &&
               cached.topicsRev === curRev &&
               cached.cfgRev === cfgRev &&
+              cached.summariesRev === summariesRev &&
               cached.dayKey === dayKey) {
             return sendRawOrGzipJson(response, 200, cached.rawStr, cached.gzipBuf)
           }
-          const { topics, etag: readEtag } = await readTopicsWithMeta()
+          const [{ topics, etag: readEtag }, summariesData] = await Promise.all([
+            readTopicsWithMeta(),
+            readWeeklyTopicSummaries(),
+          ])
           const hasParsing = Boolean(topics.items?.some(item => item?.parseStatus === 'parsing'))
-          const rawStr = JSON.stringify({ ...topics, weeklyHotConfig })
+          const rawStr = JSON.stringify({
+            ...topics,
+            weeklyHotConfig,
+            weeklySummaries: summariesData.summaries,
+            summariesRevision: summariesData.revision,
+          })
           const gzipBuf = rawStr.length >= 1024 ? gzipSync(Buffer.from(rawStr, 'utf8'), { level: 5 }) : null
           if (!hasParsing && readEtag) {
             if (!topicsPayloadCache.has(dataDir) && topicsPayloadCache.size >= MAX_TOPICS_CACHE_DIRS) {
@@ -733,6 +763,7 @@ export async function api(request, response) {
               etag: readEtag,
               topicsRev: Number(topics.revision) || 0,
               cfgRev,
+              summariesRev: summariesData.revision,
               dayKey,
               hasParsing,
               rawStr,
@@ -741,8 +772,16 @@ export async function api(request, response) {
           }
           return sendRawOrGzipJson(response, 200, rawStr, gzipBuf)
         }
-        const topics = await readTopics()
-        return json(response, 200, { ...topics, weeklyHotConfig })
+        const [topics, summariesData] = await Promise.all([
+          readTopics(),
+          readWeeklyTopicSummaries(),
+        ])
+        return json(response, 200, {
+          ...topics,
+          weeklyHotConfig,
+          weeklySummaries: summariesData.summaries,
+          summariesRevision: summariesData.revision,
+        })
       }
       if (query.has('topicMedia')) {
         assertAnyModuleAccess(actor, ['topics', 'monitor'])
@@ -1059,6 +1098,8 @@ export async function api(request, response) {
       body?.action === 'topics.importWeeklyHot' ||
       body?.action === 'topics.listPendingEnrichment' ||
       body?.action === 'topics.applyBatchEnrichment' ||
+      body?.action === 'topics.prepareWeeklySummaryContext' ||
+      body?.action === 'topics.saveWeeklySummary' ||
       body?.action === 'ops.reportJobRun'
     ) {
       actor = verifyAutomationKey(request)
@@ -1066,7 +1107,15 @@ export async function api(request, response) {
       if (body.action === 'topics.listPendingEnrichment') {
         return json(response, 200, await listPendingTopicEnrichments(payload))
       }
+      if (body.action === 'topics.prepareWeeklySummaryContext') {
+        return json(response, 200, await prepareWeeklySummaryContext(payload))
+      }
       activityAction = body.action
+      if (body.action === 'topics.saveWeeklySummary') {
+        const result = await saveWeeklyTopicSummary(payload)
+        activityTarget = `${result.summary?.weekLabel || ''} · 生成 ${result.summary?.proposals?.length || 0} 个选题提案`
+        return await success(result)
+      }
       if (body.action === 'topics.applyBatchEnrichment') {
         const result = await applyBatchTopicEnrichments(payload)
         activityTarget = `AI 补全 ${result.updated} 条（标题 ${result.titlesUpdated} · 总结 ${result.summariesUpdated} · 封面 ${result.coversSaved}）`
@@ -1836,6 +1885,24 @@ export async function api(request, response) {
       const result = await setTopicDeleted(body.input, actor)
       const saved = result.items?.find(i => i.id === body.input.id)
       activityTarget = saved?.title || ''
+      return await success(result)
+    }
+    if (body.action === 'topics.generateWeeklySummary') {
+      assertAnyModuleAccess(actor, ['topics', 'monitor'])
+      const result = await generateWeeklyTopicSummary(body.input, actor)
+      activityTarget = `${result.summary?.weekLabel || ''} · 生成 ${result.summary?.proposals?.length || 0} 个选题提案`
+      return await success(result)
+    }
+    if (body.action === 'topics.adoptSummaryProposal') {
+      assertAnyModuleAccess(actor, ['topics', 'monitor'])
+      const result = await adoptWeeklySummaryProposal(body.input, actor)
+      activityTarget = result.topic?.title || '采纳本周候选选题'
+      return await success(result)
+    }
+    if (body.action === 'topics.dismissSummaryProposal') {
+      assertAnyModuleAccess(actor, ['topics', 'monitor'])
+      const result = await dismissWeeklySummaryProposal(body.input, actor)
+      activityTarget = body.input?.restore ? '恢复候选提案' : '折叠候选提案'
       return await success(result)
     }
     if (['studio.search','studio.import','studio.draft','studio.sync'].includes(body.action)) {

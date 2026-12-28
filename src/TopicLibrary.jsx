@@ -287,10 +287,14 @@ function classifyNaturalAspect(width, height) {
   return 'portrait'                     // 3:4、9:16 等竖屏封面
 }
 
-function TopicThumbBox({ item, isTopic, isImageNote, isRepoNote = false, hasPreview }) {
-  const [aspect, setAspect] = useState(() => inferDefaultCoverAspect(item))
-  const fallbackSrc = '/api/workbench?topicThumb=1&id=' + encodeURIComponent(item.id) + (item.thumbUpdatedAt ? '&t=' + item.thumbUpdatedAt : '')
-  const directSrc = item.thumbUrl || ''
+function TopicThumbBox({ item, isTopic, isImageNote, isRepoNote = false, hasPreview, previewOwner = null }) {
+  const effectiveOwner = (!hasPreview && previewOwner) ? previewOwner : item
+  const effectiveHasPreview = Boolean(hasPreview || (previewOwner && (previewOwner.hasThumb || previewOwner.thumbnail || previewOwner.thumbUrl)))
+  const [aspect, setAspect] = useState(() => inferDefaultCoverAspect(effectiveOwner))
+  const fallbackSrc = '/api/workbench?topicThumb=1&id=' + encodeURIComponent(effectiveOwner.id) + (effectiveOwner.thumbUpdatedAt ? '&t=' + effectiveOwner.thumbUpdatedAt : '')
+  const directSrc = (typeof effectiveOwner.thumbnail === 'string' && effectiveOwner.thumbnail.startsWith('data:image/'))
+    ? effectiveOwner.thumbnail
+    : (effectiveOwner.thumbUrl || '')
   const [useFallback, setUseFallback] = useState(false)
   const [failed, setFailed] = useState(false)
   const activeSrc = (!useFallback && directSrc) ? directSrc : fallbackSrc
@@ -298,12 +302,12 @@ function TopicThumbBox({ item, isTopic, isImageNote, isRepoNote = false, hasPrev
   useEffect(() => {
     setUseFallback(false)
     setFailed(false)
-    setAspect(inferDefaultCoverAspect(item))
-  }, [item.id, directSrc, fallbackSrc])
+    setAspect(inferDefaultCoverAspect(effectiveOwner))
+  }, [effectiveOwner.id, directSrc, fallbackSrc])
 
   return (
     <div className={`topic-row-thumb is-${aspect}`} aria-hidden="true">
-      {hasPreview && !failed ? (
+      {effectiveHasPreview && !failed ? (
         <img
           src={activeSrc}
           alt={item.title || '封面'}
@@ -562,6 +566,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [editItem, setEditItem] = useState(null)
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState('')
+
+  // 本周选题分析总结简报状态（默认展开有待审阅候选的当前周简报，支持折叠、一键采纳与微调后采纳）
+  const [briefCollapsed, setBriefCollapsed] = useState(false)
+  const [showDismissedProposals, setShowDismissedProposals] = useState(false)
+  const [summaryGenerating, setSummaryGenerating] = useState(false)
+  const [proposalBusyId, setProposalBusyId] = useState('')
+  const [adoptEditDraft, setAdoptEditDraft] = useState(null)
+  const [adoptEditError, setAdoptEditError] = useState('')
   const [supplementBusyId, setSupplementBusyId] = useState('')
   const [supplementPct, setSupplementPct] = useState(0)
   const [supplementErr, setSupplementErr] = useState('')
@@ -588,13 +600,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const [mobilePeriodOpen, setMobilePeriodOpen] = useState(false)
   const [agentResult, setAgentResult] = useState(null)
   const resultHeader = useRef(null)
-  const revTrackerRef = useRef({ hasItems: false, revision: -1, cfgRevision: -1 })
+  const revTrackerRef = useRef({ hasItems: false, revision: -1, cfgRevision: -1, sumRevision: -1 })
   useEffect(() => {
     if (library && Array.isArray(library.items)) {
       revTrackerRef.current = {
         hasItems: true,
         revision: Number(library.revision) || 0,
         cfgRevision: Number(library.weeklyHotConfig?.revision) || 0,
+        sumRevision: Number(library.summariesRevision) || 0,
       }
     }
   }, [library])
@@ -630,9 +643,11 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       const forceFull = Boolean(topicsEntry?.needsFullRefresh)
       const tracker = revTrackerRef.current
       const liveStoredCfgRev = Number(topicsEntry?.read?.()?.weeklyHotConfig?.revision) || 0
+      const liveStoredSumRev = Number(topicsEntry?.read?.()?.summariesRevision) || 0
       const effCfgRev = Math.max(Number(tracker.cfgRevision) || 0, liveStoredCfgRev)
+      const effSumRev = Math.max(Number(tracker.sumRevision) || 0, liveStoredSumRev)
       const pollQuery = !forceFull && tracker.hasItems && pendingOwnWatchRef.current.size === 0
-        ? `${endpoint}&sinceRevision=${tracker.revision}&sinceConfigRevision=${effCfgRev}`
+        ? `${endpoint}&sinceRevision=${tracker.revision}&sinceConfigRevision=${effCfgRev}&sinceSummariesRevision=${effSumRev}`
         : endpoint
       const response = await fetch(pollQuery, { signal: localAbort.signal })
       if (localAbort.signal.aborted) return
@@ -710,6 +725,14 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
     if (!response.ok) throw Object.assign(new Error(result.error || '操作失败，请稍后重试'), { status: response.status })
     if (result.items && Number.isFinite(result.revision)) {
       setLibrary(current => mergeTopicsLibrarySnapshot(current, result))
+    } else if (Array.isArray(result.summaries || result.weeklySummaries)) {
+      const nextSums = result.summaries || result.weeklySummaries
+      const nextSumRev = Number(result.summariesRevision ?? result.revision) || 0
+      setLibrary(current => current ? {
+        ...current,
+        weeklySummaries: nextSums,
+        summariesRevision: Math.max(Number(current.summariesRevision) || 0, nextSumRev),
+      } : current)
     }
     return result
   }
@@ -997,6 +1020,92 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
   const visibleItems = shown.slice(0, visibleLimit)
   const playingItem = allItems.find(item => item.id === playingId) || null
   const selected = allItems.find(item => item.id === selectedId) || null
+  const activeItemById = useMemo(() => {
+    const map = new Map()
+    for (const it of activeItems) {
+      if (it?.id) map.set(it.id, it)
+    }
+    return map
+  }, [activeItems])
+
+  const weeklySummaries = useMemo(
+    () => (Array.isArray(library?.weeklySummaries) ? library.weeklySummaries.filter(Boolean) : []),
+    [library?.weeklySummaries],
+  )
+  const targetBriefWeek = (periodMode === 'week' && selectedWeek !== 'all') ? selectedWeek : currentWeek
+  const activeWeeklyBrief = useMemo(() => {
+    if (periodMode === 'favorites' || periodMode === 'deleted') return null
+    if (periodMode === 'week' && selectedWeek !== 'all') {
+      return weeklySummaries.find(s => s.weekStart === selectedWeek) || null
+    }
+    return weeklySummaries[0] || null
+  }, [weeklySummaries, periodMode, selectedWeek])
+
+  const targetWeekRefCount = useMemo(
+    () => activeItems.filter(it => it.category !== '选题' && itemActiveWeeks(it).includes(targetBriefWeek)).length,
+    [activeItems, targetBriefWeek],
+  )
+
+  async function triggerGenerateWeeklyBrief() {
+    if (summaryGenerating) return
+    setSummaryGenerating(true)
+    setLoadProblem('')
+    try {
+      const res = await postAction('topics.generateWeeklySummary', {
+        weekStart: targetBriefWeek,
+      })
+      setBriefCollapsed(false)
+      setShowDismissedProposals(false)
+      setNotice(`已生成 ${res.summary?.weekLabel || topicWeekLabel(targetBriefWeek)} 选题简报（共 ${res.summary?.proposals?.length || 0} 个候选提案）`)
+    } catch (err) {
+      setLoadProblem(err.message)
+    } finally {
+      setSummaryGenerating(false)
+    }
+  }
+
+  async function handleQuickAdoptProposal(summaryObj, prop, overrides = null) {
+    if (!summaryObj?.id || !prop?.id || proposalBusyId) return false
+    setProposalBusyId(prop.id)
+    setLoadProblem('')
+    setAdoptEditError('')
+    try {
+      const res = await postAction('topics.adoptSummaryProposal', {
+        summaryId: summaryObj.id,
+        proposalId: prop.id,
+        ...(overrides || {}),
+      })
+      setNotice(
+        res.alreadyAdopted
+          ? `该提案已在「选题库」中：「${res.topic?.title || prop.title}」`
+          : `已采纳进正式选题库：「${res.topic?.title || overrides?.title || prop.title}」`
+      )
+      return true
+    } catch (err) {
+      if (overrides) setAdoptEditError(err.message)
+      else setLoadProblem(err.message)
+      return false
+    } finally {
+      setProposalBusyId('')
+    }
+  }
+
+  async function handleToggleDismissProposal(summaryObj, prop, restore = false) {
+    if (!summaryObj?.id || !prop?.id || proposalBusyId) return
+    setProposalBusyId(prop.id)
+    setLoadProblem('')
+    try {
+      await postAction('topics.dismissSummaryProposal', {
+        summaryId: summaryObj.id,
+        proposalId: prop.id,
+        restore,
+      })
+    } catch (err) {
+      setLoadProblem(err.message)
+    } finally {
+      setProposalBusyId('')
+    }
+  }
 
   // 收集表单校验
   const extractedUrlInfo = useMemo(() => extractVideoShare(url), [url])
@@ -1521,6 +1630,217 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
       </Card>}
 
       <div className="topic-board-main">
+        {!agentResult && periodMode !== 'favorites' && periodMode !== 'deleted' && (Boolean(activeWeeklyBrief) || targetWeekRefCount > 0) && (() => {
+          if (!activeWeeklyBrief) {
+            return (
+              <Card className="weekly-brief-card is-empty-prompt panel">
+                <div className="weekly-brief-bar">
+                  <div className="weekly-brief-bar-title">
+                    <span className="weekly-brief-icon"><Sparkles size={15}/></span>
+                    <strong>本周选题总结简报</strong>
+                    <span className="weekly-brief-meta">
+                      {topicWeekLabel(targetBriefWeek)} 参考库已积累 {targetWeekRefCount} 条素材，可自动组合参考并排重生成候选选题提案
+                    </span>
+                  </div>
+                  <div className="weekly-brief-bar-actions">
+                    <Button type="button" size="xs" disabled={summaryGenerating} onClick={() => void triggerGenerateWeeklyBrief()}>
+                      <Sparkles size={12}/>{summaryGenerating ? '分析总结中…' : '立即生成选题简报'}
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            )
+          }
+
+          const allProps = Array.isArray(activeWeeklyBrief.proposals) ? activeWeeklyBrief.proposals : []
+          const activeProps = allProps.filter(p => !p.dismissedAt)
+          const dismissedProps = allProps.filter(p => Boolean(p.dismissedAt))
+          const adoptedCount = allProps.filter(p => p.adoptedTopicId && activeItemById.has(p.adoptedTopicId)).length
+
+          return (
+            <Card className={'weekly-brief-card panel' + (briefCollapsed ? ' is-collapsed' : '')}>
+              <div className="weekly-brief-bar">
+                <button
+                  type="button"
+                  className="weekly-brief-toggle-head"
+                  aria-expanded={!briefCollapsed}
+                  onClick={() => setBriefCollapsed(v => !v)}
+                >
+                  <span className="weekly-brief-icon"><Sparkles size={15}/></span>
+                  <strong>选题总结简报 · {activeWeeklyBrief.weekLabel || topicWeekLabel(activeWeeklyBrief.weekStart)}</strong>
+                  <span className="weekly-brief-pill">
+                    分析 {activeWeeklyBrief.analyzedRefCount || 0} 条参考 · 候选 {activeProps.length} 题
+                    {adoptedCount > 0 ? ` · 已采纳 ${adoptedCount} 题` : ''}
+                  </span>
+                  <ChevronDown size={15} className={'weekly-brief-chevron' + (briefCollapsed ? ' is-folded' : '')}/>
+                </button>
+
+                <div className="weekly-brief-bar-actions">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={summaryGenerating}
+                    onClick={() => void triggerGenerateWeeklyBrief()}
+                  >
+                    <RefreshCw size={12} className={summaryGenerating ? 'spin' : ''}/>
+                    {summaryGenerating ? '重新总结中…' : '重新分析总结'}
+                  </Button>
+                </div>
+              </div>
+
+              {!briefCollapsed && (
+                <div className="weekly-brief-body">
+                  {activeWeeklyBrief.trendOverview && (
+                    <div className="weekly-brief-trend">
+                      <p>{sanitizeTopicWording(activeWeeklyBrief.trendOverview)}</p>
+                      {Array.isArray(activeWeeklyBrief.hotKeywords) && activeWeeklyBrief.hotKeywords.length > 0 && (
+                        <div className="weekly-brief-hot-tags">
+                          <span>本期高频风向：</span>
+                          {activeWeeklyBrief.hotKeywords.map(kw => (
+                            <button key={kw} type="button" className="topic-keyword-chip is-clickable"
+                              onClick={() => handleTagClick(kw, 'query')}>
+                              #{kw}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {activeProps.length > 0 ? (
+                    <div className="weekly-brief-proposals">
+                      {activeProps.map(prop => {
+                        const adoptedTopic = prop.adoptedTopicId ? activeItemById.get(prop.adoptedTopicId) : null
+                        const isAdopted = Boolean(adoptedTopic)
+                        return (
+                          <div key={prop.id} className={'weekly-brief-proposal-card' + (isAdopted ? ' is-adopted' : '')}>
+                            <div className="weekly-brief-prop-head">
+                              <div className="weekly-brief-prop-badges">
+                                {prop.track === 'deal_match' && prop.matchedDeal?.client ? (
+                                  <span className="weekly-brief-track-badge is-deal">商单匹配 · {prop.matchedDeal.client}</span>
+                                ) : (
+                                  <span className="weekly-brief-track-badge">常规自媒体</span>
+                                )}
+                                {(prop.typeTags || []).map(t => (
+                                  <button key={t} type="button" className="topic-type-chip is-clickable"
+                                    onClick={() => handleTagClick(t, 'typeTag')}>{t}</button>
+                                ))}
+                                {isAdopted && (
+                                  <span className="weekly-brief-adopted-chip"><Check size={11}/>已入选题库</span>
+                                )}
+                              </div>
+
+                              <div className="weekly-brief-prop-btns">
+                                {isAdopted ? (
+                                  <Button type="button" size="xs" variant="outline"
+                                    onClick={() => {
+                                      setPartitionPref('选题')
+                                      setSelectedId(adoptedTopic.id)
+                                    }}>
+                                    查看正式选题<ArrowRight size={12}/>
+                                  </Button>
+                                ) : (
+                                  <>
+                                    <Button type="button" size="xs" variant="ghost"
+                                      disabled={proposalBusyId === prop.id}
+                                      onClick={() => void handleToggleDismissProposal(activeWeeklyBrief, prop, false)}>
+                                      暂不考虑
+                                    </Button>
+                                    <Button type="button" size="xs" variant="outline"
+                                      disabled={proposalBusyId === prop.id}
+                                      onClick={() => {
+                                        setAdoptEditError('')
+                                        setAdoptEditDraft({
+                                          summary: activeWeeklyBrief,
+                                          proposal: prop,
+                                          title: prop.title || '',
+                                          angle: prop.angle || '',
+                                          description: prop.description || '',
+                                          tagsText: (prop.tags || []).join('、'),
+                                        })
+                                      }}>
+                                      <Pencil size={11}/>微调入库
+                                    </Button>
+                                    <Button type="button" size="xs"
+                                      disabled={proposalBusyId === prop.id}
+                                      onClick={() => void handleQuickAdoptProposal(activeWeeklyBrief, prop)}>
+                                      <Check size={12}/>{proposalBusyId === prop.id ? '采纳中…' : '采纳进选题库'}
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <h4 className="weekly-brief-prop-title">{sanitizeTopicWording(prop.title)}</h4>
+                            {prop.angle && (
+                              <p className="weekly-brief-prop-angle"><strong>切入角度：</strong>{sanitizeTopicWording(prop.angle)}</p>
+                            )}
+                            <p className="weekly-brief-prop-desc">{sanitizeTopicWording(prop.description)}</p>
+
+                            {Array.isArray(prop.references) && prop.references.length > 0 && (
+                              <div className="weekly-brief-refs">
+                                {prop.references.map(ref => {
+                                  const refCard = activeItemById.get(ref.topicId)
+                                  const refTitle = refCard
+                                    ? (resolveDisplayTopicTitle(refCard) || refCard.title || '参考素材')
+                                    : '查看关联参考'
+                                  const refPlat = refCard ? sourceLabel(refCard.url, refCard) : ''
+                                  return (
+                                    <button
+                                      key={ref.topicId}
+                                      type="button"
+                                      className="weekly-brief-ref-pill"
+                                      disabled={!refCard}
+                                      onClick={() => { if (refCard) setSelectedId(refCard.id) }}
+                                      title={refCard ? '点击查看该条参考素材的完整拆解与原帖' : undefined}
+                                    >
+                                      <span className="weekly-brief-ref-role">{ref.role || '参考'}</span>
+                                      <strong>{refPlat ? `${refPlat} · ` : ''}{refTitle}</strong>
+                                      {ref.borrowPoint && (
+                                        <span className="weekly-brief-ref-borrow">— {sanitizeTopicWording(ref.borrowPoint)}</span>
+                                      )}
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="weekly-brief-empty-note">当前简报中的候选提案已全部处理，可展开下方已忽略列表或点击右上角重新总结。</p>
+                  )}
+
+                  {dismissedProps.length > 0 && (
+                    <div className="weekly-brief-dismissed-wrap">
+                      <button type="button" className="weekly-brief-dismissed-toggle"
+                        onClick={() => setShowDismissedProposals(v => !v)}>
+                        {showDismissedProposals ? `收起暂不考虑的候选 (${dismissedProps.length})` : `查看暂不考虑的候选 (${dismissedProps.length})`}
+                      </button>
+                      {showDismissedProposals && (
+                        <div className="weekly-brief-dismissed-list">
+                          {dismissedProps.map(dp => (
+                            <div key={dp.id} className="weekly-brief-dismissed-row">
+                              <span>{sanitizeTopicWording(dp.title)}</span>
+                              <Button type="button" size="xs" variant="ghost"
+                                disabled={proposalBusyId === dp.id}
+                                onClick={() => void handleToggleDismissProposal(activeWeeklyBrief, dp, true)}>
+                                <RotateCcw size={11}/>恢复候选
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </Card>
+          )
+        })()}
+
         {agentResult ? <div className="topic-agent-results" ref={resultHeader}>
           <div role="status">
             <strong><Search size={14}/> {activePartition === '选题' ? (agentResult.related ? '相关选题' : '选题库智能搜索结果') : (agentResult.related ? '相关参考内容' : '参考库智能搜索结果')} · {shown.length} 条</strong>
@@ -1633,6 +1953,12 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             const matchedRec = manualRecEntry || item.recommendations?.[0]
             const likesText = item.likesLabel || formatLikes(item.likes)
             const hasPreview = Boolean(item.hasThumb || item.thumbnail || item.thumbUrl)
+            const linkedRefCards = Array.isArray(item.referenceTopicIds)
+              ? item.referenceTopicIds.map(rid => activeItemById.get(rid)).filter(Boolean)
+              : []
+            const primaryRefPreviewOwner = (!hasPreview && linkedRefCards.length > 0)
+              ? (linkedRefCards.find(rc => rc.hasThumb || rc.thumbnail || rc.thumbUrl) || null)
+              : null
             const promotedList = linkedPromotedProjects(item, projects)
             const displayTitle = resolveDisplayTopicTitle(item)
             const aiSummary = resolveTopicAiSummary(item)
@@ -1653,7 +1979,7 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
                 if (hasActiveTextSelection()) return
                 setSelectedId(item.id)
               }}>
-              <TopicThumbBox item={item} isTopic={isTopic} isImageNote={isImageNote} isRepoNote={isRepoNote} hasPreview={hasPreview}/>
+              <TopicThumbBox item={item} isTopic={isTopic} isImageNote={isImageNote} isRepoNote={isRepoNote} hasPreview={hasPreview} previewOwner={primaryRefPreviewOwner}/>
 
               <div className="topic-row-main">
                 <div className="topic-row-meta">
@@ -1683,6 +2009,19 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
 
                 {isTopic && item.description && (
                   <p className="topic-row-description is-clamped-2"><strong>选题描述：</strong>{sanitizeTopicWording(item.description)}</p>
+                )}
+
+                {isTopic && linkedRefCards.length > 0 && (
+                  <div className="topic-linked-refs-row" onClick={e => e.stopPropagation()}>
+                    <span>组合参考：</span>
+                    {linkedRefCards.slice(0, 3).map(rc => (
+                      <button key={rc.id} type="button" className="topic-linked-ref-chip"
+                        onClick={() => setSelectedId(rc.id)}>
+                        <Film size={11}/>
+                        <span>{sourceLabel(rc.url, rc)} · {(resolveDisplayTopicTitle(rc) || rc.title || '参考').slice(0, 22)}</span>
+                      </button>
+                    ))}
+                  </div>
                 )}
 
                 {aiSummary ? (
@@ -1982,6 +2321,29 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
               </div>
             )}
 
+            {Array.isArray(selected.referenceTopicIds) && selected.referenceTopicIds.length > 0 && (
+              <div className="topic-detail-box">
+                <strong>组合参考素材（{selected.referenceTopicIds.length}）</strong>
+                <div className="weekly-brief-refs" style={{ marginTop: 8 }}>
+                  {selected.referenceTopicIds.map(rid => {
+                    const rc = activeItemById.get(rid)
+                    const note = Array.isArray(selected.referenceNotes)
+                      ? selected.referenceNotes.find(n => n && n.topicId === rid)
+                      : null
+                    if (!rc) return null
+                    return (
+                      <button key={rid} type="button" className="weekly-brief-ref-pill"
+                        onClick={() => setSelectedId(rc.id)}>
+                        <span className="weekly-brief-ref-role">{note?.role || '参考'}</span>
+                        <strong>{sourceLabel(rc.url, rc)} · {resolveDisplayTopicTitle(rc) || rc.title}</strong>
+                        {note?.borrowPoint && <span className="weekly-brief-ref-borrow">— {sanitizeTopicWording(note.borrowPoint)}</span>}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             <TopicBreakdownBlock
               item={selected}
               onSelectTag={(val, mode) => { setSelectedId(null); handleTagClick(val, mode) }}
@@ -2000,6 +2362,57 @@ export default function TopicLibrary({ onPanel, members = [], refreshAuth, proje
             <TopicRecommendationsPanel item={selected} user={user} postAction={postAction}/>
             <TopicCommentsPanel item={selected} user={user} postAction={postAction}/>
           </>}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+
+    {/* 从本周选题简报微调后采纳进正式选题库弹窗 */}
+    <Dialog.Root open={Boolean(adoptEditDraft)} onOpenChange={open => { if (!open && !proposalBusyId) setAdoptEditDraft(null) }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="dialog-overlay"/>
+        <Dialog.Content className="dialog-content topic-modal">
+          {adoptEditDraft && (
+            <form className="topic-edit-form" onSubmit={async e => {
+              e.preventDefault()
+              const ok = await handleQuickAdoptProposal(adoptEditDraft.summary, adoptEditDraft.proposal, {
+                title: adoptEditDraft.title,
+                angle: adoptEditDraft.angle,
+                description: adoptEditDraft.description,
+                tags: normalizeTopicTags(adoptEditDraft.tagsText),
+              })
+              if (ok) setAdoptEditDraft(null)
+            }}>
+              <div className="dialog-head">
+                <Dialog.Title>微调并采纳进正式选题库</Dialog.Title>
+                <Dialog.Description>确认选题标题、切入角度与具体拍摄描述，保存后将进入正式选题库并关联所选参考素材。</Dialog.Description>
+              </div>
+              <Dialog.Close className="icon-button dialog-close" aria-label="关闭采纳编辑窗"><X size={18}/></Dialog.Close>
+
+              <label>选题标题
+                <Input required maxLength={200} value={adoptEditDraft.title}
+                  onChange={e => setAdoptEditDraft(cur => ({ ...cur, title: e.target.value }))}/>
+              </label>
+              <label>切入角度
+                <Input maxLength={260} value={adoptEditDraft.angle}
+                  onChange={e => setAdoptEditDraft(cur => ({ ...cur, angle: e.target.value }))}/>
+              </label>
+              <label>选题描述（必填）
+                <Textarea required rows={4} maxLength={3000} value={adoptEditDraft.description}
+                  onChange={e => setAdoptEditDraft(cur => ({ ...cur, description: e.target.value }))}/>
+              </label>
+              <label>标签（顿号或逗号分隔）
+                <Input maxLength={200} value={adoptEditDraft.tagsText}
+                  onChange={e => setAdoptEditDraft(cur => ({ ...cur, tagsText: e.target.value }))}/>
+              </label>
+              {adoptEditError && <p className="form-error" role="alert">{adoptEditError}</p>}
+              <div className="dialog-actions">
+                <Button type="button" variant="ghost" disabled={Boolean(proposalBusyId)} onClick={() => setAdoptEditDraft(null)}>取消</Button>
+                <Button type="submit" disabled={Boolean(proposalBusyId) || !adoptEditDraft.title.trim() || !adoptEditDraft.description.trim()}>
+                  <Check size={14}/>{proposalBusyId ? '提交中…' : '确认采纳进选题库'}
+                </Button>
+              </div>
+            </form>
+          )}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
