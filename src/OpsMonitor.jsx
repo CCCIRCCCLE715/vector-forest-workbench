@@ -70,8 +70,9 @@ function statusLabel(status) {
   return '待运行'
 }
 
-function triggerLabel(triggerSource) {
-  return triggerSource === 'manual' ? '手动触发' : '定时抓取'
+function triggerLabel(triggerSource, isSummary = false) {
+  if (triggerSource === 'manual') return '手动触发'
+  return isSummary ? '定时总结' : '定时抓取'
 }
 
 function formatUptime(seconds) {
@@ -693,7 +694,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
   useEffect(() => {
     if (!detailModalRunId) return undefined
     let cancelled = false
-    setRunTopicsState({ runId: detailModalRunId, loading: true, error: '', items: [] })
+    setRunTopicsState({ runId: detailModalRunId, loading: true, error: '', items: [], weeklySummary: null })
     ;(async () => {
       try {
         const res = await fetch('/api/workbench?opsRunTopics=' + encodeURIComponent(detailModalRunId))
@@ -703,12 +704,13 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           await safeRefreshAuthBounded()
           return
         }
-        if (!res.ok) throw new Error(json.error || '读取该次抓取内容详情失败')
+        if (!res.ok) throw new Error(json.error || '读取该次运行内容详情失败')
         setRunTopicsState({
           runId: detailModalRunId,
           loading: false,
           error: '',
           items: Array.isArray(json.items) ? json.items : [],
+          weeklySummary: json.weeklySummary || null,
         })
       } catch (err) {
         if (cancelled) return
@@ -717,11 +719,56 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           loading: false,
           error: err?.message || '读取失败',
           items: [],
+          weeklySummary: null,
         })
       }
     })()
     return () => { cancelled = true }
   }, [detailModalRunId])
+
+  const [adoptingPropId, setAdoptingPropId] = useState('')
+  async function adoptSummaryProposalFromOps(summaryId, proposalId) {
+    if (!summaryId || !proposalId || adoptingPropId) return
+    setAdoptingPropId(proposalId)
+    setError('')
+    try {
+      const res = await fetch('/api/workbench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'topics.adoptSummaryProposal',
+          input: { summaryId, proposalId },
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 401) {
+        await safeRefreshAuthBounded()
+        return
+      }
+      if (!res.ok) throw new Error(json.error || '采纳候选选题失败')
+      try {
+        const topicsStore = pageStore?.('topics')
+        if (topicsStore) {
+          topicsStore.needsFullRefresh = true
+        }
+      } catch {}
+      setRunTopicsState(cur => {
+        if (!cur.weeklySummary || cur.weeklySummary.id !== summaryId) return cur
+        const updatedSum = (Array.isArray(json.weeklySummaries) ? json.weeklySummaries.find(s => s && s.id === summaryId) : null) || {
+          ...cur.weeklySummary,
+          proposals: (cur.weeklySummary.proposals || []).map(p =>
+            p.id === proposalId ? { ...p, adoptedTopicId: json.collectedId || 'adopted' } : p
+          ),
+        }
+        return { ...cur, weeklySummary: updatedSum }
+      })
+      setCmdNotice(`已采纳进正式选题库：「${json.topic?.title || '新选题'}」`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setAdoptingPropId('')
+    }
+  }
 
   function openRunDetailModal(runObj, initialChannelKey = 'all') {
     if (!runObj?.runId) return
@@ -846,6 +893,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
           platforms: ['youtube'],
           overseas: { skipThemeFilter: mode === 'custom_favorites' ? Boolean(dispatchFavSkipTheme) : false },
           prioritize: mode === 'youtube_favorites_single' ? true : dispatchPrioritize,
+        }
+      } else if (mode === 'custom_summary') {
+        input = {
+          kind: 'topic_summary',
+          ruleMode: 'summary',
+          prioritize: dispatchPrioritize,
         }
       } else if (mode === 'custom_trending') {
         input = {
@@ -2894,11 +2947,12 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 ? run.errorReasons
                 : (run.errorSummary ? [run.errorSummary] : [])
 
+              const isSummaryRun = run.ruleMode === 'summary' || run.jobName === 'weekly_topic_summary'
               const rightSummary = isCanceled
                 ? statusLabel(run.status)
                 : isUnresolved
-                  ? `入库 ${addedNum} · ${errPlatCount > 0 ? `${errPlatCount} 个渠道异常` : statusLabel(run.status)}`
-                  : `入库 ${addedNum}`
+                  ? (isSummaryRun ? statusLabel(run.status) : `入库 ${addedNum} · ${errPlatCount > 0 ? `${errPlatCount} 个渠道异常` : statusLabel(run.status)}`)
+                  : (isSummaryRun ? `生成 ${addedNum} 个提案` : `入库 ${addedNum}`)
 
               return (
                 <div key={run.runId} className={'ops-line-row' + (isOpen ? ' is-open' : '')}>
@@ -2908,8 +2962,8 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     <span className="ops-line-left">
                       <i className={'ops-lamp-dot ' + dot} aria-hidden="true"/>
                       <span className="ops-line-title numeric">
-                        {formatMonitorTime(run.finishedAt || run.startedAt, true)} · {triggerLabel(run.triggerSource)}
-                        {run.ruleName ? ` · ${run.ruleName}` : ''}
+                        {formatMonitorTime(run.finishedAt || run.startedAt, true)} · {triggerLabel(run.triggerSource, isSummaryRun)}
+                        {run.ruleName ? ` · ${run.ruleName}` : (isSummaryRun ? ' · 本周选题分析总结' : '')}
                       </span>
                     </span>
                     <span className={'ops-line-right numeric' + (isUnresolved ? ' is-err' : '')}>
@@ -2921,7 +2975,11 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   {isOpen && (
                     <div className="ops-line-detail">
                       <div className="ops-run-detail-bar numeric">
-                        <span>发现 <b>{stats.found ?? 0}</b> · 达标 <b>{stats.aboveThreshold ?? 0}</b> · 入库 <b>{addedNum}</b> · 去重 <b>{stats.duplicates ?? 0}</b></span>
+                        {isSummaryRun ? (
+                          <span>分析参考 <b>{stats.found ?? 0}</b> · 历史补充 <b>{stats.aboveThreshold ?? 0}</b> · 生成提案 <b>{addedNum}</b> · 排重对照 <b>{stats.duplicates ?? 0}</b></span>
+                        ) : (
+                          <span>发现 <b>{stats.found ?? 0}</b> · 达标 <b>{stats.aboveThreshold ?? 0}</b> · 入库 <b>{addedNum}</b> · 去重 <b>{stats.duplicates ?? 0}</b></span>
+                        )}
                         <div className="ops-run-detail-bar-actions">
                           <Button type="button" size="xs" variant="outline"
                             onClick={() => openRunDetailModal(run, 'all')}>
@@ -3258,9 +3316,15 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                         ? '开源榜单'
                         : rule.mode === 'target'
                           ? '特定博主/网站'
-                          : '关键词检索'
+                          : rule.mode === 'summary'
+                            ? '选题总结'
+                            : '关键词检索'
                   const disabledRule = Boolean(queueBusyKey) ||
-                    (rule.mode === 'target' ? (rule.targets || []).length === 0 : (rule.platforms || []).length === 0)
+                    (rule.mode === 'summary'
+                      ? false
+                      : rule.mode === 'target'
+                        ? (rule.targets || []).length === 0
+                        : (rule.platforms || []).length === 0)
                   return (
                     <button key={rule.id} type="button" className="ops-dispatch-preset-btn"
                       disabled={disabledRule}
@@ -3278,7 +3342,9 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
 
             <div className="ops-dispatch-custom-box">
               <div className="ops-dispatch-custom-head">
-                <span className="ops-acc-history-label">临时一次性抓取（不改动长期配置）</span>
+                <span className="ops-acc-history-label">
+                  {dispatchModeTab === 'summary' ? '临时一次性总结（不改动长期配置）' : '临时一次性抓取（不改动长期配置）'}
+                </span>
                 <div className="ops-dispatch-mini-tabs" role="tablist">
                   <button type="button" role="tab"
                     aria-selected={dispatchModeTab === 'search'}
@@ -3304,10 +3370,20 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     onClick={() => setDispatchModeTab('trending')}>
                     开源榜单
                   </button>
+                  <button type="button" role="tab"
+                    aria-selected={dispatchModeTab === 'summary'}
+                    className={'ops-dispatch-mini-tab' + (dispatchModeTab === 'summary' ? ' is-active' : '')}
+                    onClick={() => setDispatchModeTab('summary')}>
+                    选题总结
+                  </button>
                 </div>
               </div>
 
-              {dispatchModeTab === 'search' ? (
+              {dispatchModeTab === 'summary' ? (
+                <p style={{ margin: '6px 0 10px', fontSize: 12.5, color: 'var(--muted-foreground)', lineHeight: 1.55 }}>
+                  汇总本周参考库素材，自动与正式选题库排重并生成本周选题总结简报。
+                </p>
+              ) : dispatchModeTab === 'search' ? (
                 <>
                   <div className="ops-custom-plat-checks">
                     {SEARCH_PLATFORM_OPTIONS.map(p => {
@@ -3373,22 +3449,26 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                 </label>
                 <Button type="button" size="sm"
                   disabled={Boolean(queueBusyKey) || (
-                    dispatchModeTab === 'search'
-                      ? dispatchPlats.length === 0
-                      : dispatchModeTab === 'favorites'
-                        ? false
-                        : dispatchModeTab === 'trending'
-                          ? dispatchTrendingPlats.length === 0
-                          : dispatchFeedPlats.length === 0
+                    dispatchModeTab === 'summary'
+                      ? false
+                      : dispatchModeTab === 'search'
+                        ? dispatchPlats.length === 0
+                        : dispatchModeTab === 'favorites'
+                          ? false
+                          : dispatchModeTab === 'trending'
+                            ? dispatchTrendingPlats.length === 0
+                            : dispatchFeedPlats.length === 0
                   )}
                   onClick={() => enqueueTask(
-                    dispatchModeTab === 'feed'
-                      ? 'custom_feed'
-                      : dispatchModeTab === 'favorites'
-                        ? 'custom_favorites'
-                        : dispatchModeTab === 'trending'
-                          ? 'custom_trending'
-                          : 'custom'
+                    dispatchModeTab === 'summary'
+                      ? 'custom_summary'
+                      : dispatchModeTab === 'feed'
+                        ? 'custom_feed'
+                        : dispatchModeTab === 'favorites'
+                          ? 'custom_favorites'
+                          : dispatchModeTab === 'trending'
+                            ? 'custom_trending'
+                            : 'custom'
                   )}>
                   确认入队
                 </Button>
@@ -3463,18 +3543,23 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                   : platScopedItems
               const visibleSubRows = selectedChannelGroup ? selectedChannelGroup.rows : mPResults
 
+              const isSummaryModalRun = detailModalRun.ruleMode === 'summary' || detailModalRun.jobName === 'weekly_topic_summary' || Boolean(runTopicsState.weeklySummary)
+              const modalSummary = runTopicsState.runId === detailModalRun.runId ? runTopicsState.weeklySummary : null
+
               return (
                 <>
                   <div className="ops-acc-dialog-head">
-                    <div>
+                    <div className="ops-dialog-head-main">
                       <Dialog.Title className="ops-acc-dialog-title">
                         <span>
-                          抓取运行详情 · {formatMonitorTime(detailModalRun.finishedAt || detailModalRun.startedAt, true)} · {triggerLabel(detailModalRun.triggerSource)}
+                          {isSummaryModalRun ? '选题总结运行详情' : '抓取运行详情'} · {formatMonitorTime(detailModalRun.finishedAt || detailModalRun.startedAt, true)} · {triggerLabel(detailModalRun.triggerSource, isSummaryModalRun)}
                           {detailModalRun.ruleName ? ` · ${detailModalRun.ruleName}` : ''}
                         </span>
                       </Dialog.Title>
-                      <Dialog.Description className="ops-acc-dialog-nick numeric">
-                        发现 {mStats.found ?? 0} · 达标 {mStats.aboveThreshold ?? 0} · 新增入库 {mAddedNum} · 库内去重 {mStats.duplicates ?? 0}
+                      <Dialog.Description className="ops-acc-dialog-nick ops-run-stats-desc">
+                        {isSummaryModalRun
+                          ? `分析参考 ${mStats.found ?? 0} 条 · 历史补充 ${mStats.aboveThreshold ?? 0} 条 · 生成提案 ${mAddedNum} 个 · 排重对照 ${mStats.duplicates ?? 0} 题`
+                          : `发现 ${mStats.found ?? 0} · 达标 ${mStats.aboveThreshold ?? 0} · 新增入库 ${mAddedNum} · 库内去重 ${mStats.duplicates ?? 0}`}
                       </Dialog.Description>
                     </div>
                     <Dialog.Close asChild>
@@ -3482,7 +3567,62 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                     </Dialog.Close>
                   </div>
 
+                  {modalSummary && (
+                    <div className="weekly-brief-ops-box">
+                      <div className="weekly-brief-trend">
+                        <div className="weekly-brief-trend-top">
+                          <strong>{modalSummary.weekLabel || modalSummary.weekStart} · 本周热点与选题风向</strong>
+                          <Button type="button" size="xs" variant="outline" onClick={() => {
+                            try { pageStore?.('topics.partition')?.write?.('选题') } catch {}
+                            setDetailModalRunId('')
+                            if (typeof window !== 'undefined') window.location.hash = '#topics'
+                          }}>
+                            去选题中台查看<ArrowUpRight size={12}/>
+                          </Button>
+                        </div>
+                        <p>{sanitizeTopicWording(modalSummary.trendOverview || '')}</p>
+                        {Array.isArray(modalSummary.hotKeywords) && modalSummary.hotKeywords.length > 0 && (
+                          <div className="weekly-brief-hot-tags">
+                            {modalSummary.hotKeywords.map(kw => <span key={kw} className="topic-keyword-chip">#{kw}</span>)}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="weekly-brief-proposals">
+                        {(modalSummary.proposals || []).map(prop => {
+                          const isAdopted = Boolean(prop.adoptedTopicId)
+                          return (
+                            <div key={prop.id} className={'weekly-brief-proposal-card' + (isAdopted ? ' is-adopted' : '')}>
+                              <div className="weekly-brief-prop-head">
+                                <div className="weekly-brief-prop-badges">
+                                  {prop.track === 'deal_match' && prop.matchedDeal?.client ? (
+                                    <span className="weekly-brief-track-badge is-deal">商单匹配 · {prop.matchedDeal.client}</span>
+                                  ) : (
+                                    <span className="weekly-brief-track-badge">常规自媒体</span>
+                                  )}
+                                  {(prop.typeTags || []).map(t => <span key={t} className="topic-type-chip">{t}</span>)}
+                                  {isAdopted && <span className="weekly-brief-adopted-chip"><Check size={11}/>已入选题库</span>}
+                                </div>
+                                {!isAdopted && (
+                                  <Button type="button" size="xs"
+                                    disabled={adoptingPropId === prop.id}
+                                    onClick={() => void adoptSummaryProposalFromOps(modalSummary.id, prop.id)}>
+                                    <Check size={12}/>{adoptingPropId === prop.id ? '采纳中…' : '采纳进选题库'}
+                                  </Button>
+                                )}
+                              </div>
+                              <h4>{sanitizeTopicWording(prop.title)}</h4>
+                              {prop.angle && <p className="weekly-brief-prop-angle"><strong>切入角度：</strong>{sanitizeTopicWording(prop.angle)}</p>}
+                              <p className="weekly-brief-prop-desc">{sanitizeTopicWording(prop.description)}</p>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* 渠道与入库状态筛选栏 */}
+                  {!isSummaryModalRun && (
                   <div className="ops-run-modal-filters">
                     <div className="ops-run-modal-pills" role="group" aria-label="按渠道筛选">
                       <button
@@ -3525,6 +3665,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                       </div>
                     )}
                   </div>
+                  )}
 
                   {/* 细分关键词/刷流步骤明细（可按需展开） */}
                   {visibleSubRows.length > 0 && (
@@ -3586,7 +3727,7 @@ export default function OpsMonitorWorkspace({ active = true, refreshAuth, onAler
                               <div className="topic-row-main">
                                 <div className="topic-row-meta">
                                   <span className={'ops-run-match-chip ' + (isDup ? 'is-dup' : 'is-added')}>
-                                    {isDup ? '库内已有' : '新增入库'}
+                                    {isSummaryModalRun ? (isDup ? '参与分析' : '提案引用') : (isDup ? '库内已有' : '新增入库')}
                                   </span>
                                   <MemberAvatarGroup
                                     names={cardMembers.length ? cardMembers : ['未知']}

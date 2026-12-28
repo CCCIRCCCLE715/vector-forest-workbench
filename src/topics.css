@@ -572,3 +572,334 @@
 .topic-skeleton-line.is-title { width: 68%; height: 16px; }
 .topic-skeleton-line.is-body { width: 88%; margin-bottom: 0; }
 .topic-skeleton-caption { text-align: center; font-size: 12.5px; color: var(--muted-foreground); padding: 4px 0; }
+
+/* 运维「选题总结」模式徽标 + 规则弹窗同行复选框 + 选题中台「本周选题总结简报」面板 */
+.weekly-hot-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: nowrap;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.weekly-hot-check-row input[type="checkbox"] {
+  margin: 3px 0 0;
+  flex-shrink: 0;
+}
+.weekly-hot-check-row > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.ops-rule-mode-badge.is-summary {
+  background: color-mix(in srgb, var(--primary) 13%, transparent);
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 28%, var(--border));
+}
+
+.weekly-brief-card {
+  margin-bottom: 12px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--primary) 24%, var(--border));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--primary) 5%, var(--card)) 0%, var(--card) 100%);
+}
+.weekly-brief-card.is-empty-prompt {
+  border-style: dashed;
+}
+.weekly-brief-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  flex-wrap: wrap;
+}
+.weekly-brief-bar-title,
+.weekly-brief-toggle-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--foreground);
+  font-size: 13.5px;
+}
+.weekly-brief-toggle-head {
+  cursor: pointer;
+}
+.weekly-brief-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.weekly-brief-meta {
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+  font-weight: 450;
+}
+.weekly-brief-pill {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+.weekly-brief-chevron {
+  color: var(--muted-foreground);
+  transition: transform 0.16s ease;
+}
+.weekly-brief-chevron.is-folded {
+  transform: rotate(-90deg);
+}
+.weekly-brief-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.weekly-brief-body {
+  padding: 0 14px 14px;
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.weekly-brief-ops-box {
+  margin: 0 0 12px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 45%, var(--card));
+  display: grid;
+  gap: 10px;
+}
+.weekly-brief-trend {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--foreground);
+}
+.weekly-brief-trend p {
+  margin: 0;
+}
+.weekly-brief-trend-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.weekly-brief-hot-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.weekly-brief-proposals {
+  display: grid;
+  gap: 9px;
+}
+.weekly-brief-proposal-card {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  display: grid;
+  gap: 6px;
+}
+.weekly-brief-proposal-card.is-adopted {
+  border-color: color-mix(in srgb, #16a34a 38%, var(--border));
+  background: color-mix(in srgb, #16a34a 4%, var(--card));
+}
+.weekly-brief-prop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.weekly-brief-prop-badges,
+.weekly-brief-prop-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.weekly-brief-track-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+.weekly-brief-track-badge.is-deal {
+  background: color-mix(in srgb, #d97706 15%, transparent);
+  color: #b45309;
+}
+.weekly-brief-adopted-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #16a34a 15%, transparent);
+  color: #15803d;
+}
+.weekly-brief-prop-title,
+.weekly-brief-proposal-card h4 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--foreground);
+}
+.weekly-brief-prop-angle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+.weekly-brief-prop-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--foreground);
+  line-height: 1.58;
+}
+.weekly-brief-refs {
+  display: grid;
+  gap: 5px;
+  margin-top: 2px;
+}
+.weekly-brief-ref-pill {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 40%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--foreground);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.weekly-brief-ref-pill:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  background: color-mix(in srgb, var(--primary) 6%, var(--card));
+}
+.weekly-brief-ref-role {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--primary) 13%, transparent);
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.weekly-brief-ref-borrow {
+  color: var(--muted-foreground);
+}
+.weekly-brief-empty-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.weekly-brief-dismissed-wrap {
+  padding-top: 4px;
+}
+.weekly-brief-dismissed-toggle {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  text-decoration: underline;
+}
+.weekly-brief-dismissed-list {
+  margin-top: 6px;
+  display: grid;
+  gap: 4px;
+}
+.weekly-brief-dismissed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--muted);
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+/* 运维弹窗头部窄屏防溢出，保护右上角关闭按钮始终可见可点 */
+.ops-acc-dialog-head > div,
+.ops-dialog-head-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ops-acc-dialog-head > .ops-dialog-close {
+  flex-shrink: 0;
+}
+.ops-acc-dialog-nick.ops-run-stats-desc {
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.topic-linked-refs-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.topic-linked-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 50%, transparent);
+  color: var(--foreground);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.topic-linked-ref-chip > svg {
+  flex-shrink: 0;
+}
+.topic-linked-ref-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topic-linked-ref-chip:hover {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+}
