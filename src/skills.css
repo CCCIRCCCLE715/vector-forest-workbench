@@ -480,6 +480,12 @@
   z-index: 66;
 }
 
+.skill-field-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .skill-inline-link {
   border: 0;
   padding: 0;
@@ -490,6 +496,14 @@
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
+}
+
+.skill-inline-link.is-muted {
+  color: var(--muted-foreground);
+}
+
+.skill-inline-link.is-muted:hover:not(:disabled) {
+  color: var(--foreground);
 }
 
 .skill-inline-link:disabled {

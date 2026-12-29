@@ -745,13 +745,16 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
 
     const sourceSel = find('select[aria-label="入库来源筛选"]')
     const expectedSourceCounts = [
-      ['youtube_feed', 1],
-      ['youtube_favorites', 2],
-      ['youtube_search', 1],
-      ['open_source', 2],
-      ['overseas_feed', 1],
-      ['favorite_sync', 2],
+      ['keyword_search', 1],
+      ['feed_browse', 1],
+      ['favorites', 2],
+      ['leaderboard_watch', 2],
+      ['manual', 0],
     ]
+    const actualSourceValues = Array.from(sourceSel?.options || []).map(o => o.value)
+    if (JSON.stringify(actualSourceValues) !== JSON.stringify(['', 'keyword_search', 'feed_browse', 'favorites', 'leaderboard_watch', 'manual'])) {
+      issues.push('unexpected sourceChannel options: ' + JSON.stringify(actualSourceValues))
+    }
     for (const [val, cnt] of expectedSourceCounts) {
       if (!sourceSel || !Array.from(sourceSel.options).some(o => o.value === val)) {
         issues.push('missing option in sourceChannel select: ' + val)
@@ -763,7 +766,7 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
       if (document.querySelectorAll('.topic-row').length !== cnt) {
         issues.push('expected ' + cnt + ' cards under ' + val + ' filter, got ' + document.querySelectorAll('.topic-row').length)
       }
-      if (val === 'open_source') {
+      if (val === 'leaderboard_watch') {
         const kinds = Array.from(document.querySelectorAll('.topic-row .topic-thumb-kind')).map(el => el.textContent.trim())
         if (!kinds.every(k => k === '开源')) {
           issues.push('expected 开源 thumb badge on repo cards, got ' + kinds.join(','))
@@ -789,10 +792,24 @@ test('全栈 API + WebKit 多视口验证：三渠道规则配置、免登录渠
 
     const platSel = find('select[aria-label="平台筛选"]')
     const platOpts = Array.from(platSel?.options || []).map(o => o.value)
-    for (const expectedPlat of ['YouTube', 'GitHub', 'HelloGitHub']) {
+    for (const expectedPlat of ['YouTube', 'GitHub']) {
       if (!platOpts.includes(expectedPlat)) {
         issues.push('missing platform filter option: ' + expectedPlat)
       }
+    }
+    if (platOpts.includes('HelloGitHub')) {
+      issues.push('HelloGitHub should be merged into GitHub in platform filter: ' + JSON.stringify(platOpts))
+    }
+    if (platSel) {
+      platSel.value = 'GitHub'
+      platSel.dispatchEvent(new Event('change', { bubbles: true }))
+      await frame()
+      if (document.querySelectorAll('.topic-row').length !== 2) {
+        issues.push('selecting GitHub platform filter should match both GitHub and HelloGitHub (2 cards), got ' + document.querySelectorAll('.topic-row').length)
+      }
+      platSel.value = ''
+      platSel.dispatchEvent(new Event('change', { bubbles: true }))
+      await frame()
     }
 
     // 点击 HelloGitHub 卡片打开详情，校验「开源项目」副标题与直达「GitHub 仓库」按钮

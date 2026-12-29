@@ -266,6 +266,8 @@ export default function SkillLibrary({ refreshAuth }) {
   const [categoryInput, setCategoryInput] = useState('general')
   const [descInput, setDescInput] = useState('')
   const [githubInput, setGithubInput] = useState('')
+  const [githubTouched, setGithubTouched] = useState(false)
+  const [autoCreateRepo, setAutoCreateRepo] = useState(true)
   const [refreshAiDesc, setRefreshAiDesc] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [submitStatus, setSubmitStatus] = useState('')
@@ -316,11 +318,11 @@ export default function SkillLibrary({ refreshAuth }) {
     }
   }, [])
 
-  function showToast(msg, danger = false) {
+  function showToast(msg, danger = false, durationMs = 4200) {
     setToastMsg(msg)
     setToastDanger(danger)
     clearTimeout(toastTimer.current)
-    toastTimer.current = setTimeout(() => setToastMsg(''), 3500)
+    toastTimer.current = setTimeout(() => setToastMsg(''), durationMs)
   }
 
   useEffect(() => {
@@ -466,6 +468,21 @@ export default function SkillLibrary({ refreshAuth }) {
     }
   }
 
+  function defaultGithubRepoUrlForUpload(detectedSlug = '', detectedName = '', ownerOverride = '') {
+    const cleanSlug = String(detectedSlug || '').trim()
+    const cleanName = String(detectedName || '').trim().toLowerCase()
+    if (cleanSlug || cleanName) {
+      const existingMatch = items.find(s =>
+        (cleanSlug && (s.slug || '').toLowerCase() === cleanSlug.toLowerCase()) ||
+        (cleanName && (s.name || '').trim().toLowerCase() === cleanName)
+      )
+      if (existingMatch?.githubUrl) return existingMatch.githubUrl
+    }
+    if (!cleanSlug) return ''
+    const owner = ownerOverride || meta?.githubAuth?.owner || 'huangbai-AI'
+    return `https://github.com/${owner}/${cleanSlug}`
+  }
+
   function openCreateModal() {
     modalSessionRef.current++
     if (staged?.packageToken) discardServerStage(staged.packageToken)
@@ -479,17 +496,19 @@ export default function SkillLibrary({ refreshAuth }) {
     setCategoryInput(filter !== 'all' ? filter : 'general')
     setDescInput('')
     setGithubInput('')
+    setGithubTouched(false)
+    setAutoCreateRepo(true)
     setRefreshAiDesc(false)
     setFormError('')
     setSubmitStatus('')
   }
 
-  function openUpdateModal(skill, defaultMode = '') {
+  function openUpdateModal(skill, defaultMode = '', { keepExistingStage = false } = {}) {
     modalSessionRef.current++
-    if (staged?.packageToken) discardServerStage(staged.packageToken)
+    if (!keepExistingStage && staged?.packageToken) discardServerStage(staged.packageToken)
     setModal({ kind: 'update', skill })
     setSourceMode(defaultMode || (skill.githubUrl ? 'github' : 'upload'))
-    setStaged(null)
+    if (!keepExistingStage) setStaged(null)
     setConflictSkill(null)
     setMissingGithubRepo(false)
     setNeedsGithubToken(false)
@@ -497,6 +516,8 @@ export default function SkillLibrary({ refreshAuth }) {
     setCategoryInput(skill.category || 'general')
     setDescInput(skill.description || '')
     setGithubInput(skill.githubUrl || '')
+    setGithubTouched(false)
+    setAutoCreateRepo(false)
     setRefreshAiDesc(false)
     setFormError('')
     setSubmitStatus('')
@@ -552,6 +573,11 @@ export default function SkillLibrary({ refreshAuth }) {
       if (res.status === 401) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '验证并保存 GitHub 令牌失败')
       setMeta(m => ({ ...(m || { canManage: true }), githubAuth: json.githubAuth }))
+      let refreshedAutoUrl = ''
+      if (modal?.kind === 'create' && !githubTouched && staged?.detectedSlug && json.githubAuth?.owner) {
+        refreshedAutoUrl = defaultGithubRepoUrlForUpload(staged.detectedSlug, staged.detectedName, json.githubAuth.owner)
+        if (refreshedAutoUrl) setGithubInput(refreshedAutoUrl)
+      }
       setTokenModalOpen(false)
       setTokenInput('')
       setNeedsGithubToken(false)
@@ -559,7 +585,7 @@ export default function SkillLibrary({ refreshAuth }) {
       const nextRetry = pendingAfterTokenRef.current
       pendingAfterTokenRef.current = null
       if (typeof nextRetry === 'function') {
-        setTimeout(() => void nextRetry(), 50)
+        setTimeout(() => void nextRetry(refreshedAutoUrl), 50)
       }
     } catch (err) {
       setTokenError(err.message || '保存 GitHub 令牌失败')
@@ -570,12 +596,10 @@ export default function SkillLibrary({ refreshAuth }) {
 
   function formatSaveToast({ unchanged, isUpdate, savedName, githubSync }) {
     if (githubSync?.pushed) {
-      return `${isUpdate ? '已更新' : '已发布'}「${savedName}」并同步到 GitHub (${githubSync.commit})`
+      return `${isUpdate ? '已更新' : '已发布'}「${savedName}」并推送 GitHub 新提交 (${githubSync.commit})`
     }
     if (githubSync?.alreadyUpToDate) {
-      return unchanged
-        ? `「${savedName}」与 GitHub (${githubSync.commit}) 均已是最新`
-        : `${isUpdate ? '已更新' : '已发布'}「${savedName}」（GitHub 已是最新 ${githubSync.commit}）`
+      return `「${savedName}」与 GitHub 远端 (${githubSync.commit}) 内容完全一致，无需新建提交`
     }
     if (unchanged) return '内容未发生变化'
     return isUpdate ? `已更新「${savedName}」` : `已发布「${savedName}」`
@@ -613,8 +637,14 @@ export default function SkillLibrary({ refreshAuth }) {
       filteredCount: (json.filteredCount || 0) + extraFiltered,
       label: uploadName,
     })
-    if (modal?.kind === 'create' && json.detectedCategory && filter === 'all') {
-      setCategoryInput(json.detectedCategory)
+    if (modal?.kind === 'create') {
+      if (json.detectedCategory && filter === 'all') {
+        setCategoryInput(json.detectedCategory)
+      }
+      if (!githubTouched && !githubInput.trim() && json.detectedSlug) {
+        const autoUrl = defaultGithubRepoUrlForUpload(json.detectedSlug, json.detectedName)
+        if (autoUrl) setGithubInput(autoUrl)
+      }
     }
   }
 
@@ -700,7 +730,7 @@ export default function SkillLibrary({ refreshAuth }) {
     }
   }
 
-  async function submitSkillForm({ forceOverwriteId = '', createGithubRepo = false } = {}) {
+  async function submitSkillForm({ forceOverwriteId = '', createGithubRepo = false, overrideGithubUrl = '' } = {}) {
     if (!modal || submitting || uploadingPkg) return
     const sessionSeq = modalSessionRef.current
     submitCancelRef.current = false
@@ -710,8 +740,11 @@ export default function SkillLibrary({ refreshAuth }) {
       ? items.find(s => s.id === forceOverwriteId) || conflictSkill
       : modal.skill
     const useGithub = sourceMode === 'github'
+    const currentGithubText = (typeof overrideGithubUrl === 'string' && overrideGithubUrl.trim())
+      ? overrideGithubUrl.trim()
+      : githubInput.trim()
 
-    if (useGithub && !githubInput.trim()) {
+    if (useGithub && !currentGithubText) {
       setFormError('请填写 GitHub 仓库地址')
       return
     }
@@ -721,7 +754,10 @@ export default function SkillLibrary({ refreshAuth }) {
     }
 
     const prevGithub = (targetSkill?.githubUrl || '').trim()
-    const nextGithub = githubInput.trim()
+    const nextGithub = (forceOverwriteId && !githubTouched && targetSkill?.githubUrl)
+      ? targetSkill.githubUrl.trim()
+      : currentGithubText
+    const effectiveCreateRepo = Boolean(createGithubRepo || (autoCreateRepo && !useGithub && nextGithub))
     const clearGithub = Boolean(modal.kind === 'update' && !forceOverwriteId && !useGithub && prevGithub && !nextGithub)
     const pushExistingPkgToGithub = Boolean(
       isUpdate &&
@@ -799,7 +835,7 @@ export default function SkillLibrary({ refreshAuth }) {
         ...(isUpdate && targetSkill?.id ? { id: targetSkill.id } : {}),
         ...(isUpdate && !forceOverwriteId && targetSkill?.updatedAt ? { expectedUpdatedAt: targetSkill.updatedAt } : {}),
         ...(forceOverwriteId ? { overwriteExisting: true } : {}),
-        ...(createGithubRepo ? { createGithubRepo: true } : {}),
+        ...(effectiveCreateRepo ? { createGithubRepo: true } : {}),
         name: effectiveSubmitName,
         category: categoryInput,
         description: trimmedDesc,
@@ -919,12 +955,16 @@ export default function SkillLibrary({ refreshAuth }) {
         setFilter('all')
         setQuery('')
       }
-      showToast(formatSaveToast({
-        unchanged: json.unchanged,
-        isUpdate,
-        savedName: json.saved?.name || '',
-        githubSync: json.githubSync,
-      }))
+      showToast(
+        formatSaveToast({
+          unchanged: json.unchanged,
+          isUpdate,
+          savedName: json.saved?.name || '',
+          githubSync: json.githubSync,
+        }),
+        false,
+        json.githubSync?.alreadyUpToDate ? 5500 : 4200,
+      )
       void refreshLocalSkills()
     } catch (err) {
       if (!submitCancelRef.current && sessionSeq === modalSessionRef.current) {
@@ -998,6 +1038,20 @@ export default function SkillLibrary({ refreshAuth }) {
         openGithubTokenModal(saveJson.error || '请先配置团队 GitHub 访问令牌', () => handlePushLocalToCloud(skill))
         return
       }
+      if (saveRes.status === 404 && saveJson.code === 'GITHUB_REPO_NOT_FOUND') {
+        const preservedStage = {
+          ...stageJson,
+          fromLocalSlug: skill.slug,
+          localContentHash: contentHash || '',
+          label: `${skill.slug}.zip`,
+        }
+        stagedToken = ''
+        openUpdateModal(skill, 'upload', { keepExistingStage: true })
+        setStaged(preservedStage)
+        setMissingGithubRepo(true)
+        setFormError(saveJson.error || 'GitHub 上找不到该仓库，可点击创建该仓库并推送')
+        return
+      }
       if (saveRes.status === 409) {
         await loadSkills()
         throw new Error(saveJson.error || '该 Skill 已被其他成员更新，已刷新列表，请确认后再试')
@@ -1017,12 +1071,16 @@ export default function SkillLibrary({ refreshAuth }) {
       if (saveJson.saved) {
         setDetailSkill(curr => (curr?.id === skill.id ? saveJson.saved : curr))
       }
-      showToast(formatSaveToast({
-        unchanged: saveJson.unchanged,
-        isUpdate: true,
-        savedName: saveJson.saved?.name || skill.name,
-        githubSync: saveJson.githubSync,
-      }))
+      showToast(
+        formatSaveToast({
+          unchanged: saveJson.unchanged,
+          isUpdate: true,
+          savedName: saveJson.saved?.name || skill.name,
+          githubSync: saveJson.githubSync,
+        }),
+        false,
+        saveJson.githubSync?.alreadyUpToDate ? 5500 : 4200,
+      )
       void refreshLocalSkills()
     } catch (err) {
       if (stagedToken) discardServerStage(stagedToken)
@@ -1076,12 +1134,16 @@ export default function SkillLibrary({ refreshAuth }) {
       if (saveJson.saved) {
         setDetailSkill(curr => (curr?.id === skill.id ? saveJson.saved : curr))
       }
-      showToast(formatSaveToast({
-        unchanged: saveJson.unchanged,
-        isUpdate: true,
-        savedName: saveJson.saved?.name || skill.name,
-        githubSync: saveJson.githubSync,
-      }))
+      showToast(
+        formatSaveToast({
+          unchanged: saveJson.unchanged,
+          isUpdate: true,
+          savedName: saveJson.saved?.name || skill.name,
+          githubSync: saveJson.githubSync,
+        }),
+        false,
+        saveJson.githubSync?.alreadyUpToDate ? 5500 : 4200,
+      )
     } catch (err) {
       showToast(err.message || '推送到 GitHub 失败', true)
     } finally {
@@ -1149,15 +1211,20 @@ export default function SkillLibrary({ refreshAuth }) {
       const checked = Number(json.checked ?? 0)
       const failedCount = Number(json.failedCount ?? 0)
       const staleCount = Number(json.staleCount ?? 0)
+      const pushedCount = Number(json.pushedCount ?? 0)
+      const pushedNames = Array.isArray(json.pushedNames) ? json.pushedNames : []
       const failedNames = Array.isArray(json.failedNames) ? json.failedNames : []
+      const changeParts = []
+      if (pushedCount > 0) changeParts.push(`已补推至 GitHub：${pushedNames.join('、')}`)
+      if (json.updatedCount > 0) changeParts.push(`已从 GitHub 同步更新：${json.updatedNames.join('、')}`)
       if (total === 0) {
         showToast('当前没有关联 GitHub 仓库的 Skill')
-      } else if (json.updatedCount > 0 && failedCount > 0) {
-        showToast(`已从 GitHub 同步更新 ${json.updatedNames.join('、')}，但有 ${failedCount} 个仓库同步失败（${failedNames.slice(0, 3).join('、')}）`, true)
-      } else if (json.updatedCount > 0 && staleCount > 0) {
-        showToast(`已从 GitHub 同步更新 ${json.updatedNames.join('、')}，另有 ${staleCount} 个仓库在同步期间变更，请重新核对`, true)
-      } else if (json.updatedCount > 0) {
-        showToast(`已从 GitHub 同步更新：${json.updatedNames.join('、')}`)
+      } else if (changeParts.length > 0 && failedCount > 0) {
+        showToast(`${changeParts.join('；')}，但有 ${failedCount} 个仓库失败（${failedNames.slice(0, 3).join('、')}）`, true)
+      } else if (changeParts.length > 0 && staleCount > 0) {
+        showToast(`${changeParts.join('；')}，另有 ${staleCount} 个仓库在同步期间变更，请重新核对`, true)
+      } else if (changeParts.length > 0) {
+        showToast(changeParts.join('；'))
       } else if (failedCount > 0 && checked === 0) {
         const detail = json.errors?.[0] ? `（${json.errors[0]}）` : '，请检查网络或代理后重试'
         showToast(`GitHub 同步检查失败：${failedCount} 个仓库均未成功核对${detail}`, true)
@@ -1396,6 +1463,7 @@ export default function SkillLibrary({ refreshAuth }) {
             const isUploadingLocal = Boolean(uploadingSlugs[skill.slug])
             const matchHint = matchReasonForSkill(skill, trimmedLowerQuery)
             const hasLocalFolder = Boolean(localSnap.skills?.[skill.slug])
+            const needsGithubPush = Boolean(skill.githubUrl && skill.contentHash && !skill.githubCommit)
 
             return (
               <li
@@ -1421,13 +1489,72 @@ export default function SkillLibrary({ refreshAuth }) {
                 <p className="skill-summary-text">{skillSummary(skill)}</p>
 
                 <div className="skill-meta-cell">
-                  {localSnap.supported && localInfo && localInfo.status !== 'unsupported' && (
-                    isUploadingLocal ? (
-                      <span className="skill-sync-pill is-busy" role="status">
-                        <RefreshCw size={12} className="is-spinning"/>
-                        正在更新上云…
+                  {isUploadingLocal ? (
+                    <span className="skill-sync-pill is-busy" role="status">
+                      <RefreshCw size={12} className="is-spinning"/>
+                      正在同步 GitHub…
+                    </span>
+                  ) : localSnap.supported && localInfo?.status === 'local_modified' ? (
+                    canManage ? (
+                      <button
+                        type="button"
+                        className="skill-sync-pill is-local-push"
+                        disabled={isUploadingLocal || isSyncing || syncingAll}
+                        onClick={() => handlePushLocalToCloud(skill)}
+                        title="本机目录有未上传到云端与 GitHub 的改动，点击打包更新上云并推送"
+                      >
+                        <ArrowUpFromLine size={12}/>
+                        本机有改动 · 更新上云
+                      </button>
+                    ) : (
+                      <span className="skill-sync-state is-modified" title="本机目录有未上传到云端的改动">
+                        本机有改动
                       </span>
-                    ) : localInfo.needsSync ? (
+                    )
+                  ) : localSnap.supported && localInfo?.status === 'conflict' ? (
+                    <>
+                      {canManage && (
+                        <button
+                          type="button"
+                          className="skill-sync-pill is-local-push"
+                          disabled={isUploadingLocal || isSyncing || syncingAll}
+                          onClick={() => handlePushLocalToCloud(skill)}
+                          title="将本机最新目录上传覆盖云端并推送到 GitHub"
+                        >
+                          <ArrowUpFromLine size={12}/>
+                          更新上云
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="skill-sync-pill is-update"
+                        disabled={isSyncing || syncingAll}
+                        onClick={() => handleSyncOne(skill)}
+                        title={localInfo.label}
+                      >
+                        {isSyncing ? <RefreshCw size={12} className="is-spinning"/> : <ArrowDownToLine size={12}/>}
+                        {isSyncing ? '同步中…' : '拉取云端'}
+                      </button>
+                    </>
+                  ) : needsGithubPush ? (
+                    canManage ? (
+                      <button
+                        type="button"
+                        className="skill-sync-pill is-local-push"
+                        disabled={isUploadingLocal || isSyncing || syncingAll}
+                        onClick={() => handlePushStoredToGithub(skill)}
+                        title="工作台已保存此版本，但尚未推送到关联的 GitHub 仓库，点击立即推送"
+                      >
+                        <GitBranch size={12}/>
+                        未推 GitHub · 立即推送
+                      </button>
+                    ) : (
+                      <span className="skill-sync-state is-modified" title="工作台版本尚未推送到 GitHub">
+                        未推 GitHub
+                      </span>
+                    )
+                  ) : localSnap.supported && localInfo && localInfo.status !== 'unsupported' ? (
+                    localInfo.needsSync ? (
                       <button
                         type="button"
                         className={'skill-sync-pill' + (localInfo.isUpdate ? ' is-update' : ' is-missing')}
@@ -1439,28 +1566,14 @@ export default function SkillLibrary({ refreshAuth }) {
                         {isSyncing ? '同步中…' : localInfo.isUpdate ? '已更新 · 同步' : '同步到本地'}
                       </button>
                     ) : localInfo.status === 'synced' ? (
-                      <span className="skill-sync-state is-synced" title={`本机 ${localSnap.baseDir}/${skill.slug} 已与云端一致`}>
+                      <span
+                        className="skill-sync-state is-synced"
+                        title={`本机 ${localSnap.baseDir}/${skill.slug} 已与云端${skill.githubCommit ? `及 GitHub (${skill.githubCommit}) ` : ''}一致`}
+                      >
                         <Check size={12}/>已同步
                       </span>
-                    ) : localInfo.status === 'local_modified' ? (
-                      canManage ? (
-                        <button
-                          type="button"
-                          className="skill-sync-pill is-local-push"
-                          disabled={isUploadingLocal || isSyncing || syncingAll}
-                          onClick={() => handlePushLocalToCloud(skill)}
-                          title="本机目录有未上传到云端的改动，点击直接打包更新上云"
-                        >
-                          <ArrowUpFromLine size={12}/>
-                          本机有改动 · 更新上云
-                        </button>
-                      ) : (
-                        <span className="skill-sync-state is-modified" title="本机目录有未上传到云端的改动">
-                          本机有改动
-                        </span>
-                      )
                     ) : null
-                  )}
+                  ) : null}
                   {updated && <time dateTime={updated}>更新于 {updated}</time>}
                 </div>
 
@@ -1909,16 +2022,32 @@ export default function SkillLibrary({ refreshAuth }) {
                 <div className="skill-field" style={{ marginTop: 14 }}>
                   <div className="skill-field-label">
                     <label htmlFor="skill-repo-optional">GitHub 仓库</label>
-                    <button
-                      type="button"
-                      className="skill-inline-link"
-                      disabled={submitting || uploadingPkg}
-                      onClick={() => openGithubTokenModal()}
-                    >
-                      {meta?.githubAuth?.configured
-                        ? `令牌已就绪 (${meta.githubAuth.owner})`
-                        : '配置写入令牌'}
-                    </button>
+                    <div className="skill-field-actions">
+                      {modal?.kind === 'create' && githubInput.trim() && (
+                        <button
+                          type="button"
+                          className="skill-inline-link is-muted"
+                          disabled={submitting || uploadingPkg}
+                          onClick={() => {
+                            setGithubTouched(true)
+                            setGithubInput('')
+                            if (missingGithubRepo) setMissingGithubRepo(false)
+                          }}
+                        >
+                          仅存工作台
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="skill-inline-link"
+                        disabled={submitting || uploadingPkg}
+                        onClick={() => openGithubTokenModal()}
+                      >
+                        {meta?.githubAuth?.configured
+                          ? `令牌已就绪 (${meta.githubAuth.owner})`
+                          : '配置写入令牌'}
+                      </button>
+                    </div>
                   </div>
                   <input
                     id="skill-repo-optional"
@@ -1927,23 +2056,38 @@ export default function SkillLibrary({ refreshAuth }) {
                     placeholder={
                       modal?.kind === 'update' && modal.skill?.githubUrl
                         ? '留空解除关联，保留则自动推送'
-                        : 'https://github.com/owner/repo（选填）'
+                        : '留空则仅保存在工作台，不同步 GitHub'
                     }
                     value={githubInput}
                     onChange={event => {
+                      setGithubTouched(true)
                       setGithubInput(event.target.value)
                       if (missingGithubRepo) setMissingGithubRepo(false)
                     }}
                   />
+                  {githubInput.trim() && (modal?.kind === 'create' || githubInput.trim() !== (modal?.skill?.githubUrl || '').trim()) && (
+                    <label className="skill-checkbox-row">
+                      <input
+                        type="checkbox"
+                        disabled={submitting || uploadingPkg}
+                        checked={autoCreateRepo}
+                        onChange={event => setAutoCreateRepo(event.target.checked)}
+                      />
+                      <span>仓库不存在时自动创建</span>
+                    </label>
+                  )}
                   {modal?.kind === 'create' && !githubInput.trim() && staged?.detectedSlug && (
                     <div className="skill-quick-fill-row">
                       <button
                         type="button"
                         className="skill-quick-fill"
                         disabled={submitting || uploadingPkg}
-                        onClick={() => setGithubInput(`https://github.com/${meta?.githubAuth?.owner || 'huangbai-AI'}/${staged.detectedSlug}`)}
+                        onClick={() => {
+                          setGithubTouched(false)
+                          setGithubInput(defaultGithubRepoUrlForUpload(staged.detectedSlug, staged.detectedName))
+                        }}
                       >
-                        填入 github.com/{meta?.githubAuth?.owner || 'huangbai-AI'}/{staged.detectedSlug}
+                        填入 {defaultGithubRepoUrlForUpload(staged.detectedSlug, staged.detectedName).replace(/^https?:\/\//, '')}
                       </button>
                     </div>
                   )}
@@ -2034,9 +2178,10 @@ export default function SkillLibrary({ refreshAuth }) {
                         size="xs"
                         variant="outline"
                         disabled={submitting}
-                        onClick={() => openGithubTokenModal('', () => submitSkillForm({
+                        onClick={() => openGithubTokenModal('', (newAutoUrl) => submitSkillForm({
                           ...(conflictSkill?.id ? { forceOverwriteId: conflictSkill.id } : {}),
                           ...(missingGithubRepo ? { createGithubRepo: true } : {}),
+                          ...(typeof newAutoUrl === 'string' && newAutoUrl ? { overrideGithubUrl: newAutoUrl } : {}),
                         }))}
                       >
                         配置 GitHub 令牌

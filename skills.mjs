@@ -688,10 +688,10 @@ function extractCodeloadCommit(etagHeader) {
 
 let cachedMacProxy = undefined
 async function detectMacSystemProxy() {
+  const envProxy = (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || '').trim()
+  if (envProxy) return envProxy
   if (cachedMacProxy !== undefined) return cachedMacProxy
   if (process.platform !== 'darwin') { cachedMacProxy = ''; return '' }
-  const envProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || ''
-  if (envProxy) { cachedMacProxy = envProxy.trim(); return cachedMacProxy }
   cachedMacProxy = await new Promise(resolve => {
     execFile('/usr/sbin/scutil', ['--proxy'], { timeout: 1500 }, (err, stdout) => {
       if (err || !stdout) return resolve('')
@@ -1197,27 +1197,34 @@ export async function pushSkillPackageToGithub({
     }
 
     const uploadedShas = new Map()
-    for (let i = 0; i < toUpload.length; i += 6) {
-      const batch = toUpload.slice(i, i + 6)
-      await Promise.all(batch.map(async entry => {
-        const blobRes = await githubApiRequest('POST', `${repoApiBase}/git/blobs`, {
-          token,
-          timeoutMs: 40000,
-          body: {
-            content: entry.data.toString('base64'),
-            encoding: 'base64',
-          },
-        })
-        if (!blobRes.ok || !blobRes.data?.sha) {
-          const detail = clean(blobRes.data?.message, 160)
-          failWithCode(
-            `上传文件 ${entry.repoPath} 到 GitHub 失败（HTTP ${blobRes.status}${detail ? `：${detail}` : ''}）`,
-            blobRes.status === 401 || blobRes.status === 403 || blobRes.status === 422 ? 422 : 502,
-            'GITHUB_PUSH_FAILED',
-          )
-        }
-        uploadedShas.set(entry.repoPath, String(blobRes.data.sha))
-      }))
+    const uploadSingleBlob = async entry => {
+      const dynamicTimeout = Math.min(180000, Math.max(45000, Math.ceil(entry.data.length / (180 * 1024)) * 1000))
+      const blobRes = await githubApiRequest('POST', `${repoApiBase}/git/blobs`, {
+        token,
+        timeoutMs: dynamicTimeout,
+        body: {
+          content: entry.data.toString('base64'),
+          encoding: 'base64',
+        },
+      })
+      if (!blobRes.ok || !blobRes.data?.sha) {
+        const detail = clean(blobRes.data?.message, 160)
+        failWithCode(
+          `上传文件 ${entry.repoPath} 到 GitHub 失败（HTTP ${blobRes.status}${detail ? `：${detail}` : ''}）`,
+          blobRes.status === 401 || blobRes.status === 403 || blobRes.status === 422 ? 422 : 502,
+          'GITHUB_PUSH_FAILED',
+        )
+      }
+      uploadedShas.set(entry.repoPath, String(blobRes.data.sha))
+    }
+
+    const smallBlobs = toUpload.filter(e => e.data.length <= 2 * 1024 * 1024)
+    const largeBlobs = toUpload.filter(e => e.data.length > 2 * 1024 * 1024)
+    for (let i = 0; i < smallBlobs.length; i += 6) {
+      await Promise.all(smallBlobs.slice(i, i + 6).map(uploadSingleBlob))
+    }
+    for (let i = 0; i < largeBlobs.length; i += 2) {
+      await Promise.all(largeBlobs.slice(i, i + 2).map(uploadSingleBlob))
     }
 
     const desiredPaths = desiredEntries.map(e => e.repoPath)
@@ -1328,9 +1335,9 @@ export async function pushSkillPackageToGithub({
       const detail = clean(createCommitRes.data?.message, 160)
       failWithCode(`创建 GitHub 提交记录失败（HTTP ${createCommitRes.status}${detail ? `：${detail}` : ''}）`, 502, 'GITHUB_PUSH_FAILED')
     }
-    const newCommitSha = String(createCommitRes.data.sha)
+    let newCommitSha = String(createCommitRes.data.sha)
 
-    const updateRefRes = branchExists
+    let updateRefRes = branchExists
       ? await githubApiRequest('PATCH', `${repoApiBase}/git/refs/heads/${encodeGitPathSegments(targetBranch)}`, {
           token,
           timeoutMs: 15000,
@@ -1341,6 +1348,27 @@ export async function pushSkillPackageToGithub({
           timeoutMs: 15000,
           body: { ref: `refs/heads/${targetBranch}`, sha: newCommitSha },
         })
+
+    // 若空仓首次建库遇到了禁止 force push 规则集拦截，自动回退为基于初始化提交的正常快进子提交
+    if (!updateRefRes.ok && replaceBootstrapCommit && branchExists && baseCommitSha) {
+      const childCommitRes = await githubApiRequest('POST', `${repoApiBase}/git/commits`, {
+        token,
+        timeoutMs: 20000,
+        body: {
+          message: finalMessage,
+          tree: newTreeSha,
+          parents: [baseCommitSha],
+        },
+      })
+      if (childCommitRes.ok && childCommitRes.data?.sha) {
+        newCommitSha = String(childCommitRes.data.sha)
+        updateRefRes = await githubApiRequest('PATCH', `${repoApiBase}/git/refs/heads/${encodeGitPathSegments(targetBranch)}`, {
+          token,
+          timeoutMs: 15000,
+          body: { sha: newCommitSha, force: false },
+        })
+      }
+    }
 
     if (!updateRefRes.ok) {
       if (branchExists && (updateRefRes.status === 422 || updateRefRes.status === 409) && attempt === 0) {
@@ -1526,6 +1554,9 @@ async function fetchGithubLatestCommitInfo(rawUrl) {
       headers,
       signal: AbortSignal.timeout(3500),
     })
+    if (commitRes.status === 409) {
+      return { branch: targetBranch, subpath: parsed.subpath, canonicalUrl: parsed.canonicalUrl, commit: '', emptyRepo: true }
+    }
     if (commitRes.status === 404) fail('找不到该 GitHub 仓库或分支（请确认仓库公开且分支名正确）', 404)
     if (commitRes.status === 403 || commitRes.status === 429) fail('GitHub 接口请求过于频繁（触发匿名限流），请稍后重试或配置 GITHUB_TOKEN', 429)
     if (commitRes.ok) {
@@ -2008,14 +2039,72 @@ function needsCatalogSync(data, builtins) {
   return false
 }
 
+async function hydrateMissingStoredPackageHashes(currentData) {
+  const items = Array.isArray(currentData?.items) ? currentData.items : []
+  const missingItems = items.filter(item => item?.id && !item.contentHash)
+  if (!missingItems.length) return currentData
+
+  const storedChecks = await Promise.all(
+    missingItems.map(async item => ((await hasPackageStored(item.id)) ? item : null)),
+  )
+  const candidates = storedChecks.filter(Boolean)
+  if (!candidates.length) return currentData
+
+  const hydratedMap = new Map()
+  await Promise.all(candidates.map(async item => {
+    try {
+      const buf = await readPackageBuffer(item.id)
+      if (!buf || !buf.length) return
+      const inspected = inspectSkillEntries(parseZipBuffer(buf), '', { requireSkillDoc: false })
+      if (!inspected?.contentHash) return
+      hydratedMap.set(item.id, {
+        expectedUpdatedAt: item.updatedAt || '',
+        contentHash: inspected.contentHash,
+        files: inspected.files,
+        fileCount: inspected.fileCount,
+        packageSize: buf.length,
+        skillMarkdown: inspected.skillMarkdown,
+      })
+    } catch {}
+  }))
+
+  if (!hydratedMap.size) return currentData
+
+  return queueWrite(async () => {
+    const { data, etag } = await readJson(skillsFile, emptySkills, true)
+    const rows = Array.isArray(data.items) ? [...data.items] : []
+    let changed = false
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]
+      const patch = hydratedMap.get(row.id)
+      if (!patch || row.contentHash || (row.updatedAt || '') !== patch.expectedUpdatedAt) continue
+      rows[i] = decorateRecord({
+        ...row,
+        contentHash: patch.contentHash,
+        files: patch.files,
+        fileCount: patch.fileCount,
+        packageSize: patch.packageSize,
+        skillMarkdown: patch.skillMarkdown || row.skillMarkdown,
+      })
+      changed = true
+    }
+    data.items = sortSkillsByCategory(rows.map(decorateRecord))
+    if (changed) {
+      data.revision = (data.revision || 0) + 1
+      await writeJson(skillsFile, data, etag)
+    }
+    return data
+  })
+}
+
 async function ensureSkillsInitialized() {
   const loaded = await readJson(skillsFile, emptySkills)
   const builtins = await loadBuiltinCatalog()
   if (!needsCatalogSync(loaded.data, builtins)) {
     loaded.data.items = sortSkillsByCategory((loaded.data.items || []).map(decorateRecord))
-    return loaded.data
+    return await hydrateMissingStoredPackageHashes(loaded.data)
   }
-  return queueWrite(async () => {
+  const syncedData = await queueWrite(async () => {
     const { data, etag } = await readJson(skillsFile, emptySkills, true)
     if (!needsCatalogSync(data, builtins)) {
       data.items = sortSkillsByCategory((data.items || []).map(decorateRecord))
@@ -2057,6 +2146,7 @@ async function ensureSkillsInitialized() {
     await writeJson(skillsFile, data, etag)
     return data
   })
+  return await hydrateMissingStoredPackageHashes(syncedData)
 }
 
 export async function restoreBuiltinSkills(actor) {
@@ -2181,6 +2271,8 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
       errors: [],
       updatedCount: 0,
       updatedNames: [],
+      pushedCount: 0,
+      pushedNames: [],
       revision: current.revision || 0,
       items: current.items || [],
     }
@@ -2192,11 +2284,16 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
   }
 
   activeGithubCheck = (async () => {
-    const initial = await ensureSkillsInitialized()
+    const [initial, authInfo] = await Promise.all([
+      ensureSkillsInitialized(),
+      getEffectiveGithubToken(),
+    ])
+    const activeGhToken = authInfo.token || ''
     let passCandidates = (initial.items || []).filter(item => item.githubUrl)
     const verifiedIds = new Set()
     const failedById = new Map()
     const updatedById = new Map()
+    const pushedById = new Map()
     let finalItems = initial.items || []
     let finalRevision = initial.revision || 0
 
@@ -2218,13 +2315,126 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
             updatedAt: item.updatedAt || '',
           }
           try {
+            const hadCommit = Boolean(snap.githubCommit)
+            const packageStored = await hasPackageStored(item.id)
+
+            // 防回滚与待推送补推：工作台已存有未推送到 GitHub 的安装包（!githubCommit && packageStored）时，
+            // 后台自动检查绝不用远端旧提交反向覆盖本地新包；手动点击「检查 GitHub」且令牌已就绪时自动补推至 GitHub
+            if (!hadCommit && packageStored) {
+              const storedZip = await readPackageBuffer(item.id)
+              const storedInspected = storedZip
+                ? inspectSkillEntries(parseZipBuffer(storedZip), '', { requireSkillDoc: false })
+                : null
+              const hasUnpushedHumanUpload = Boolean(
+                item.pendingGithubPush ||
+                (item.updatedBy?.id && item.updatedBy.id !== 'team-builtin'),
+              )
+              if (storedZip && storedInspected?.entries?.length) {
+                if (force && activeGhToken) {
+                  try {
+                    const pushRes = await pushSkillPackageToGithub({
+                      githubUrl: snap.githubUrl,
+                      entries: storedInspected.entries,
+                      skillName: item.name,
+                      skillDescription: item.description || '',
+                      actor,
+                    })
+                    return {
+                      ok: true,
+                      snap,
+                      patch: {
+                        id: item.id,
+                        targetZip: null,
+                        commitChanged: false,
+                        pushedToGithub: Boolean(pushRes.pushed),
+                        githubUrl: pushRes.canonicalUrl || snap.githubUrl,
+                        githubCommit: pushRes.commit,
+                        contentHash: storedInspected.contentHash,
+                        files: storedInspected.files,
+                        fileCount: storedInspected.fileCount,
+                        packageSize: storedZip.length,
+                        skillMarkdown: storedInspected.skillMarkdown,
+                      },
+                    }
+                  } catch (pushErr) {
+                    const isReadOnlyExternal = pushErr?.code === 'GITHUB_NO_PUSH_PERMISSION' || pushErr?.code === 'GITHUB_AUTH_FORBIDDEN'
+                    if (!isReadOnlyExternal || hasUnpushedHumanUpload) {
+                      throw pushErr
+                    }
+                    // 对团队令牌无写入权限的外部只读公开仓库且非人工上传稿，继续走下方远端拉取核对
+                  }
+                } else {
+                  const remote = await fetchGithubLatestCommitInfo(snap.githubUrl)
+                  if (remote.emptyRepo) {
+                    return {
+                      ok: true,
+                      snap,
+                      patch: !snap.contentHash && storedInspected.contentHash
+                        ? {
+                            id: item.id,
+                            targetZip: null,
+                            commitChanged: false,
+                            githubCommit: '',
+                            contentHash: storedInspected.contentHash,
+                            files: storedInspected.files,
+                            fileCount: storedInspected.fileCount,
+                            packageSize: storedZip.length,
+                            skillMarkdown: storedInspected.skillMarkdown,
+                          }
+                        : null,
+                    }
+                  }
+                  if (!force || hasUnpushedHumanUpload) {
+                    if (remote.commit) {
+                      const pkg = await fetchGithubSkillPackage(snap.githubUrl)
+                      if (pkg.contentHash && pkg.contentHash === storedInspected.contentHash) {
+                        return {
+                          ok: true,
+                          snap,
+                          patch: {
+                            id: item.id,
+                            targetZip: null,
+                            commitChanged: false,
+                            githubCommit: remote.commit || pkg.githubCommit,
+                            contentHash: storedInspected.contentHash,
+                            files: storedInspected.files,
+                            fileCount: storedInspected.fileCount,
+                            packageSize: storedZip.length,
+                            skillMarkdown: storedInspected.skillMarkdown,
+                          },
+                        }
+                      }
+                    }
+                    return {
+                      ok: true,
+                      snap,
+                      patch: !snap.contentHash && storedInspected.contentHash
+                        ? {
+                            id: item.id,
+                            targetZip: null,
+                            commitChanged: false,
+                            githubCommit: '',
+                            contentHash: storedInspected.contentHash,
+                            files: storedInspected.files,
+                            fileCount: storedInspected.fileCount,
+                            packageSize: storedZip.length,
+                            skillMarkdown: storedInspected.skillMarkdown,
+                          }
+                        : null,
+                    }
+                  }
+                }
+              }
+            }
+
             const remote = await fetchGithubLatestCommitInfo(snap.githubUrl)
+            if (remote.emptyRepo) {
+              return { ok: false, snap, error: 'GitHub 仓库尚无任何提交记录' }
+            }
             if (!remote.commit) {
               return { ok: false, snap, error: '未获取到版本信息' }
             }
-            const hadCommit = Boolean(snap.githubCommit)
             const commitChanged = hadCommit && snap.githubCommit !== remote.commit
-            const packageStored = await hasPackageStored(item.id)
             const needsPackageVerify = !hadCommit || !snap.contentHash || !packageStored
 
             if (commitChanged || needsPackageVerify) {
@@ -2296,7 +2506,8 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
             }
             const next = decorateRecord({
               ...prev,
-              githubCommit: patch.githubCommit || prev.githubCommit,
+              ...(patch.githubUrl ? { githubUrl: patch.githubUrl } : {}),
+              githubCommit: patch.githubCommit !== undefined ? (patch.githubCommit || '') : prev.githubCommit,
               ...(patch.contentHash ? {
                 contentHash: patch.contentHash,
                 files: patch.files,
@@ -2304,11 +2515,12 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
                 packageSize: patch.packageSize,
                 skillMarkdown: patch.skillMarkdown || prev.skillMarkdown,
               } : {}),
-              ...(patch.commitChanged ? { updatedAt: isoNow } : {}),
+              ...(patch.commitChanged || patch.pushedToGithub ? { updatedAt: isoNow } : {}),
             })
             items[idx] = next
             appliedCount++
             if (patch.commitChanged) updatedById.set(next.id, next.name)
+            if (patch.pushedToGithub) pushedById.set(next.id, next.name)
           }
           verifiedIds.add(prev.id)
         }
@@ -2346,6 +2558,7 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
     const staleCount = staleEntries.length
     const staleNames = staleEntries.map(row => row.name)
     const updatedNames = [...updatedById.values()]
+    const pushedNames = [...pushedById.values()]
 
     if ((total === 0 || checked > 0) && staleCount === 0) {
       lastGithubCheckAt = Date.now()
@@ -2361,6 +2574,8 @@ export async function checkGithubSkillUpdates({ force = false, actor = null } = 
       errors,
       updatedCount: updatedNames.length,
       updatedNames,
+      pushedCount: pushedNames.length,
+      pushedNames,
       revision: finalRevision,
       items: finalItems,
     }

@@ -156,6 +156,24 @@ export function mergeTopicsLibrarySnapshot(current, incoming, { forceFull = fals
       summariesRevision: bestSumRev,
     }
   }
+  if (incoming.compact && incoming.item?.id && Array.isArray(current.items)) {
+    const curRev = Number(current.revision) || 0
+    const incRev = Number(incoming.revision)
+    if (Number.isFinite(incRev) && incRev < curRev) return current
+    const idx = current.items.findIndex(it => it?.id === incoming.item.id)
+    const nextItems = idx >= 0
+      ? current.items.map((it, i) => (i === idx ? { ...it, ...incoming.item } : it))
+      : current.items
+    const nextRev = Number.isFinite(incRev) && incRev === curRev + 1 ? incRev : curRev
+    return {
+      ...current,
+      items: nextItems,
+      revision: nextRev,
+      ...(bestWeeklyHotConfig ? { weeklyHotConfig: bestWeeklyHotConfig } : {}),
+      weeklySummaries: bestSummaries,
+      summariesRevision: bestSumRev,
+    }
+  }
   if (hasFullItems) {
     if (current.revision < incoming.revision || hasNewerSummaries || (forceFull && current.revision === incoming.revision)) {
       return {

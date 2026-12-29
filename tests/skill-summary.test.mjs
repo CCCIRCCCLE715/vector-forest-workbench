@@ -142,12 +142,23 @@ test('本机更新上云后再次在本地修改，准确识别为“本机有�
     { slug: 'n1-skill', contentHash: 'hash-v1' },
     { supported: true, skills: { 'n1-skill': { slug: 'n1-skill', contentHash: 'hash-v1', syncedHash: 'hash-v1', syncedAt: tMinus10s } } },
   )
-  const n1AfterListCmp = compareSkillWithLocal(
-    { slug: 'n1-skill', contentHash: 'hash-v1' },
-    { supported: true, skills: { 'n1-skill': { slug: 'n1-skill', contentHash: 'hash-v2', syncedHash: 'hash-v2', syncedAt: tMinus2s } } },
+  // 7. 云端历史记录尚未回填 contentHash 时，本机目录相对 syncedHash 已有修改仍须识别为 local_modified 而非 present
+  resetRememberedSyncedHashes()
+  const unhydratedCloudModifiedCmp = compareSkillWithLocal(
+    { slug: 'short-video-cover-generator', contentHash: '', versionHash: 'seed-legacy' },
+    {
+      supported: true,
+      skills: {
+        'short-video-cover-generator': {
+          slug: 'short-video-cover-generator',
+          contentHash: 'e5db744b5fee15af',
+          syncedHash: 'seed-5482c5935556',
+          fileCount: 75,
+        },
+      },
+    },
   )
-  assert.equal(n1AfterListCmp.status, 'outdated')
-  assert.equal(n1AfterListCmp.needsSync, true)
+  assert.equal(unhydratedCloudModifiedCmp.status, 'local_modified')
 })
 
 test('N2：飞行中 refreshLocalSkills 抛错且期间发生写入时，自动重刷最新状态且 loading 绝不卡死', async () => {

@@ -295,6 +295,9 @@ export function compareSkillWithLocal(skill, snapshot = localState) {
   }
 
   // Fallback before cloud package contentHash is hydrated
+  if (authoritativeSynced && local.contentHash && local.contentHash !== authoritativeSynced) {
+    return { status: 'local_modified', needsSync: false, isUpdate: false, label: '本机有未上传改动' }
+  }
   if (authoritativeSynced && authoritativeSynced === cloudVersion) {
     return { status: 'synced', needsSync: false, isUpdate: false, label: '已与本机一致' }
   }
@@ -403,11 +406,22 @@ export async function syncSkillToLocal(skill) {
 
 export async function packLocalSkillAsBlob(slug) {
   const res = await invokeNativeOrLoopback({ op: 'packLocal', slug })
-  const binary = atob(res.zipBase64 || '')
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  const b64 = res.zipBase64 || ''
+  let blob = null
+  if (b64 && typeof fetch === 'function') {
+    try {
+      const dataRes = await fetch(`data:application/zip;base64,${b64}`)
+      if (dataRes.ok) blob = await dataRes.blob()
+    } catch {}
+  }
+  if (!blob) {
+    const binary = atob(b64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    blob = new Blob([bytes], { type: 'application/zip' })
+  }
   return {
-    blob: new Blob([bytes], { type: 'application/zip' }),
+    blob,
     fileCount: res.fileCount,
     contentHash: res.contentHash,
   }
