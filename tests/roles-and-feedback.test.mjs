@@ -651,12 +651,27 @@ await (async () => {
   await until(() => [...document.querySelectorAll('.feedback-item-body')].some(el => el.textContent.includes('真机验证：审片快捷键盘建议支持空格暂停')), 'feedback submitted visible');
   const memberHasStatusSelect = Boolean(document.querySelector('.feedback-status-select'));
 
-  // 6. 切回黄白进入「问题反馈」，将状态改为「已解决」
+  // 6. 切回黄白进入「问题反馈」，校验筛选栏三控件等高对齐与下拉箭头不贴边，再将状态改为「已解决」
   await logoutThroughDialog();
   await loginThroughDialog('huangbai@vf-ui.test', 'super-pass-2026');
   await until(() => document.querySelector('.sidebar a.navitem[href="#feedback"]'), 'admin feedback nav');
   document.querySelector('.sidebar a.navitem[href="#feedback"]').click();
   const statusSelect = await until(() => document.querySelector('.feedback-status-select'), 'admin status select');
+
+  const searchRect = document.querySelector('.feedback-search-box').getBoundingClientRect();
+  const tabsRect = document.querySelector('.feedback-scope-tabs').getBoundingClientRect();
+  const filterSelectEl = document.querySelector('.feedback-status-filter');
+  const filterRect = filterSelectEl.getBoundingClientRect();
+  if (Math.abs(searchRect.height - tabsRect.height) > 0.5 || Math.abs(searchRect.height - filterRect.height) > 0.5) {
+    throw new Error('feedback toolbar controls height mismatch: ' + [searchRect.height, tabsRect.height, filterRect.height].join('/'));
+  }
+  const filterChevRect = filterSelectEl.parentElement.querySelector('.feedback-select-chevron').getBoundingClientRect();
+  const itemChevRect = statusSelect.parentElement.querySelector('.feedback-select-chevron').getBoundingClientRect();
+  const itemSelectRect = statusSelect.getBoundingClientRect();
+  if (filterRect.right - filterChevRect.right < 8 || itemSelectRect.right - itemChevRect.right < 8) {
+    throw new Error('dropdown chevron too close to right edge: ' + (filterRect.right - filterChevRect.right) + ' / ' + (itemSelectRect.right - itemChevRect.right));
+  }
+
   setNativeValue(statusSelect, '已解决');
   await until(() => [...document.querySelectorAll('.feedback-status-pill')].some(el => el.textContent.trim() === '已解决'), 'status updated to 已解决');
 

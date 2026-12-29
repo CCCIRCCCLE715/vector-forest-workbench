@@ -393,7 +393,7 @@ a[aria-busy="true"]:is(.navitem, .mobile-app-tile, .mobile-tab) {
 }
 
 /* 全系统统一标准下拉框箭头与右侧间距：消除原生浏览器箭头右贴边问题 */
-select:not([multiple]):not([size]):not(:is(.select-box, .vf-select, .review-team-select, .review-project-select, .review-stage-select, .footage-version-select, .footage-player-select, .review-form-select) select) {
+select:not([multiple]):not([size]):not(:is(.select-box, .vf-select, .feedback-select-wrap, .review-team-select, .review-project-select, .review-stage-select, .footage-version-select, .footage-player-select, .review-form-select) select) {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 32px;

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  Check, ImagePlus, MessageSquare, MessageSquarePlus, Search, Send, Trash2, Upload, X,
+  Check, ChevronDown, ImagePlus, MessageSquare, MessageSquarePlus, Search, Send, Trash2, Upload, X,
 } from 'lucide-react'
 import { Card } from './components/ui/card.jsx'
 import { Button } from './components/ui/button.jsx'
@@ -477,21 +477,24 @@ export default function FeedbackWorkspace({ refreshAuth }) {
               )}
             </div>
             <div className="feedback-filter-actions">
-              <div className="tabs">
+              <div className="tabs feedback-scope-tabs">
                 <button type="button" className={!onlyMine ? 'active' : ''} onClick={() => setOnlyMine(false)}>全部成员</button>
                 <button type="button" className={onlyMine ? 'active' : ''} onClick={() => setOnlyMine(true)}>只看我提的</button>
               </div>
-              <select
-                aria-label="按处理状态筛选"
-                className="feedback-status-filter"
-                value={statusFilter}
-                onChange={e => setStatusFilter(e.target.value)}
-              >
-                <option value="all">全部状态 ({stats.all})</option>
-                {FEEDBACK_STATUSES.map(st => (
-                  <option key={st} value={st}>{st} ({stats[st] || 0})</option>
-                ))}
-              </select>
+              <span className="feedback-select-wrap is-toolbar">
+                <select
+                  aria-label="按处理状态筛选"
+                  className="feedback-status-filter"
+                  value={statusFilter}
+                  onChange={e => setStatusFilter(e.target.value)}
+                >
+                  <option value="all">全部状态 ({stats.all})</option>
+                  {FEEDBACK_STATUSES.map(st => (
+                    <option key={st} value={st}>{st} ({stats[st] || 0})</option>
+                  ))}
+                </select>
+                <ChevronDown size={14} className="feedback-select-chevron" aria-hidden="true"/>
+              </span>
             </div>
           </div>
 
@@ -523,17 +526,20 @@ export default function FeedbackWorkspace({ refreshAuth }) {
                       </div>
                       <div className="feedback-item-controls">
                         {isSuper && (
-                          <select
-                            aria-label={`更新「${labelForAria}」的处理状态`}
-                            className="feedback-status-select"
-                            value={item.status}
-                            disabled={isBusy}
-                            onChange={e => changeStatus(item, e.target.value)}
-                          >
-                            {FEEDBACK_STATUSES.map(st => (
-                              <option key={st} value={st}>{st}</option>
-                            ))}
-                          </select>
+                          <span className="feedback-select-wrap is-compact">
+                            <select
+                              aria-label={`更新「${labelForAria}」的处理状态`}
+                              className="feedback-status-select"
+                              value={item.status}
+                              disabled={isBusy}
+                              onChange={e => changeStatus(item, e.target.value)}
+                            >
+                              {FEEDBACK_STATUSES.map(st => (
+                                <option key={st} value={st}>{st}</option>
+                              ))}
+                            </select>
+                            <ChevronDown size={13} className="feedback-select-chevron" aria-hidden="true"/>
+                          </span>
                         )}
                         {canDelete && (
                           confirmDeleteId === item.id ? (
