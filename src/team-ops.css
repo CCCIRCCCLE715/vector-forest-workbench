@@ -9,7 +9,8 @@
 .ops-inline-check { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted-foreground); cursor:pointer; }
 .ops-inline-check input { width:auto; margin:0; accent-color:var(--primary); }
 .ops-hint { font-size:12px; color:var(--muted-foreground); margin-top:-2px; }
-.ops-form :is(input:not([type=checkbox],[type=file]), select, textarea) { width:100%; font-size:13px; padding:8px 10px; border:1px solid var(--input); border-radius:7px; background:var(--background); color:var(--foreground); }
+.ops-form :is(input:not([type=checkbox],[type=file]), select, textarea) { width:100%; font-size:13px; padding:8px 10px; border:1px solid var(--input); border-radius:7px; background-color:var(--background); color:var(--foreground); }
+.ops-form select { padding-right:32px; }
 .ops-form textarea { resize:vertical; line-height:1.5; min-height:76px; }
 .ops-readonly-date { background:var(--muted) !important; color:var(--muted-foreground) !important; cursor:default; }
 .ops-row-2 { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
@@ -35,7 +36,7 @@
 .ops-file-meta small { font-size:11px; color:var(--muted-foreground); }
 
 .ops-filters { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:0 20px 16px; }
-.ops-filters select { padding:6px 10px; border-radius:7px; border:1px solid var(--input); background:var(--background); font-size:12.5px; }
+.ops-filters select { height:36px; padding:0 32px 0 11px; border-radius:7px; border:1px solid var(--border); background-color:var(--background); font-size:12.5px; }
 .ops-list { display:grid; grid-template-columns:minmax(0,1fr); gap:0; padding:0 20px; }
 .ops-item { display:grid; gap:8px; padding:16px 0; border-top:1px solid var(--border); background:var(--background); transition:opacity .15s; }
 .ops-item:last-child { padding-bottom:0; }

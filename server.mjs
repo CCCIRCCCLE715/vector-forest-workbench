@@ -15,9 +15,10 @@ import { createDatabaseBackupSnapshot, getFastOpsStorageLedger, kvReadRevision, 
 import { tosStorageAdapter } from './volc-tos.mjs'
 import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
-  enqueueLocalPlayback, exportCommentsCsv, getReviewStorageStats, isVideoEligibleForApprovalCleanup,
-  readComments, recoverPendingPlaybacks, removeVideoFiles, sendVideo,
-  syncApprovedStageCleanups, syncVideoCompletion, updateComments,
+  enqueueLocalPlayback, enqueueVideoTranscript, exportCommentsCsv, getReviewStorageStats,
+  isVideoEligibleForApprovalCleanup, matchReviewUploadTarget, readComments, readVideoTranscript,
+  recoverPendingPlaybacks, removeVideoFiles, saveVideoTranscript, sendVideo,
+  stageLocalVideoFileForCommit, syncApprovedStageCleanups, syncVideoCompletion, updateComments,
 } from './review.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
@@ -910,18 +911,37 @@ export async function api(request, response) {
         assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
         return json(response, 200, await listReviewProposals(data, query.get('stage'), query.get('video')))
       }
+      if (query.has('transcript')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+        return json(response, 200, await readVideoTranscript(data, query.get('stage'), query.get('video'), {
+          autoEnqueue: query.get('auto') !== '0',
+        }))
+      }
       if (query.has('comments')) {
         assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
         const stageId = query.get('stage')
         const videoId = query.get('video')
         const comments = await readComments(data, stageId, videoId)
-        if (query.has('includeProposals')) {
-          const st = data.stages.find(s => s.id === stageId)
-          const isActive = Boolean(st?.videos?.some(v => v.id === videoId))
-          const proposals = isActive
-            ? await listReviewProposals(data, stageId, videoId, comments)
-            : { revision: 0, commentsRevision: comments.revision || 0, items: [] }
-          return json(response, 200, { ...comments, proposals })
+        const st = data.stages.find(s => s.id === stageId)
+        const isActive = Boolean(st?.videos?.some(v => v.id === videoId))
+        const wantProposals = query.has('includeProposals')
+        const wantTranscript = query.get('includeTranscript') === '1'
+        if (wantProposals || wantTranscript) {
+          const [proposals, transcript] = await Promise.all([
+            wantProposals
+              ? (isActive
+                  ? listReviewProposals(data, stageId, videoId, comments)
+                  : Promise.resolve({ revision: 0, commentsRevision: comments.revision || 0, items: [] }))
+              : Promise.resolve(undefined),
+            wantTranscript
+              ? readVideoTranscript(data, stageId, videoId, { autoEnqueue: isActive })
+              : Promise.resolve(undefined),
+          ])
+          return json(response, 200, {
+            ...comments,
+            ...(wantProposals ? { proposals } : {}),
+            ...(wantTranscript ? { transcript } : {}),
+          })
         }
         return json(response, 200, comments)
       }
@@ -1216,6 +1236,46 @@ export async function api(request, response) {
       })
       return { items: res.pendingItems, proposal: res.proposal, pendingConfirmation: true }
     }
+    const agentUpdateCommentStatus = (statusInput, agentActor) => saveReviewComments(statusInput, agentActor || actor)
+    const agentCommitLocalVideo = async ({ stageId, filePath, replaceVideoId }, uploadActor) => {
+      const staged = await stageLocalVideoFileForCommit(stageId, filePath)
+      const op = writes.then(async () => {
+        const { data, etag } = await loadData(true)
+        const stage = data.stages.find(item => item.id === stageId)
+        if (!stage) fail('找不到指定的审片阶段', 404)
+        const effectiveReplaceId = replaceVideoId || (stage.videos?.length >= 3 ? stage.videos[0]?.id : undefined)
+        const change = await commitVideo(data, {
+          stageId,
+          videoId: staged.videoId,
+          name: staged.name,
+          size: staged.size,
+          replaceVideoId: effectiveReplaceId,
+        }, uploadActor || actor)
+        if (change) {
+          const committed = stage.videos.find(item => item.id === staged.videoId)
+          if (committed) committed.uploadedBy = uploadActor || actor
+          data.revision++
+          await persist(data, etag)
+          if (change.replaced) await removeVideoFiles(stage.id, change.replaced)
+          if (!cloud && committed) {
+            const targetStageId = stage.id
+            const targetVideo = { ...committed }
+            void enqueueLocalPlayback(targetStageId, targetVideo, result =>
+              persistPlaybackResult(targetStageId, targetVideo.id, result)
+            ).catch(() => {})
+            void enqueueVideoTranscript(targetStageId, targetVideo).catch(() => {})
+          }
+        }
+        const committedVideo = stage.videos.find(item => item.id === staged.videoId)
+        return {
+          data,
+          video: committedVideo,
+          replaced: change ? change.replaced : null,
+        }
+      })
+      writes = op.catch(() => {})
+      return op
+    }
     if (body.action === 'agent.tool') {
       const scoped = resolveScopedToken(request)
       actor = scoped?.actor?.id ? await getActiveAccountById(scoped.actor.id, true) : await currentAccount(request)
@@ -1223,7 +1283,11 @@ export async function api(request, response) {
       activityTarget = typeof body.input.name === 'string' ? body.input.name : ''
       if (activityTarget === 'list_traffic_tags') activityTarget = '查询流量标签'
       return await success(await executeWorkbenchTool(body.input.name, body.input.args || {}, {
-        actor, loadData, mutateData, saveReviewComments: agentSaveReviewComments,
+        actor, loadData, mutateData,
+        saveReviewComments: agentSaveReviewComments,
+        updateReviewCommentStatus: agentUpdateCommentStatus,
+        commitLocalReviewVideo: agentCommitLocalVideo,
+        origin: requestOrigin(),
         proposeOnly: Boolean(body.input.proposeOnly),
       }))
     }
@@ -1237,14 +1301,24 @@ export async function api(request, response) {
     if (body.action === 'agent.test') return await success(await testAgentConnection(actor, body.input.id))
     if (body.action === 'agent.chat') {
       const origin = process.env.WORKBENCH_ORIGIN?.trim() || `${request.headers['x-forwarded-proto'] || 'http'}://${request.headers.host || '127.0.0.1:4173'}`
-      return await success(await chatWithAgent({ actor, input: body.input, origin, loadData, mutateData, saveReviewComments: agentSaveReviewComments }))
+      return await success(await chatWithAgent({
+        actor, input: body.input, origin, loadData, mutateData,
+        saveReviewComments: agentSaveReviewComments,
+        updateReviewCommentStatus: agentUpdateCommentStatus,
+        commitLocalReviewVideo: agentCommitLocalVideo,
+      }))
     }
     if (body.action === 'agent.recordRun') {
       if (body.input.actorId && body.input.actorId !== actor.id) fail('登录账号已变更', 409)
       return await success(await recordLocalAgentRun(actor, body.input))
     }
     if (body.action === 'agent.decideAction') {
-      return await success(await decideAgentAction({ actor, input: body.input, loadData, mutateData, saveReviewComments }))
+      return await success(await decideAgentAction({
+        actor, input: body.input, loadData, mutateData, saveReviewComments,
+        updateReviewCommentStatus: agentUpdateCommentStatus,
+        commitLocalReviewVideo: agentCommitLocalVideo,
+        origin: requestOrigin(),
+      }))
     }
     if (body.action === 'account.signOut') {
       await signOutAccount(request, response)
@@ -2059,6 +2133,29 @@ export async function api(request, response) {
       assertAnyModuleAccess(actor, ['cover', 'studio'])
       return await success({ item: await switchHorizontalVariant(body.input) })
     }
+    if (body.action === 'review.matchTarget') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+      const { data } = await loadData()
+      return await success(matchReviewUploadTarget(data, body.input || {}))
+    }
+    if (body.action === 'review.saveTranscript') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+      const { data } = await loadData()
+      const transcript = await saveVideoTranscript(data, body.input || {}, actor)
+      const st = data.stages.find(item => item.id === body.input?.stageId)
+      const proj = data.projects.find(item => item.id === st?.projectId)
+      activityTarget = [proj?.name, st?.kind].filter(Boolean).join(' / ')
+      return await success({ ok: true, transcript })
+    }
+    if (body.action === 'comments.batchStatus') {
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+      activityAction = body.input?.resolved ? 'comments.resolved' : 'comments.open'
+      const { data } = await loadData()
+      const stage = data.stages.find(item => item.id === body.input?.stageId)
+      activityTarget = [data.projects.find(item => item.id === stage?.projectId)?.name, stage?.kind].filter(Boolean).join(' / ')
+      const comments = await saveReviewComments({ ...body.input, operation: 'batchStatus' }, actor)
+      return await success(comments)
+    }
     if (body.action === 'video.begin') {
       assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
       const result = await beginVideo((await loadData()).data, body.input, actor)
@@ -2128,6 +2225,7 @@ export async function api(request, response) {
             void enqueueLocalPlayback(targetStageId, targetVideo, result =>
               persistPlaybackResult(targetStageId, targetVideo.id, result)
             ).catch(() => {})
+            void enqueueVideoTranscript(targetStageId, targetVideo).catch(() => {})
           }
         }
         return data

@@ -7,6 +7,10 @@
   --nav-width: 212px;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --vf-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+:root:where(.dark, [data-vf-theme="dark"]) {
+  --vf-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 @layer base {
   *, *::before, *::after { box-sizing: border-box; }
@@ -388,6 +392,18 @@ a[aria-busy="true"]:is(.navitem, .mobile-app-tile, .mobile-tab) {
   gap: 16px;
 }
 
+/* 全系统统一标准下拉框箭头与右侧间距：消除原生浏览器箭头右贴边问题 */
+select:not([multiple]):not([size]):not(:is(.select-box, .vf-select, .review-team-select, .review-project-select, .review-stage-select, .footage-version-select, .footage-player-select, .review-form-select) select) {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: var(--vf-select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  cursor: pointer;
+}
+
 /* 顶部筛选工具栏：统一全部图标尺寸、线条粗细与辅助灰色（彻底解决截图中的图标不一致） */
 .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .filter-divider { height: 22px; width: 1px; background: var(--border); margin: 0 2px; }
@@ -418,18 +434,19 @@ a[aria-busy="true"]:is(.navitem, .mobile-app-tile, .mobile-tab) {
 }
 .select-box > svg:last-child {
   position: absolute;
-  right: 9px;
+  right: 10px;
   width: 14px;
   height: 14px;
 }
 .select-box select {
   appearance: none;
+  -webkit-appearance: none;
   border: 0;
   background: transparent;
   min-width: 0;
   max-width: 215px;
   height: 100%;
-  padding: 0 29px 0 32px;
+  padding: 0 32px 0 32px;
   border-radius: 7px;
   color: var(--foreground);
   cursor: pointer;
@@ -637,7 +654,8 @@ tbody tr:hover { background: var(--sidebar); }
 .edit-form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .edit-form > label { display: grid; align-content: start; gap: 5px; font-size: 12.5px; font-weight: 600; min-width: 0; }
 .span-2 { grid-column: 1 / -1; }
-.edit-form :is(input:not([type="checkbox"]), select, textarea) { border: 1px solid var(--border); border-radius: 7px; width: 100%; min-width: 0; background: var(--background); padding: 8px 10px; font-weight: 440; color: var(--foreground); }
+.edit-form :is(input:not([type="checkbox"]), select, textarea) { border: 1px solid var(--border); border-radius: 7px; width: 100%; min-width: 0; background-color: var(--background); padding: 8px 10px; font-weight: 440; color: var(--foreground); }
+.edit-form select { min-height: 36px; padding-right: 32px; }
 .edit-form textarea { resize: vertical; }
 .edit-form fieldset { padding: 0; margin: 0; border: 0; font-size: 12.5px; }
 .edit-form legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
@@ -1689,7 +1707,7 @@ tbody tr:hover { background: var(--sidebar); }
 .day-halves small + small { border-left: 1px solid var(--border); }
 .timeline-picker { display: flex; gap: 8px; margin: 0 18px 12px; align-items: end; }
 .timeline-picker label, .date-field { display: grid; gap: 5px; font-weight: 600; font-size: 12px; }
-.timeline-picker select { border: 1px solid var(--input); border-radius: 6px; min-height: 32px; padding: 4px 6px; min-width: 160px; background: var(--background); }
+.timeline-picker select { border: 1px solid var(--input); border-radius: 7px; height: 36px; padding: 0 32px 0 11px; min-width: 168px; background-color: var(--background); font-size: 13px; }
 .date-field > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
 .timeline-head { flex-wrap: wrap; }
 .timeline-head .panel-actions { flex-wrap: wrap; }

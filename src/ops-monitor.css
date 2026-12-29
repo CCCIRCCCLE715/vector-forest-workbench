@@ -737,12 +737,16 @@
   width: 100%;
   box-sizing: border-box;
   padding: 7px 9px;
-  border-radius: 6px;
+  border-radius: 7px;
   border: 1px solid var(--border);
-  background: var(--background);
+  background-color: var(--background);
   color: var(--foreground);
   font-size: 12.5px;
   font-family: inherit;
+}
+.ops-form-field select {
+  min-height: 36px;
+  padding-right: 32px;
 }
 
 .ops-dialog-actions {
@@ -2402,11 +2406,12 @@
 }
 
 .ops-role-select {
-  height: 28px;
-  padding: 0 8px;
+  height: 30px;
+  padding: 0 28px 0 9px;
   border-radius: 7px;
   border: 1px solid var(--border);
-  background: var(--background);
+  background-color: var(--background);
+  background-position: right 8px center !important;
   color: var(--foreground);
   font-size: 12px;
   font-weight: 520;

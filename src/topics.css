@@ -611,9 +611,12 @@
   box-sizing:border-box;
   border-radius:7px;
   border:1px solid var(--border);
-  background:var(--background);
+  background-color:var(--background);
   color:var(--foreground);
   font-size:13px;
+}
+.vf-config .cfg-select {
+  padding-right:32px;
 }
 .vf-config .cfg-input:focus,
 .vf-config .cfg-select:focus {

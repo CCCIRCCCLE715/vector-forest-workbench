@@ -1,8 +1,9 @@
 import { createReadStream, createWriteStream } from 'node:fs'
 import { execFile, spawn } from 'node:child_process'
-import { mkdir, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises'
+import { copyFile, mkdir, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
@@ -27,11 +28,17 @@ import {
   uploadFileToObject,
 } from './volc-tos.mjs'
 import { reviewKinds, videoTypes, videoLimit, maxVideosPerStage, videoReplacementPrompt } from './src/model.js'
+import { matchReviewUploadTarget } from './src/review-match.js'
 import { removeVideoProposalsAndTokens } from './orca-review.mjs'
+
+export { matchReviewUploadTarget }
+const repoRootDir = dirname(fileURLToPath(import.meta.url))
+const transcriptScriptPath = join(repoRootDir, 'scripts', 'extract_transcript.py')
 
 const runFile = promisify(execFile)
 const mediaEnv = () => ({
   ...process.env,
+  PYTHONDONTWRITEBYTECODE: '1',
   PATH: [process.env.HOME ? `${process.env.HOME}/.local/bin` : '', '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH || ''].filter(Boolean).join(':'),
 })
 
@@ -46,8 +53,11 @@ const videosRootDirectory = () => join(getDataDirectory(), storagePrefix + 'revi
 const tosUploadsStoreKey = () => storagePrefix + 'review-tos-uploads.json'
 const activeParts = new Map()
 const activeTranscodes = new Map()
+const activeTranscripts = new Map()
+const inFlightTranscripts = new Set()
 const cancelledVideoIds = new Set()
 let transcodeQueue = Promise.resolve()
+let transcriptQueue = Promise.resolve()
 let tosUploadStoreWrites = Promise.resolve()
 
 const partialVideo = (actor, stageId, id, extension, size) =>
@@ -316,9 +326,18 @@ function cancelPlaybackTranscode(videoId) {
     try { running.kill('SIGTERM') } catch {}
     activeTranscodes.delete(videoId)
   }
+  const runningAsr = activeTranscripts.get(videoId)
+  if (runningAsr) {
+    try { runningAsr.kill('SIGTERM') } catch {}
+    activeTranscripts.delete(videoId)
+  }
+  inFlightTranscripts.delete(videoId)
 }
 
-// C2：删除或过审满 3 天清理视频时，连同原片、流畅版、批注记录及未确认草稿一并彻底删除，不留冗余文件。
+const transcriptPath = id => storagePrefix + 'review-transcripts/' + id + '.json'
+const emptyTranscript = () => ({ status: 'none', source: '', updatedAt: '', segments: [] })
+
+// C2：删除或过审满 3 天清理视频时，连同原片、流畅版、口播缓存、批注记录及未确认草稿一并彻底删除，不留冗余文件。
 export async function removeVideoFiles(stageId, video, { removeComments = true, strict = false } = {}) {
   cancelPlaybackTranscode(video.id)
   const mediaPath = videoPath(stageId, video.id, video.extension)
@@ -328,7 +347,10 @@ export async function removeVideoFiles(stageId, video, { removeComments = true, 
        video.smoothKey || tosSmoothVideoKey(stageId, video.id)]
     : []
   await videoStorage.removeMedia([mediaPath, playPath], { tosKeys, throwOnError: strict })
-  if (removeComments) await deleteJson(commentPath(video.id))
+  if (removeComments) {
+    await deleteJson(commentPath(video.id))
+    await deleteJson(transcriptPath(video.id)).catch(() => {})
+  }
   await removeVideoProposalsAndTokens(video.id)
   invalidateStorageStatsCache()
 }
@@ -1411,8 +1433,8 @@ export function updateComments(data, input, actor) {
     const { data: comments, etag } = await readJson(path, emptyComments, true)
     const existing = comments.items.find(item => item.id === input.id)
     if (input.operation === 'add' && existing) return comments
-    // 多人同时新增各自批注时互不冲突，直接安全追加；编辑/状态/删除则校验防并发覆盖
-    if (input.operation !== 'add') {
+    // 多人同时新增各自批注或 Agent 按 ID 批量回标状态时互不冲突；编辑/单条手工操作则校验防并发覆盖
+    if (input.operation !== 'add' && input.operation !== 'batchStatus' && !input.skipRevisionCheck) {
       if (input.operation === 'edit' && input.expectedPreviousText !== undefined) {
         if (!existing) fail('这条批注已被删除', 409)
         if (existing.text !== input.expectedPreviousText ||
@@ -1464,6 +1486,27 @@ export function updateComments(data, input, actor) {
       existing.history ??= []
       existing.history.push({ ...change, resolved: input.resolved })
       existing.resolved = input.resolved
+    } else if (input.operation === 'batchStatus' && typeof input.resolved === 'boolean') {
+      const targetIds = Array.isArray(input.ids) ? input.ids.filter(Boolean) : (input.id ? [input.id] : [])
+      const idSet = new Set(targetIds)
+      const targets = input.allOpen
+        ? comments.items.filter(item => Boolean(item.resolved) !== input.resolved)
+        : comments.items.filter(item => idSet.has(item.id))
+      if (!input.allOpen && !targets.length) fail('找不到指定的审片批注', 404)
+      let touched = 0
+      for (const item of targets) {
+        if (Boolean(item.resolved) === input.resolved) continue
+        item.history ??= []
+        item.history.push({ ...change, resolved: input.resolved })
+        item.resolved = input.resolved
+        item.updatedBy = actor
+        item.updatedAt = at
+        touched++
+      }
+      if (!touched) return comments
+      comments.revision++
+      await writeJson(path, comments, etag)
+      return comments
     } else if (input.operation === 'delete' && existing) {
       comments.items = comments.items.filter(item => item.id !== existing.id)
     } else fail('找不到该批注操作', 404)
@@ -1477,4 +1520,374 @@ export function updateComments(data, input, actor) {
   const operation = localCommentWrites.then(update)
   localCommentWrites = operation.catch(() => {})
   return operation
+}
+
+function parseSubtitleTimestamp(raw = '') {
+  const m = String(raw || '').trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})$/)
+  if (!m) return null
+  const hours = Number(m[1] || 0)
+  const mins = Number(m[2] || 0)
+  const secs = Number(m[3] || 0)
+  const ms = Number(String(m[4] || '0').padEnd(3, '0'))
+  return hours * 3600 + mins * 60 + secs + ms / 1000
+}
+
+function cleanSubtitleLine(text = '') {
+  return String(text || '')
+    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/<\/?[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function parseTranscriptInput(raw) {
+  if (!raw) return []
+  let list = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return []
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.segments) ? parsed.segments : null)
+      } catch {
+        list = null
+      }
+    } else {
+      list = null
+    }
+    if (!list) {
+      // 解析 SRT / WebVTT 字幕格式
+      const blocks = trimmed
+        .replace(/^\uFEFF/, '')
+        .replace(/^WEBVTT[^\n]*\n+/i, '')
+        .replace(/\r\n/g, '\n')
+        .split(/\n{2,}/)
+      const parsedSrt = []
+      for (const block of blocks) {
+        const lines = block.split('\n').map(l => l.trim()).filter(Boolean)
+        if (!lines.length) continue
+        const arrowIdx = lines.findIndex(l => l.includes('-->'))
+        if (arrowIdx < 0) continue
+        const [startStr, endPart] = lines[arrowIdx].split('-->')
+        const endStr = (endPart || '').trim().split(/\s+/)[0]
+        const start = parseSubtitleTimestamp(startStr)
+        const end = parseSubtitleTimestamp(endStr)
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue
+        const text = cleanSubtitleLine(lines.slice(arrowIdx + 1).join(' '))
+        if (!text) continue
+        parsedSrt.push({
+          start: Math.round(start * 100) / 100,
+          end: Math.round(end * 100) / 100,
+          text,
+        })
+      }
+      return parsedSrt.sort((a, b) => a.start - b.start).slice(0, 5000)
+    }
+  }
+  if (!Array.isArray(list)) return []
+  return list
+    .map(item => {
+      if (!item || typeof item !== 'object') return null
+      const start = Number(item.start)
+      const end = Number(item.end)
+      const text = cleanSubtitleLine(item.text)
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || !text) return null
+      return {
+        start: Math.round(start * 100) / 100,
+        end: Math.round(end * 100) / 100,
+        text: text.slice(0, 500),
+      }
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.start - b.start)
+    .slice(0, 5000)
+}
+
+export function findSpokenSegmentAt(segments, seconds) {
+  if (!Array.isArray(segments) || !segments.length) return null
+  const t = Math.max(0, Number(seconds) || 0)
+  const exactIdx = segments.findIndex(seg => t >= seg.start && t < seg.end)
+  if (exactIdx >= 0) return { index: exactIdx, ...segments[exactIdx] }
+  // 暂停反应缓冲：说话刚结束 0.85 秒内仍命中刚才那句口播，方便一键复制
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]
+    if (t >= seg.end && t - seg.end <= 0.85) {
+      return { index: i, ...seg }
+    }
+  }
+  const upcomingIdx = segments.findIndex(seg => seg.start > t && seg.start - t <= 0.35)
+  if (upcomingIdx >= 0) return { index: upcomingIdx, ...segments[upcomingIdx] }
+  return null
+}
+
+function runTranscriptProcess(videoId, cmd, args, env, timeoutMs = 420000) {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    activeTranscripts.set(videoId, child)
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', chunk => {
+      if (stdout.length < 2 * 1024 * 1024) stdout += chunk.toString('utf8')
+    })
+    child.stderr?.on('data', chunk => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8')
+    })
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM') } catch {}
+      rejectRun(Object.assign(new Error('transcript timeout'), { code: 'ETIMEDOUT' }))
+    }, timeoutMs)
+    child.on('error', err => {
+      clearTimeout(timer)
+      activeTranscripts.delete(videoId)
+      rejectRun(err)
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      activeTranscripts.delete(videoId)
+      if (cancelledVideoIds.has(videoId)) {
+        rejectRun(Object.assign(new Error('transcript cancelled'), { code: 'ECANCELLED' }))
+      } else {
+        resolveRun({ code: code ?? 1, stdout, stderr })
+      }
+    })
+  })
+}
+
+async function persistTranscriptRecord(videoId, nextRecord, { preserveManual = true } = {}) {
+  const path = transcriptPath(videoId)
+  const loaded = await readJson(path, emptyTranscript, true)
+  if (preserveManual && loaded.data?.source === 'manual' && loaded.data?.segments?.length) {
+    return loaded.data
+  }
+  const merged = {
+    status: nextRecord.status || 'empty',
+    source: nextRecord.source || '',
+    updatedAt: new Date().toISOString(),
+    ...(nextRecord.updatedBy ? { updatedBy: nextRecord.updatedBy } : {}),
+    segments: Array.isArray(nextRecord.segments) ? nextRecord.segments : [],
+  }
+  await writeJson(path, merged, loaded.etag)
+  return merged
+}
+
+export async function prepareVideoTranscript(stageId, video) {
+  if (cloud || process.env.WORKBENCH_DISABLE_TRANSCRIPT === '1') {
+    return { status: 'unavailable', source: '', segments: [] }
+  }
+  if (!video?.id || cancelledVideoIds.has(video.id)) {
+    return { status: 'cancelled', source: '', segments: [] }
+  }
+
+  const existing = (await readJson(transcriptPath(video.id), emptyTranscript)).data
+  if (existing?.status === 'ready' || (existing?.source === 'manual' && existing.segments?.length)) {
+    return existing
+  }
+
+  await persistTranscriptRecord(video.id, { status: 'processing', source: '', segments: [] })
+
+  const useTos = isTosEnabled() && (video.storageDriver === 'volc-tos' || Boolean(video.rawKey))
+  const rawKey = video.rawKey || tosRawVideoKey(stageId, video.id, video.extension)
+  const smoothKey = video.smoothKey || tosSmoothVideoKey(stageId, video.id)
+  const dataDir = getDataDirectory()
+  const tempWorkDir = join(tmpdir(), `vf-transcript-${video.id}-${randomUUID()}`)
+  const env = mediaEnv()
+
+  try {
+    await mkdir(tempWorkDir, { recursive: true, mode: 0o700 })
+    let src = ''
+    if (useTos) {
+      const localMedia = join(tempWorkDir, `media.${video.extension}`)
+      const pulledSmooth = video.playbackState === 'ready'
+        ? await downloadObjectToFile(smoothKey, localMedia).catch(() => false)
+        : false
+      const pulled = pulledSmooth || await downloadObjectToFile(rawKey, localMedia).catch(() => false)
+      if (!pulled) {
+        return await persistTranscriptRecord(video.id, { status: 'empty', source: 'missing-media', segments: [] })
+      }
+      src = localMedia
+    } else {
+      const rawLocal = join(dataDir, videoPath(stageId, video.id, video.extension))
+      const smoothLocal = join(dataDir, playbackPath(stageId, video.id))
+      const hasRaw = await stat(rawLocal).then(() => true).catch(() => false)
+      const hasSmooth = !hasRaw && await stat(smoothLocal).then(() => true).catch(() => false)
+      if (!hasRaw && !hasSmooth) {
+        return await persistTranscriptRecord(video.id, { status: 'empty', source: 'missing-media', segments: [] })
+      }
+      src = hasRaw ? rawLocal : smoothLocal
+    }
+
+    let probe
+    try {
+      const { stdout } = await runFile('ffprobe', [
+        '-v', 'error',
+        '-show_entries', 'stream=index,codec_type,codec_name',
+        '-of', 'json', src,
+      ], { encoding: 'utf8', timeout: 10000, env })
+      probe = JSON.parse(stdout)
+    } catch {
+      return await persistTranscriptRecord(video.id, { status: 'empty', source: 'unprobeable', segments: [] })
+    }
+
+    const streams = Array.isArray(probe?.streams) ? probe.streams : []
+    const subStream = streams.find(s =>
+      s.codec_type === 'subtitle' &&
+      ['subrip', 'srt', 'mov_text', 'ass', 'ssa', 'webvtt', 'text'].includes(String(s.codec_name || '').toLowerCase())
+    )
+    const audioStream = streams.find(s => s.codec_type === 'audio')
+
+    if (subStream) {
+      try {
+        const subOut = await runTranscriptProcess(video.id, 'ffmpeg', [
+          '-nostdin', '-v', 'error', '-i', src, '-map', `0:${subStream.index}`, '-f', 'srt', '-',
+        ], env, 30000)
+        if (subOut.code === 0 && subOut.stdout.trim()) {
+          const subSegments = parseTranscriptInput(subOut.stdout)
+          if (subSegments.length > 0) {
+            return await persistTranscriptRecord(video.id, {
+              status: 'ready',
+              source: 'subtitle-track',
+              segments: subSegments,
+            })
+          }
+        }
+      } catch {}
+    }
+
+    if (!audioStream) {
+      return await persistTranscriptRecord(video.id, { status: 'empty', source: 'no-audio', segments: [] })
+    }
+
+    const wavPath = join(tempWorkDir, 'speech.wav')
+    const wavOut = await runTranscriptProcess(video.id, 'ffmpeg', [
+      '-nostdin', '-v', 'error', '-y', '-i', src,
+      '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wavPath,
+    ], env, 120000)
+    if (wavOut.code !== 0 || !(await stat(wavPath).then(i => i.size > 256).catch(() => false))) {
+      return await persistTranscriptRecord(video.id, { status: 'empty', source: 'no-audio', segments: [] })
+    }
+
+    const runners = [
+      ['python3', [transcriptScriptPath, '--audio', wavPath], { ...env, WORKBENCH_OFFLINE_ASR: '1' }],
+      ['uv', ['run', '--offline', '--with', 'faster-whisper', 'python3', transcriptScriptPath, '--audio', wavPath], { ...env, WORKBENCH_OFFLINE_ASR: '1' }],
+    ]
+    if (process.env.WORKBENCH_ALLOW_ONLINE_ASR === '1') {
+      runners.push(['uv', ['run', '--with', 'faster-whisper', 'python3', transcriptScriptPath, '--audio', wavPath], env])
+    }
+
+    for (const [cmd, args, runnerEnv] of runners) {
+      if (cancelledVideoIds.has(video.id)) return { status: 'cancelled', source: '', segments: [] }
+      try {
+        const res = await runTranscriptProcess(video.id, cmd, args, runnerEnv, 360000)
+        const lastLine = res.stdout.trim().split('\n').filter(Boolean).at(-1) || ''
+        if (lastLine.startsWith('{')) {
+          const payload = JSON.parse(lastLine)
+          if (payload.ok && Array.isArray(payload.segments)) {
+            const cleaned = parseTranscriptInput(payload.segments)
+            return await persistTranscriptRecord(video.id, {
+              status: cleaned.length ? 'ready' : 'empty',
+              source: payload.source || 'faster-whisper',
+              segments: cleaned,
+            })
+          }
+        }
+      } catch (err) {
+        if (err?.code === 'ECANCELLED') return { status: 'cancelled', source: '', segments: [] }
+      }
+    }
+
+    return await persistTranscriptRecord(video.id, { status: 'unavailable', source: 'asr-unavailable', segments: [] })
+  } finally {
+    await rm(tempWorkDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+export function enqueueVideoTranscript(stageId, video) {
+  if (cloud || process.env.WORKBENCH_DISABLE_TRANSCRIPT === '1' || !video?.id) {
+    return Promise.resolve(null)
+  }
+  if (inFlightTranscripts.has(video.id)) return transcriptQueue
+  inFlightTranscripts.add(video.id)
+  const snapshot = { ...video }
+  const task = transcriptQueue.then(async () => {
+    try {
+      if (cancelledVideoIds.has(snapshot.id)) return null
+      return await prepareVideoTranscript(stageId, snapshot)
+    } finally {
+      inFlightTranscripts.delete(snapshot.id)
+    }
+  })
+  transcriptQueue = task.catch(() => {})
+  return task
+}
+
+export async function readVideoTranscript(data, stageId, videoId, { autoEnqueue = false } = {}) {
+  const { stage, video, archived } = lookupVideoOrArchived(data, stageId, videoId)
+  const loaded = (await readJson(transcriptPath(videoId), emptyTranscript)).data
+  if (loaded.status === 'none' && !archived && autoEnqueue && !cloud && process.env.WORKBENCH_DISABLE_TRANSCRIPT !== '1') {
+    void enqueueVideoTranscript(stage.id, video)
+    return { status: 'processing', source: '', updatedAt: '', segments: [] }
+  }
+  return loaded
+}
+
+export async function saveVideoTranscript(data, input, actor) {
+  lookupVideo(data, input.stageId, input.videoId)
+  if (input.clear === true) {
+    return persistTranscriptRecord(input.videoId, {
+      status: 'empty',
+      source: 'manual',
+      updatedBy: { id: actor.id, name: actor.name },
+      segments: [],
+    }, { preserveManual: false })
+  }
+  const rawPayload = input.segments ?? input.srt ?? input.text ?? ''
+  const segments = parseTranscriptInput(rawPayload)
+  if (!segments.length) fail('未识别到有效的时间轴口播，请提供 SRT/VTT 字幕或带 start/end/text 的分段数据')
+  return persistTranscriptRecord(input.videoId, {
+    status: 'ready',
+    source: 'manual',
+    updatedBy: { id: actor.id, name: actor.name },
+    segments,
+  }, { preserveManual: false })
+}
+
+export async function stageLocalVideoFileForCommit(stageId, localFilePath) {
+  if (cloud) fail('云端无状态环境不支持直接读取本机磁盘路径，请通过分段上传接口提交', 400)
+  if (!validId(stageId)) fail('视频阶段标识无效')
+  const rawPath = typeof localFilePath === 'string' ? localFilePath.trim() : ''
+  if (!rawPath) fail('请提供要上传的本地视频文件路径')
+  const absPath = resolve(rawPath)
+  const fileName = basename(absPath)
+  const dotIdx = fileName.lastIndexOf('.')
+  const extension = dotIdx > 0 ? fileName.slice(dotIdx + 1).toLowerCase() : ''
+  const mimeType = videoTypes[extension]
+  if (!mimeType) fail('仅支持上传 MP4、MOV、M4V、WebM、MKV 或 AVI 格式的视频文件')
+
+  let info
+  try {
+    info = await stat(absPath)
+  } catch (err) {
+    if (err.code === 'ENOENT') fail(`找不到本地视频文件：${absPath}`, 404)
+    throw err
+  }
+  if (!info.isFile()) fail('指定的路径不是有效的文件')
+  if (info.size <= 0 || info.size > videoLimit) fail('视频文件大小必须在 1 字节到 1 GB 之间')
+
+  const file = descriptor({ name: fileName, size: info.size })
+  const videoId = randomUUID()
+  if (isTosEnabled()) {
+    const rawKey = tosRawVideoKey(stageId, videoId, file.extension)
+    await uploadFileToObject(rawKey, absPath, file.type)
+  } else {
+    const dest = join(getDataDirectory(), videoPath(stageId, videoId, file.extension))
+    await mkdir(dirname(dest), { recursive: true, mode: 0o700 })
+    await copyFile(absPath, dest)
+  }
+  return {
+    videoId,
+    name: file.name,
+    extension: file.extension,
+    size: file.size,
+  }
 }

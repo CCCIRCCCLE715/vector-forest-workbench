@@ -53,7 +53,7 @@
 .account-activity-list article small { display:block; margin-top:3px; color:var(--muted-foreground); font-size:11px; overflow-wrap:anywhere; }
 .account-activity-list time { white-space:nowrap; }
 .account-member-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end; }
-.account-role-select { height:26px; padding:0 6px; border:1px solid var(--border); border-radius:6px; background:var(--background); color:var(--foreground); font-size:12px; cursor:pointer; }
+.account-role-select { height:28px; padding:0 26px 0 8px; border:1px solid var(--border); border-radius:6px; background-color:var(--background); background-position:right 7px center !important; color:var(--foreground); font-size:12px; cursor:pointer; }
 .account-log-empty { text-align:center; padding:30px 10px; font-size:12.5px; color:var(--muted-foreground); }
 
 .panel.account-welcome { padding:50px 24px; text-align:center; align-items:center; gap:14px; }

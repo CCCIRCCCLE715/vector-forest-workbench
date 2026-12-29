@@ -12,6 +12,7 @@ import {
   formatCleanupCountdown, formatStorageBytes, reviewDate,
   reviewSelection, reviewVideoLabel, stageDisplayLabel, teamReviewVideos, videoVersion,
 } from './review-list.js'
+import { matchReviewUploadTarget } from './review-match.js'
 
 export default function ReviewWorkspace({
   projects,
@@ -140,6 +141,35 @@ export default function ReviewWorkspace({
     if (stage) return stage
     if (!save) return null
     if (!project) {
+      if (projects.length > 0) {
+        const matched = matchReviewUploadTarget({ projects, stages }, { fileName: file?.name || '' })
+        if (!matched.matched) {
+          throw new Error(matched.message || '未能从文件名识别对应的已有项目，请先在上方选择目标项目后再上传')
+        }
+        if (matched.stage?.id) {
+          const foundStage = stages.find(item => item.id === matched.stage.id)
+          if (foundStage) {
+            setSelection({ projectId: matched.project.id, stageId: foundStage.id })
+            return foundStage
+          }
+        }
+        const kind = matched.inferredStageKind || reviewKinds[0]
+        const targetProj = projects.find(p => p.id === matched.project.id)
+        const next = await save('stage.save', undefined, {
+          projectId: matched.project.id,
+          kind,
+          name: kind,
+          status: '进行中',
+          start: '',
+          end: '',
+          ownerId: targetProj?.ownerId || user?.id || '',
+          link: '',
+          reviewUrl: '',
+        })
+        const createdStage = next.stages.filter(item => item.projectId === matched.project.id && item.kind === kind).at(-1)
+        if (createdStage) setSelection({ projectId: matched.project.id, stageId: createdStage.id })
+        return createdStage || null
+      }
       const name = (file?.name || '未命名视频').replace(/\.[^.]+$/, '').slice(0, 60) || '未命名视频'
       const ownerId = user?.id || ''
       const next = await save('project.save', undefined, {
@@ -436,8 +466,10 @@ export default function ReviewWorkspace({
           <>
             <p className="review-drop-hint">
               {project
-                ? '点击下方按钮直接创建审片阶段，或直接把视频拖入此处自动创建并上传。'
-                : '也可以直接拖入视频，用文件名自动创建项目并上传第 1 版。'}
+                ? '点击下方按钮创建审片阶段，或把视频拖入此处自动创建阶段并上传。'
+                : projects.length > 0
+                  ? '拖入视频将自动匹配已有项目与审片阶段（未命中时会提示选择，不会乱建新项目）。'
+                  : '当前尚无项目，请先新建项目后再上传审片视频。'}
             </p>
             {sharedUploader.busy && (
               <div className="video-progress review-drop-progress">

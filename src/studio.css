@@ -4,8 +4,8 @@
 .studio-project-context { justify-content: space-between; }
 .studio-project-switcher { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%; }
 .studio-project-picker { display: flex; max-width: 100%; overflow: hidden; min-width: 0; align-items: center; gap: 8px; color: var(--muted-foreground); }
-.studio-project-picker select { min-width: 0; text-overflow: ellipsis; max-width: min(55vw, 360px); padding: 6px 8px; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: 6px; }
-.studio-project-filter { display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--muted-foreground); }
+.studio-project-picker select { min-width: 0; text-overflow: ellipsis; max-width: min(55vw, 360px); height: 36px; padding: 0 32px 0 11px; color: var(--foreground); background-color: var(--background); border: 1px solid var(--border); border-radius: 7px; font-size: 13px; }
+.studio-project-filter { display: inline-flex; align-items: center; gap: 5px; height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; background-color: var(--background); color: var(--muted-foreground); }
 .studio-project-filter input { border: 0; background: transparent; outline: 0; width: 128px; font-size: 12.5px; color: var(--foreground); }
 .studio-project h2 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0 8px; font-size: clamp(20px, 2vw, 24px); line-height: 1.2; font-weight: 700; letter-spacing: -.035em; overflow-wrap: anywhere; word-break: break-word; }
 .studio-project-meta { column-gap: 18px; color: var(--muted-foreground); font-size: 13px; }
@@ -42,7 +42,8 @@
 .studio-deps svg { color: var(--studio-ink); }
 .studio-form { display: grid; gap: 12px; }
 .studio-form label { display: grid; gap: 5px; min-width: 0; font-size: 12px; font-weight: 600; }
-.studio-form textarea, .studio-form select, .studio-form input { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--foreground); font-size: 13px; font-weight: 400; }
+.studio-form textarea, .studio-form select, .studio-form input { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px; background-color: var(--background); color: var(--foreground); font-size: 13px; font-weight: 400; }
+.studio-form select { min-height: 36px; padding-right: 32px; }
 .studio-form textarea { resize: vertical; line-height: 1.64; min-height: 86px; }
 .studio-fields { display: grid; grid-template-columns: minmax(115px, .55fr) minmax(0, 1fr); gap: 10px; }
 .studio-AI-tools { color: var(--muted-foreground); font-size: 12px; }

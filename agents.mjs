@@ -5,7 +5,7 @@ import { readTopics, addTopic } from './topics.mjs'
 import { listTrafficTags } from './traffic-tags.mjs'
 import { assertAnyModuleAccess, assertModuleAccess, hasModuleAccess } from './accounts.mjs'
 import { normalizeTopicTypeTag, normalizeTopicTypeTags, sourceLabel, topicCategoryLabel } from './src/topic-week.js'
-import { readComments } from './review.mjs'
+import { findSpokenSegmentAt, matchReviewUploadTarget, readComments, readVideoTranscript, saveVideoTranscript, videoVersion } from './review.mjs'
 import { annotateCommentConflicts } from './orca-review.mjs'
 import { onSessionRevoked } from './accounts.mjs'
 import { readProjectDocument } from './content-sources.mjs'
@@ -74,7 +74,7 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'create_project',
-    description: '在工作台创建一个新视频项目，并自动生成默认策划/制作/审片/发布阶段。',
+    description: '在工作台创建一个新视频项目，并自动生成默认策划/制作/审片/发布阶段。重要：当用户要求上传审片视频或改片上传时，严禁调用此工具新建项目！已有项目一律通过 match_review_target 或 upload_review_video 匹配归位。',
     parameters: {
       type: 'object',
       properties: {
@@ -84,6 +84,38 @@ export const workbenchToolSpecs = [
         note: { type: 'string', description: '项目备注' },
       },
       required: ['name'],
+    },
+  },
+  {
+    name: 'match_review_target',
+    description: '根据视频文件名、路径或项目/阶段提示词，自动在已有项目中识别目标项目、对应的审片阶段（口播粗剪/视频初稿/视频修改）和下一版本号。不会新建任何项目；存在歧义或未匹配时返回候选已有项目供确认。',
+    parameters: {
+      type: 'object',
+      properties: {
+        fileName: { type: 'string', description: '待上传视频文件名，如 拉普-大闹天宫_完整审片_V3.mp4' },
+        filePath: { type: 'string', description: '可选，本机视频文件完整路径' },
+        projectHint: { type: 'string', description: '可选，用户提到的项目或品牌简称，如 拉普' },
+        stageHint: { type: 'string', description: '可选，阶段提示：口播粗剪、视频初稿、视频修改' },
+        projectId: { type: 'string', description: '可选，已确认的项目 ID' },
+        stageId: { type: 'string', description: '可选，已确认的审片阶段 ID' },
+      },
+    },
+  },
+  {
+    name: 'upload_review_video',
+    description: '将本机视频文件自动识别并上传到工作台对应的已有项目与审片阶段版本中（严禁且不会乱新建项目）。若项目匹配有歧义或未命中，会安全中止并返回候选已有项目列表。',
+    parameters: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: '本机视频文件完整路径（支持 MP4/MOV/M4V/WebM/MKV/AVI，最大 1GB）' },
+        projectHint: { type: 'string', description: '可选，项目或品牌关键词提示' },
+        stageHint: { type: 'string', description: '可选，阶段关键词提示（口播粗剪 / 视频初稿 / 视频修改）' },
+        projectId: { type: 'string', description: '可选，明确指定的已有项目 ID' },
+        stageId: { type: 'string', description: '可选，明确指定的已有阶段 ID' },
+        forceExplicit: { type: 'boolean', description: '可选，用户已二次确认指定 projectId/stageId 时设为 true' },
+        replaceOldest: { type: 'boolean', description: '可选，当该阶段已满 3 版时是否允许自动淘汰最早版本，默认 true' },
+      },
+      required: ['filePath'],
     },
   },
   {
@@ -102,12 +134,57 @@ export const workbenchToolSpecs = [
   },
   {
     name: 'list_review_comments',
-    description: '读取指定审片阶段和视频版本的修改意见列表。',
+    description: '读取指定审片视频（或按项目关键词自动定位最新审片版本）的修改意见列表，包含每条意见的 ID、时间码、待修改/已修改状态及对应时间点的那句口播文字。',
+    parameters: {
+      type: 'object',
+      properties: {
+        stageId: { type: 'string', description: '审片阶段 ID（未知时可留空并传 projectHint 自动定位最新版本）' },
+        videoId: { type: 'string', description: '视频版本 ID（未知时可留空自动取该阶段最新版本）' },
+        projectHint: { type: 'string', description: '可选，项目名称关键词，未传 stageId 时用于自动匹配已有项目最新审片版本' },
+        status: { type: 'string', description: '可选状态筛选：all（全部）、open（待修改）、resolved（已修改）' },
+        onlyOpen: { type: 'boolean', description: '可选，仅返回待修改意见' },
+        includeTranscript: { type: 'boolean', description: '可选，是否一并返回该版视频完整的时间轴口播列表' },
+      },
+    },
+  },
+  {
+    name: 'set_review_comment_status',
+    description: 'Agent 改片完成后（或需恢复待修改时），将一条或多条审片修改意见标记为「已修改」(resolved: true) 或「待修改」(resolved: false)。',
+    parameters: {
+      type: 'object',
+      properties: {
+        stageId: { type: 'string', description: '审片阶段 ID（可留空并由 projectHint 或当前上下文自动定位）' },
+        videoId: { type: 'string', description: '视频版本 ID（可留空自动取该阶段最新版本）' },
+        projectHint: { type: 'string', description: '可选，项目名称关键词' },
+        commentId: { type: 'string', description: '单条修改意见 ID' },
+        commentIds: { type: 'array', items: { type: 'string' }, description: '多条修改意见 ID 数组，支持一次批量更新' },
+        allOpen: { type: 'boolean', description: '可选，设为 true 时将该版本所有待修改意见一键标为已修改' },
+        resolved: { type: 'boolean', description: 'true 表示标为「已修改」，false 表示标回「待修改」' },
+      },
+      required: ['resolved'],
+    },
+  },
+  {
+    name: 'save_review_transcript',
+    description: '为指定审片视频写入或更新按句切分的时间轴口播字幕（支持 SRT/VTT 文本或 [{start,end,text}] 数组）。',
     parameters: {
       type: 'object',
       properties: {
         stageId: { type: 'string', description: '审片阶段 ID' },
         videoId: { type: 'string', description: '视频版本 ID' },
+        srt: { type: 'string', description: '可选，标准 SRT 或 WebVTT 字幕内容' },
+        segments: {
+          type: 'array',
+          description: '可选，口播分段数组 [{ start, end, text }]',
+          items: {
+            type: 'object',
+            properties: {
+              start: { type: 'number' },
+              end: { type: 'number' },
+              text: { type: 'string' },
+            },
+          },
+        },
       },
       required: ['stageId', 'videoId'],
     },
@@ -244,8 +321,12 @@ async function getServerCliAvailability() {
 const TOOL_MODULE_ACCESS = {
   list_projects: ['overview', 'studio', 'timeline', 'tasks', 'review', 'deals'],
   create_project: ['overview', 'studio', 'timeline', 'tasks'],
+  match_review_target: ['review', 'studio', 'tasks'],
+  upload_review_video: ['review', 'studio', 'tasks'],
   update_stage: ['overview', 'studio', 'timeline', 'tasks', 'review'],
-  list_review_comments: ['review', 'studio'],
+  list_review_comments: ['review', 'studio', 'tasks'],
+  set_review_comment_status: ['review', 'studio', 'tasks'],
+  save_review_transcript: ['review', 'studio', 'tasks'],
   add_review_comment: ['review', 'studio'],
   list_traffic_tags: ['topics', 'monitor'],
   list_topics: ['topics'],
@@ -442,7 +523,61 @@ function resolveStageUpdateTarget(data, stage, args = {}) {
   }
 }
 
-export async function executeWorkbenchTool(name, args = {}, { actor, loadData, mutateData, saveReviewComments, proposeOnly = false, context = null }) {
+function resolveActiveReviewVideoForAgent(data, args = {}, context = null) {
+  let stageId = clean(args.stageId, 80)
+  let videoId = clean(args.videoId, 80)
+  const projectHint = clean(args.projectHint, 120)
+
+  if (!stageId && (projectHint || args.projectId)) {
+    const matched = matchReviewUploadTarget(data, {
+      projectHint,
+      projectId: clean(args.projectId, 80),
+      stageHint: clean(args.stageHint, 80),
+      contextProjectId: context?.projectId || '',
+      contextStageId: context?.stageId || '',
+    })
+    if (!matched.matched) fail(matched.message, 404)
+    const projectStages = (data.stages || []).filter(s => s.projectId === matched.project.id && (s.videos?.length || 0) > 0)
+    const preferredStage = (matched.stage?.id && projectStages.find(s => s.id === matched.stage.id)) ||
+      projectStages.sort((a, b) => (b.videos.at(-1)?.createdAt || '').localeCompare(a.videos.at(-1)?.createdAt || ''))[0]
+    if (!preferredStage) fail(`项目「${matched.project.name}」当前还没有在用的审片视频`, 404)
+    stageId = preferredStage.id
+  }
+
+  if (!stageId && context?.stageId) stageId = clean(context.stageId, 80)
+  if (!stageId && context?.projectId) {
+    const projectStages = (data.stages || []).filter(s => s.projectId === context.projectId && (s.videos?.length || 0) > 0)
+    const latestStage = projectStages.sort((a, b) => (b.videos.at(-1)?.createdAt || '').localeCompare(a.videos.at(-1)?.createdAt || ''))[0]
+    if (latestStage) stageId = latestStage.id
+  }
+  if (!stageId) fail('请提供 stageId 或 projectHint 以定位要处理的审片项目')
+
+  const stage = (data.stages || []).find(s => s.id === stageId)
+  if (!stage) fail('找不到指定的审片阶段', 404)
+  if (!videoId) {
+    videoId = (context?.stageId === stage.id && context?.videoId && stage.videos?.some(v => v.id === context.videoId))
+      ? context.videoId
+      : (stage.videos?.at(-1)?.id || '')
+  }
+  if (!videoId) fail('该审片阶段暂无可操作的视频版本', 404)
+  const video = (stage.videos || []).find(v => v.id === videoId) || (stage.archivedVideos || []).find(v => v.id === videoId)
+  const project = (data.projects || []).find(p => p.id === stage.projectId)
+  return { project, stage, video, stageId, videoId }
+}
+
+function formatAgentTimecode(seconds) {
+  const hundredths = Math.max(0, Math.floor((Number(seconds) || 0) * 100))
+  const remaining = Math.floor(hundredths / 100)
+  const hours = Math.floor(remaining / 3600)
+  const pair = v => String(v).padStart(2, '0')
+  return (hours ? pair(hours) + ':' : '') + pair(Math.floor(remaining / 60) % 60) + ':' + pair(remaining % 60) + '.' + pair(hundredths % 100)
+}
+
+export async function executeWorkbenchTool(name, args = {}, {
+  actor, loadData, mutateData, saveReviewComments,
+  updateReviewCommentStatus, commitLocalReviewVideo, origin = '',
+  proposeOnly = false, context = null,
+}) {
   assertToolAccess(actor, name)
   if (name === 'list_projects') {
     const { data } = await loadData()
@@ -469,10 +604,123 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
             status: s.status,
             start: stageStart(s, project) || '',
             end: stageEnd(s, project) || '',
-            videos: (s.videos || []).map((v, i) => ({ id: v.id, version: i + 1, name: v.name })),
+            videos: (s.videos || []).map((v, i) => ({
+              id: v.id,
+              version: videoVersion(s, v) || (i + 1),
+              name: v.name,
+              reviewStatus: v.review?.status || 'unsubmitted',
+              openCommentCount: v.openCommentCount || 0,
+            })),
           })),
       }))
     return { result: { count: projects.length, projects }, dataChanged: false }
+  }
+
+  if (name === 'match_review_target') {
+    const { data } = await loadData()
+    const matched = matchReviewUploadTarget(data, {
+      fileName: clean(args.fileName, 260),
+      filePath: clean(args.filePath, 1000),
+      projectHint: clean(args.projectHint, 120),
+      stageHint: clean(args.stageHint, 80),
+      projectId: clean(args.projectId, 80),
+      stageId: clean(args.stageId, 80),
+      contextProjectId: context?.projectId || '',
+      contextStageId: context?.stageId || '',
+    })
+    return { result: matched, dataChanged: false }
+  }
+
+  if (name === 'upload_review_video') {
+    if (!commitLocalReviewVideo) fail('当前运行环境未启用本机视频文件直传接口，请使用分段上传脚本 scripts/review-agent.mjs', 400)
+    const filePath = clean(args.filePath, 1000)
+    if (!filePath) fail('请提供要上传的视频路径 filePath')
+    const { data } = await loadData()
+    const matched = matchReviewUploadTarget(data, {
+      filePath,
+      fileName: clean(args.fileName, 260),
+      projectHint: clean(args.projectHint, 120),
+      stageHint: clean(args.stageHint, 80),
+      projectId: clean(args.projectId, 80),
+      stageId: clean(args.stageId, 80),
+      forceExplicit: Boolean(args.forceExplicit),
+      contextProjectId: context?.projectId || '',
+      contextStageId: context?.stageId || '',
+    })
+    if (!matched.matched) {
+      return {
+        result: {
+          ok: false,
+          matched: false,
+          reason: matched.reason,
+          message: matched.message,
+          candidates: matched.candidates,
+        },
+        dataChanged: false,
+      }
+    }
+    if (matched.willReplaceOldest && args.replaceOldest === false) {
+      return {
+        result: {
+          ok: false,
+          requiresReplaceConfirm: true,
+          project: matched.project,
+          stage: matched.stage,
+          willReplaceOldest: matched.willReplaceOldest,
+          message: `该阶段已满 3 版视频，上传新版将自动清理最早的第 ${matched.willReplaceOldest.version} 版「${matched.willReplaceOldest.name}」，确认后可将 replaceOldest 设为 true。`,
+        },
+        dataChanged: false,
+      }
+    }
+    let targetStageId = matched.stage?.id || ''
+    let targetStageKind = matched.stage?.kind || matched.inferredStageKind || '视频初稿'
+    if (!targetStageId) {
+      // 仅在已明确匹配的既有项目下补齐缺失的审片阶段，绝不新建项目
+      const targetProj = data.projects.find(p => p.id === matched.project.id)
+      const updated = await mutateData({
+        action: 'stage.save',
+        input: {
+          projectId: matched.project.id,
+          kind: targetStageKind,
+          name: targetStageKind,
+          status: '进行中',
+          start: '',
+          end: '',
+          ownerId: targetProj?.ownerId || actor.id || '',
+          link: '',
+          reviewUrl: '',
+        },
+      })
+      const createdStage = updated.stages.filter(s => s.projectId === matched.project.id && s.kind === targetStageKind).at(-1)
+      if (!createdStage) fail('未能在目标项目下定位审片阶段')
+      targetStageId = createdStage.id
+    }
+    const committed = await commitLocalReviewVideo({
+      stageId: targetStageId,
+      filePath,
+      replaceVideoId: matched.willReplaceOldest?.id,
+    }, actor)
+    const video = committed.video
+    const baseOrigin = origin ? origin.replace(/\/$/, '') : ''
+    const reviewUrl = `${baseOrigin}/#review/${targetStageId}/${video.id}`
+    return {
+      result: {
+        ok: true,
+        matched: true,
+        confidence: matched.confidence,
+        project: matched.project,
+        stage: { id: targetStageId, kind: targetStageKind },
+        video: {
+          id: video.id,
+          version: video.version,
+          name: video.name,
+          size: video.size,
+        },
+        ...(committed.replaced ? { replacedOldest: { id: committed.replaced.id, version: committed.replaced.version, name: committed.replaced.name } } : {}),
+        reviewUrl,
+      },
+      dataChanged: true,
+    }
   }
 
   if (name === 'create_project') {
@@ -573,20 +821,99 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
 
   if (name === 'list_review_comments') {
     const { data } = await loadData()
-    const stageId = clean(args.stageId, 80)
-    const videoId = clean(args.videoId, 80)
-    const comments = await readComments(data, stageId, videoId)
-    const allItems = comments.items || []
+    const { project, stage, video, stageId, videoId } = resolveActiveReviewVideoForAgent(data, args, context)
+    const [comments, transcript] = await Promise.all([
+      readComments(data, stageId, videoId),
+      readVideoTranscript(data, stageId, videoId, { autoEnqueue: false }).catch(() => ({ status: 'none', segments: [] })),
+    ])
+    const allItems = [...(comments.items || [])].sort((a, b) => a.time - b.time || (a.createdAt || '').localeCompare(b.createdAt || ''))
     const openItems = allItems.filter(item => !item.resolved)
-    const items = args.onlyOpen ? annotateCommentConflicts(openItems) : allItems
+    const resolvedItems = allItems.filter(item => item.resolved)
+    const filterMode = args.onlyOpen || args.status === 'open'
+      ? 'open'
+      : args.status === 'resolved'
+        ? 'resolved'
+        : 'all'
+    const baseList = filterMode === 'open'
+      ? annotateCommentConflicts(openItems)
+      : (filterMode === 'resolved' ? resolvedItems : allItems)
+    const items = baseList.map(item => {
+      const seg = findSpokenSegmentAt(transcript?.segments, item.time)
+      return {
+        ...item,
+        timecode: item.timecode || formatAgentTimecode(item.time),
+        status: item.resolved ? 'resolved' : 'open',
+        statusLabel: item.resolved ? '已修改' : '待修改',
+        ...(seg ? { spokenLine: { start: seg.start, end: seg.end, text: seg.text } } : {}),
+      }
+    })
     return {
       result: {
+        project: project ? { id: project.id, name: project.name } : null,
+        stage: stage ? { id: stage.id, kind: stage.kind, name: stage.name || stage.kind } : null,
+        video: video ? { id: video.id, version: videoVersion(stage, video), name: video.name, reviewStatus: video.review?.status || 'unsubmitted' } : null,
         count: items.length,
         totalCount: allItems.length,
         openCount: openItems.length,
+        resolvedCount: resolvedItems.length,
         revision: comments.revision || 0,
+        transcriptStatus: transcript?.status || 'none',
+        ...(args.includeTranscript ? { transcriptSegments: transcript?.segments || [] } : {}),
         items,
       },
+      dataChanged: false,
+    }
+  }
+
+  if (name === 'set_review_comment_status') {
+    if (typeof args.resolved !== 'boolean') fail('请传入布尔值 resolved（true 表示已修改，false 表示待修改）')
+    if (!updateReviewCommentStatus) fail('当前上下文不支持更新批注修改状态')
+    const { data } = await loadData()
+    const { project, stage, video, stageId, videoId } = resolveActiveReviewVideoForAgent(data, args, context)
+    const ids = [
+      ...(Array.isArray(args.commentIds) ? args.commentIds : []),
+      ...(args.commentId ? [args.commentId] : []),
+    ].map(id => clean(id, 80)).filter(Boolean)
+    const allOpen = Boolean(args.allOpen)
+    if (!allOpen && !ids.length) fail('请指定 commentId、commentIds 或将 allOpen 设为 true')
+    const updated = await updateReviewCommentStatus({
+      stageId,
+      videoId,
+      operation: 'batchStatus',
+      ids,
+      allOpen,
+      resolved: args.resolved,
+    }, { ...actor, name: `${String(actor.name || '助手').replace(/（Agent）$/, '')}（Agent）` })
+    const openCount = (updated.items || []).filter(i => !i.resolved).length
+    const resolvedCount = (updated.items || []).filter(i => i.resolved).length
+    return {
+      result: {
+        ok: true,
+        project: project ? { id: project.id, name: project.name } : null,
+        stage: stage ? { id: stage.id, kind: stage.kind } : null,
+        video: video ? { id: video.id, version: videoVersion(stage, video), name: video.name } : null,
+        updatedStatus: args.resolved ? '已修改' : '待修改',
+        openCount,
+        resolvedCount,
+        totalCount: (updated.items || []).length,
+        revision: updated.revision,
+      },
+      dataChanged: true,
+    }
+  }
+
+  if (name === 'save_review_transcript') {
+    const { data } = await loadData()
+    const stageId = clean(args.stageId, 80)
+    const videoId = clean(args.videoId, 80)
+    const saved = await saveVideoTranscript(data, {
+      stageId,
+      videoId,
+      srt: typeof args.srt === 'string' ? args.srt : undefined,
+      segments: Array.isArray(args.segments) ? args.segments : undefined,
+    }, actor)
+    return {
+      result: { ok: true, status: saved.status, segmentCount: saved.segments.length },
       dataChanged: false,
     }
   }
@@ -693,7 +1020,10 @@ export async function executeWorkbenchTool(name, args = {}, { actor, loadData, m
   fail('不支持的工具：' + name, 400)
 }
 
-export async function decideAgentAction({ actor, input, loadData, mutateData, saveReviewComments }) {
+export async function decideAgentAction({
+  actor, input, loadData, mutateData, saveReviewComments,
+  updateReviewCommentStatus, commitLocalReviewVideo, origin = '',
+}) {
   const runId = clean(input?.runId, 80)
   const actionId = clean(input?.actionId, 80)
   const decision = input?.decision === 'confirm' ? 'confirm' : input?.decision === 'cancel' ? 'cancel' : ''
@@ -721,6 +1051,9 @@ export async function decideAgentAction({ actor, input, loadData, mutateData, sa
       loadData,
       mutateData,
       saveReviewComments,
+      updateReviewCommentStatus,
+      commitLocalReviewVideo,
+      origin,
       proposeOnly: false,
     })
     dataChanged = Boolean(exec.dataChanged)
@@ -756,7 +1089,7 @@ function buildSystemInstruction(agent, context, actor) {
     `当前操作成员：${actor.name}（${actor.username}），今天日期：${todayDate()}。`,
     context?.summary ? `当前页面上下文：${context.summary}` : '',
     ctxIds ? `当前页面对象标识（可直接用于工具参数）：${ctxIds}` : '',
-    '如果用户的请求涉及查询项目、改排期、写审片意见、添加选题、查询流量标签或读飞书文档，请直接调用对应工具，并基于真实工具返回结果回复，不要编造数据。修改排期或阶段状态会生成待确认卡片，请提示用户在界面点击确认生效。',
+    '如果用户的请求涉及查询项目、改排期、上传审片视频、读取审片修改意见、回标已修改/待修改、写审片意见、添加选题、查询流量标签或读飞书文档，请直接调用对应工具，并基于真实工具返回结果回复，不要编造数据。上传审片视频时必须先调用 match_review_target 或 upload_review_video 匹配已有项目与对应阶段版本，严禁调用 create_project 随意新建项目；改完片子后可调用 set_review_comment_status 将对应批注标为已修改。修改排期或阶段状态会生成待确认卡片，请提示用户在界面点击确认生效。',
   ].filter(Boolean)
   return parts.join('\n')
 }
@@ -1079,7 +1412,10 @@ export async function testAgentConnection(actor, id) {
   return { ok: true, detail: `端点可达（HTTP ${response.status}）` }
 }
 
-export async function chatWithAgent({ actor, input, origin, loadData, mutateData, saveReviewComments }) {
+export async function chatWithAgent({
+  actor, input, origin, loadData, mutateData, saveReviewComments,
+  updateReviewCommentStatus, commitLocalReviewVideo,
+}) {
   const message = clean(input.message, 4000)
   if (!message) fail('请输入要交给 AI 助手处理的内容')
   const [{ bucket }, { items: allRuns }] = await Promise.all([
@@ -1091,7 +1427,11 @@ export async function chatWithAgent({ actor, input, origin, loadData, mutateData
   const scope = agentScopeFor(agent.provider)
   // 本机与云端聊天历史严格隔离：切换云端助手时绝不携带此前的本机对话记录
   const history = allRuns.filter(item => normalizeRunScope(item) === scope)
-  const toolRunner = (name, args, opts = {}) => executeWorkbenchTool(name, args, { actor, loadData, mutateData, saveReviewComments, context: input.context, ...opts })
+  const toolRunner = (name, args, opts = {}) => executeWorkbenchTool(name, args, {
+    actor, loadData, mutateData, saveReviewComments,
+    updateReviewCommentStatus, commitLocalReviewVideo, origin,
+    context: input.context, ...opts,
+  })
   let outcome
   if (LOCAL_CLI_PROVIDERS.has(agent.provider)) {
     outcome = await runLocalCliAgent({ agent, message, history, context: input.context, actor, loadData, toolRunner })

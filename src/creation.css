@@ -45,12 +45,13 @@
   font: inherit;
   font-size: 14px;
   font-weight: 430;
-  border: 1px solid var(--input);
+  border: 1px solid var(--border);
   padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--background);
+  border-radius: 7px;
+  background-color: var(--background);
 }
 .cover-form :where(input:not([type=file]):not([type=range]), select), .cover-refine-box input { min-height: 38px; }
+.cover-form select { padding-right: 32px; }
 .cover-form textarea, .cover-refine-box textarea { resize: vertical; line-height: 1.6; }
 .cover-form :is(input,textarea)::placeholder, .cover-refine-box :is(input,textarea)::placeholder { color: #808080; }
 .cover-form select, .cover-project { text-overflow: ellipsis; cursor: pointer; }
@@ -59,9 +60,10 @@
   max-width: 100%;
   justify-self: end;
   font-size: 13px;
-  padding: 5px 8px;
-  min-height: 34px;
-  color: var(--secondary-foreground);
+  padding: 0 32px 0 11px;
+  height: 36px;
+  min-height: 36px;
+  color: var(--foreground);
 }
 .cover-ratio, .cover-options small, .cover-directions small, .cover-submit small, .cover-source small {
   color: var(--muted-foreground);

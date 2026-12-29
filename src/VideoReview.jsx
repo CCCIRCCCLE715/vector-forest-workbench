@@ -3,7 +3,7 @@ import { copyPlainText } from './clipboard.js'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { watchRefresh } from './background-refresh.js'
 import {
-  Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronUp, CircleHelp,
+  Archive, ArrowLeft, Captions, Check, ChevronDown, ChevronUp, CircleHelp,
   Clapperboard, Clock3, Copy, Download, Maximize, MessageSquare,
   Pause, Play, RefreshCw, SkipBack, SkipForward, Upload, Volume2, VolumeX, X,
 } from 'lucide-react'
@@ -54,6 +54,20 @@ function describeChange(change) {
 }
 
 const safeFileName = name => name.replace(/[\\/:*?"<>|]/g, '-')
+
+function matchSpokenSegment(segments, seconds) {
+  if (!Array.isArray(segments) || !segments.length) return null
+  const t = Math.max(0, Number(seconds) || 0)
+  const exactIdx = segments.findIndex(seg => t >= seg.start && t < seg.end)
+  if (exactIdx >= 0) return { index: exactIdx, ...segments[exactIdx] }
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]
+    if (t >= seg.end && t - seg.end <= 0.85) return { index: i, ...seg }
+  }
+  const upcomingIdx = segments.findIndex(seg => seg.start > t && seg.start - t <= 0.35)
+  if (upcomingIdx >= 0) return { index: upcomingIdx, ...segments[upcomingIdx] }
+  return null
+}
 
 function readSavedUploadMap() {
   try {
@@ -398,14 +412,17 @@ export default function VideoReview({
   const [collapsed, setCollapsed] = useState(false)
 
   const [comments, setComments] = useState(null)
+  const [transcript, setTranscript] = useState(null)
+  const transcriptReadyRef = useRef(false)
+  const srtPicker = useRef(null)
+  const [copiedSpoken, setCopiedSpoken] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
   const [proposals, setProposals] = useState([])
   const proposalsRevRef = useRef(-1)
   const [proposalsCollapsed, setProposalsCollapsed] = useState(false)
   const [proposalDrafts, setProposalDrafts] = useState({})
   const [proposalTimeDrafts, setProposalTimeDrafts] = useState({})
 
-  const [orcaBundle, setOrcaBundle] = useState(null)
-  const [orcaBusy, setOrcaBusy] = useState(false)
   const [filter, setFilter] = useState('all')
   const author = user.name
 
@@ -442,7 +459,6 @@ export default function VideoReview({
     loadedKeyRef.current = draftKey
     setText(nextDraft.text)
     setPinned(nextDraft.pinned)
-    setOrcaBundle(null)
     setEditing(null)
     setEditText('')
     setEditTimeInput('')
@@ -469,6 +485,8 @@ export default function VideoReview({
   async function copyReviewLink() {
     try {
       await copyPlainText(reviewUrl)
+      setCopiedLink(true)
+      setTimeout(() => setCopiedLink(false), 1800)
       showNotice('已复制当前版本的审片链接')
     } catch {
       linkInput.current?.select()
@@ -501,9 +519,10 @@ export default function VideoReview({
   async function refreshComments(signal, manual = false) {
     if (manual) setSyncingNotes(true)
     try {
+      const needTranscript = !transcriptReadyRef.current || manual
       const endpoint = archivedOnly
-        ? `${api}?comments=1&${q}`
-        : `${api}?comments=1&includeProposals=1&${q}`
+        ? `${api}?comments=1&${needTranscript ? 'includeTranscript=1&' : ''}${q}`
+        : `${api}?comments=1&includeProposals=1&${needTranscript ? 'includeTranscript=1&' : ''}${q}`
       const result = await fetch(endpoint, { signal }).then(parse)
       setComments(cur => {
         // 严格单调版本号保护：慢网络下早先发出的旧轮询若晚于刚提交的新版本返回，绝不回滚覆盖刚提交的批注
@@ -522,6 +541,12 @@ export default function VideoReview({
           items: result.items || [],
         }
       })
+      if (result.transcript) {
+        setTranscript(result.transcript)
+        if (['ready', 'empty', 'unavailable'].includes(result.transcript.status)) {
+          transcriptReadyRef.current = true
+        }
+      }
       if (!archivedOnly && result.proposals) {
         const nextRev = Number(result.proposals.revision) || 0
         if (nextRev >= proposalsRevRef.current) {
@@ -539,46 +564,24 @@ export default function VideoReview({
     }
   }
 
-  async function issueOrcaTask() {
-    if (orcaBusy || archivedOnly) return
-    setOrcaBusy(true)
-    setProblem('')
+  async function importSubtitleFile(file) {
+    if (!file || archivedOnly) return
     try {
-      const { bundle } = await post('orca.issueReviewToken', { stageId: stage.id, videoId: video.id })
-      setOrcaBundle(bundle)
-      const payload = JSON.stringify(bundle)
-      let copied = true
-      try {
-        await copyPlainText(payload)
-      } catch {
-        copied = false
+      const content = await file.text()
+      const res = await post('review.saveTranscript', {
+        stageId: stage.id,
+        videoId: video.id,
+        srt: content,
+      })
+      if (res.transcript) {
+        setTranscript(res.transcript)
+        transcriptReadyRef.current = true
+        showNotice(`已导入 ${res.transcript.segments?.length || 0} 句时间轴口播`)
       }
-      showNotice(
-        copied
-          ? `已生成并复制第 ${version} 版的短期任务口令，请到 ORCA 粘贴完成绑定`
-          : `已生成第 ${version} 版任务口令（自动复制受限，请点击横幅上的「复制绑定口令」按钮）`,
-        4500
-      )
     } catch (error) {
       if (error.status === 401) await refreshAuth()
-      else setProblem(error.message)
-    } finally {
-      setOrcaBusy(false)
+      else setProblem(error.message || '导入字幕未成功，请检查 SRT/VTT 格式')
     }
-  }
-
-  async function revokeOrcaTask() {
-    const currentBundle = orcaBundle
-    setOrcaBundle(null)
-    if (!currentBundle) return
-    try {
-      await post('orca.revokeReviewToken', {
-        tokenId: currentBundle.tokenId,
-        taskToken: currentBundle.taskToken,
-        videoId: video.id,
-      })
-      showNotice('已作废该条短期绑定口令')
-    } catch {}
   }
 
   async function handleProposalDecision(proposal, decision) {
@@ -636,6 +639,8 @@ export default function VideoReview({
 
   useEffect(() => {
     proposalsRevRef.current = -1
+    transcriptReadyRef.current = false
+    setTranscript(null)
     const controller = new AbortController()
     refreshComments(controller.signal)
     if (archivedOnly) return () => controller.abort()
@@ -953,52 +958,125 @@ export default function VideoReview({
     user?.id ||
     ''
 
-  const renderComment = item => <article className={'footage-comment' + (item.resolved ? ' is-resolved' : '')} key={item.id}>
-    <div>
-      <MemberAvatar name={item.author} avatarClassName="topic-avatar" boldLongName/>
-      <div className="footage-comment-time">
-        {!archivedOnly && <button type="button" className="review-seek" aria-label={'跳转到 ' + timecode(item.time)} onClick={() => jumpToCommentTime(item.time)}>跳转</button>}
-        <span className="footage-time">{timecode(item.time)}</span>
+  const spokenSegments = transcript?.segments || []
+  const activeSpokenSeconds = playing ? current : (pinned ?? current)
+  const currentSpoken = matchSpokenSegment(spokenSegments, activeSpokenSeconds)
+
+  async function copySpokenText(sentence) {
+    if (!sentence) return
+    try {
+      await copyPlainText(sentence)
+      setCopiedSpoken(true)
+      setTimeout(() => setCopiedSpoken(false), 1800)
+      showNotice('已复制当前口播文字')
+    } catch {
+      showNotice('自动复制受限，请直接选中文字按 ⌘C / Ctrl+C 复制')
+    }
+  }
+
+  async function copyAgentEditBrief() {
+    const targetNotes = openItems.length ? openItems : items
+    if (!targetNotes.length) return
+    const lines = [
+      `【审片改片清单】${project.name} · ${stageDisplayLabel(stage)}（第 ${version} 版）`,
+      `定位标识：projectId=${project.id} | stageId=${stage.id} | videoId=${video.id}`,
+      `审片链接：${reviewUrl}`,
+      '',
+      ...targetNotes.map((c, idx) => {
+        const seg = matchSpokenSegment(spokenSegments, c.time)
+        const spokenPart = seg ? `\n   对应口播：「${seg.text}」（${timecode(seg.start)}–${timecode(seg.end)}）` : ''
+        return `${idx + 1}. [${c.resolved ? '已修改' : '待修改'}] ${timecode(c.time)}（id=${c.id}，${c.author}）：${c.text}${spokenPart}`
+      }),
+      '',
+      `改完后可调用 set_review_comment_status（或 node scripts/review-agent.mjs resolve --stage-id ${stage.id} --video-id ${video.id} --all）标为已修改，并调用 upload_review_video 上传新版本。`,
+    ]
+    try {
+      await copyPlainText(lines.join('\n'))
+      showNotice(`已复制 ${targetNotes.length} 条改片指令（含时间码、口播与批注 ID，可直接发给 Agent 改片）`)
+    } catch {
+      showNotice('复制受限，请重试')
+    }
+  }
+
+  const renderComment = item => {
+    const matchedSeg = matchSpokenSegment(spokenSegments, item.time)
+    return <article
+      className={'footage-comment' + (item.resolved ? ' is-resolved' : '')}
+      key={item.id}
+      data-comment-id={item.id}
+      data-status={item.resolved ? 'resolved' : 'open'}
+    >
+      <div>
+        <MemberAvatar name={item.author} avatarClassName="topic-avatar" boldLongName/>
+        <div className="footage-comment-time">
+          {!archivedOnly && <button type="button" className="review-seek" aria-label={'跳转到 ' + timecode(item.time)} onClick={() => jumpToCommentTime(item.time)}>跳转</button>}
+          <span className="footage-time">{timecode(item.time)}</span>
+        </div>
       </div>
-    </div>
-    {editing?.id === item.id ? <div className="footage-inline-edit">
-      <div className="footage-inline-edit-time">
-        <span>时间点</span>
-        <input aria-label="批注时间点" value={editTimeInput} onChange={e => setEditTimeInput(e.target.value)} placeholder="00:00.00"/>
-        <button type="button" className="review-seek" onClick={() => setEditTimeInput(timecode(current))}>取当前画面 ({timecode(current)})</button>
-      </div>
-      <textarea ref={editBox} value={editText} maxLength={4000} rows={2} aria-label="编辑修改意见"
-        onChange={event => setEditText(event.target.value)}
-        onKeyDown={event => {
-          if (isPlainEnter(event)) { event.preventDefault(); saveEdit() }
-          else if (event.key === 'Escape') { event.preventDefault(); setEditing(null); setEditText(''); setEditTimeInput('') }
-        }}/>
-      <div className="footage-inline-edit-actions">
-        <Button size="sm" type="button" variant="ghost" disabled={busy} onClick={() => { setEditing(null); setEditText(''); setEditTimeInput('') }}>取消</Button>
-        <Button size="sm" type="button" disabled={busy || !editText.trim() || !comments} onClick={saveEdit}><Check size={14}/>{busy ? '正在保存…' : '保存'}</Button>
-      </div>
-    </div> : <p>{item.text}</p>}
-    {item.history?.length > 0
-      ? <details className="review-note-history">
-          <summary>修改记录 · {item.history.length}</summary>
-          <div>{reviewDate(item.createdAt)} · {item.author} 提出意见</div>
-          {item.history.map((change, i) => <div key={i}>{describeChange(change)}</div>)}
-        </details>
-      : <div className="review-note-history">{reviewDate(item.createdAt)}</div>}
-    {!archivedOnly && <footer>
-      <button type="button" disabled={busy} onClick={() => edit(item)}>编辑</button>
-      <button type="button" disabled={busy} onClick={() => {
-        if (confirm('删除这条批注？')) {
-          if (editing?.id === item.id) { setEditing(null); setEditText(''); setEditTimeInput('') }
-          update({ operation: 'delete', id: item.id })
-        }
-      }}>删除</button>
-      <div className="review-comment-status" role="group" aria-label="修改状态">
-        <button type="button" disabled={busy} aria-pressed={!item.resolved} onClick={() => { if (item.resolved) update({ operation: 'status', id: item.id, resolved: false }) }}>待修改</button>
-        <button type="button" disabled={busy} aria-pressed={item.resolved} onClick={() => { if (!item.resolved) update({ operation: 'status', id: item.id, resolved: true }) }}><Check size={12}/>已修改</button>
-      </div>
-    </footer>}
-  </article>
+      {editing?.id === item.id ? <div className="footage-inline-edit">
+        <div className="footage-inline-edit-time">
+          <span>时间点</span>
+          <input aria-label="批注时间点" value={editTimeInput} onChange={e => setEditTimeInput(e.target.value)} placeholder="00:00.00"/>
+          <button type="button" className="review-seek" onClick={() => setEditTimeInput(timecode(current))}>取当前画面 ({timecode(current)})</button>
+        </div>
+        <textarea ref={editBox} value={editText} maxLength={4000} rows={2} aria-label="编辑修改意见"
+          onChange={event => setEditText(event.target.value)}
+          onKeyDown={event => {
+            if (isPlainEnter(event)) { event.preventDefault(); saveEdit() }
+            else if (event.key === 'Escape') { event.preventDefault(); setEditing(null); setEditText(''); setEditTimeInput('') }
+          }}/>
+        <div className="footage-inline-edit-actions">
+          <Button size="sm" type="button" variant="ghost" disabled={busy} onClick={() => { setEditing(null); setEditText(''); setEditTimeInput('') }}>取消</Button>
+          <Button size="sm" type="button" disabled={busy || !editText.trim() || !comments} onClick={saveEdit}><Check size={14}/>{busy ? '正在保存…' : '保存'}</Button>
+        </div>
+      </div> : <p>{item.text}</p>}
+      {matchedSeg?.text && (
+        <button
+          type="button"
+          className="footage-comment-quote"
+          title="点击复制这句口播"
+          onClick={() => void copySpokenText(matchedSeg.text)}
+        >
+          <span>{matchedSeg.text}</span>
+          <Copy size={11} aria-hidden="true"/>
+        </button>
+      )}
+      {item.history?.length > 0
+        ? <details className="review-note-history">
+            <summary>修改记录 · {item.history.length}</summary>
+            <div>{reviewDate(item.createdAt)} · {item.author} 提出意见</div>
+            {item.history.map((change, i) => <div key={i}>{describeChange(change)}</div>)}
+          </details>
+        : <div className="review-note-history">{reviewDate(item.createdAt)}</div>}
+      {!archivedOnly && <footer>
+        <button type="button" disabled={busy} onClick={() => edit(item)}>编辑</button>
+        <button type="button" disabled={busy} onClick={() => {
+          if (confirm('删除这条批注？')) {
+            if (editing?.id === item.id) { setEditing(null); setEditText(''); setEditTimeInput('') }
+            update({ operation: 'delete', id: item.id })
+          }
+        }}>删除</button>
+        <div className="review-comment-status" role="group" aria-label="修改状态">
+          <button
+            type="button"
+            data-action="mark-open"
+            aria-label={`将 ${timecode(item.time)} 的批注标为待修改`}
+            disabled={busy}
+            aria-pressed={!item.resolved}
+            onClick={() => { if (item.resolved) update({ operation: 'status', id: item.id, resolved: false }) }}
+          >待修改</button>
+          <button
+            type="button"
+            data-action="mark-resolved"
+            aria-label={`将 ${timecode(item.time)} 的批注标为已修改`}
+            disabled={busy}
+            aria-pressed={item.resolved}
+            onClick={() => { if (!item.resolved) update({ operation: 'status', id: item.id, resolved: true }) }}
+          ><Check size={12}/>已修改</button>
+        </div>
+      </footer>}
+    </article>
+  }
 
   // 修复 #36：兼容安卓客户端 WebView（通过单次签名 HTTP 链接下载）与桌面端原地导出
   async function downloadCsv(exportFilter = 'all') {
@@ -1034,69 +1112,60 @@ export default function VideoReview({
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  const orcaExpiresLabel = orcaBundle?.expiresAt
-    ? new Date(orcaBundle.expiresAt).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false })
-    : ''
-
   return <div className={'footage-review' + (embedded ? ' footage-embedded' : '')}>
     <header className="footage-header">
-      {!embedded && <Button variant="outline" size="sm" asChild><a href="#review"><ArrowLeft size={15}/>审片中台</a></Button>}
+      {!embedded && <Button variant="outline" size="sm" className="footage-back-btn" asChild><a href="#review"><ArrowLeft size={15}/>审片中台</a></Button>}
       <div className="footage-title">
-        <p>{project.name} / {stageDisplayLabel(stage)} / 第 {version} 版{archivedOnly ? '（已到期清理视频与批注）' : ''}</p>
-        <h1>第 {version} 版 · {video.name}</h1>
+        <h1>{project.name} · {stageDisplayLabel(stage)}{archivedOnly ? '（已清理）' : ''}</h1>
       </div>
-      {(stage.videos?.length || 0) > 1 && !archivedOnly && <label className="footage-version">版本
-        <select aria-label="审片版本" disabled={uploading || uploader.busy} value={video.id} onChange={event => {
-          if (onVersionChange) onVersionChange(event.target.value)
-          else location.hash = videoReviewLink(stage.id, event.target.value)
-        }}>
-          {stage.videos.map((item, index) => <option key={item.id} value={item.id}>第 {videoVersion(stage, item, index)} 版</option>)}
-        </select>
-      </label>}
-      {!embedded && !archivedOnly && <>
-        <input ref={standalonePicker} type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" className="sr-only" tabIndex={-1} onChange={event => {
-          const f = event.target.files?.[0]
-          event.target.value = ''
-          if (f) uploader.store(f, null)
-        }}/>
-        <Button type="button" size="sm" disabled={uploading || uploader.busy} onClick={() => uploader.pending ? uploader.store(null) : standalonePicker.current?.click()}>
-          <Upload size={14}/>{uploader.busy ? `上传中 ${uploader.progress ?? 0}%` : uploader.pending ? resumeLabel(uploader.pending) : '上传新版本'}
-        </Button>
-      </>}
-      {!archivedOnly && <div className="footage-link">
-        <input ref={linkInput} aria-label="当前审片链接" readOnly value={reviewUrl} onFocus={event => event.target.select()}/>
-        <Button type="button" size="sm" variant="ghost" onClick={copyReviewLink}><Copy size={14}/>复制审片链接</Button>
-        <Button type="button" size="sm" variant="outline" disabled={orcaBusy} onClick={issueOrcaTask} title="生成仅限当前视频版本的短期任务口令，在 ORCA 粘贴后可整理修改清单或提交待确认意见草稿"><Bot size={14}/>{orcaBusy ? '生成中…' : '交给助手'}</Button>
-      </div>}
-      {!embedded && user && <button type="button" className="mobile-account-pill" onClick={openAccount} aria-label={`账号：${user.name}`}>
-        <span className="mobile-account-avatar">{user.name.slice(-2)}</span>
-      </button>}
+      <div className="footage-header-controls">
+        {(stage.videos?.length || 0) >= 1 && !archivedOnly && (
+          <label className="footage-version-select">
+            <select aria-label="审片版本" disabled={uploading || uploader.busy} value={video.id} onChange={event => {
+              if (onVersionChange) onVersionChange(event.target.value)
+              else location.hash = videoReviewLink(stage.id, event.target.value)
+            }}>
+              {stage.videos.map((item, index) => <option key={item.id} value={item.id}>第 {videoVersion(stage, item, index)} 版</option>)}
+            </select>
+            <ChevronDown size={14} aria-hidden="true"/>
+          </label>
+        )}
+        {!embedded && !archivedOnly && <>
+          <input ref={standalonePicker} type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" className="sr-only" tabIndex={-1} onChange={event => {
+            const f = event.target.files?.[0]
+            event.target.value = ''
+            if (f) uploader.store(f, null)
+          }}/>
+          <Button type="button" size="sm" className="footage-upload-btn" disabled={uploading || uploader.busy} onClick={() => uploader.pending ? uploader.store(null) : standalonePicker.current?.click()}>
+            <Upload size={14}/>{uploader.busy ? `上传中 ${uploader.progress ?? 0}%` : uploader.pending ? resumeLabel(uploader.pending) : '上传新版本'}
+          </Button>
+        </>}
+        {!archivedOnly && <div className="footage-link-box" role="group" aria-label="审片链接">
+          <input ref={linkInput} aria-label="当前审片链接" readOnly value={reviewUrl} onFocus={event => event.target.select()}/>
+          <button type="button" className="footage-link-copy" onClick={copyReviewLink}>
+            {copiedLink ? <Check size={13}/> : <Copy size={13}/>}
+            <span>{copiedLink ? '已复制' : '复制审片链接'}</span>
+          </button>
+        </div>}
+        {!embedded && user && <button type="button" className="footage-account-btn" onClick={openAccount} aria-label={`账号：${user.name}`} title={`${user.name} · 账号与操作记录`}>
+          <MemberAvatar name={user.name} avatarClassName="topic-avatar"/>
+        </button>}
+      </div>
     </header>
-
-    {orcaBundle && orcaBundle.video?.id === video.id && <div className="footage-orca-banner" role="region" aria-label="ORCA 任务绑定口令">
-      <span>
-        <strong>已生成第 {orcaBundle.video.version} 版绑定口令：</strong>
-        {orcaBundle.project.name} / {orcaBundle.stage.name}（有效至 {orcaExpiresLabel || '15 分钟内'}，请在 ORCA 助手面板粘贴完成绑定）
-      </span>
-      <span className="footage-orca-actions">
-        <Button type="button" size="xs" variant="outline" onClick={() => copyPlainText(JSON.stringify(orcaBundle)).then(() => showNotice('已再次复制任务绑定口令')).catch(() => showNotice('自动复制受限，请手动复制'))}><Copy size={12}/>复制绑定口令</Button>
-        <Button type="button" size="xs" variant="ghost" onClick={revokeOrcaTask}>作废口令</Button>
-      </span>
-    </div>}
 
     {notice && <p className="footage-notice" role="status">{notice}</p>}
 
     <div className="footage-layout">
-      <section className="footage-left">
+      <div className="footage-stage-cell">
         {archivedOnly ? <div className="footage-archived-stage">
           <Archive size={30}/>
-          <strong>第 {version} 版「{video.name}」已清理</strong>
+          <strong>第 {version} 版已清理</strong>
           <p>
             {video.reason === 'auto_cleanup_3d'
-              ? '该版本通过审核已满 3 天，视频与批注已按 3 天保留规则一并自动清理以释放空间。'
+              ? '该版本通过审核已满 3 天，视频文件已按规则自动清理以释放空间。'
               : video.reason === 'exceeded_limit'
-                ? '该节点上传新版本超出 3 版上限，此旧版视频与批注已自动清理。'
-                : '该版本的视频与批注已被手动删除清理。'}
+                ? '该节点上传新版本超出 3 版上限，此旧版视频文件已自动清理。'
+                : '该版本的视频文件已被手动删除清理。'}
           </p>
           {onOpenLatestActive && <Button type="button" size="sm" variant="outline" onClick={onOpenLatestActive}>返回当前最新可播放版本</Button>}
         </div> : <div className={'footage-player' + (uploader.dragging ? ' is-dragging' : '')} ref={screen} {...uploader.dropProps}>
@@ -1163,7 +1232,7 @@ export default function VideoReview({
               <span>{timecode(current)} <i>/</i> {timecode(duration)}</span>
               <div className="footage-settings">
                 {isFullscreen && <button type="button" className="footage-step-btn" onClick={() => pin(true)}>+ 批注 (C)</button>}
-                <label className="footage-speed">
+                <label className="footage-player-select">
                   <select aria-label="播放速度" value={playbackRate} onChange={event => {
                     const nextRate = Number(event.target.value)
                     setPlaybackRate(nextRate)
@@ -1171,16 +1240,20 @@ export default function VideoReview({
                   }}>
                     {[0.5, 0.75, 1, 1.25, 1.5, 2].map(speed => <option value={speed} key={speed}>{speed} 倍</option>)}
                   </select>
+                  <ChevronDown size={12} aria-hidden="true"/>
                 </label>
-                {ready && <select className="footage-quality" aria-label="播放画质" value={quality} onChange={event => {
-                  retryCount.current = 0
-                  const val = event.target.value
-                  setPreferred(val)
-                  setActiveQuality(val)
-                }}>
-                  <option value="smooth">流畅版</option>
-                  <option value="original">{localFile && !localFailed ? '本机原片' : '原片'}</option>
-                </select>}
+                {ready && <label className="footage-player-select">
+                  <select className="footage-quality" aria-label="播放画质" value={quality} onChange={event => {
+                    retryCount.current = 0
+                    const val = event.target.value
+                    setPreferred(val)
+                    setActiveQuality(val)
+                  }}>
+                    <option value="smooth">流畅版</option>
+                    <option value="original">{localFile && !localFailed ? '本机原片' : '原片'}</option>
+                  </select>
+                  <ChevronDown size={12} aria-hidden="true"/>
+                </label>}
                 {processing && <span className="footage-preparing">{file ? '本机原片（流畅版转码中）' : '流畅版准备中'}</span>}
                 <button type="button" onClick={() => {
                   if (!player.current) return
@@ -1197,7 +1270,201 @@ export default function VideoReview({
             </div>
           </div>
         </div>}
+      </div>
 
+      <div className="footage-notes-cell">
+        <Card className="footage-notes">
+          <div className="review-notes-heading">
+            <h2>{archivedOnly ? '历史记录' : '修改意见'}</h2>
+            <div className="review-notes-tools">
+              {!archivedOnly && items.length > 0 && (
+                <button
+                  type="button"
+                  className="footage-agent-copy-btn"
+                  onClick={() => void copyAgentEditBrief()}
+                  title="复制带时间码、对应口播与批注 ID 的结构化改片清单，方便直接交给 Agent 改片并自动标为已修改"
+                >
+                  <Copy size={11}/>
+                  <span>复制改片清单</span>
+                </button>
+              )}
+              {!archivedOnly && (
+                <button
+                  type="button"
+                  className="text-button review-sync-btn"
+                  onClick={() => void refreshComments(undefined, true)}
+                  title="多人同时看片提意见时，每 2.5 秒自动与云端同步，点击可立即刷新"
+                >
+                  <RefreshCw size={12} className={syncingNotes ? 'spin' : ''}/>
+                  <span>{syncingNotes ? '同步中…' : '自动同步'}</span>
+                </button>
+              )}
+            </div>
+            <div className="sr-only" role="status"><span>共 <b>{items.length}</b> 条</span><span>待修改 <b>{items.length - complete}</b> 条</span><span>已修改 <b>{complete}</b> 条</span></div>
+          </div>
+          <div className="footage-filters" aria-label="批注状态">
+            {[['all', '全部', items.length], ['open', '待修改', items.length - complete], ['resolved', '已修改', complete]].map(([key, label, count]) => (
+              <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label} <span>{count}</span></button>
+            ))}
+          </div>
+
+          {!archivedOnly && proposals.length > 0 && <section className="footage-proposals" aria-label="待确认助手补充意见">
+            <button type="button" className="footage-proposals-head" aria-expanded={!proposalsCollapsed} onClick={() => setProposalsCollapsed(v => !v)}>
+              <span>待确认新增意见（{proposals.length} 条 · 确认后写入第 {version} 版）</span>
+              {proposalsCollapsed ? <ChevronDown size={15}/> : <ChevronUp size={15}/>}
+            </button>
+            {!proposalsCollapsed && <div className="footage-proposals-list">
+              {proposals.map(prop => {
+                const curText = proposalDrafts[prop.id] ?? prop.text
+                const curTime = proposalTimeDrafts[prop.id] ?? timecode(prop.time)
+                return <article key={prop.id} className="footage-proposal-card">
+                  <div className="footage-proposal-top">
+                    <div className="footage-proposal-time-edit">
+                      <button type="button" className="review-seek" onClick={() => jumpToCommentTime(parseTimecodeInput(curTime, prop.time) ?? prop.time)}>
+                        <Clock3 size={11} style={{ display: 'inline', verticalAlign: '-1px' }}/> 核对
+                      </button>
+                      <input aria-label="编辑待确认意见时间点" value={curTime}
+                        onChange={e => setProposalTimeDrafts(cur => ({ ...cur, [prop.id]: e.target.value }))}/>
+                      <button type="button" className="review-seek" onClick={() => setProposalTimeDrafts(cur => ({ ...cur, [prop.id]: timecode(current) }))}>取当前</button>
+                    </div>
+                    <span>来自：{prop.proposedBy?.name || '助手草稿'}</span>
+                  </div>
+                  <textarea rows={2} maxLength={4000} aria-label="编辑待确认补充意见"
+                    value={curText}
+                    onChange={e => setProposalDrafts(cur => ({ ...cur, [prop.id]: e.target.value }))}/>
+                  <div className="footage-proposal-actions">
+                    <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => handleProposalDecision(prop, 'cancel')}>取消</Button>
+                    <Button type="button" size="xs" disabled={busy || !curText.trim()} onClick={() => handleProposalDecision(prop, 'confirm')}><Check size={12}/>确认写入批注</Button>
+                  </div>
+                </article>
+              })}
+            </div>}
+          </section>}
+
+          <div className="footage-comment-list" aria-live="polite">
+            {!comments ? <div className="footage-empty">{problem ? '暂时无法读取批注' : '正在读取批注…'}{problem && <Button size="sm" variant="outline" onClick={() => refreshComments()}>重试</Button>}</div>
+              : shown.length === 0 ? <div className="footage-empty">
+                  <MessageSquare size={25}/>
+                  <strong>{items.length ? '此筛选下暂无批注' : archivedOnly ? '该版本未留下文字批注' : '停在需要调整的画面，写下修改意见'}</strong>
+                  {!items.length && !archivedOnly && <span>按 C 键或点击下方输入框自动锁定当前画面秒数。</span>}
+                </div>
+              : filter === 'all' ? <>
+                  {openItems.map(renderComment)}
+                  {resolvedItems.length > 0 && <section className="footage-resolved-section" aria-label="已修改">
+                    <div className="footage-resolved-heading"><span><Check size={12}/>已修改</span><small>{resolvedItems.length} 条</small></div>
+                    {resolvedItems.map(renderComment)}
+                  </section>}
+                </> : shown.map(renderComment)}
+          </div>
+
+          {!archivedOnly && (
+            <section className="footage-spoken-bar" aria-label="当前所在句子口播">
+              <div className="footage-spoken-head">
+                <span className="footage-spoken-label">
+                  <Captions size={13}/>
+                  <strong>当前口播</strong>
+                  {currentSpoken && (
+                    <small>
+                      {currentSpoken.index + 1}/{spokenSegments.length} · {timecode(currentSpoken.start)}–{timecode(currentSpoken.end)}
+                    </small>
+                  )}
+                </span>
+                <span className="footage-spoken-actions">
+                  {currentSpoken?.text && <>
+                    <button
+                      type="button"
+                      className="footage-spoken-btn"
+                      onClick={() => void copySpokenText(currentSpoken.text)}
+                    >
+                      {copiedSpoken ? <Check size={12}/> : <Copy size={12}/>}
+                      <span>{copiedSpoken ? '已复制' : '复制口播'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="footage-spoken-btn is-subtle"
+                      onClick={() => {
+                        setCollapsed(false)
+                        if (pinned === null) pin()
+                        setText(prev => prev ? `${prev}${prev.endsWith('\n') ? '' : ' '}「${currentSpoken.text}」` : `「${currentSpoken.text}」`)
+                        requestAnimationFrame(() => note.current?.focus())
+                      }}
+                    >引用</button>
+                  </>}
+                  <input
+                    ref={srtPicker}
+                    type="file"
+                    accept=".srt,.vtt,.json,text/plain"
+                    className="sr-only"
+                    tabIndex={-1}
+                    onChange={e => {
+                      const f = e.target.files?.[0]
+                      e.target.value = ''
+                      if (f) void importSubtitleFile(f)
+                    }}
+                  />
+                  {(!spokenSegments.length && transcript?.status !== 'processing') && (
+                    <button
+                      type="button"
+                      className="footage-spoken-btn is-subtle"
+                      onClick={() => srtPicker.current?.click()}
+                      title="导入 .srt / .vtt 字幕文件"
+                    >导入字幕</button>
+                  )}
+                </span>
+              </div>
+              <p className={'footage-spoken-text' + (currentSpoken?.text ? '' : ' is-placeholder')}>
+                {currentSpoken?.text
+                  ? currentSpoken.text
+                  : transcript?.status === 'processing' || !transcript
+                    ? '正在自动提取视频口播台词…'
+                    : spokenSegments.length > 0
+                      ? '当前时间点暂无口播台词'
+                      : '暂未识别到口播台词，可导入 .srt 字幕'}
+              </p>
+            </section>
+          )}
+
+          {!archivedOnly && <form className="footage-composer" onSubmit={event => { event.preventDefault(); add() }}>
+            <div className="footage-composer-head">
+              <strong>写修改意见</strong>
+              <button className="review-seek" type="button" onClick={() => jumpToCommentTime(time)}>跳转</button>
+              <button className="footage-time" type="button" onClick={() => pin()} title="锁定为视频当前画面时间">
+                <Clock3 size={13}/>{timecode(time)}
+              </button>
+              {pinned !== null && Math.abs(current - pinned) >= 0.08 && (
+                <button type="button" className="footage-time-sync" onClick={() => pin()}>
+                  更新为 {timecode(current)}
+                </button>
+              )}
+              <button type="button" className="footage-collapse" aria-label={collapsed ? '展开输入框' : '收起输入框'} aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}>
+                {collapsed ? <ChevronDown size={17}/> : <ChevronUp size={17}/>}
+              </button>
+            </div>
+            {!collapsed && <>
+              <textarea
+                ref={note}
+                value={text}
+                readOnly={busy}
+                maxLength={4000}
+                onChange={event => setText(event.target.value)}
+                onFocus={() => { if (pinned === null) pin() }}
+                onKeyDown={event => { if (isPlainEnter(event)) { event.preventDefault(); add() } }}
+                aria-label="修改意见"
+                placeholder="这里需要怎么改？回车发送，Shift + 回车换行"
+              />
+              <div className="footage-composer-actions">
+                <span className="account-composer-person" title={user.name}>
+                  <MemberAvatar name={user.name} avatarClassName="topic-avatar"/>
+                </span>
+                <Button size="sm" disabled={busy || !text.trim() || !comments}><Check size={15}/>{busy ? '正在保存…' : '发送'}</Button>
+              </div>
+            </>}
+            {problem && <p role="alert" className="form-error">{problem}</p>}
+          </form>}
+        </Card>
+      </div>
+
+      <div className="footage-under-player">
         {!archivedOnly && uploader.problem && <div className={'footage-upload-error' + (uploader.paused ? ' video-paused' : '')} role={uploader.paused ? 'status' : 'alert'}>
           <span>{uploader.problem}</span>
           {uploader.pending && <Button size="sm" variant="outline" onClick={() => uploader.store(null)}>{resumeLabel(uploader.pending)}</Button>}
@@ -1219,118 +1486,7 @@ export default function VideoReview({
             </Button>
           </span>
         </div>
-      </section>
-
-      <Card className="footage-notes">
-        <div className="review-notes-heading" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-          <h2>{archivedOnly ? '历史记录' : '修改意见'}</h2>
-          {!archivedOnly && (
-            <button
-              type="button"
-              className="text-button"
-              style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--muted-foreground)' }}
-              onClick={() => void refreshComments(undefined, true)}
-              title="多人同时看片提意见时，每 2.5 秒自动与云端同步，点击可立即刷新，不会冲掉你正在输入的草稿"
-            >
-              <RefreshCw size={12} className={syncingNotes ? 'spin' : ''}/>
-              <span>{syncingNotes ? '同步中…' : '云端同步 · 2.5秒'}</span>
-            </button>
-          )}
-          <div className="sr-only" role="status"><span>共 <b>{items.length}</b> 条</span><span>待修改 <b>{items.length - complete}</b> 条</span><span>已修改 <b>{complete}</b> 条</span></div>
-        </div>
-        <div className="footage-filters" aria-label="批注状态">
-          {[['all', '全部', items.length], ['open', '待修改', items.length - complete], ['resolved', '已修改', complete]].map(([key, label, count]) => (
-            <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label} <span>{count}</span></button>
-          ))}
-        </div>
-
-        {!archivedOnly && proposals.length > 0 && <section className="footage-proposals" aria-label="待确认助手补充意见">
-          <button type="button" className="footage-proposals-head" aria-expanded={!proposalsCollapsed} onClick={() => setProposalsCollapsed(v => !v)}>
-            <span>待确认新增意见（{proposals.length} 条 · 确认后写入第 {version} 版）</span>
-            {proposalsCollapsed ? <ChevronDown size={15}/> : <ChevronUp size={15}/>}
-          </button>
-          {!proposalsCollapsed && <div className="footage-proposals-list">
-            {proposals.map(prop => {
-              const curText = proposalDrafts[prop.id] ?? prop.text
-              const curTime = proposalTimeDrafts[prop.id] ?? timecode(prop.time)
-              return <article key={prop.id} className="footage-proposal-card">
-                <div className="footage-proposal-top">
-                  <div className="footage-proposal-time-edit">
-                    <button type="button" className="review-seek" onClick={() => jumpToCommentTime(parseTimecodeInput(curTime, prop.time) ?? prop.time)}>
-                      <Clock3 size={11} style={{ display: 'inline', verticalAlign: '-1px' }}/> 核对
-                    </button>
-                    <input aria-label="编辑待确认意见时间点" value={curTime}
-                      onChange={e => setProposalTimeDrafts(cur => ({ ...cur, [prop.id]: e.target.value }))}/>
-                    <button type="button" className="review-seek" onClick={() => setProposalTimeDrafts(cur => ({ ...cur, [prop.id]: timecode(current) }))}>取当前</button>
-                  </div>
-                  <span>来自：{prop.proposedBy?.name || '助手草稿'}</span>
-                </div>
-                <textarea rows={2} maxLength={4000} aria-label="编辑待确认补充意见"
-                  value={curText}
-                  onChange={e => setProposalDrafts(cur => ({ ...cur, [prop.id]: e.target.value }))}/>
-                <div className="footage-proposal-actions">
-                  <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => handleProposalDecision(prop, 'cancel')}>取消</Button>
-                  <Button type="button" size="xs" disabled={busy || !curText.trim()} onClick={() => handleProposalDecision(prop, 'confirm')}><Check size={12}/>确认写入批注</Button>
-                </div>
-              </article>
-            })}
-          </div>}
-        </section>}
-
-        <div className="footage-comment-list" aria-live="polite">
-          {!comments ? <div className="footage-empty">{problem ? '暂时无法读取批注' : '正在读取批注…'}{problem && <Button size="sm" variant="outline" onClick={() => refreshComments()}>重试</Button>}</div>
-            : shown.length === 0 ? <div className="footage-empty">
-                <MessageSquare size={25}/>
-                <strong>{items.length ? '此筛选下暂无批注' : archivedOnly ? '该版本未留下文字批注' : '停在需要调整的画面，写下修改意见'}</strong>
-                {!items.length && !archivedOnly && <span>按 C 键或点击下方输入框自动锁定当前画面秒数。</span>}
-              </div>
-            : filter === 'all' ? <>
-                {openItems.map(renderComment)}
-                {resolvedItems.length > 0 && <section className="footage-resolved-section" aria-label="已修改">
-                  <div className="footage-resolved-heading"><span><Check size={12}/>已修改</span><small>{resolvedItems.length} 条</small></div>
-                  {resolvedItems.map(renderComment)}
-                </section>}
-              </> : shown.map(renderComment)}
-        </div>
-
-        {!archivedOnly && <form className="footage-composer" onSubmit={event => { event.preventDefault(); add() }}>
-          <div className="footage-composer-head">
-            <strong>写修改意见</strong>
-            <button className="review-seek" type="button" onClick={() => jumpToCommentTime(time)}>跳转</button>
-            <button className="footage-time" type="button" onClick={() => pin()} title="锁定为视频当前画面时间">
-              <Clock3 size={13}/>{timecode(time)}
-            </button>
-            {pinned !== null && Math.abs(current - pinned) >= 0.08 && (
-              <button type="button" className="footage-time-sync" onClick={() => pin()}>
-                更新为 {timecode(current)}
-              </button>
-            )}
-            <button type="button" className="footage-collapse" aria-label={collapsed ? '展开输入框' : '收起输入框'} aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}>
-              {collapsed ? <ChevronDown size={17}/> : <ChevronUp size={17}/>}
-            </button>
-          </div>
-          {!collapsed && <>
-            <textarea
-              ref={note}
-              value={text}
-              readOnly={busy}
-              maxLength={4000}
-              onChange={event => setText(event.target.value)}
-              onFocus={() => { if (pinned === null) pin() }}
-              onKeyDown={event => { if (isPlainEnter(event)) { event.preventDefault(); add() } }}
-              aria-label="修改意见"
-              placeholder="这里需要怎么改？回车发送，Shift + 回车换行"
-            />
-            <div className="footage-composer-actions">
-              <span className="account-composer-person" title={user.name}>
-                <MemberAvatar name={user.name} avatarClassName="topic-avatar"/>
-              </span>
-              <Button size="sm" disabled={busy || !text.trim() || !comments}><Check size={15}/>{busy ? '正在保存…' : '发送'}</Button>
-            </div>
-          </>}
-          {problem && <p role="alert" className="form-error">{problem}</p>}
-        </form>}
-      </Card>
+      </div>
     </div>
 
     <ReviewWorkflow
