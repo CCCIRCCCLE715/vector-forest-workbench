@@ -69,7 +69,7 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
   const pdfFetch = await fetch(base + pdfUrl, { headers: { Cookie: cookie } })
   assert.equal(pdfFetch.status, 200)
   assert.equal(pdfFetch.headers.get('content-type'), 'application/pdf')
-  assert.equal(pdfFetch.headers.get('content-disposition'), null)
+  assert.match(decodeURIComponent(pdfFetch.headers.get('content-disposition')), /^inline; .*filename\*=UTF-8''巡检员_补光灯发票\.pdf$/)
   assert.equal(exp1.json.expenses[0].reason, '设备不足')
 
   // 2. 没发票交易截图
@@ -100,7 +100,8 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
     assert.equal(download.status, 200)
     assert.equal(download.headers.get('content-type'), attachment.mime)
     assert.match(download.headers.get('content-disposition'), /^attachment;/)
-    assert.ok(download.headers.get('content-disposition').includes(encodeURIComponent(attachment.name)))
+    const filename = attachment.mime === 'application/pdf' ? '巡检员_补光灯发票.pdf' : '出纳员_pay.png'
+    assert.equal(decodeURIComponent(download.headers.get('content-disposition').split("filename*=UTF-8''")[1]), filename)
     assert.match(download.headers.get('cache-control'), /no-store/)
     const original = attachment.mime === 'application/pdf' ? tinyPdf : tinyPng
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), Buffer.from(original.split(',')[1], 'base64'))
@@ -109,6 +110,7 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
   assert.equal(head.status, 200)
   assert.equal(head.headers.get('content-type'), 'application/zip')
   assert.match(head.headers.get('content-disposition'), /^attachment;/)
+  assert.match(decodeURIComponent(head.headers.get('content-disposition')), /filename\*=UTF-8''团队报销-\d{4}-\d{2}-\d{2}\.zip$/)
   assert.equal((await head.arrayBuffer()).byteLength, 0)
   const zip = await fetch(archiveUrl, { headers })
   const bytes = new Uint8Array(await zip.arrayBuffer())

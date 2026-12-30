@@ -9,11 +9,11 @@ function filePart(value, length) {
   return [...safe].slice(0, length).join('').replace(/^[.\s]+|[.\s]+$/gu, '')
 }
 
-export function expenseDisposition(name, ext) {
+export function expenseDisposition(name, ext, download = true) {
   // 文件扩展名来自入库时校验的类型，不信任用户上传的文件名。
   const base = filePart(name, 60).replace(/\.[a-z0-9]+$/i, '') || '报销凭证'
   const encoded = encodeURIComponent(`${base}.${ext}`).replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16))
-  return `attachment; filename="expenses.${ext}"; filename*=UTF-8''${encoded}`
+  return `${download ? 'attachment' : 'inline'}; filename="expenses.${ext}"; filename*=UTF-8''${encoded}`
 }
 
 function csvCell(value) {

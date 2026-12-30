@@ -244,12 +244,14 @@ export async function sendOpsFile(response, id, method, download = false) {
     size = file.size
     source = () => createReadStream(file.filePath)
     mime = extToMime[file.ext]
-    if (download) disposition = expenseDisposition(entry.attachment.name, file.ext)
+    // 浏览器从预览中另存时也沿用报销人的文件名。
+    const member = entry.submitter?.name || '成员'
+    disposition = expenseDisposition(`${member}_${entry.attachment.name}`, file.ext, download)
   }
   response.writeHead(200, {
     'Content-Type': mime,
     'Content-Length': size,
-    ...(disposition && { 'Content-Disposition': disposition }),
+    'Content-Disposition': disposition,
     'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
   })
