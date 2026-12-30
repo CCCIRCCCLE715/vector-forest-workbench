@@ -138,6 +138,12 @@ function post(action, input) {
   return fetch(api, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, input }) }).then(parse)
 }
 
+function commentAttempt(previous, text, time, attachments) {
+  // 回包丢失时仅重试原草稿。每次选图都有独立编号，即便文件同名也能区分。
+  const key = JSON.stringify([text, time, attachments.map(item => item.id)])
+  return previous?.key === key ? previous : { key, id: crypto.randomUUID() }
+}
+
 function postComment(input, attachments) {
   if (!attachments?.length) return post('comments.update', input)
   const body = new FormData()
@@ -384,7 +390,7 @@ export default function VideoReview({
   const fsNote = useRef(null)
   const editBox = useRef(null)
   const command = useRef(null)
-  const draftId = useRef(null)
+  const lastAttempt = useRef(null)
 
   const draftKey = `workbench-review-v2:${user.id}:${video.id}`
   const legacyDraftKey = `workbench-review:${user.id}:${video.id}`
@@ -480,7 +486,7 @@ export default function VideoReview({
     if (loadedKeyRef.current === draftKey) return
     const nextDraft = loadCommentDraft(draftKey, legacyDraftKey)
     loadedKeyRef.current = draftKey
-    draftId.current = null
+    lastAttempt.current = null
     setAttachments([])
     setText(nextDraft.text)
     setPinned(nextDraft.pinned)
@@ -892,9 +898,9 @@ export default function VideoReview({
     if (!hasDraft || busy || !comments || archivedOnly) return
     const targetTime = Math.max(0, Math.min(duration > 0 ? duration : 86400, time || 0))
     const snapshotText = text
-    draftId.current ||= crypto.randomUUID()
-    if (await update({ operation: 'add', id: draftId.current, text: trimmed, time: targetTime }, attachments)) {
-      draftId.current = null
+    lastAttempt.current = commentAttempt(lastAttempt.current, trimmed, targetTime, attachments)
+    if (await update({ operation: 'add', id: lastAttempt.current.id, text: trimmed, time: targetTime }, attachments)) {
+      lastAttempt.current = null
       setAttachments([])
       setText(cur => cur === snapshotText ? '' : cur.startsWith(snapshotText) ? cur.slice(snapshotText.length) : '')
       setPinned(null)

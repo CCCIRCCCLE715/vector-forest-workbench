@@ -4,12 +4,16 @@ import { createServer } from 'node:http'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { createMockTosServer } from './mock-tos-server.mjs'
 import { reviewAttachmentError, reviewAttachmentLimit } from '../src/review-attachments.js'
 
 const png = await readFile(new URL('../public/icon-512.png', import.meta.url))
 const mp4 = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex')
 const files = [new File([png], '屏幕截图.png', { type: 'image/png' }), new File([mp4], '参考片段.mp4', { type: 'video/mp4' })]
+
+const source = await readFile(new URL('../src/VideoReview.jsx', import.meta.url), 'utf8')
+const commentAttempt = runInNewContext(source.match(/function commentAttempt\([\s\S]*?\n}/)[0] + '\ncommentAttempt', { crypto })
 
 test('批注附件保留图片和视频的原始字节，限制格式、数量与总大小', () => {
   assert.equal(reviewAttachmentError(files), '')
@@ -36,7 +40,7 @@ for (const tos of [false, true]) {
     const { closeDatabase } = await import('../db.mjs')
     const { writeJson, readJson } = await import('../storage.mjs')
     const { putObject } = await import('../volc-tos.mjs')
-    const { removeVideoFiles } = await import('../review.mjs')
+    const { cleanupExpiredReviewVideos, removeVideoFiles, videoStorage } = await import('../review.mjs')
     const server = createServer(api)
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const base = 'http://127.0.0.1:' + server.address().port
@@ -133,9 +137,38 @@ for (const tos of [false, true]) {
     assert.equal(deleted.status, 200)
     assert.equal(await count(), 0)
     assert.equal((await fetch(base + first.attachments[0].url, { headers })).status, 404)
-    const more = await send([files[0]], { id: 'more', text: '请参考图片' })
-    assert.equal((await more.json()).items[0].text, '请参考图片')
+    // 模拟客户端没有收到首个回包。原样重发不重复，换同名图片后重发要保留新图。
+    const attempt = commentAttempt(null, '请参考图片', input.time, [{ id: 'a' }])
+    await send([files[0]], { id: attempt.id, text: '请参考图片' })
+    const retry = commentAttempt(attempt, '请参考图片', input.time, [{ id: 'a' }])
+    const more = await send([files[0]], { id: retry.id, text: '请参考图片' })
+    const retried = await more.json()
+    assert.equal(retried.items.length, 1)
+    assert.equal(retried.items[0].text, '请参考图片')
     assert.equal(await count(), 1)
+    const changed = commentAttempt(attempt, '请参考图片', input.time, [{ id: 'b' }])
+    const replacement = new File([png, 'new'], files[0].name, { type: files[0].type })
+    const sent = await send([replacement], { id: changed.id, text: '请参考图片' })
+    const after = await sent.json()
+    assert.equal(after.items.length, 2)
+    const replaced = after.items.find(item => item.id === changed.id)
+    const content = await fetch(base + replaced.attachments[0].url, { headers })
+    assert.deepEqual(Buffer.from(await content.arrayBuffer()), Buffer.from(await replacement.arrayBuffer()))
+    assert.equal(await count(), 2)
+
+    // 删除批注已提交时，即使存储暂时不可用也要同步数量，重启后仍能继续清理。
+    const outage = t.mock.method(videoStorage, 'removeMedia', async () => { throw new Error('模拟存储故障') })
+    const removed = await post('comments.update', { ...input, id: changed.id, operation: 'delete', revision: after.revision }, reviewer.cookie)
+    assert.equal(removed.status, 200)
+    assert.equal((await removed.json()).items.length, 1)
+    assert.equal((await readJson('workbench.json')).data.stages[0].videos[0].openCommentCount, 1)
+    closeDatabase(dir)
+    assert.equal((await cleanupExpiredReviewVideos(data)).failedCount, 1)
+    assert.equal(await count(), 2)
+    outage.mock.restore()
+    assert.equal((await cleanupExpiredReviewVideos(data)).failedCount, 0)
+    assert.equal(await count(), 1)
+    assert.equal((await fetch(base + retried.items[0].attachments[0].url, { headers })).status, 200)
     await removeVideoFiles('s', video)
     assert.equal(await count(), 0)
   })

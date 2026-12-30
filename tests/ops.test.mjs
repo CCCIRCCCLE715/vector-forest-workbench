@@ -73,16 +73,54 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
   assert.equal(exp1.json.expenses[0].reason, '设备不足')
 
   // 2. 没发票交易截图
+  const adminCookie = cookie
   const member = await call('/api/workbench', {
     method: 'POST',
     body: { action: 'account.register', input: { name: '出纳员', email: 'finance@example.com', password: 'password123' } },
   })
   assert.equal(member.status, 200)
-  const exp2 = await call('/api/workbench?opsExpense=1', {
+  const submission = await call('/api/workbench?opsExpense=1', {
     method: 'POST',
     body: { mode: 'no-invoice', item: '打车费', purpose: '外出取景', amount: 42, date: '2026-12-11', fileDataUrl: tinyPng, fileName: 'pay.png' },
   })
+  assert.equal(submission.status, 200)
+  assert.deepEqual(submission.json, { ok: true })
+  const memberCookie = cookie
+  const post = (action, input) => call('/api/workbench', { method: 'POST', body: { action, input } })
+  const attendance = await post('ops.attendance.add', {
+    reportType: '事假', startDate: '2026-12-11', startTime: '10:00', endTime: '12:00', hours: 2,
+  })
+  assert.deepEqual(attendance.json, { ok: true })
+  cookie = adminCookie
+  const exp2 = await call('/api/workbench?ops=1')
   assert.equal(exp2.status, 200)
+  assert.equal(exp2.json.attendance.length, 1)
+  cookie = memberCookie
+  assert.equal((await call('/api/workbench?ops=1')).status, 403)
+  for (const path of [pdfUrl, exp2.json.expenses[0].attachment.url, '/api/workbench?opsFile=all.zip']) {
+    for (const method of ['GET','HEAD']) {
+      for (const suffix of ['', '&download=1']) assert.equal((await call(path + suffix, { method })).status, 403)
+    }
+  }
+  for (const [kind, id, status] of [['expense',exp2.json.expenses[0].id,'已报销'],['attendance',exp2.json.attendance[0].id,'已通过']]) {
+    for (const op of ['status','delete']) assert.equal((await post('ops.' + kind + '.' + op, { id, status })).status, 403)
+  }
+  cookie = adminCookie
+  const ops = await post('account.saveRole', { name: '运营', visibleModules: ['attendance'] })
+  assert.equal(ops.status, 200)
+  const roleId = ops.json.role.id
+  assert.equal((await post('account.assignRole', { accountId: member.json.user.id, roleId })).status, 200)
+  cookie = memberCookie
+  const limited = await call('/api/workbench?ops=1')
+  assert.deepEqual(limited.json.expenses, [])
+  assert.equal(limited.json.attendance.length, 1)
+  assert.equal((await call(pdfUrl)).status, 403)
+  const approved = await post('ops.attendance.status', { id: limited.json.attendance[0].id, status: '已通过' })
+  assert.deepEqual(approved.json.expenses, [])
+  assert.equal(approved.json.attendance[0].status, '已通过')
+  cookie = adminCookie
+  assert.equal((await post('account.saveRole', { id: roleId, name: '运营', visibleModules: ['expenses','attendance'] })).status, 200)
+  cookie = memberCookie
   assert.equal(exp2.json.expenses.length, 2)
 
   // 状态流转与删除

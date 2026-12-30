@@ -8,9 +8,9 @@ import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import { createHash, randomUUID } from 'node:crypto'
-import { BlobNotFoundError, del, get, head } from '@vercel/blob'
+import { BlobNotFoundError, del, get, head, list } from '@vercel/blob'
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client'
-import { cloud, deleteJson, fail, getDataDirectory, readJson, storagePrefix, writeJson } from './storage.mjs'
+import { cloud, deleteJson, fail, getDataDirectory, listJsonKeys, readJson, storagePrefix, writeJson, writeJsonBatch } from './storage.mjs'
 import { getMediaUsageSummary, removeMediaObjects, upsertMediaObject } from './db.mjs'
 import {
   abortMultipartUpload,
@@ -1168,7 +1168,7 @@ export async function cleanupExpiredReviewVideos(data, now = Date.now(), { defer
   }
   let cleanedCount = 0
   let repairedCount = 0
-  let failedCount = 0
+  let failedCount = await retryCommentFileCleanup().catch(() => 1)
   const removals = []
   const pending = new Set((data.stages || []).flatMap(stage => Array.isArray(stage.videos)
     ? stage.videos.filter(video => video.review?.status === 'submitted').map(video => video.id) : []))
@@ -1385,6 +1385,38 @@ async function removeCommentFiles(attachments) {
   invalidateStorageStatsCache()
 }
 
+const cleanupPrefix = storagePrefix + 'review-attachment-cleanup/'
+
+async function deleteCommentWithFiles(path, comments, etag, files) {
+  const key = cleanupPrefix + randomUUID() + '.json'
+  const pending = files.map(({ id, storageDriver }) => ({ id, storageDriver }))
+  // 本地和对象存储共用数据库，删除批注时原子记录待清理文件。云端独立存储只在删除失败时补记。
+  if (cloud) await writeJson(path, comments, etag)
+  else await writeJsonBatch([{ path, data: comments, etag }, { path: key, data: pending }])
+  try {
+    await removeCommentFiles(pending)
+    if (!cloud) await deleteJson(key)
+  } catch (error) {
+    if (cloud) await writeJson(key, pending).catch(err => console.error('记录待清理批注附件失败', err))
+    console.warn('批注已删除，附件将在下次清理时重试', error.message)
+  }
+}
+
+async function retryCommentFileCleanup() {
+  const keys = cloud
+    ? (await list({ prefix: cleanupPrefix })).blobs.map(blob => blob.pathname)
+    : await listJsonKeys(cleanupPrefix)
+  let failed = 0
+  for (const key of keys) {
+    try {
+      const { data } = await readJson(key, () => [])
+      await removeCommentFiles(data)
+      await deleteJson(key)
+    } catch { failed++ }
+  }
+  return failed
+}
+
 // 先写附件再排队提交批注，避免上传期间占用工作台写队列。仅已提交的批注能读取附件。
 export async function uploadCommentFiles(data, input, files, actor, save) {
   lookupVideo(data, input.stageId, input.videoId)
@@ -1571,9 +1603,12 @@ export function updateComments(data, input, actor, attachments = [], onCommitted
     const changed = comments.items.find(item => item.id === input.id)
     if (changed) { changed.updatedBy = actor; changed.updatedAt = at }
     comments.revision++
-    await writeJson(path, comments, etag)
+    if (input.operation === 'delete' && existing.attachments?.length) {
+      await deleteCommentWithFiles(path, comments, etag, existing.attachments)
+    } else {
+      await writeJson(path, comments, etag)
+    }
     onCommitted?.()
-    if (input.operation === 'delete' && existing.attachments) await removeCommentFiles(existing.attachments)
     return comments
   }
   if (cloud) return update()

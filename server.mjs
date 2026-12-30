@@ -77,6 +77,7 @@ import {
   proposeAgentComment, proposeScopedComment, readScopedReview,
   revokeReviewTaskToken, verifyReviewTaskToken,
 } from './orca-review.mjs'
+import { canManageTeamOps } from './src/modules.js'
 import { readActivity, recordActivity, visitTarget } from './activity.mjs'
 import {
   addAttendance, addExpense, deleteAttendance, deleteExpense,
@@ -478,6 +479,18 @@ function sendRawOrGzipJson(response, status, rawStr, prebuiltGzip = null) {
   response.end(isHead ? undefined : rawStr)
 }
 
+function assertOpsManager(actor) {
+  if (!canManageTeamOps(actor)) fail('仅运营和超级管理员可管理行政记录', 403)
+}
+
+function opsResponse(actor, data) {
+  if (!canManageTeamOps(actor)) return { ok: true }
+  return {
+    expenses: hasModuleAccess(actor, 'expenses') ? data.expenses : [],
+    attendance: hasModuleAccess(actor, 'attendance') ? data.attendance : [],
+  }
+}
+
 function json(response, status, value) {
   sendRawOrGzipJson(response, status, JSON.stringify(value))
 }
@@ -655,11 +668,8 @@ export async function api(request, response) {
       }
       if (query.has('ops')) {
         assertAnyModuleAccess(actor, ['expenses', 'attendance'])
-        const opsData = await readTeamOps()
-        return json(response, 200, {
-          expenses: hasModuleAccess(actor, 'expenses') ? opsData.expenses : [],
-          attendance: hasModuleAccess(actor, 'attendance') ? opsData.attendance : [],
-        })
+        assertOpsManager(actor)
+        return json(response, 200, opsResponse(actor, await readTeamOps()))
       }
       if (query.has('opsMonitor')) {
         assertModuleAccess(actor, 'monitor')
@@ -725,6 +735,7 @@ export async function api(request, response) {
       }
       if (query.has('opsFile')) {
         assertModuleAccess(actor, 'expenses')
+        assertOpsManager(actor)
         return await sendOpsFile(response, query.get('opsFile'), request.method, query.get('download') === '1')
       }
       if (query.has('feedback')) {
@@ -1035,7 +1046,7 @@ export async function api(request, response) {
       actor = await currentAccount(request)
       assertModuleAccess(actor, 'expenses')
       activityAction = 'ops.expense.add'
-      return await success(await addExpense(await bodyJson(request, 15 * 1024 * 1024), actor))
+      return await success(opsResponse(actor, await addExpense(await bodyJson(request, 15 * 1024 * 1024), actor)))
     }
     if (query.has('feedbackSubmit')) {
       actor = await currentAccount(request)
@@ -1765,23 +1776,27 @@ export async function api(request, response) {
     }
     if (body.action === 'ops.expense.status') {
       assertModuleAccess(actor, 'expenses')
-      return await success(await updateExpenseStatus(body.input, actor))
+      assertOpsManager(actor)
+      return await success(opsResponse(actor, await updateExpenseStatus(body.input, actor)))
     }
     if (body.action === 'ops.expense.delete') {
       assertModuleAccess(actor, 'expenses')
-      return await success(await deleteExpense(body.input))
+      assertOpsManager(actor)
+      return await success(opsResponse(actor, await deleteExpense(body.input)))
     }
     if (body.action === 'ops.attendance.add') {
       assertModuleAccess(actor, 'attendance')
-      return await success(await addAttendance(body.input, actor))
+      return await success(opsResponse(actor, await addAttendance(body.input, actor)))
     }
     if (body.action === 'ops.attendance.status') {
       assertModuleAccess(actor, 'attendance')
-      return await success(await updateAttendanceStatus(body.input, actor))
+      assertOpsManager(actor)
+      return await success(opsResponse(actor, await updateAttendanceStatus(body.input, actor)))
     }
     if (body.action === 'ops.attendance.delete') {
       assertModuleAccess(actor, 'attendance')
-      return await success(await deleteAttendance(body.input))
+      assertOpsManager(actor)
+      return await success(opsResponse(actor, await deleteAttendance(body.input)))
     }
     if (body.action === 'feedback.reply') {
       assertModuleAccess(actor, 'feedback')

@@ -39,9 +39,9 @@ const submissionDate = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 })
 
-function useOpsData(refreshAuth) {
+function useOpsData(refreshAuth, canManage) {
   const [records, setRecords, refreshOnShow] = usePageState('ops', null)
-  const data = records ?? { expenses: [], attendance: [] }
+  const data = (canManage && records) || { expenses: [], attendance: [] }
   const [loading, setLoading] = useState(!records)
   useEffect(() => {
     if (records !== null) setLoading(false)
@@ -65,7 +65,7 @@ function useOpsData(refreshAuth) {
       const res = await fetch('/api/workbench?ops=1')
       const json = await res.json().catch(() => ({}))
       if (version !== readVersion.current) return
-      if (res.status === 401) await refreshAuth?.()
+      if (res.status === 401 || res.status === 403) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '无法读取记录')
       setRecords(pageResult('ops', json))
       setLoadError('')
@@ -77,13 +77,14 @@ function useOpsData(refreshAuth) {
   }
 
   useEffect(() => {
+    if (!canManage) return
     refreshOnShow(load)
     const stop = watchRefresh(load, 12000)
     return () => {
       readVersion.current++
       stop()
     }
-  }, [])
+  }, [canManage])
   return { data, setData, loading, error: error || loadError, setError }
 }
 
@@ -124,8 +125,8 @@ function ExpenseDownload({ fileId, disabled, children, size = 'xs' }) {
   </div>
 }
 
-export function ExpensesWorkspace({ members = [], refreshAuth }) {
-  const { data, setData, loading, error, setError } = useOpsData(refreshAuth)
+export function ExpensesWorkspace({ members = [], refreshAuth, canManage, notify }) {
+  const { data, setData, loading, error, setError } = useOpsData(refreshAuth, canManage)
   const [mode, setMode] = useState('invoice')
   const [item, setItem] = useState('')
   const [reason, setReason] = useState('')
@@ -195,9 +196,10 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
         body: JSON.stringify({ mode, item: item.trim(), reason: reason.trim(), purpose: purpose.trim(), amount, date, fileDataUrl, fileName: file.name }),
       })
       const json = await res.json().catch(() => ({}))
-      if (res.status === 401) await refreshAuth?.()
+      if (res.status === 401 || res.status === 403) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '提交报销失败')
-      setData(pageResult('ops', json))
+      if (canManage) setData(pageResult('ops', json))
+      notify('报销已提交')
       setStatusFilter('all')
       setMemberFilter('')
       setItem('')
@@ -316,7 +318,7 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
       </form>
     </Card>
 
-    <Card className="panel ops-list-panel">
+    {canManage && <Card className="panel ops-list-panel">
       <div className="panel-head">
         <div>
           <h2>报销记录 <span className="count-tag">{filtered.length}</span></h2>
@@ -378,9 +380,9 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
           </div>
         ))}
       </div>
-    </Card>
+    </Card>}
 
-    {previewModal && createPortal(<div className="ops-modal" onClick={() => setPreviewModal(null)}>
+    {canManage && previewModal && createPortal(<div className="ops-modal" onClick={() => setPreviewModal(null)}>
       <div className="ops-modal-box" onClick={e => e.stopPropagation()}>
         <div className="ops-modal-head">
           <strong>{previewModal.name}</strong>
@@ -398,8 +400,8 @@ export function ExpensesWorkspace({ members = [], refreshAuth }) {
   </div>
 }
 
-export function AttendanceWorkspace({ members = [], refreshAuth }) {
-  const { data, setData, loading, error, setError } = useOpsData(refreshAuth)
+export function AttendanceWorkspace({ members = [], refreshAuth, canManage, notify }) {
+  const { data, setData, loading, error, setError } = useOpsData(refreshAuth, canManage)
   const [reportType, setReportType] = useState('')
   const [startDate, setStartDate] = useState(() => todayDate())
   const [startTime, setStartTime] = useState('19:00')
@@ -435,9 +437,10 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
         }),
       })
       const json = await res.json().catch(() => ({}))
-      if (res.status === 401) await refreshAuth?.()
+      if (res.status === 401 || res.status === 403) await refreshAuth?.()
       if (!res.ok) throw new Error(json.error || '提交失败')
-      setData(pageResult('ops', json))
+      if (canManage) setData(pageResult('ops', json))
+      notify('工时已提交')
       setKindFilter('all')
       setMemberFilter('')
       setReportType('')
@@ -545,7 +548,7 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
       </form>
     </Card>
 
-    <Card className="panel ops-list-panel">
+    {canManage && <Card className="panel ops-list-panel">
       <div className="panel-head">
         <div>
           <h2>工时记录 <span className="count-tag">{filtered.length}</span></h2>
@@ -592,6 +595,6 @@ export function AttendanceWorkspace({ members = [], refreshAuth }) {
           </div>
         ))}
       </div>
-    </Card>
+    </Card>}
   </div>
 }
