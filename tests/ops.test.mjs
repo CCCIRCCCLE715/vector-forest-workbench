@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { unzipSync } from 'fflate'
 
 const tempDir = await mkdtemp(join(tmpdir(), 'workbench-ops-test-'))
 process.env.WORKBENCH_DATA = tempDir
@@ -60,7 +61,7 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
   // 1. 有发票 PDF
   const exp1 = await call('/api/workbench?opsExpense=1', {
     method: 'POST',
-    body: { mode: 'invoice', item: '补光灯', purpose: '棚拍主光', amount: 399.5, date: '2026-12-11', fileDataUrl: tinyPdf, fileName: 'invoice.pdf' },
+    body: { mode: 'invoice', item: '补光灯', reason: ' 设备不足 ', purpose: '棚拍主光', amount: 399.5, date: '2026-12-11', fileDataUrl: tinyPdf, fileName: '补光灯发票.pdf' },
   })
   assert.equal(exp1.status, 200)
   assert.equal(exp1.json.expenses.length, 1)
@@ -68,8 +69,15 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
   const pdfFetch = await fetch(base + pdfUrl, { headers: { Cookie: cookie } })
   assert.equal(pdfFetch.status, 200)
   assert.equal(pdfFetch.headers.get('content-type'), 'application/pdf')
+  assert.equal(pdfFetch.headers.get('content-disposition'), null)
+  assert.equal(exp1.json.expenses[0].reason, '设备不足')
 
   // 2. 没发票交易截图
+  const member = await call('/api/workbench', {
+    method: 'POST',
+    body: { action: 'account.register', input: { name: '出纳员', email: 'finance@example.com', password: 'password123' } },
+  })
+  assert.equal(member.status, 200)
   const exp2 = await call('/api/workbench?opsExpense=1', {
     method: 'POST',
     body: { mode: 'no-invoice', item: '打车费', purpose: '外出取景', amount: 42, date: '2026-12-11', fileDataUrl: tinyPng, fileName: 'pay.png' },
@@ -83,9 +91,38 @@ test('报销（有发票 PDF / 无发票截图）与加班休假全链路读写�
   assert.equal(marked.status, 200)
   assert.equal(marked.json.expenses.find(e => e.id === expId).status, '已报销')
 
+  const archiveUrl = base + '/api/workbench?opsFile=all.zip&download=1'
+  const headers = { Cookie: cookie }
+  assert.equal((await fetch(archiveUrl)).status, 401)
+  assert.equal((await fetch(base + pdfUrl + '&download=1')).status, 401)
+  for (const { attachment } of exp2.json.expenses) {
+    const download = await fetch(base + attachment.url + '&download=1', { headers })
+    assert.equal(download.status, 200)
+    assert.equal(download.headers.get('content-type'), attachment.mime)
+    assert.match(download.headers.get('content-disposition'), /^attachment;/)
+    assert.ok(download.headers.get('content-disposition').includes(encodeURIComponent(attachment.name)))
+    assert.match(download.headers.get('cache-control'), /no-store/)
+    const original = attachment.mime === 'application/pdf' ? tinyPdf : tinyPng
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), Buffer.from(original.split(',')[1], 'base64'))
+  }
+  const head = await fetch(archiveUrl, { method: 'HEAD', headers })
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('content-type'), 'application/zip')
+  assert.match(head.headers.get('content-disposition'), /^attachment;/)
+  assert.equal((await head.arrayBuffer()).byteLength, 0)
+  const zip = await fetch(archiveUrl, { headers })
+  const bytes = new Uint8Array(await zip.arrayBuffer())
+  assert.equal(Number(head.headers.get('content-length')), bytes.length)
+  const files = unzipSync(bytes)
+  assert.equal(Object.keys(files).length, 5)
+  const details = Buffer.from(files['报销明细.csv']).toString()
+  assert.match(details, /巡检员.+设备不足.+棚拍主光.+399\.50.+待报销/)
+  assert.match(details, /出纳员.+外出取景.+42\.00.+已报销/)
+
   const delExp = await call('/api/workbench', { method: 'POST', body: { action: 'ops.expense.delete', input: { id: expId } } })
   assert.equal(delExp.status, 200)
   assert.equal(delExp.json.expenses.length, 1)
+  assert.equal((await fetch(base + exp2.json.expenses[0].attachment.url + '&download=1', { headers })).status, 404)
 
   // 3. 加班休假上报（结束日期默认跟随开始日期）
   const att = await call('/api/workbench', {

@@ -17,9 +17,10 @@ import {
   acceptLocalVideo, beginVideo, cleanupExpiredReviewVideos, commitVideo, deleteVideo,
   enqueueLocalPlayback, enqueueVideoTranscript, exportCommentsCsv, getReviewStorageStats,
   isVideoEligibleForApprovalCleanup, matchReviewUploadTarget, readComments, readVideoTranscript,
-  recoverPendingPlaybacks, removeVideoFiles, saveVideoTranscript, sendVideo,
-  stageLocalVideoFileForCommit, syncApprovedStageCleanups, syncVideoCompletion, updateComments,
+  recoverPendingPlaybacks, removeVideoFiles, saveVideoTranscript, sendCommentFile, sendVideo,
+  stageLocalVideoFileForCommit, syncApprovedStageCleanups, syncVideoCompletion, updateComments, uploadCommentFiles,
 } from './review.mjs'
+import { parseCommentUpload } from './review-attachments.mjs'
 import { updateReview } from './review-workflow.mjs'
 import { deliverReviewEvents } from './feishu-review.mjs'
 import {
@@ -149,11 +150,11 @@ function persistPlaybackResult(targetStageId, targetVideoId, result) {
 }
 
 // Serialize comments with video deletion and retention for the UI.
-function saveReviewComments(input, actor) {
+function saveReviewComments(input, actor, attachments, onCommitted) {
   return persistWrite(async () => {
     const { data, etag } = await loadData(true)
     const stage = data.stages.find(item => item.id === input.stageId)
-    const comments = await updateComments(data, input, actor)
+    const comments = await updateComments(data, input, actor, attachments, onCommitted)
     const video = stage.videos.find(item => item.id === input.videoId)
     const hasComments = comments.items.length > 0
     const openCommentCount = comments.items.filter(item => !item.resolved).length
@@ -567,7 +568,7 @@ export async function api(request, response) {
       await recordActivity(actor, activityAction, activityTarget)
       return json(response, status, value)
     }
-    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('commentsCsv') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('feedbackFile') || query.has('skillDownload') || query.has('studioFile')))) {
+    if (request.method === 'GET' || (request.method === 'HEAD' && (query.has('media') || query.has('commentFile') || query.has('commentsCsv') || query.has('topicMedia') || query.has('topicThumb') || query.has('coverImage') || query.has('coverFace') || query.has('opsFile') || query.has('feedbackFile') || query.has('skillDownload') || query.has('studioFile')))) {
       if (query.has('account')) {
         const user = await currentAccount(request, false)
         return json(response, 200, query.has('policy') ? { user, policy: getAccountPolicy() } : { user })
@@ -724,7 +725,7 @@ export async function api(request, response) {
       }
       if (query.has('opsFile')) {
         assertModuleAccess(actor, 'expenses')
-        return await sendOpsFile(response, query.get('opsFile'), request.method)
+        return await sendOpsFile(response, query.get('opsFile'), request.method, query.get('download') === '1')
       }
       if (query.has('feedback')) {
         assertModuleAccess(actor, 'feedback')
@@ -903,6 +904,10 @@ export async function api(request, response) {
         assertModuleAccess(actor, 'studio')
         return json(response, 200, await readPlans(findStudioProject(data, query.get('projectPlans'))))
       }
+      if (query.has('commentFile')) {
+        assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+        return await sendCommentFile(data, request, response, query)
+      }
       if (query.has('media')) {
         assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
         return await sendVideo(data,request,response,query)
@@ -995,6 +1000,18 @@ export async function api(request, response) {
       return await success({ ok:true }, 201)
     }
     if (request.method !== 'POST') return json(response, 405, { error: '请求方式不支持' })
+    if (query.has('commentUpload')) {
+      actor = await currentAccount(request)
+      assertAnyModuleAccess(actor, ['review', 'studio', 'tasks'])
+      const { input, files } = await parseCommentUpload(request)
+      const { data } = await loadData()
+      const stage = data.stages.find(item => item.id === input.stageId)
+      activityAction = 'comments.add'
+      activityTarget = [data.projects.find(item => item.id === stage?.projectId)?.name, stage?.kind].filter(Boolean).join(' / ')
+      const comments = await uploadCommentFiles(data, input, files, actor,
+        (attachments, committed) => saveReviewComments(input, actor, attachments, committed))
+      return await success(comments)
+    }
     if (query.has('cover')) {
       actor = await currentAccount(request)
       assertAnyModuleAccess(actor, ['cover', 'studio'])

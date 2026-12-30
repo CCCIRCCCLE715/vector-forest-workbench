@@ -30,6 +30,8 @@ import {
 import { reviewKinds, videoTypes, videoLimit, maxVideosPerStage, videoReplacementPrompt } from './src/model.js'
 import { matchReviewUploadTarget } from './src/review-match.js'
 import { removeVideoProposalsAndTokens } from './orca-review.mjs'
+import { commentFileKey, downloadDisposition, storeCommentFile } from './review-attachments.mjs'
+import { reviewCommentText } from './src/review-attachments.js'
 
 export { matchReviewUploadTarget }
 const repoRootDir = dirname(fileURLToPath(import.meta.url))
@@ -209,7 +211,7 @@ export const videoStorage = {
       const summary = getMediaUsageSummary()
       const rawCat = summary.byCategory['review-raw'] || { bytes: 0, files: 0 }
       const smoothCat = summary.byCategory['review-smooth'] || { bytes: 0, files: 0 }
-      const tosReviewBytes = rawCat.bytes + smoothCat.bytes
+      const tosReviewBytes = rawCat.bytes + smoothCat.bytes + (summary.byCategory['review-attachment']?.bytes || 0)
       const value = {
         mode: 'volc-tos',
         driver: 'volc-tos',
@@ -348,6 +350,8 @@ export async function removeVideoFiles(stageId, video, { removeComments = true, 
     : []
   await videoStorage.removeMedia([mediaPath, playPath], { tosKeys, throwOnError: strict })
   if (removeComments) {
+    const { data } = await readJson(commentPath(video.id), emptyComments)
+    await removeCommentFiles(data.items.flatMap(item => item.attachments || []))
     await deleteJson(commentPath(video.id))
     await deleteJson(transcriptPath(video.id)).catch(() => {})
   }
@@ -1245,7 +1249,9 @@ export function lookupVideoOrArchived(data, stageId, videoId) {
 
 export async function sendVideo(data, request, response, query) {
   const { stage, video } = lookupVideo(data, query.get('stage'), query.get('video'))
-  const wantOriginal = query.get('quality') === 'original'
+  const download = query.get('download') === '1'
+  const disposition = download ? downloadDisposition(video.name, 'review.' + video.extension) : ''
+  const wantOriginal = download || query.get('quality') === 'original'
   const useTos = !cloud && isTosEnabled() && (video.storageDriver === 'volc-tos' || Boolean(video.rawKey))
 
   if (useTos) {
@@ -1267,6 +1273,7 @@ export async function sendVideo(data, request, response, query) {
     const signedUrl = presignGetUrl(chosenKey, {
       expiresIn: 3600,
       responseContentType: chosenType,
+      responseContentDisposition: disposition,
     })
     if (query.get('urlOnly') === '1') {
       const body = JSON.stringify({
@@ -1303,9 +1310,13 @@ export async function sendVideo(data, request, response, query) {
       if (error.code !== 'ENOENT') throw error
     }
   }
+  return streamReviewFile(request, response, video, rawPathname, path, file, contentType, disposition)
+}
+
+async function streamReviewFile(request, response, media, rawPathname, path, file, contentType, disposition) {
   if (!cloud && !file) file = await stat(path)
-  const size = cloud ? video.size : file.size
-  const etag = !cloud && '"' + video.id + '-' + size + '-' + file.mtimeMs + '"'
+  const size = cloud ? media.size : file.size
+  const etag = !cloud && '"' + media.id + '-' + size + '-' + file.mtimeMs + '"'
   const cache = cloud ? { 'Cache-Control': 'private, no-store' } :
     { 'Cache-Control': 'private, no-cache', ETag: etag, Vary: 'Cookie' }
   if (etag && request.headers['if-none-match'] === etag) {
@@ -1324,6 +1335,7 @@ export async function sendVideo(data, request, response, query) {
   const headers = {
     'Content-Type': contentType, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1,
     ...cache, 'X-Content-Type-Options': 'nosniff',
+    ...(disposition ? { 'Content-Disposition': disposition } : {}),
     ...(bytes ? { 'Content-Range': 'bytes ' + start + '-' + end + '/' + size } : {}),
   }
   if (request.method === 'HEAD') {
@@ -1360,6 +1372,50 @@ const commentPath = id => storagePrefix + 'review-comments/' + id + '.json'
 export async function readComments(data, stage, video) {
   lookupVideoOrArchived(data, stage, video)
   return (await readJson(commentPath(video), emptyComments)).data
+}
+
+async function removeCommentFiles(attachments) {
+  if (!attachments.length) return
+  const local = [], tosKeys = []
+  for (const file of attachments) {
+    const target = file.storageDriver === 'volc-tos' ? tosKeys : local
+    target.push(commentFileKey(file))
+  }
+  await videoStorage.removeMedia(local, { tosKeys, throwOnError: true })
+  invalidateStorageStatsCache()
+}
+
+// 先写附件再排队提交批注，避免上传期间占用工作台写队列。仅已提交的批注能读取附件。
+export async function uploadCommentFiles(data, input, files, actor, save) {
+  lookupVideo(data, input.stageId, input.videoId)
+  const attachments = []
+  let committed = false
+  try {
+    for (const file of files) {
+      attachments.push(await storeCommentFile(file, input, actor, videoStorage.driver))
+    }
+    invalidateStorageStatsCache()
+    return await save(attachments, () => { committed = true })
+  } finally {
+    if (!committed) await removeCommentFiles(attachments)
+  }
+}
+
+export async function sendCommentFile(data, request, response, query) {
+  const { video } = lookupVideo(data, query.get('stage'), query.get('video'))
+  const { data: comments } = await readJson(commentPath(video.id), emptyComments)
+  const attachment = comments.items.flatMap(item => item.attachments || []).find(file => file.id === query.get('commentFile'))
+  if (!attachment) fail('找不到该批注附件', 404)
+  const key = commentFileKey(attachment)
+  const disposition = query.get('download') === '1'
+    ? downloadDisposition(attachment.name, 'attachment.' + attachment.id.split('.').pop()) : ''
+  if (attachment.storageDriver === 'volc-tos') {
+    if (!isTosEnabled()) fail('附件存储暂时不可用', 503)
+    const url = presignGetUrl(key, { responseContentType: attachment.type, responseContentDisposition: disposition })
+    response.writeHead(302, { Location: url, 'Cache-Control': 'private, no-store', Vary: 'Cookie' })
+    return response.end()
+  }
+  return streamReviewFile(request, response, attachment, key, join(getDataDirectory(), key), null, attachment.type, disposition)
 }
 
 function formatCsvTimecode(seconds) {
@@ -1403,7 +1459,7 @@ export async function exportCommentsCsv(data, stageId, videoId, filter = 'all') 
       formatCsvTimecode(c.time),
       c.author,
       c.resolved ? '已修改' : '待修改',
-      c.text,
+      reviewCommentText(c),
       formatCsvDate(c.createdAt),
       c.history?.map(describeHistoryItem).join('\n') || '',
     ]),
@@ -1426,7 +1482,7 @@ function checkedCommentTime(rawTime, video, explicitDuration) {
   return Math.round(numeric * 100) / 100
 }
 
-export function updateComments(data, input, actor) {
+export function updateComments(data, input, actor, attachments = [], onCommitted) {
   const { video } = lookupVideo(data, input.stageId, input.videoId)
   const path = commentPath(input.videoId)
   const update = async () => {
@@ -1449,7 +1505,8 @@ export function updateComments(data, input, actor) {
     const change = { at, by: actor.name, accountId: actor.id }
     if (input.operation === 'add' || input.operation === 'edit') {
       const text = typeof input.text === 'string' ? input.text.trim() : ''
-      if (!text || text.length > 4000) fail('请填写 4000 字以内的修改意见')
+      const hasFiles = input.operation === 'add' ? attachments.length : existing?.attachments?.length
+      if ((!text && !hasFiles) || text.length > 4000) fail('请填写 4000 字以内的修改意见或添加附件')
       if (input.operation === 'edit') {
         if (!existing) fail('批注已找不到', 404)
         const nextTime = input.time !== undefined
@@ -1473,6 +1530,7 @@ export function updateComments(data, input, actor) {
         comments.items.push({
           id: input.id,
           text,
+          ...(attachments.length ? { attachments } : {}),
           author: actor.name,
           accountId: actor.id,
           username: actor.username,
@@ -1514,6 +1572,8 @@ export function updateComments(data, input, actor) {
     if (changed) { changed.updatedBy = actor; changed.updatedAt = at }
     comments.revision++
     await writeJson(path, comments, etag)
+    onCommitted?.()
+    if (input.operation === 'delete' && existing.attachments) await removeCommentFiles(existing.attachments)
     return comments
   }
   if (cloud) return update()
